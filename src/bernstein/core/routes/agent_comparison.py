@@ -181,7 +181,7 @@ def _extract_sessions(request: Request) -> list[dict[str, Any]]:
     sessions: list[dict[str, Any]] = []
 
     for agent_id, agent in agents.items():
-        if not session_accessible_in_tenant(app, str(agent_id), effective_tenant):
+        if not session_accessible_in_tenant(app, str(agent_id), effective_tenant, request=request):
             continue
         task_ids: list[str] = getattr(agent, "task_ids", [])
         provider = getattr(agent, "provider", None) or "unknown"

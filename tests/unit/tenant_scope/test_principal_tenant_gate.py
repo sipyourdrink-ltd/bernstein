@@ -1,23 +1,26 @@
 """HTTP-layer regression coverage for central principal tenant scoping.
 
-Covers the full task/session/approval/A2A route surface on the real
-``create_app`` stack with authentication enabled:
+Verifies principal-bound tenant isolation across task, session, approval, A2A,
+identity, SCIM, plan, ACP, and handoff route surfaces on the real ``create_app``
+stack with authentication enabled:
 
-- Principal-bound tenant scoping for ``POST /agents/{session_id}/kill``,
-  ``GET /agents/{session_id}/logs``, ``GET /agents/{session_id}/stream``,
-  and ``POST /agents/{agent_id}/heartbeat``
-- Principal-bound tenant scoping for ``GET /approvals``,
-  ``POST /approvals/{task_id}/approve``, ``POST /approvals/{task_id}/reject``,
-  ``GET /approvals/queue``, ``POST /approvals/{approval_id}/resolve``, and
-  ``GET /approvals/live-fragment``
-- Principal-bound tenant scoping for ``GET /a2a/tasks/{a2a_task_id}``,
-  ``POST /a2a/tasks/{a2a_task_id}/artifacts``, and ``POST /a2a/tasks/send``
-- Sibling route-table coverage for ``/sessions/{session_id}/peek``,
+- Agent session endpoints (``/agents/{session_id}/kill``, ``/logs``, ``/stream``,
+  ``/agents/{agent_id}/heartbeat``), including protection against orphan-session
+  adoption, predictable session-id pre-registration, and cross-session agent
+  token heartbeats, plus task-derived tenant binding for spawner-minted tokens
+- Approval endpoints (``/approvals``, ``/approvals/{task_id}/approve``,
+  ``/approvals/{task_id}/reject``, ``/approvals/queue``,
+  ``/approvals/{approval_id}/resolve``, ``/approvals/live-fragment``)
+- A2A endpoints (``/a2a/tasks/{a2a_task_id}``, ``/artifacts``, ``/send``, and
+  JSON-RPC ``/a2a/v1`` ``tasks/get``)
+- Identity, SCIM, plan, ACP run, and handoff endpoints (``/identities``,
+  ``/scim/v2/Users``, ``/plans``, ``/acp/v0/runs``, ``/handoff/{token}``)
+- Route-table-derived coverage for ``/sessions/{session_id}/peek``,
   ``/sessions/{session_id}/send``, ``/dashboard/peek``, ``/review-board``,
-  ``/missions``, and ``/api/v1/*`` mirrors
-- Constant-time token comparison in re-exported ``BearerAuthMiddleware``
-- Controls confirming already-closed surfaces (static-bearer header binding,
-  self-create parent scope, dashboard task detail, and dashboard task trace)
+  ``/missions``, ``/api/v1/*`` mirrors, dynamically registered routes, and an
+  exhaustive parameterized-route classification check
+- Constant-time bearer comparison in ``BearerAuthMiddleware`` and uniform 404
+  responses across foreign and nonexistent session log lookups
 """
 
 # pyright: reportPrivateUsage=false
@@ -26,24 +29,29 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from bernstein.core.auth import AuthRole
-from bernstein.core.models import ApprovalSpec
+from bernstein.core.models import ApprovalSpec, PlanStatus, TaskCostEstimate, TaskPlan
 from bernstein.core.tenanting import DEFAULT_TENANT_ID
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from bernstein.core.approval.models import PendingApproval as QueuedApproval
 from bernstein.core.approval.queue import get_default_queue, reset_default_queue
+from bernstein.core.handoff import HandoffTokenStore
 from bernstein.core.orchestration.approval_gate import write_pending_sentinel
+from bernstein.core.routes.route_table import route_path_templates
+from bernstein.core.security.plan_approval import PlanStore
 from bernstein.core.server.server_middleware import BearerAuthMiddleware
 from tests.unit.tenant_scope.conftest import (
     READ_CREDENTIALS,
     REJECTION_STATUSES,
     TENANT_A,
     TENANT_B,
+    Credential,
     Fixture,
     _credential,
     _sso_credential,
@@ -98,7 +106,7 @@ def _seed_pending_review(sdd_dir: Path, task_id: str, title: str, session_id: st
 
 
 # ---------------------------------------------------------------------------
-# Controls: already-closed paths on main
+# Credential header binding and dashboard task detail/trace routes
 # ---------------------------------------------------------------------------
 
 
@@ -107,7 +115,7 @@ async def test_static_bearer_rejects_spoofed_tenant_header(
     fx: Fixture,
     client: AsyncClient,
 ) -> None:
-    """Control (F1): static bearer binds to default and refuses spoofed X-Tenant-Id."""
+    """Static bearer credential stays bound to default and refuses mismatched X-Tenant-Id."""
     cred = _credential(fx, "legacy_bearer")
 
     create_resp = await client.post(
@@ -128,7 +136,7 @@ async def test_dashboard_task_detail_rejects_other_tenants_task(
     client: AsyncClient,
     credential_name: str,
 ) -> None:
-    """Control (R2 task_detail): GET /dashboard/tasks/{id} refuses cross-tenant reads."""
+    """GET /dashboard/tasks/{task_id} refuses tasks owned by another tenant."""
     cred = _credential(fx, credential_name)
 
     resp = await client.get(f"/dashboard/tasks/{fx.task_b_id}", headers=cred.crossing_headers())
@@ -143,7 +151,7 @@ async def test_dashboard_task_trace_rejects_other_tenants_task(
     client: AsyncClient,
     credential_name: str,
 ) -> None:
-    """Control (R2 task_trace): GET /dashboard/tasks/{id}/trace refuses cross-tenant reads."""
+    """GET /dashboard/tasks/{task_id}/trace refuses tasks owned by another tenant."""
     cred = _credential(fx, credential_name)
 
     resp = await client.get(f"/dashboard/tasks/{fx.task_b_id}/trace", headers=cred.crossing_headers())
@@ -152,7 +160,7 @@ async def test_dashboard_task_trace_rejects_other_tenants_task(
 
 
 # ---------------------------------------------------------------------------
-# Agent session routes: kill, logs, stream, heartbeat
+# Agent session routes: kill, logs, stream, heartbeat, ownership & O(1) index
 # ---------------------------------------------------------------------------
 
 
@@ -195,7 +203,7 @@ async def test_agent_kill_allows_own_tenant_session_and_admin_override(
     client: AsyncClient,
     sdd_dir: Path,
 ) -> None:
-    """Positive control: operator kills own tenant's session; admin selects tenant B."""
+    """Operator kills its own tenant's session; cross-tenant admin selects tenant B explicitly."""
     await _bind_session(fx, "sess-tenant-a", fx.task_a_id)
     await _bind_session(fx, "sess-tenant-b", fx.task_b_id)
 
@@ -239,7 +247,7 @@ async def test_agent_logs_allows_own_tenant_session(
     client: AsyncClient,
     sdd_dir: Path,
 ) -> None:
-    """Positive control: viewer reads its own tenant's agent log."""
+    """Viewer reads its own tenant's agent log."""
     await _bind_session(fx, "sess-tenant-a", fx.task_a_id)
     _write_log(sdd_dir, "sess-tenant-a", "TENANT-A-LOG-LINE\n")
     cred = _credential(fx, "sso_viewer")
@@ -248,6 +256,26 @@ async def test_agent_logs_allows_own_tenant_session(
 
     assert resp.status_code == 200
     assert "TENANT-A-LOG-LINE" in resp.json()["content"]
+
+
+@pytest.mark.anyio()
+async def test_default_principal_sees_identical_404_for_foreign_and_missing_session_logs(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """Default-tenant caller receives identical 404 wording for foreign and nonexistent sessions."""
+    await _bind_session(fx, "sess-foreign-b", fx.task_b_id)
+    _write_log(sdd_dir, "sess-foreign-b", "TENANT-B-ONLY\n")
+    legacy = _credential(fx, "legacy_bearer")
+
+    foreign_resp = await client.get("/agents/sess-foreign-b/logs", headers=legacy.headers)
+    missing_resp = await client.get("/agents/nope-missing/logs", headers=legacy.headers)
+
+    assert foreign_resp.status_code == 404
+    assert missing_resp.status_code == 404
+    assert foreign_resp.json() == {"detail": "No log for session 'sess-foreign-b'"}
+    assert missing_resp.json() == {"detail": "No log for session 'nope-missing'"}
 
 
 @pytest.mark.anyio()
@@ -298,28 +326,178 @@ async def test_agent_heartbeat_rejects_other_tenants_agent(
 
 
 @pytest.mark.anyio()
-async def test_agent_heartbeat_binds_new_agent_to_callers_tenant(
+async def test_agent_heartbeat_allows_authoritatively_owned_named_tenant_session(
     fx: Fixture,
     client: AsyncClient,
 ) -> None:
-    """A new agent registered via heartbeat is bound to the caller's tenant."""
+    """A session bound to tenant A via a claimed task accepts tenant-A heartbeats and rejects others."""
+    await _bind_session(fx, "claimed-agent-a", fx.task_a_id)
     op_a = _credential(fx, "sso_operator")
     legacy = _credential(fx, "legacy_bearer")
 
-    create_resp = await client.post(
-        "/agents/fresh-agent-a/heartbeat",
+    ok_resp = await client.post(
+        "/agents/claimed-agent-a/heartbeat",
         headers=op_a.headers,
         json={"role": "backend", "status": "working"},
     )
-    assert create_resp.status_code == 200
+    assert ok_resp.status_code == 200
+    assert fx.app.state.store.agents["claimed-agent-a"].tenant_id == TENANT_A
 
     hijack_resp = await client.post(
-        "/agents/fresh-agent-a/heartbeat",
+        "/agents/claimed-agent-a/heartbeat",
         headers=legacy.headers,
         json={"role": "backend", "status": "dead"},
     )
     assert hijack_resp.status_code in REJECTION_STATUSES
-    assert fx.app.state.store.agents["fresh-agent-a"].status == "working"
+    assert fx.app.state.store.agents["claimed-agent-a"].status == "working"
+
+
+@pytest.mark.anyio()
+async def test_agent_heartbeat_cannot_adopt_existing_unowned_default_session(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """A named-tenant principal cannot adopt or kill a pre-existing task-less default session."""
+    store: Any = fx.app.state.store
+    store.heartbeat("orph-1", "backend", "working")
+    _write_log(sdd_dir, "orph-1", "DEFAULT-ORPHAN-LOG\n")
+
+    op_a = _credential(fx, "sso_operator")
+    legacy = _credential(fx, "legacy_bearer")
+
+    adopt_resp = await client.post(
+        "/agents/orph-1/heartbeat",
+        headers=op_a.headers,
+        json={"role": "backend", "status": "working"},
+    )
+    assert adopt_resp.status_code == 404
+    assert store.agents["orph-1"].tenant_id is None
+
+    kill_resp = await client.post("/agents/orph-1/kill", headers=op_a.headers)
+    assert kill_resp.status_code == 404
+    assert not (sdd_dir / "runtime" / "orph-1.kill").exists()
+
+    default_logs = await client.get("/agents/orph-1/logs", headers=legacy.headers)
+    assert default_logs.status_code == 200
+    assert "DEFAULT-ORPHAN-LOG" in default_logs.json()["content"]
+
+
+@pytest.mark.anyio()
+async def test_agent_heartbeat_cannot_preregister_unowned_or_foreign_session_id(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """Named-tenant and agent-JWT callers cannot squat unowned or another session's ID via heartbeat."""
+    store: Any = fx.app.state.store
+    op_a = _credential(fx, "sso_operator")
+
+    # 1. Named tenant tries to pre-register a predictable ID before tenant B uses it.
+    squat_resp = await client.post(
+        "/agents/predictable-sess-b/heartbeat",
+        headers=op_a.headers,
+        json={"role": "backend", "status": "working"},
+    )
+    assert squat_resp.status_code == 404
+    assert "predictable-sess-b" not in store.agents
+
+    # Tenant B later claims its task with that ID and accesses it cleanly (no {A, B} DoS).
+    await _bind_session(fx, "predictable-sess-b", fx.task_b_id)
+    _write_log(sdd_dir, "predictable-sess-b", "TENANT-B-OWNED\n")
+    op_b = _sso_credential(fx.app, "sso-op-b", AuthRole.OPERATOR, TENANT_B)
+    b_hb = await client.post(
+        "/agents/predictable-sess-b/heartbeat",
+        headers=op_b.headers,
+        json={"role": "backend", "status": "working"},
+    )
+    b_logs = await client.get("/agents/predictable-sess-b/logs", headers=op_b.headers)
+    assert b_hb.status_code == 200
+    assert b_logs.status_code == 200
+    assert "TENANT-B-OWNED" in b_logs.json()["content"]
+
+    # 2. Agent JWT (holding agents:write) for session A1 cannot heartbeat a sibling session ID even in its own tenant.
+    await _bind_session(fx, "sess-sibling-a2", fx.task_a_id)
+    id_store: Any = fx.app.state.identity_store
+    _, tok_a1 = id_store.create_identity(
+        "sess-own-a1",
+        "manager",
+        extra_permissions=frozenset({"agents:write"}),
+        metadata={"tenant_id": TENANT_A},
+        task_ids=[fx.task_a_id],
+    )
+    cred_a1 = Credential(name="sess-own-a1", token=tok_a1)
+    wrong_id_hb = await client.post(
+        "/agents/sess-sibling-a2/heartbeat",
+        headers=cred_a1.headers,
+        json={"role": "manager", "status": "working"},
+    )
+    own_id_hb = await client.post(
+        "/agents/sess-own-a1/heartbeat",
+        headers=cred_a1.headers,
+        json={"role": "manager", "status": "working"},
+    )
+    assert wrong_id_hb.status_code == 404
+    assert own_id_hb.status_code == 200
+
+
+@pytest.mark.anyio()
+async def test_named_tenant_spawner_agent_jwt_heartbeats_own_session(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """Spawner-minted agent JWT (task_ids set, default credential.tenant_id) heartbeats in task's tenant."""
+    id_store: Any = fx.app.state.identity_store
+    _, raw_token = id_store.create_identity(
+        "sess-spawner-a",
+        "manager",
+        extra_permissions=frozenset({"agents:write", "agents:read"}),
+        task_ids=[fx.task_a_id],
+        metadata={"source": "spawner", "run_id": "run-1"},
+    )
+    spawner_cred = Credential(name="sess-spawner-a", token=raw_token)
+    _write_log(sdd_dir, "sess-spawner-a", "SPAWNER-TENANT-A-LOG\n")
+
+    hb_resp = await client.post(
+        "/agents/sess-spawner-a/heartbeat",
+        headers=spawner_cred.headers,
+        json={"role": "manager", "status": "working"},
+    )
+    assert hb_resp.status_code == 200
+    assert fx.app.state.store.agents["sess-spawner-a"].tenant_id == TENANT_A
+
+    viewer_a = _credential(fx, "sso_viewer")
+    legacy = _credential(fx, "legacy_bearer")
+    assert (await client.get("/agents/sess-spawner-a/logs", headers=viewer_a.headers)).status_code == 200
+    assert (await client.get("/agents/sess-spawner-a/logs", headers=legacy.headers)).status_code == 404
+
+
+@pytest.mark.anyio()
+async def test_session_lookup_uses_o1_index_without_full_task_scan(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Session ownership resolution uses TaskStore.session_task_ids without scanning list_tasks()."""
+    await _bind_session(fx, "sess-indexed-a", fx.task_a_id)
+    _write_log(sdd_dir, "sess-indexed-a", "INDEXED-OK\n")
+
+    def _forbid_full_scan(*_args: Any, **_kwargs: Any) -> list[Any]:
+        raise AssertionError("full store.list_tasks() scan must not run on session lookup")
+
+    monkeypatch.setattr(fx.app.state.store, "list_tasks", _forbid_full_scan)
+
+    op_a = _credential(fx, "sso_operator")
+    hb = await client.post(
+        "/agents/sess-indexed-a/heartbeat",
+        headers=op_a.headers,
+        json={"role": "backend", "status": "working"},
+    )
+    logs = await client.get("/agents/sess-indexed-a/logs", headers=op_a.headers)
+    assert hb.status_code == 200
+    assert logs.status_code == 200
 
 
 # ---------------------------------------------------------------------------
@@ -390,7 +568,7 @@ async def test_approvals_decision_allows_own_tenant_task(
     sdd_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Positive control: default-bound operator can approve its own default-tenant task."""
+    """Default-bound operator approves its own default-tenant task."""
     monkeypatch.chdir(sdd_dir.parent)
     _seed_pending_review(sdd_dir, fx.task_default_id, "Default review", "sess-def", "+diff")
     cred = _credential(fx, "legacy_bearer")
@@ -455,7 +633,7 @@ async def test_approvals_queue_and_resolve_enforce_tenant_scope(
 
 
 # ---------------------------------------------------------------------------
-# A2A task routes: read, artifact add, send
+# A2A task routes: read, artifact add, send, JSON-RPC
 # ---------------------------------------------------------------------------
 
 
@@ -483,7 +661,7 @@ async def test_a2a_get_task_allows_own_tenant_task(
     fx: Fixture,
     client: AsyncClient,
 ) -> None:
-    """Positive control: tenant-a viewer reads tenant-a A2A task."""
+    """Tenant-A viewer reads its own tenant's A2A task."""
     handler: Any = fx.app.state.a2a_handler
     a2a_a = handler.create_task(sender="peer-a", message="tenant A prompt", role="backend")
     handler.link_bernstein_task(a2a_a.id, fx.task_a_id)
@@ -521,7 +699,7 @@ async def test_a2a_add_artifact_allows_own_tenant_task(
     fx: Fixture,
     client: AsyncClient,
 ) -> None:
-    """Positive control: default-bound caller attaches artifact to own default-tenant A2A task."""
+    """Default-bound caller attaches artifact to its own default-tenant A2A task."""
     handler: Any = fx.app.state.a2a_handler
     a2a_def = handler.create_task(sender="peer-def", message="default prompt", role="backend")
     handler.link_bernstein_task(a2a_def.id, fx.task_default_id)
@@ -598,7 +776,123 @@ async def test_a2a_jsonrpc_tasks_get_rejects_other_tenants_task(
 
 
 # ---------------------------------------------------------------------------
-# Central route-table coverage: sibling routes & /api/v1 mirrors
+# Identities, SCIM, Plans, ACP runs, and Handoff tokens
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio()
+async def test_identities_and_scim_enforce_tenant_scope(
+    fx: Fixture,
+    client: AsyncClient,
+) -> None:
+    """/identities and /scim/v2/Users enforce tenant scope on list, read, audit, and revoke/delete."""
+    id_store: Any = fx.app.state.identity_store
+    id_a, _ = id_store.create_identity(
+        "id-tenant-a", "backend", metadata={"tenant_id": TENANT_A}, task_ids=[fx.task_a_id]
+    )
+    id_b, _ = id_store.create_identity(
+        "id-tenant-b", "backend", metadata={"tenant_id": TENANT_B}, task_ids=[fx.task_b_id]
+    )
+
+    viewer_a = _credential(fx, "sso_viewer")
+    op_a = _credential(fx, "sso_operator")
+    admin_a = _sso_credential(fx.app, "sso-admin-a", AuthRole.ADMIN, TENANT_A)
+
+    list_resp = await client.get("/identities", headers=viewer_a.headers)
+    assert list_resp.status_code == 200
+    listed_ids = {row["id"] for row in list_resp.json()["identities"]}
+    assert id_a.id in listed_ids
+    assert id_b.id not in listed_ids
+
+    assert (await client.get(f"/identities/{id_a.id}", headers=viewer_a.headers)).status_code == 200
+    assert (await client.get(f"/identities/{id_b.id}", headers=viewer_a.headers)).status_code == 404
+    assert (await client.get(f"/identities/{id_b.id}/audit", headers=viewer_a.headers)).status_code == 404
+    assert (await client.post(f"/identities/{id_b.id}/revoke", headers=op_a.headers)).status_code in REJECTION_STATUSES
+
+    scim_list = await client.get("/scim/v2/Users", headers=admin_a.headers)
+    assert scim_list.status_code == 200
+    scim_ids = {row["id"] for row in scim_list.json()["Resources"]}
+    assert id_a.id in scim_ids
+    assert id_b.id not in scim_ids
+
+    assert (await client.get(f"/scim/v2/Users/{id_a.id}", headers=admin_a.headers)).status_code == 200
+    scim_denied = await client.get(f"/scim/v2/Users/{id_b.id}", headers=admin_a.headers)
+    assert scim_denied.status_code == 404
+    assert "scim+json" in scim_denied.headers.get("content-type", "")
+    assert (await client.delete(f"/scim/v2/Users/{id_b.id}", headers=admin_a.headers)).status_code == 404
+
+
+@pytest.mark.anyio()
+async def test_plans_acp_runs_and_handoff_enforce_tenant_scope(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """/plans, /acp/v0/runs, /acp/v0/agents/bernstein, and /handoff/{token} enforce tenant scope."""
+    # 1. Plans
+    plan_store = PlanStore(sdd_dir)
+    fx.app.state.plan_store = plan_store
+    plan_a = TaskPlan(
+        id="plan-a",
+        goal="Tenant A goal",
+        status=PlanStatus.PENDING,
+        task_estimates=[TaskCostEstimate(task_id=fx.task_a_id, title="A", role="backend")],
+    )
+    plan_b = TaskPlan(
+        id="plan-b",
+        goal="Tenant B secret goal",
+        status=PlanStatus.PENDING,
+        task_estimates=[TaskCostEstimate(task_id=fx.task_b_id, title="B", role="backend")],
+    )
+    plan_store.save_plan(plan_a)
+    plan_store.save_plan(plan_b)
+
+    viewer_a = _credential(fx, "sso_viewer")
+    op_a = _credential(fx, "sso_operator")
+
+    plans_resp = await client.get("/plans", headers=viewer_a.headers)
+    assert plans_resp.status_code == 200
+    assert [p["id"] for p in plans_resp.json()] == ["plan-a"]
+    assert (await client.get("/plans/plan-a", headers=viewer_a.headers)).status_code == 200
+    assert (await client.get("/plans/plan-b", headers=viewer_a.headers)).status_code == 404
+    assert (await client.post("/plans/plan-b/approve", headers=op_a.headers)).status_code in REJECTION_STATUSES
+    assert (await client.post("/plans/plan-b/reject", headers=op_a.headers)).status_code in REJECTION_STATUSES
+
+    # 2. ACP static discovery + run scoping
+    acp_agent_resp = await client.get("/acp/v0/agents/bernstein", headers=viewer_a.headers)
+    assert acp_agent_resp.status_code == 200
+
+    admin_b = _sso_credential(fx.app, "sso-admin-b-acp", AuthRole.ADMIN, TENANT_B)
+    create_run_b = await client.post(
+        "/acp/v0/runs",
+        headers=admin_b.headers,
+        json={"agent_id": "bernstein", "input": "Tenant B secret ACP prompt", "role": "backend"},
+    )
+    assert create_run_b.status_code == 201
+    run_b_id = create_run_b.json()["run_id"]
+
+    assert (await client.get(f"/acp/v0/runs/{run_b_id}", headers=viewer_a.headers)).status_code == 404
+    assert (await client.delete(f"/acp/v0/runs/{run_b_id}", headers=op_a.headers)).status_code in REJECTION_STATUSES
+    assert (await client.get(f"/acp/v0/runs/{run_b_id}", headers=admin_b.headers)).status_code == 200
+
+    # 3. Handoff token: foreign tenant gets 404 WITHOUT burning the single-use token
+    workdir = sdd_dir.parent
+    await _bind_session(fx, "sess-handoff-b", fx.task_b_id)
+    issued = HandoffTokenStore(workdir).issue(session_id="sess-handoff-b", task_id=fx.task_b_id)
+
+    denied_handoff = await client.get(f"/handoff/{issued.token}", headers=viewer_a.headers)
+    assert denied_handoff.status_code == 404
+    assert HandoffTokenStore(workdir).get(issued.token) is not None
+    assert HandoffTokenStore(workdir).get(issued.token).claimed is False  # type: ignore[union-attr]
+
+    op_b = _sso_credential(fx.app, "sso-op-b-handoff", AuthRole.OPERATOR, TENANT_B)
+    allowed_handoff = await client.get(f"/handoff/{issued.token}", headers=op_b.headers)
+    assert allowed_handoff.status_code == 200
+    assert allowed_handoff.json()["session_id"] == "sess-handoff-b"
+
+
+# ---------------------------------------------------------------------------
+# Central route-table coverage: sibling routes, /api/v1, dynamic routes & allowlist
 # ---------------------------------------------------------------------------
 
 
@@ -633,7 +927,6 @@ async def test_sibling_session_and_task_routes_enforced_centrally(
     assert (
         await client.get(f"/missions/m-1/evidence/{fx.task_b_id}", headers=viewer_a.headers)
     ).status_code in REJECTION_STATUSES
-    # /api/v1 parity
     assert (
         await client.get("/api/v1/agents/sess-sib-b/logs", headers=viewer_a.headers)
     ).status_code in REJECTION_STATUSES
@@ -648,6 +941,99 @@ async def test_sibling_session_and_task_routes_enforced_centrally(
             json={"reason": "v1"},
         )
     ).status_code in REJECTION_STATUSES
+
+
+@pytest.mark.anyio()
+async def test_late_registered_routes_are_covered_by_tenant_gate(
+    fx: Fixture,
+    client: AsyncClient,
+) -> None:
+    """Routes registered after the first gated request invalidate cached matchers and enforce scope."""
+    await _bind_session(fx, "sess-late-b", fx.task_b_id)
+    viewer_a = _credential(fx, "sso_viewer")
+
+    # Warm the route-pattern caches on an existing endpoint first.
+    warm = await client.get("/agents/sess-late-b/logs", headers=viewer_a.headers)
+    assert warm.status_code == 404
+
+    @fx.app.get("/late/{session_id}/data")
+    def _late_session(session_id: str) -> dict[str, str]:
+        return {"leaked_session": session_id}
+
+    @fx.app.get("/late-task/{task_id}/data")
+    def _late_task(task_id: str) -> dict[str, str]:
+        return {"leaked_task": task_id}
+
+    late_sess_resp = await client.get("/late/sess-late-b/data", headers=viewer_a.headers)
+    late_task_resp = await client.get(f"/late-task/{fx.task_b_id}/data", headers=viewer_a.headers)
+
+    assert late_sess_resp.status_code == 404
+    assert late_task_resp.status_code == 404
+
+
+@pytest.mark.anyio()
+async def test_every_parameterized_route_is_classified_for_tenant_scope(fx: Fixture) -> None:
+    """Every parameterized route in create_app() must be covered by tenant_gate or explicitly classified."""
+    param_re = re.compile(r"\{(?P<name>[^{}:]+)(?::[^{}]+)?\}")
+    gate_covered_params = {
+        "task_id",
+        "session_id",
+        "agent_id",
+        "a2a_task_id",
+        "approval_id",
+        "identity_id",
+        "plan_id",
+    }
+    gate_covered_templates = {
+        "/scim/v2/Users/{user_id}",
+        "/acp/v0/runs/{run_id}",
+        "/handoff/{token}",
+    }
+    handler_scoped_templates = {
+        "/administrative-runs/{run_id}",
+        "/costs/{run_id}",
+        "/tasks/next/{role}",
+    }
+    reviewed_non_tenant_templates = {
+        "/acp/v0/agents/{agent_id}",
+        "/channel/{query_id}/respond",
+        "/channel/{query_id}/responses",
+        "/claim-admission/{action}",
+        "/cluster/nodes/{node_id}",
+        "/cluster/nodes/{node_id}/cordon",
+        "/cluster/nodes/{node_id}/drain",
+        "/cluster/nodes/{node_id}/heartbeat",
+        "/cluster/nodes/{node_id}/uncordon",
+        "/hooks/{session_id}",
+        "/missions/{mission_id}",
+        "/missions/{mission_id}/digest",
+        "/observability/incident-timeline/{incident_id}",
+        "/orchestrator/holds/{hold_id}",
+        "/orchestrator/holds/{hold_id}/renew",
+        "/quality/file-health/{file_path:path}",
+        "/review-board/runs/{run_id}",
+        "/scim/v2/ResourceTypes/{resource_type_id}",
+        "/scim/v2/Schemas/{schema_id}",
+        "/sla/receipts/{receipt_id}/verify",
+        "/sla/{contract_id}",
+        "/sla/{contract_id}/report",
+        "/ui/{full_path:path}",
+        "/webhooks/trackers/{adapter}",
+    }
+
+    unclassified: list[str] = []
+    for template in sorted(set(route_path_templates(fx.app))):
+        stripped = re.sub(r"^/api/v\d+(?=/|$)", "", template, count=1) or "/"
+        params = {m.group("name") for m in param_re.finditer(stripped)}
+        if not params:
+            continue
+        if stripped in reviewed_non_tenant_templates or stripped in handler_scoped_templates:
+            continue
+        if stripped in gate_covered_templates or (params & gate_covered_params):
+            continue
+        unclassified.append(stripped)
+
+    assert unclassified == [], f"Unclassified parameterized routes require tenant-scope review: {unclassified}"
 
 
 # ---------------------------------------------------------------------------

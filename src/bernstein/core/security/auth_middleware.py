@@ -169,6 +169,7 @@ from bernstein.core.security.tenant_gate import enforce_principal_tenant_scope
 from bernstein.core.security.tenanting import (
     DEFAULT_TENANT_ID,
     bind_request_tenant,
+    normalize_tenant_id,
     requested_tenant_override,
 )
 
@@ -1197,10 +1198,24 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
         # the stored ``tenant_id`` is checked against the signed ``tenant_id``
         # claim on every authentication (``_validate_jwt_claims``), so the
         # value is cryptographically pinned to the token the agent presented.
-        # An agent works one tenant's tasks - the tenant its token was issued
-        # for - whichever tenant it names in a header.
+        # When the spawner minted a task-scoped credential without an explicit
+        # non-default ``tenant_id`` claim, derive the tenant from the single
+        # tenant owning its assigned ``task_ids`` so named-tenant worker
+        # sessions can heartbeat and report on their own tasks.
         credential = getattr(agent_identity, "credential", None)
-        bind_request_tenant(request, getattr(credential, "tenant_id", None))
+        cred_tenant = normalize_tenant_id(getattr(credential, "tenant_id", None))
+        if cred_tenant == DEFAULT_TENANT_ID and agent_identity.task_ids:
+            app_obj = request.scope.get("app")
+            store_obj = getattr(getattr(app_obj, "state", None), "store", None)
+            if store_obj is not None and hasattr(store_obj, "get_task"):
+                task_tenants = {
+                    normalize_tenant_id(getattr(t, "tenant_id", None))
+                    for tid in agent_identity.task_ids
+                    if (t := store_obj.get_task(tid)) is not None
+                }
+                if len(task_tenants) == 1:
+                    cred_tenant = next(iter(task_tenants))
+        bind_request_tenant(request, cred_tenant)
 
         required_permission = _get_required_permission(path, request.method)
 
@@ -1378,30 +1393,37 @@ def _build_task_collection_route_patterns(app: Any) -> _CollectionRoutePatterns:
     )
 
 
+def _route_table_signature(app: Any) -> tuple[int, int, int]:
+    """Return an O(1) structural signature of *app*'s top-level route list."""
+    router = getattr(app, "router", None)
+    routes = getattr(router, "routes", None)
+    if not isinstance(routes, list):
+        return (0, 0, 0)
+    typed_routes = cast("list[object]", routes)
+    if not typed_routes:
+        return (0, 0, 0)
+    return (len(typed_routes), id(typed_routes[0]), id(typed_routes[-1]))
+
+
 def _memoise_on_app_state[T](app: Any | None, attr: str, build: Callable[[Any], T]) -> T | tuple[()]:
-    """Return ``build(app)``, memoised on ``app.state`` under *attr*.
+    """Return ``build(app)``, memoised on ``app.state`` keyed by route-table shape.
 
-    The route table is fixed once the app is built, so the compiled result is
-    cached for the life of the app.
-
-    Args:
-        app: The FastAPI/Starlette application, or None when the ASGI scope
-            carries none.
-        attr: ``app.state`` attribute the result is memoised under.
-        build: Builds the value from the app.
-
-    Returns:
-        The built value, or an empty tuple when there is no app.
+    Keying on :func:`_route_table_signature` keeps steady-state lookups O(1)
+    while automatically rebuilding if a plugin or test registers routes after
+    the first request.
     """
     if app is None:
         return ()
+    sig = _route_table_signature(app)
     state = getattr(app, "state", None)
     cached = getattr(state, attr, None) if state is not None else None
-    if cached is not None:
-        return cast("T", cached)
+    if isinstance(cached, tuple):
+        cached_pair = cast("tuple[object, ...]", cached)
+        if len(cached_pair) == 2 and cached_pair[0] == sig:
+            return cast("T", cached_pair[1])
     value = build(app)
     if state is not None:
-        setattr(state, attr, value)
+        setattr(state, attr, (sig, value))
     return value
 
 

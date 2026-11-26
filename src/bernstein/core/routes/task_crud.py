@@ -2834,11 +2834,17 @@ def agent_heartbeat(agent_id: str, body: HeartbeatRequest, request: Request) -> 
     from bernstein.core.security.tenant_gate import session_accessible_in_tenant
 
     effective_tenant = _resolve_request_tenant_scope(request)
+    agent_identity = getattr(getattr(request, "state", None), "agent_identity", None)
+    if agent_identity is not None and agent_id not in {
+        getattr(agent_identity, "id", None),
+        getattr(agent_identity, "session_id", None),
+    }:
+        raise HTTPException(status_code=404, detail=f"Session '{agent_id}' not found")
     if not session_accessible_in_tenant(
         request.scope.get("app") or getattr(request, "app", None),
         agent_id,
         effective_tenant,
-        allow_unattributed_create=True,
+        request=request,
     ):
         raise HTTPException(status_code=404, detail=f"Session '{agent_id}' not found")
     store = _get_store(request)

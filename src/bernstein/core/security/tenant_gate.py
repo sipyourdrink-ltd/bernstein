@@ -8,17 +8,24 @@ table before handlers run, and provides the shared ownership predicates used
 by collection endpoints that filter returned records.
 
 Covered path-addressed surfaces (derived from the registered route table,
-including ``/api/v<n>`` mirrors):
+including ``/api/v<n>`` mirrors, and automatically rebuilt if routes change):
 
 * Per-task routes declaring ``{task_id}`` (and ``/tasks/{id}/...``)
 * Per-session and per-agent routes declaring ``{session_id}`` or ``{agent_id}``
+  (excluding static capability discovery ``/acp/v0/agents/{agent_id}``)
 * Per-A2A-task routes declaring ``{a2a_task_id}``
 * Per-approval queue routes declaring ``{approval_id}``
+* Per-agent-identity routes declaring ``{identity_id}`` and SCIM
+  ``/scim/v2/Users/{user_id}``
+* Per-plan routes declaring ``{plan_id}``
+* Per-ACP-run routes ``/acp/v0/runs/{run_id}``
+* Per-handoff-token route ``/handoff/{token}``
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -26,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from fastapi.responses import JSONResponse
 
 from bernstein.core.approval.queue import get_default_queue
+from bernstein.core.handoff import HandoffTokenStore
 from bernstein.core.routes.route_table import route_path_templates
 from bernstein.core.security.tenanting import (
     DEFAULT_TENANT_ID,
@@ -42,14 +50,39 @@ if TYPE_CHECKING:
 
     from fastapi import Request
 
+logger = logging.getLogger(__name__)
+
 _TEMPLATE_PARAM_RE: Final[re.Pattern[str]] = re.compile(r"\{(?P<name>[^{}:]+)(?::(?P<convertor>[^{}]+))?\}")
 _SYNTHETIC_PREFIX: Final[str] = "synthetic-"
-_HMAC_EXCLUDED_PREFIXES: Final[tuple[str, ...]] = ("/hooks/",)
+_SESSION_EXCLUDED_PREFIXES: Final[tuple[str, ...]] = ("/hooks/", "/acp/v0/agents/")
 _API_VERSION_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^/api/v\d+(?=/|$)")
 
 _SESSION_PATTERNS_ATTR: Final[str] = "_tenant_gate_session_route_patterns"
 _A2A_TASK_PATTERNS_ATTR: Final[str] = "_tenant_gate_a2a_task_route_patterns"
 _APPROVAL_PATTERNS_ATTR: Final[str] = "_tenant_gate_approval_route_patterns"
+_IDENTITY_PATTERNS_ATTR: Final[str] = "_tenant_gate_identity_route_patterns"
+_SCIM_USER_PATTERNS_ATTR: Final[str] = "_tenant_gate_scim_user_route_patterns"
+_PLAN_PATTERNS_ATTR: Final[str] = "_tenant_gate_plan_route_patterns"
+_ACP_RUN_PATTERNS_ATTR: Final[str] = "_tenant_gate_acp_run_route_patterns"
+_HANDOFF_PATTERNS_ATTR: Final[str] = "_tenant_gate_handoff_route_patterns"
+
+_SNAPSHOT_CACHE_ATTR: Final[str] = "_tenant_gate_agents_snapshot_cache"
+_REQ_SESSION_OWNERS_ATTR: Final[str] = "_tenant_gate_session_owners"
+
+_SCIM_ERROR_SCHEMA: Final[str] = "urn:ietf:params:scim:api:messages:2.0:Error"
+_SCIM_MEDIA_TYPE: Final[str] = "application/scim+json"
+
+
+def _route_table_signature(app: Any) -> tuple[int, int, int]:
+    """Return an O(1) structural signature of *app*'s top-level route list."""
+    router = getattr(app, "router", None)
+    routes = getattr(router, "routes", None)
+    if not isinstance(routes, list):
+        return (0, 0, 0)
+    typed_routes = cast("list[object]", routes)
+    if not typed_routes:
+        return (0, 0, 0)
+    return (len(typed_routes), id(typed_routes[0]), id(typed_routes[-1]))
 
 
 def _compile_param_pattern(template: str, param_names: tuple[str, ...]) -> tuple[re.Pattern[str], str] | None:
@@ -81,26 +114,32 @@ def _memoise_patterns(
     attr: str,
     param_names: tuple[str, ...],
     *,
-    exclude_hmac_prefixes: bool = False,
+    excluded_prefixes: tuple[str, ...] = (),
+    required_prefixes: tuple[str, ...] = (),
 ) -> tuple[tuple[re.Pattern[str], str], ...]:
-    """Compile and cache anchored route matchers for *param_names* on ``app.state``."""
+    """Compile and cache anchored route matchers keyed on route-table shape."""
     if app is None:
         return ()
+    sig = _route_table_signature(app)
     state = getattr(app, "state", None)
     cached: Any = getattr(state, attr, None) if state is not None else None
-    if cached is not None:
-        return cast("tuple[tuple[re.Pattern[str], str], ...]", cached)
+    if isinstance(cached, tuple):
+        cached_pair = cast("tuple[object, ...]", cached)
+        if len(cached_pair) == 2 and cached_pair[0] == sig:
+            return cast("tuple[tuple[re.Pattern[str], str], ...]", cached_pair[1])
     built: list[tuple[re.Pattern[str], str]] = []
     for template in route_path_templates(app):
         stripped = _API_VERSION_PREFIX_RE.sub("", template, count=1) or "/"
-        if exclude_hmac_prefixes and stripped.startswith(_HMAC_EXCLUDED_PREFIXES):
+        if excluded_prefixes and stripped.startswith(excluded_prefixes):
+            continue
+        if required_prefixes and not stripped.startswith(required_prefixes):
             continue
         compiled = _compile_param_pattern(template, param_names)
         if compiled is not None:
             built.append(compiled)
     result = tuple(built)
     if state is not None:
-        setattr(state, attr, result)
+        setattr(state, attr, (sig, result))
     return result
 
 
@@ -114,15 +153,7 @@ def _match_param(path: str, patterns: Sequence[tuple[re.Pattern[str], str]]) -> 
 
 
 def resolve_request_effective_tenant(request: Request, requested_tenant: str | None = None) -> str:
-    """Resolve the authorized effective tenant for *request*.
-
-    Combines the authentication-bound tenant with any explicit selector
-    (``requested_tenant`` argument, ``?tenant=`` query parameter, or
-    ``X-Tenant-Id`` header).  A mismatched selector raises
-    :class:`PermissionError` unless the principal carries cross-tenant
-    operator authority; an unknown tenant in a configured registry raises
-    :class:`LookupError`.
-    """
+    """Resolve the authorized effective tenant for *request*."""
     app = request.scope.get("app") or getattr(request, "app", None)
     state = getattr(app, "state", None)
     registry = getattr(state, "tenant_registry", None)
@@ -141,8 +172,6 @@ def resolve_request_effective_tenant(request: Request, requested_tenant: str | N
         override = header_override
 
     if header_override is not None and override != header_override and not cross_tenant:
-        # Ensure a non-operator caller cannot mask a mismatched X-Tenant-Id
-        # header behind a matching ?tenant= selector.
         resolve_tenant_scope(bound, header_override, registry=registry, allow_cross_tenant=False)
 
     return resolve_tenant_scope(
@@ -153,39 +182,67 @@ def resolve_request_effective_tenant(request: Request, requested_tenant: str | N
     )
 
 
-def _owners_from_runtime_snapshot(state: Any, store: Any, session_id: str) -> set[str]:
-    """Extract owning tenant ids for *session_id* from ``runtime/agents.json``."""
+def _resolve_runtime_dir(state: Any) -> Path | None:
     runtime_dir = getattr(state, "runtime_dir", None)
-    if not isinstance(runtime_dir, Path):
-        sdd_dir = getattr(state, "sdd_dir", None)
-        runtime_dir = sdd_dir / "runtime" if isinstance(sdd_dir, Path) else None
+    if isinstance(runtime_dir, Path):
+        return runtime_dir
+    sdd_dir = getattr(state, "sdd_dir", None)
+    if isinstance(sdd_dir, Path):
+        return sdd_dir / "runtime"
+    return None
+
+
+def _snapshot_entries_by_session(state: Any) -> dict[str, list[dict[str, object]]]:
+    """Return ``session_id -> entries`` from ``runtime/agents.json`` memoised by stat."""
+    runtime_dir = _resolve_runtime_dir(state)
     if runtime_dir is None:
-        return set()
+        return {}
     snapshot_path = runtime_dir / "agents.json"
-    if not snapshot_path.is_file():
-        return set()
+    try:
+        st = snapshot_path.stat()
+    except OSError:
+        return {}
+    stat_key = (st.st_mtime_ns, st.st_size)
+    cached: Any = getattr(state, _SNAPSHOT_CACHE_ATTR, None)
+    if isinstance(cached, tuple):
+        cached_pair = cast("tuple[object, ...]", cached)
+        if len(cached_pair) == 2 and cached_pair[0] == stat_key:
+            return cast("dict[str, list[dict[str, object]]]", cached_pair[1])
     try:
         raw_obj: object = json.loads(snapshot_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return set()
+        return {}
     if not isinstance(raw_obj, dict):
-        return set()
-    raw_dict = cast("dict[str, object]", raw_obj)
-    entries_obj = raw_dict.get("agents", [])
+        return {}
+    entries_obj = cast("dict[str, object]", raw_obj).get("agents", [])
     if not isinstance(entries_obj, list):
-        return set()
-    owners: set[str] = set()
+        return {}
+    index: dict[str, list[dict[str, object]]] = {}
     for entry_obj in cast("list[object]", entries_obj):
         if not isinstance(entry_obj, dict):
             continue
         entry = cast("dict[str, object]", entry_obj)
-        if entry.get("id") != session_id and entry.get("session_id") != session_id:
-            continue
+        for key_field in ("id", "session_id"):
+            sid = entry.get(key_field)
+            if isinstance(sid, str) and sid:
+                index.setdefault(sid, []).append(entry)
+    setattr(state, _SNAPSHOT_CACHE_ATTR, (stat_key, index))
+    return index
+
+
+def _owners_from_runtime_snapshot(state: Any, store: Any, session_id: str) -> set[str]:
+    """Extract owning tenant ids for *session_id* from ``runtime/agents.json``."""
+    matched = _snapshot_entries_by_session(state).get(session_id)
+    if not matched:
+        return set()
+    owners: set[str] = set()
+    for entry in matched:
+        entry_owners: set[str] = set()
         raw_explicit = entry.get("tenant_id")
         if isinstance(raw_explicit, str) and raw_explicit.strip():
             explicit = try_normalize_tenant_id(raw_explicit)
             if explicit is not None:
-                owners.add(explicit)
+                entry_owners.add(explicit)
         task_ids: list[str] = []
         raw_tids = entry.get("task_ids")
         if isinstance(raw_tids, list):
@@ -197,20 +254,91 @@ def _owners_from_runtime_snapshot(state: Any, store: Any, session_id: str) -> se
             for tid in task_ids:
                 task = store.get_task(tid)
                 if task is not None:
-                    owners.add(normalize_tenant_id(getattr(task, "tenant_id", None)))
+                    entry_owners.add(normalize_tenant_id(getattr(task, "tenant_id", None)))
+        # Pre-existing unattributed snapshot entries belong to the default tenant,
+        # never left open for adoption by a named tenant.
+        owners.update(entry_owners or {DEFAULT_TENANT_ID})
     return owners
 
 
-def session_owner_tenants(app: Any | None, session_id: str) -> set[str]:
-    """Return the set of tenants known to own *session_id*.
+def identity_owner_tenants(store: Any | None, identity: Any) -> set[str]:
+    """Return owning tenant(s) for an ``AgentIdentity`` record."""
+    cred = getattr(identity, "credential", None)
+    raw_cred_tid = getattr(cred, "tenant_id", None)
+    cred_tenant = normalize_tenant_id(raw_cred_tid) if isinstance(raw_cred_tid, str) and raw_cred_tid.strip() else None
 
-    Resolves ownership from all authoritative in-process and runtime sources:
-    live ``store.agents`` records, tasks claimed by or assigned to the session,
-    synthetic session identifiers derived from tasks, agent identity records,
-    and the ``runtime/agents.json`` snapshot.
-    """
+    metadata = getattr(identity, "metadata", None)
+    raw_meta_tid = cast("dict[str, object]", metadata).get("tenant_id") if isinstance(metadata, dict) else None
+    meta_tenant = normalize_tenant_id(raw_meta_tid) if isinstance(raw_meta_tid, str) and raw_meta_tid.strip() else None
+
+    task_tenants: set[str] = set()
+    raw_task_ids = getattr(identity, "task_ids", None)
+    if store is not None and hasattr(store, "get_task") and isinstance(raw_task_ids, list):
+        for tid in cast("list[object]", raw_task_ids):
+            if tid and (task := store.get_task(str(tid))) is not None:
+                task_tenants.add(normalize_tenant_id(getattr(task, "tenant_id", None)))
+
+    owners: set[str] = set()
+    if cred_tenant is not None and cred_tenant != DEFAULT_TENANT_ID:
+        owners.add(cred_tenant)
+    if meta_tenant is not None and meta_tenant != DEFAULT_TENANT_ID:
+        owners.add(meta_tenant)
+    owners.update(task_tenants)
+    if owners:
+        return owners
+    if cred_tenant is not None:
+        return {cred_tenant}
+    if meta_tenant is not None:
+        return {meta_tenant}
+    return {DEFAULT_TENANT_ID}
+
+
+def identity_accessible_in_tenant(app: Any | None, identity: Any, effective_tenant: str) -> bool:
+    """Return True when *identity* belongs exclusively to *effective_tenant*."""
+    state = getattr(app, "state", None) if app is not None else None
+    store = getattr(state, "store", None) if state is not None else None
+    return identity_owner_tenants(store, identity) == {effective_tenant}
+
+
+def _identity_store_for_state(state: Any) -> Any | None:
+    identity_store = getattr(state, "identity_store", None)
+    if identity_store is not None:
+        return identity_store
+    runtime_dir = _resolve_runtime_dir(state)
+    if runtime_dir is None:
+        return None
+    auth_dir = runtime_dir.parent / "auth"
+    if not auth_dir.is_dir():
+        return None
+    from bernstein.core.identity.agent_jwt import AgentIdentityStore
+
+    store = AgentIdentityStore(auth_dir)
+    state.identity_store = store
+    return store
+
+
+def session_owner_tenants(
+    app: Any | None,
+    session_id: str,
+    *,
+    request: Request | None = None,
+) -> set[str]:
+    """Return the set of tenants known to own *session_id* in O(1) steady state."""
     if app is None or not session_id:
         return set()
+    req_cache: dict[str, frozenset[str]] | None = None
+    if request is not None:
+        req_state = getattr(request, "state", None)
+        if req_state is not None:
+            existing_cache = getattr(req_state, _REQ_SESSION_OWNERS_ATTR, None)
+            if isinstance(existing_cache, dict):
+                req_cache = cast("dict[str, frozenset[str]]", existing_cache)
+                if session_id in req_cache:
+                    return set(req_cache[session_id])
+            else:
+                req_cache = {}
+                setattr(req_state, _REQ_SESSION_OWNERS_ATTR, req_cache)
+
     state = getattr(app, "state", None)
     if state is None:
         return set()
@@ -219,46 +347,81 @@ def session_owner_tenants(app: Any | None, session_id: str) -> set[str]:
     store = getattr(state, "store", None)
 
     if store is not None:
-        agents_map = getattr(store, "agents", None)
-        if isinstance(agents_map, dict):
-            agent: Any = cast("dict[str, Any]", agents_map).get(session_id)
-            if agent is not None:
-                raw_agent_tenant = getattr(agent, "tenant_id", None)
-                if isinstance(raw_agent_tenant, str) and raw_agent_tenant.strip():
-                    owners.add(normalize_tenant_id(raw_agent_tenant))
-                for tid in getattr(agent, "task_ids", None) or ():
-                    task = store.get_task(str(tid))
-                    if task is not None:
-                        owners.add(normalize_tenant_id(getattr(task, "tenant_id", None)))
-
-        if hasattr(store, "list_tasks"):
+        # 1. Indexed task associations (O(1) on TaskStore; fallback scan on custom mocks).
+        if hasattr(store, "session_task_ids"):
+            for tid in store.session_task_ids(session_id):
+                task = store.get_task(tid)
+                if task is not None:
+                    owners.add(normalize_tenant_id(getattr(task, "tenant_id", None)))
+        elif hasattr(store, "list_tasks"):
             is_synthetic = session_id.startswith(_SYNTHETIC_PREFIX)
             for task in store.list_tasks():
                 claimed = getattr(task, "claimed_by_session", None)
                 assigned = getattr(task, "assigned_agent", None)
                 if claimed == session_id or assigned == session_id:
                     owners.add(normalize_tenant_id(getattr(task, "tenant_id", None)))
-                    continue
-                if is_synthetic:
+                elif is_synthetic:
                     role = getattr(task, "role", "") or "agent"
                     short = str(getattr(task, "id", "")).replace("-", "")[:8]
                     if short and f"{_SYNTHETIC_PREFIX}{role}-{short}" == session_id:
                         owners.add(normalize_tenant_id(getattr(task, "tenant_id", None)))
 
-    identity_store = getattr(state, "identity_store", None)
-    if identity_store is not None and hasattr(identity_store, "list_identities"):
-        try:
-            for identity in identity_store.list_identities():
-                if getattr(identity, "session_id", None) == session_id or getattr(identity, "id", None) == session_id:
-                    cred = getattr(identity, "credential", None)
-                    raw_tid = getattr(cred, "tenant_id", None)
-                    if isinstance(raw_tid, str) and raw_tid.strip():
-                        owners.add(normalize_tenant_id(raw_tid))
-        except Exception:
-            # Identity store lookup is advisory when directories are deferred.
-            pass
+        # 2. Live store.agents entry (O(1)). An existing entry with tenant_id=None
+        # and no task owner belongs to DEFAULT_TENANT_ID and cannot be adopted.
+        agents_map = getattr(store, "agents", None)
+        if isinstance(agents_map, dict):
+            agent: Any = cast("dict[str, Any]", agents_map).get(session_id)
+            if agent is not None:
+                agent_owners: set[str] = set()
+                raw_agent_tenant = getattr(agent, "tenant_id", None)
+                if isinstance(raw_agent_tenant, str) and raw_agent_tenant.strip():
+                    agent_owners.add(normalize_tenant_id(raw_agent_tenant))
+                if hasattr(store, "get_task"):
+                    for tid in getattr(agent, "task_ids", None) or ():
+                        task = store.get_task(str(tid))
+                        if task is not None:
+                            agent_owners.add(normalize_tenant_id(getattr(task, "tenant_id", None)))
+                if agent_owners:
+                    owners.update(agent_owners)
+                elif not owners:
+                    owners.add(DEFAULT_TENANT_ID)
 
+    # 3. Identity store lookup (O(1) via .get since identity.id == session_id).
+    identity_store = getattr(state, "identity_store", None)
+    if identity_store is not None:
+        try:
+            matched_identities: list[Any] = []
+            if hasattr(identity_store, "get"):
+                direct = identity_store.get(session_id)
+                if direct is not None:
+                    matched_identities.append(direct)
+            elif hasattr(identity_store, "list_identities"):
+                for item in identity_store.list_identities():
+                    if getattr(item, "session_id", None) == session_id or getattr(item, "id", None) == session_id:
+                        matched_identities.append(item)
+            for identity in matched_identities:
+                owners.update(identity_owner_tenants(store, identity))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.debug("tenant_gate: identity lookup failed (%s)", type(exc).__name__)
+
+    # 4. Stat-memoised runtime/agents.json snapshot + existing default log file check.
     owners.update(_owners_from_runtime_snapshot(state, store, session_id))
+    if not owners:
+        runtime_dir = _resolve_runtime_dir(state)
+        if (
+            runtime_dir is not None
+            and "/" not in session_id
+            and "\\" not in session_id
+            and ".." not in session_id
+            and (
+                (runtime_dir / f"{session_id}.log").is_file()
+                or (runtime_dir / "heartbeats" / f"{session_id}.json").is_file()
+            )
+        ):
+            owners.add(DEFAULT_TENANT_ID)
+
+    if req_cache is not None:
+        req_cache[session_id] = frozenset(owners)
     return owners
 
 
@@ -267,14 +430,19 @@ def session_accessible_in_tenant(
     session_id: str,
     effective_tenant: str,
     *,
-    allow_unattributed_create: bool = False,
+    request: Request | None = None,
 ) -> bool:
-    """Return True when *session_id* is accessible within *effective_tenant*."""
-    owners = session_owner_tenants(app, session_id)
+    """Return True when *session_id* is accessible within *effective_tenant*.
+
+    Named tenants can access a session only when an authoritative record
+    (task claim/assignment, agent identity, or prior default-safe session bind)
+    attributes *session_id* exclusively to *effective_tenant*.  Unattributed or
+    unknown session ids are reachable only in ``DEFAULT_TENANT_ID``, preventing
+    both cross-tenant orphan adoption and session-id squatting.
+    """
+    owners = session_owner_tenants(app, session_id, request=request)
     if owners:
         return owners == {effective_tenant}
-    if allow_unattributed_create:
-        return True
     return effective_tenant == DEFAULT_TENANT_ID
 
 
@@ -301,6 +469,37 @@ def a2a_task_accessible_in_tenant(app: Any | None, a2a_task: Any, effective_tena
     return effective_tenant == DEFAULT_TENANT_ID
 
 
+def acp_run_accessible_in_tenant(app: Any | None, acp_run: Any, effective_tenant: str) -> bool:
+    """Return True when *acp_run* belongs to *effective_tenant*."""
+    state = getattr(app, "state", None) if app is not None else None
+    store = getattr(state, "store", None) if state is not None else None
+    bt_id = getattr(acp_run, "bernstein_task_id", None)
+    if bt_id and store is not None and hasattr(store, "get_task"):
+        bt = store.get_task(bt_id)
+        if bt is not None:
+            return normalize_tenant_id(getattr(bt, "tenant_id", None)) == effective_tenant
+    explicit = getattr(acp_run, "tenant_id", None)
+    if isinstance(explicit, str) and explicit.strip():
+        return normalize_tenant_id(explicit) == effective_tenant
+    return effective_tenant == DEFAULT_TENANT_ID
+
+
+def plan_accessible_in_tenant(app: Any | None, plan: Any, effective_tenant: str) -> bool:
+    """Return True when every task in *plan* sits inside *effective_tenant*."""
+    state = getattr(app, "state", None) if app is not None else None
+    store = getattr(state, "store", None) if state is not None else None
+    estimates = getattr(plan, "task_estimates", None) or ()
+    owners: set[str] = set()
+    if store is not None and hasattr(store, "get_task"):
+        for est in estimates:
+            tid = getattr(est, "task_id", None)
+            if tid and (task := store.get_task(str(tid))) is not None:
+                owners.add(normalize_tenant_id(getattr(task, "tenant_id", None)))
+    if owners:
+        return owners == {effective_tenant}
+    return effective_tenant == DEFAULT_TENANT_ID
+
+
 def task_or_session_accessible_in_tenant(
     app: Any | None,
     *,
@@ -308,8 +507,9 @@ def task_or_session_accessible_in_tenant(
     session_id: str | None = None,
     explicit_tenant_id: str | None = None,
     effective_tenant: str,
+    request: Request | None = None,
 ) -> bool:
-    """Return True when a task/approval record belongs to *effective_tenant*."""
+    """Return True when a task/approval/handoff record belongs to *effective_tenant*."""
     state = getattr(app, "state", None) if app is not None else None
     store = getattr(state, "store", None) if state is not None else None
     if task_id and store is not None and hasattr(store, "get_task"):
@@ -319,7 +519,7 @@ def task_or_session_accessible_in_tenant(
     if explicit_tenant_id:
         return normalize_tenant_id(explicit_tenant_id) == effective_tenant
     if session_id:
-        return session_accessible_in_tenant(app, session_id, effective_tenant)
+        return session_accessible_in_tenant(app, session_id, effective_tenant, request=request)
     return effective_tenant == DEFAULT_TENANT_ID
 
 
@@ -333,17 +533,33 @@ def _resolve_or_error(request: Request) -> str | JSONResponse:
         return JSONResponse(status_code=404, content={"detail": str(exc)})
 
 
+def _session_not_found_response(path: str, session_id: str) -> JSONResponse:
+    """Return handler-identical 404 bodies so foreign and missing ids match."""
+    stripped = _API_VERSION_PREFIX_RE.sub("", path, count=1).rstrip("/")
+    if stripped == f"/agents/{session_id}/logs":
+        return JSONResponse(status_code=404, content={"detail": f"No log for session {session_id!r}"})
+    if stripped == f"/team/{session_id}":
+        return JSONResponse(status_code=404, content={"error": f"Agent {session_id!r} not found in team"})
+    return JSONResponse(status_code=404, content={"detail": f"Session '{session_id}' not found"})
+
+
+def _resolve_handoff_workdir(state: Any) -> Path | None:
+    workdir = getattr(state, "workdir", None)
+    if isinstance(workdir, Path):
+        return workdir
+    runtime_dir = _resolve_runtime_dir(state)
+    if runtime_dir is not None:
+        return runtime_dir.parent.parent
+    return None
+
+
 def enforce_principal_tenant_scope(
     request: Request,
     path: str,
     *,
     addressed_task_id: str | None,
 ) -> JSONResponse | None:
-    """Enforce the authenticated principal's tenant scope on addressed resources.
-
-    Returns a 403/404 :class:`JSONResponse` when the requested resource sits
-    outside the principal's authorized tenant scope, or ``None`` to proceed.
-    """
+    """Enforce the authenticated principal's tenant scope on addressed resources."""
     app = request.scope.get("app")
     if app is None:
         return None
@@ -367,7 +583,7 @@ def enforce_principal_tenant_scope(
         app,
         _SESSION_PATTERNS_ATTR,
         ("session_id", "agent_id"),
-        exclude_hmac_prefixes=True,
+        excluded_prefixes=_SESSION_EXCLUDED_PREFIXES,
     )
     session_id = _match_param(path, session_patterns)
     if session_id is not None:
@@ -375,13 +591,15 @@ def enforce_principal_tenant_scope(
         if isinstance(resolved, JSONResponse):
             return resolved
         is_heartbeat = request.method == "POST" and path.rstrip("/").endswith("/heartbeat")
-        if not session_accessible_in_tenant(
-            app,
-            session_id,
-            resolved,
-            allow_unattributed_create=is_heartbeat,
-        ):
-            return JSONResponse(status_code=404, content={"detail": f"Session '{session_id}' not found"})
+        if is_heartbeat:
+            agent_identity = getattr(getattr(request, "state", None), "agent_identity", None)
+            if agent_identity is not None and session_id not in {
+                getattr(agent_identity, "id", None),
+                getattr(agent_identity, "session_id", None),
+            }:
+                return _session_not_found_response(path, session_id)
+        if not session_accessible_in_tenant(app, session_id, resolved, request=request):
+            return _session_not_found_response(path, session_id)
 
     # 3. A2A-task-addressed routes ({a2a_task_id})
     a2a_patterns = _memoise_patterns(app, _A2A_TASK_PATTERNS_ATTR, ("a2a_task_id",))
@@ -404,7 +622,117 @@ def enforce_principal_tenant_scope(
         if isinstance(resolved, JSONResponse):
             return resolved
         approval = get_default_queue().get(approval_id)
-        if approval is not None and not session_accessible_in_tenant(app, approval.session_id, resolved):
+        if approval is not None and not session_accessible_in_tenant(
+            app, approval.session_id, resolved, request=request
+        ):
             return JSONResponse(status_code=404, content={"detail": f"No pending approval {approval_id}"})
+
+    # 5. Agent-identity-addressed routes ({identity_id})
+    identity_patterns = _memoise_patterns(app, _IDENTITY_PATTERNS_ATTR, ("identity_id",))
+    identity_id = _match_param(path, identity_patterns)
+    if identity_id is not None:
+        resolved = _resolve_or_error(request)
+        if isinstance(resolved, JSONResponse):
+            return resolved
+        id_store = _identity_store_for_state(state)
+        if id_store is not None and hasattr(id_store, "get"):
+            identity = id_store.get(identity_id)
+            if identity is not None and not identity_accessible_in_tenant(app, identity, resolved):
+                return JSONResponse(status_code=404, content={"detail": f"Identity {identity_id!r} not found"})
+            if identity is None and resolved != DEFAULT_TENANT_ID and path.rstrip("/").endswith("/audit"):
+                return JSONResponse(
+                    status_code=200,
+                    content={"identity_id": identity_id, "events": [], "total": 0},
+                )
+
+    # 6. SCIM principal routes (/scim/v2/Users/{user_id})
+    scim_patterns = _memoise_patterns(
+        app,
+        _SCIM_USER_PATTERNS_ATTR,
+        ("user_id",),
+        required_prefixes=("/scim/v2/Users/",),
+    )
+    scim_user_id = _match_param(path, scim_patterns)
+    if scim_user_id is not None:
+        resolved = _resolve_or_error(request)
+        if isinstance(resolved, JSONResponse):
+            return JSONResponse(
+                status_code=resolved.status_code,
+                media_type=_SCIM_MEDIA_TYPE,
+                content={
+                    "schemas": [_SCIM_ERROR_SCHEMA],
+                    "status": str(resolved.status_code),
+                    "detail": json.loads(bytes(resolved.body).decode("utf-8")).get("detail", "Access denied"),
+                },
+            )
+        id_store = _identity_store_for_state(state)
+        if id_store is not None and hasattr(id_store, "get"):
+            identity = id_store.get(scim_user_id)
+            if identity is not None and not identity_accessible_in_tenant(app, identity, resolved):
+                return JSONResponse(
+                    status_code=404,
+                    media_type=_SCIM_MEDIA_TYPE,
+                    content={
+                        "schemas": [_SCIM_ERROR_SCHEMA],
+                        "status": "404",
+                        "detail": f"Principal {scim_user_id} not found",
+                        "scimType": "invalidValue",
+                    },
+                )
+
+    # 7. Plan-addressed routes ({plan_id})
+    plan_patterns = _memoise_patterns(app, _PLAN_PATTERNS_ATTR, ("plan_id",))
+    plan_id = _match_param(path, plan_patterns)
+    if plan_id is not None:
+        resolved = _resolve_or_error(request)
+        if isinstance(resolved, JSONResponse):
+            return resolved
+        plan_store = getattr(state, "plan_store", None)
+        if plan_store is not None and hasattr(plan_store, "get_plan"):
+            plan = plan_store.get_plan(plan_id)
+            if plan is not None and not plan_accessible_in_tenant(app, plan, resolved):
+                return JSONResponse(status_code=404, content={"detail": f"Plan {plan_id} not found"})
+
+    # 8. ACP-run-addressed routes (/acp/v0/runs/{run_id})
+    acp_patterns = _memoise_patterns(
+        app,
+        _ACP_RUN_PATTERNS_ATTR,
+        ("run_id",),
+        required_prefixes=("/acp/v0/runs/",),
+    )
+    acp_run_id = _match_param(path, acp_patterns)
+    if acp_run_id is not None:
+        resolved = _resolve_or_error(request)
+        if isinstance(resolved, JSONResponse):
+            return resolved
+        acp_handler = getattr(state, "acp_handler", None)
+        if acp_handler is not None and hasattr(acp_handler, "get_run"):
+            acp_run = acp_handler.get_run(acp_run_id)
+            if acp_run is not None and not acp_run_accessible_in_tenant(app, acp_run, resolved):
+                return JSONResponse(status_code=404, content={"detail": f"ACP run '{acp_run_id}' not found"})
+
+    # 9. Session-handoff token route (/handoff/{token}) - peek before single-use claim
+    handoff_patterns = _memoise_patterns(
+        app,
+        _HANDOFF_PATTERNS_ATTR,
+        ("token",),
+        required_prefixes=("/handoff/",),
+    )
+    handoff_token = _match_param(path, handoff_patterns)
+    if handoff_token is not None:
+        resolved = _resolve_or_error(request)
+        if isinstance(resolved, JSONResponse):
+            return resolved
+        workdir = _resolve_handoff_workdir(state)
+        if workdir is not None:
+            record = HandoffTokenStore(workdir).get(handoff_token)
+            if record is not None and not task_or_session_accessible_in_tenant(
+                app,
+                task_id=record.task_id or None,
+                session_id=record.session_id or None,
+                effective_tenant=resolved,
+                request=request,
+            ):
+                return JSONResponse(status_code=404, content={"detail": "unknown handoff token"})
 
     return None
