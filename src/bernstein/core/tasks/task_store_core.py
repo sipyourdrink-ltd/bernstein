@@ -4006,13 +4006,21 @@ class TaskStore:
 
     # -- agents / heartbeats ------------------------------------------------
 
-    def heartbeat(self, agent_id: str, role: str, status: Literal["starting", "working", "idle", "dead"]) -> float:
+    def heartbeat(
+        self,
+        agent_id: str,
+        role: str,
+        status: Literal["starting", "working", "idle", "dead"],
+        *,
+        tenant_id: str | None = None,
+    ) -> float:
         """Record agent heartbeat.
 
         Args:
             agent_id: Unique agent identifier.
             role: Agent's role.
             status: Agent's self-reported status.
+            tenant_id: Optional owning tenant identifier to bind onto the session.
 
         Returns:
             Server timestamp of the heartbeat.
@@ -4020,6 +4028,8 @@ class TaskStore:
         now = time.time()
         if agent_id in self._agents:
             agent = self._agents[agent_id]
+            if tenant_id is not None and agent.tenant_id is None:
+                agent.tenant_id = tenant_id
             agent.heartbeat_ts = now
             if agent.status != status:
                 try:
@@ -4037,6 +4047,7 @@ class TaskStore:
                 role=role,
                 heartbeat_ts=now,
                 status=status,
+                tenant_id=tenant_id,
             )
         return now
 

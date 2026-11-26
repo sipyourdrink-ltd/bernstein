@@ -2831,9 +2831,19 @@ async def force_claim_task(task_id: str, request: Request) -> TaskResponse:
 @router.post("/agents/{agent_id}/heartbeat")
 def agent_heartbeat(agent_id: str, body: HeartbeatRequest, request: Request) -> HeartbeatResponse:
     """Register an agent heartbeat."""
+    from bernstein.core.security.tenant_gate import session_accessible_in_tenant
+
+    effective_tenant = _resolve_request_tenant_scope(request)
+    if not session_accessible_in_tenant(
+        request.scope.get("app") or getattr(request, "app", None),
+        agent_id,
+        effective_tenant,
+        allow_unattributed_create=True,
+    ):
+        raise HTTPException(status_code=404, detail=f"Session '{agent_id}' not found")
     store = _get_store(request)
     sse_bus = _get_sse_bus(request)
-    ts = store.heartbeat(agent_id, body.role, body.status)
+    ts = store.heartbeat(agent_id, body.role, body.status, tenant_id=effective_tenant)
     sse_bus.publish("agent_update", json.dumps({"agent_id": agent_id, "status": body.status}))
     return HeartbeatResponse(agent_id=agent_id, acknowledged=True, server_ts=ts)
 

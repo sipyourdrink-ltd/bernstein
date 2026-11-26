@@ -165,6 +165,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from bernstein.core.identity.agent_jwt import task_allowlist
 from bernstein.core.routes.route_table import iter_route_paths, route_path_templates
 from bernstein.core.security.sanitize import sanitize_log
+from bernstein.core.security.tenant_gate import enforce_principal_tenant_scope
 from bernstein.core.security.tenanting import (
     DEFAULT_TENANT_ID,
     bind_request_tenant,
@@ -880,6 +881,30 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
         # configured to fail closed.
         return bool(os.environ.get("BERNSTEIN_AUTH_TOKEN", "").strip())
 
+    async def _dispatch_with_tenant_gate(
+        self,
+        request: Request,
+        call_next: Callable[[Request], Any],
+        path: str,
+    ) -> StarletteResponse:
+        """Apply the central principal-bound tenant gate before invoking the route."""
+        app = request.scope.get("app")
+        addressed_task_id = _addressed_task_id(
+            path,
+            task_id_route_patterns(app),
+            task_collection_route_patterns(app),
+            request.method,
+        )
+        tenant_error = enforce_principal_tenant_scope(
+            request,
+            path,
+            addressed_task_id=addressed_task_id,
+        )
+        if tenant_error is not None:
+            return tenant_error
+        response: StarletteResponse = await call_next(request)
+        return response
+
     async def dispatch(
         self,
         request: Request,
@@ -909,12 +934,11 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
             # ``?tenant=`` selector is still refused, matching how the same
             # request behaves once auth is switched back on.
             bind_request_tenant(request, requested_tenant_override(request))
-            response: StarletteResponse = await call_next(request)
-            return response
+            return await self._dispatch_with_tenant_gate(request, call_next, path)
 
         # Truly-public paths are always accessible.
         if path in AUTH_PUBLIC_PATHS:
-            response = await call_next(request)
+            response: StarletteResponse = await call_next(request)
             return response
 
         # Static GUI shell assets under /ui/ are public (see
@@ -962,8 +986,7 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
             # Dashboard credentials carry no tenant of their own, so they are
             # bound to the default tenant with no reach beyond it.
             bind_request_tenant(request, DEFAULT_TENANT_ID)
-            response = await call_next(request)
-            return response
+            return await self._dispatch_with_tenant_gate(request, call_next, path)
 
         auth_header = request.headers.get("authorization", "")
         has_bearer = auth_header.startswith("Bearer ")
@@ -982,8 +1005,7 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
             if sso_result is not None:
                 if isinstance(sso_result, JSONResponse):
                     return sso_result
-                response = await call_next(request)
-                return response
+                return await self._dispatch_with_tenant_gate(request, call_next, path)
 
         # Strategy 2: Agent identity JWT (zero-trust, task-scoped)
         if self._agent_identity_store is not None:
@@ -1005,8 +1027,7 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
                 # is the SSO ``admin`` user's job, where the operator scope is
                 # an explicit, per-user, revocable grant.
                 bind_request_tenant(request, DEFAULT_TENANT_ID)
-                response = await call_next(request)
-                return response
+                return await self._dispatch_with_tenant_gate(request, call_next, path)
 
         # Strategy 3b: Cluster shared secret. A cluster worker presents the
         # cluster secret to register, heartbeat, and pull tasks; on the
@@ -1057,8 +1078,7 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
                 # worker fleet, so it is bound to the default tenant and
                 # reaches nothing beyond it.
                 bind_request_tenant(request, DEFAULT_TENANT_ID)
-                response = await call_next(request)
-                return response
+                return await self._dispatch_with_tenant_gate(request, call_next, path)
 
         return JSONResponse(
             status_code=401,
@@ -1258,8 +1278,7 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
                     },
                 )
 
-        response: StarletteResponse = await call_next(request)
-        return response
+        return await self._dispatch_with_tenant_gate(request, call_next, path)
 
 
 def _template_to_pattern(template: str, capture: str | None = None) -> re.Pattern[str]:

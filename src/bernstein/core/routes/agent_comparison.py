@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, computed_field
 
@@ -166,11 +166,24 @@ def _extract_sessions(request: Request) -> list[dict[str, Any]]:
     """
     import time
 
+    from bernstein.core.security.tenant_gate import resolve_request_effective_tenant, session_accessible_in_tenant
+
+    app = request.scope.get("app") or getattr(request, "app", None)
+    try:
+        effective_tenant = resolve_request_effective_tenant(request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+
     store = request.app.state.store
     agents: dict[str, Any] = store.agents
     sessions: list[dict[str, Any]] = []
 
-    for agent in agents.values():
+    for agent_id, agent in agents.items():
+        if not session_accessible_in_tenant(app, str(agent_id), effective_tenant):
+            continue
+        task_ids: list[str] = getattr(agent, "task_ids", [])
         provider = getattr(agent, "provider", None) or "unknown"
         model_cfg = getattr(agent, "model_config", None)
         model = getattr(model_cfg, "model", "unknown") if model_cfg else "unknown"
@@ -178,7 +191,6 @@ def _extract_sessions(request: Request) -> list[dict[str, Any]]:
         spawn_ts = getattr(agent, "spawn_ts", 0.0)
         duration_s = time.time() - spawn_ts if spawn_ts > 0 else 0.0
 
-        task_ids: list[str] = getattr(agent, "task_ids", [])
         cost_usd, quality_gate_passed = _sum_task_costs(store, task_ids)
 
         sessions.append(
