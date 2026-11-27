@@ -59,8 +59,8 @@ async def websocket_live_dashboard(websocket: WebSocket) -> None:
     except (PermissionError, LookupError):
         await websocket.close(code=1008)
         return
-    await websocket.accept()
     try:
+        await websocket.accept()
         while True:
             try:
                 raw_msg = await asyncio.wait_for(queue.get(), timeout=_WS_PING_INTERVAL)

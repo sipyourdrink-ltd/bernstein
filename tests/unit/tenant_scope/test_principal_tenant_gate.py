@@ -1760,22 +1760,36 @@ def test_every_sse_publish_site_carries_tenant_id(monkeypatch: pytest.MonkeyPatc
     from bernstein.core.server import SSEBus
 
     src_root = Path(__file__).resolve().parents[3] / "src" / "bernstein"
-    non_sse_publish_allowlist: set[tuple[str, int | None]] = set()
-    non_sse_files = {
-        "src/bernstein/cli/commands/memory_cmd.py",
-        "src/bernstein/core/volunteer/hub_app.py",
+    non_sse_publish_allowlist: set[tuple[str, int]] = {
+        ("src/bernstein/cli/commands/memory_cmd.py", 161),
+        ("src/bernstein/core/volunteer/hub_app.py", 331),
+    }
+    non_sse_bound_alias_allowlist: set[tuple[str, int]] = {
+        ("src/bernstein/core/memory/cross_task_kb.py", 108),
+        ("src/bernstein/core/memory/cross_task_kb.py", 109),
+        ("src/bernstein/core/memory/cross_task_kb.py", 114),
+        ("src/bernstein/core/memory/cross_task_kb.py", 118),
+        ("src/bernstein/core/memory/cross_task_kb.py", 123),
     }
 
     missing_tenant: list[str] = []
+    bound_method_aliases: list[str] = []
+    matched_allowlist: set[tuple[str, int]] = set()
     sse_publish_sites = 0
     for path in sorted(src_root.rglob("*.py")):
         rel = str(path.relative_to(src_root.parent.parent))
-        if rel in non_sse_files:
-            continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
+        parent_map = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
         for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in ("publish", "subscribe"):
+                parent = parent_map.get(node)
+                if not (isinstance(parent, ast.Call) and parent.func is node) and (
+                    (rel, node.lineno) not in non_sse_bound_alias_allowlist
+                ):
+                    bound_method_aliases.append(f"{rel}:{node.lineno} (bound-method .{node.attr} alias)")
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "publish":
                 if (rel, node.lineno) in non_sse_publish_allowlist:
+                    matched_allowlist.add((rel, node.lineno))
                     continue
                 sse_publish_sites += 1
                 kw = next((k for k in node.keywords if k.arg == "tenant_id"), None)
@@ -1786,6 +1800,9 @@ def test_every_sse_publish_site_carries_tenant_id(monkeypatch: pytest.MonkeyPatc
                 ):
                     missing_tenant.append(f"{rel}:{node.lineno} (empty/None tenant_id)")
 
+    stale_allowlist = sorted(non_sse_publish_allowlist - matched_allowlist)
+    assert stale_allowlist == [], f"Stale non-SSE publish allowlist entries: {stale_allowlist}"
+    assert bound_method_aliases == [], f"Disallowed bound-method .publish/.subscribe aliases: {bound_method_aliases}"
     assert sse_publish_sites >= 30, f"Expected >=30 SSE publish sites, found {sse_publish_sites}"
     assert missing_tenant == [], f"SSEBus.publish() sites missing tenant_id: {missing_tenant}"
 
