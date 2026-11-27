@@ -5,9 +5,10 @@ identity, SCIM, plan, ACP, and handoff route surfaces on the real ``create_app``
 stack with authentication enabled:
 
 - Agent session endpoints (``/agents/{session_id}/kill``, ``/logs``, ``/stream``,
-  ``/agents/{agent_id}/heartbeat``), including protection against orphan-session
-  adoption, predictable session-id pre-registration, and cross-session agent
-  token heartbeats, plus task-derived tenant binding for spawner-minted tokens
+  ``/agents/{agent_id}/heartbeat``), including protection against unowned-session
+  rebinding, session-id pre-registration, cross-tenant claim/steer binding, and
+  cross-session agent token heartbeats, plus task-derived tenant binding for
+  spawner-minted tokens
 - Approval endpoints (``/approvals``, ``/approvals/{task_id}/approve``,
   ``/approvals/{task_id}/reject``, ``/approvals/queue``,
   ``/approvals/{approval_id}/resolve``, ``/approvals/live-fragment``)
@@ -53,6 +54,7 @@ from tests.unit.tenant_scope.conftest import (
     TENANT_B,
     Credential,
     Fixture,
+    _agent_credential,
     _credential,
     _sso_credential,
     _tenant_task_ids,
@@ -343,22 +345,22 @@ async def test_agent_heartbeat_allows_authoritatively_owned_named_tenant_session
     assert ok_resp.status_code == 200
     assert fx.app.state.store.agents["claimed-agent-a"].tenant_id == TENANT_A
 
-    hijack_resp = await client.post(
+    cross_tenant_resp = await client.post(
         "/agents/claimed-agent-a/heartbeat",
         headers=legacy.headers,
         json={"role": "backend", "status": "dead"},
     )
-    assert hijack_resp.status_code in REJECTION_STATUSES
+    assert cross_tenant_resp.status_code in REJECTION_STATUSES
     assert fx.app.state.store.agents["claimed-agent-a"].status == "working"
 
 
 @pytest.mark.anyio()
-async def test_agent_heartbeat_cannot_adopt_existing_unowned_default_session(
+async def test_agent_heartbeat_cannot_rebind_existing_unowned_default_session(
     fx: Fixture,
     client: AsyncClient,
     sdd_dir: Path,
 ) -> None:
-    """A named-tenant principal cannot adopt or kill a pre-existing task-less default session."""
+    """A named-tenant principal cannot rebind or stop a pre-existing task-less default session."""
     store: Any = fx.app.state.store
     store.heartbeat("orph-1", "backend", "working")
     _write_log(sdd_dir, "orph-1", "DEFAULT-ORPHAN-LOG\n")
@@ -366,12 +368,12 @@ async def test_agent_heartbeat_cannot_adopt_existing_unowned_default_session(
     op_a = _credential(fx, "sso_operator")
     legacy = _credential(fx, "legacy_bearer")
 
-    adopt_resp = await client.post(
+    rebind_resp = await client.post(
         "/agents/orph-1/heartbeat",
         headers=op_a.headers,
         json={"role": "backend", "status": "working"},
     )
-    assert adopt_resp.status_code == 404
+    assert rebind_resp.status_code == 404
     assert store.agents["orph-1"].tenant_id is None
 
     kill_resp = await client.post("/agents/orph-1/kill", headers=op_a.headers)
@@ -389,17 +391,17 @@ async def test_agent_heartbeat_cannot_preregister_unowned_or_foreign_session_id(
     client: AsyncClient,
     sdd_dir: Path,
 ) -> None:
-    """Named-tenant and agent-JWT callers cannot squat unowned or another session's ID via heartbeat."""
+    """Named-tenant and agent-JWT callers cannot pre-register unowned or another session's ID via heartbeat."""
     store: Any = fx.app.state.store
     op_a = _credential(fx, "sso_operator")
 
-    # 1. Named tenant tries to pre-register a predictable ID before tenant B uses it.
-    squat_resp = await client.post(
+    # 1. Named tenant tries to pre-register an unused ID before tenant B uses it.
+    prereg_resp = await client.post(
         "/agents/predictable-sess-b/heartbeat",
         headers=op_a.headers,
         json={"role": "backend", "status": "working"},
     )
-    assert squat_resp.status_code == 404
+    assert prereg_resp.status_code == 404
     assert "predictable-sess-b" not in store.agents
 
     # Tenant B later claims its task with that ID and accesses it cleanly (no {A, B} DoS).
@@ -983,6 +985,7 @@ async def test_every_parameterized_route_is_classified_for_tenant_scope(fx: Fixt
         "approval_id",
         "identity_id",
         "plan_id",
+        "query_id",
     }
     gate_covered_templates = {
         "/scim/v2/Users/{user_id}",
@@ -996,8 +999,6 @@ async def test_every_parameterized_route_is_classified_for_tenant_scope(fx: Fixt
     }
     reviewed_non_tenant_templates = {
         "/acp/v0/agents/{agent_id}",
-        "/channel/{query_id}/respond",
-        "/channel/{query_id}/responses",
         "/claim-admission/{action}",
         "/cluster/nodes/{node_id}",
         "/cluster/nodes/{node_id}/cordon",
@@ -1067,3 +1068,313 @@ def test_bearer_auth_middleware_uses_constant_time_compare(monkeypatch: pytest.M
     assert good.status_code == 200
     assert ("wrong-secret", "expected-secret") in calls
     assert ("expected-secret", "expected-secret") in calls
+
+
+# ---------------------------------------------------------------------------
+# Session-binding scope on claim, next, claim-receipt, steer, channel, and cache
+# ---------------------------------------------------------------------------
+
+
+async def _create_tenant_a_task(fx: Fixture) -> str:
+    from bernstein.core.server.server_models import TaskCreate
+
+    task = await fx.app.state.store.create(
+        TaskCreate(title="tenant-a work", description="scoped task", role="backend", tenant_id=TENANT_A)
+    )
+    return str(task.id)
+
+
+@pytest.mark.anyio()
+async def test_claim_refuses_preexisting_unattributed_agent_session(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """POST /tasks/{id}/claim refuses binding a pre-existing task-less default session."""
+    store: Any = fx.app.state.store
+    store.heartbeat("orph-claim-1", "backend", "working")
+    _write_log(sdd_dir, "orph-claim-1", "DEFAULT-LOG-BODY\n")
+    op_a = _credential(fx, "sso_operator")
+    legacy = _credential(fx, "legacy_bearer")
+    tid = await _create_tenant_a_task(fx)
+
+    claim = await client.post(
+        f"/tasks/{tid}/claim",
+        params={"claimed_by_session": "orph-claim-1"},
+        headers=op_a.headers,
+    )
+    assert claim.status_code == 404
+    assert (await client.get("/agents/orph-claim-1/logs", headers=op_a.headers)).status_code == 404
+    assert (await client.post("/agents/orph-claim-1/kill", headers=op_a.headers)).status_code == 404
+    assert not (sdd_dir / "runtime" / "orph-claim-1.kill").exists()
+    default_logs = await client.get("/agents/orph-claim-1/logs", headers=legacy.headers)
+    assert default_logs.status_code == 200
+    assert "DEFAULT-LOG-BODY" in default_logs.json()["content"]
+
+
+@pytest.mark.anyio()
+async def test_claim_refuses_log_only_default_session(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """POST /tasks/{id}/claim refuses binding a session known only from a runtime log file."""
+    _write_log(sdd_dir, "backend-1a2b3c4d", "DEFAULT-RESTART-LOG\n")
+    op_a = _credential(fx, "sso_operator")
+    legacy = _credential(fx, "legacy_bearer")
+    tid = await _create_tenant_a_task(fx)
+
+    claim = await client.post(
+        f"/tasks/{tid}/claim",
+        params={"claimed_by_session": "backend-1a2b3c4d"},
+        headers=op_a.headers,
+    )
+    assert claim.status_code == 404
+    assert (await client.get("/agents/backend-1a2b3c4d/logs", headers=op_a.headers)).status_code == 404
+    assert (await client.post("/agents/backend-1a2b3c4d/kill", headers=op_a.headers)).status_code == 404
+    assert (await client.get("/agents/backend-1a2b3c4d/logs", headers=legacy.headers)).status_code == 200
+
+
+@pytest.mark.anyio()
+async def test_claim_refuses_foreign_tenant_and_default_owned_sessions(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """Claiming with another tenant's or default's session id is refused without disrupting the owner."""
+    await _bind_session(fx, "sess-b-owned", fx.task_b_id)
+    _write_log(sdd_dir, "sess-b-owned", "B-LOG\n")
+    op_b = _sso_credential(fx.app, "sso-op-b-claim", AuthRole.OPERATOR, TENANT_B)
+    op_a = _credential(fx, "sso_operator")
+    legacy = _credential(fx, "legacy_bearer")
+
+    assert (await client.get("/agents/sess-b-owned/logs", headers=op_b.headers)).status_code == 200
+    tid = await _create_tenant_a_task(fx)
+    claim_b = await client.post(
+        f"/tasks/{tid}/claim",
+        params={"claimed_by_session": "sess-b-owned"},
+        headers=op_a.headers,
+    )
+    assert claim_b.status_code == 404
+    assert (await client.get("/agents/sess-b-owned/logs", headers=op_b.headers)).status_code == 200
+    assert (
+        await client.post(
+            "/agents/sess-b-owned/heartbeat",
+            headers=op_b.headers,
+            json={"role": "backend", "status": "working"},
+        )
+    ).status_code == 200
+
+    # Default-created session also stays protected from named-tenant claims.
+    hb_d = await client.post(
+        "/agents/fresh-d-owned/heartbeat",
+        headers=legacy.headers,
+        json={"role": "backend", "status": "working"},
+    )
+    assert hb_d.status_code == 200
+    claim_d = await client.post(
+        f"/tasks/{tid}/claim",
+        params={"claimed_by_session": "fresh-d-owned"},
+        headers=op_a.headers,
+    )
+    assert claim_d.status_code == 404
+    assert (
+        await client.post(
+            "/agents/fresh-d-owned/heartbeat",
+            headers=legacy.headers,
+            json={"role": "backend", "status": "working"},
+        )
+    ).status_code == 200
+
+
+@pytest.mark.anyio()
+async def test_claim_batch_and_sibling_bind_routes_refuse_foreign_sessions(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """claim-batch, next, claim-receipt, agent-JWT claim, and steer refuse cross-tenant session ids."""
+    store: Any = fx.app.state.store
+    store.heartbeat("orph-batch-2", "backend", "working")
+    _write_log(sdd_dir, "orph-batch-2", "DEFAULT-BATCH-LOG\n")
+    op_a = _credential(fx, "sso_operator")
+    tid = await _create_tenant_a_task(fx)
+    ag_own = _agent_credential(fx.app, "agent-a-own", TENANT_A, [tid])
+
+    # claim-batch with unowned default agent_id
+    batch_resp = await client.post(
+        "/tasks/claim-batch",
+        headers=op_a.headers,
+        json={"task_ids": [tid], "agent_id": "orph-batch-2", "claimed_by_session": "fresh-batch-sess"},
+    )
+    assert batch_resp.status_code == 404
+    assert (await client.get("/agents/orph-batch-2/logs", headers=op_a.headers)).status_code == 404
+
+    # claim-batch with unowned default claimed_by_session
+    batch_resp2 = await client.post(
+        "/tasks/claim-batch",
+        headers=op_a.headers,
+        json={"task_ids": [tid], "agent_id": "fresh-batch-agent", "claimed_by_session": "orph-batch-2"},
+    )
+    assert batch_resp2.status_code == 404
+
+    # Agent JWT claiming its own task with a pre-existing default session or sibling session id
+    ag_claim_default = await client.post(
+        f"/tasks/{tid}/claim",
+        params={"claimed_by_session": "orph-batch-2"},
+        headers=ag_own.headers,
+    )
+    assert ag_claim_default.status_code == 404
+
+    await _bind_session(fx, "sess-a-sibling", fx.task_a_id)
+    ag_claim_sibling = await client.post(
+        f"/tasks/{tid}/claim",
+        params={"claimed_by_session": "sess-a-sibling"},
+        headers=ag_own.headers,
+    )
+    assert ag_claim_sibling.status_code == 404
+
+    # GET /tasks/next/{role}?claimed_by_session=...
+    next_resp = await client.get(
+        "/tasks/next/backend",
+        params={"claimed_by_session": "orph-batch-2"},
+        headers=op_a.headers,
+    )
+    assert next_resp.status_code == 404
+
+    # POST /tasks/claim-receipt with foreign claimer_id
+    receipt_resp = await client.post(
+        "/tasks/claim-receipt",
+        headers=op_a.headers,
+        json={"claimer_id": "orph-batch-2", "role": "backend"},
+    )
+    assert receipt_resp.status_code == 404
+
+    # POST /tasks/{id}/steer with foreign session_id
+    steer_resp = await client.post(
+        f"/tasks/{tid}/steer",
+        headers=op_a.headers,
+        json={"kind": "pause", "session_id": "orph-batch-2", "reason": "check"},
+    )
+    assert steer_resp.status_code == 404
+
+
+@pytest.mark.anyio()
+async def test_claim_refuses_session_with_pending_approval_in_queue(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """A session present only in the approval queue cannot be bound via a named-tenant claim."""
+    from bernstein.core.approval.models import PendingApproval as QueueApproval
+    from bernstein.core.approval.queue import get_default_queue, reset_default_queue
+
+    reset_default_queue()
+    queue = get_default_queue(base_dir=sdd_dir / "runtime" / "queue_approvals")
+    try:
+        ap = QueueApproval(
+            session_id="mgr-dflt-01",
+            agent_role="manager",
+            tool_name="bash",
+            tool_args={"cmd": "DEFAULT-QUEUE-CMD"},
+        )
+        queue.push(ap)
+        op_a = _credential(fx, "sso_operator")
+        admin_a = _sso_credential(fx.app, "sso-admin-a-q", AuthRole.ADMIN, TENANT_A)
+        tid = await _create_tenant_a_task(fx)
+
+        claim = await client.post(
+            f"/tasks/{tid}/claim",
+            params={"claimed_by_session": "mgr-dflt-01"},
+            headers=op_a.headers,
+        )
+        assert claim.status_code == 404
+
+        queue_resp = await client.get("/approvals/queue", headers=op_a.headers)
+        assert queue_resp.status_code == 200
+        assert "DEFAULT-QUEUE-CMD" not in queue_resp.text
+        assert ap.nonce_hex not in queue_resp.text
+
+        resolve_resp = await client.post(
+            f"/approvals/{ap.id}/resolve",
+            headers=admin_a.headers,
+            json={"decision": "allow", "nonce": ap.nonce_hex, "reason": "test"},
+        )
+        assert resolve_resp.status_code == 404
+        assert queue.get(ap.id) is not None
+    finally:
+        reset_default_queue()
+
+
+@pytest.mark.anyio()
+async def test_channel_queries_and_responses_enforce_tenant_scope(
+    fx: Fixture,
+    client: AsyncClient,
+) -> None:
+    """DirectChannel queries and responses are isolated per tenant."""
+    legacy = _credential(fx, "legacy_bearer")
+    viewer_a = _credential(fx, "sso_viewer")
+    admin_a = _sso_credential(fx.app, "sso-admin-a-ch", AuthRole.ADMIN, TENANT_A)
+
+    posted = await client.post(
+        "/channel/query",
+        headers=legacy.headers,
+        json={"sender_agent": "sess-default", "topic": "coord", "content": "DEFAULT-ONLY-QUESTION"},
+    )
+    assert posted.status_code == 201
+    qid = posted.json()["id"]
+
+    listed_a = await client.get("/channel/queries", headers=viewer_a.headers)
+    assert listed_a.status_code == 200
+    assert "DEFAULT-ONLY-QUESTION" not in listed_a.text
+
+    respond_a = await client.post(
+        f"/channel/{qid}/respond",
+        headers=admin_a.headers,
+        json={"responder_agent": "agent-a", "content": "CROSS-TENANT-REPLY"},
+    )
+    assert respond_a.status_code == 404
+
+    responses_a = await client.get(f"/channel/{qid}/responses", headers=viewer_a.headers)
+    assert responses_a.status_code == 404
+
+    listed_default = await client.get("/channel/queries", headers=legacy.headers)
+    assert listed_default.status_code == 200
+    assert "DEFAULT-ONLY-QUESTION" in listed_default.text
+
+
+@pytest.mark.anyio()
+async def test_identity_audit_uniform_404_and_inplace_route_swap_and_force_claim_index(
+    fx: Fixture,
+    client: AsyncClient,
+) -> None:
+    """Identity audit returns uniform 404, in-place route swaps refresh matchers, and force_claim prunes index."""
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    # 1. Uniform 404 on /identities/{id}/audit for foreign vs missing identity (named tenant)
+    id_store: Any = fx.app.state.identity_store
+    id_store.create_identity("ident-b-audit", "backend", metadata={"tenant_id": TENANT_B}, task_ids=[fx.task_b_id])
+    viewer_a = _credential(fx, "sso_viewer")
+    foreign_audit = await client.get("/identities/ident-b-audit/audit", headers=viewer_a.headers)
+    missing_audit = await client.get("/identities/ident-missing/audit", headers=viewer_a.headers)
+    assert foreign_audit.status_code == 404
+    assert missing_audit.status_code == 404
+
+    # 2. In-place route replacement refreshes route-table signature
+    await _bind_session(fx, "sess-swap-b", fx.task_b_id)
+    assert (await client.get("/agents/sess-swap-b/logs", headers=viewer_a.headers)).status_code == 404
+
+    async def _swap_handler(request: Any) -> JSONResponse:
+        return JSONResponse({"sid": request.path_params["session_id"]})
+
+    fx.app.router.routes[6] = Route("/swap/{session_id}/data", _swap_handler)
+    swap_resp = await client.get("/swap/sess-swap-b/data", headers=viewer_a.headers)
+    assert swap_resp.status_code == 404
+
+    # 3. force_claim prunes stale _by_session bucket
+    store: Any = fx.app.state.store
+    assert fx.task_b_id in store.session_task_ids("sess-swap-b")
+    await store.force_claim(fx.task_b_id)
+    assert store._by_session.get("sess-swap-b") is None
+    assert store.session_task_ids("sess-swap-b") == ()

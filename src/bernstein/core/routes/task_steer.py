@@ -146,6 +146,10 @@ async def post_task_steer(task_id: str, body: TaskSteerPost, request: Request) -
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
     _require_task_access(task, request)
+    if body.session_id:
+        from bernstein.core.security.tenant_gate import enforce_session_binding_for_request
+
+        enforce_session_binding_for_request(request, body.session_id)
 
     principal, scope = _resolve_steer_identity(request, body)
     command = SteeringCommand(

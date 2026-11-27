@@ -1520,6 +1520,9 @@ async def next_task(
             detail=_DRAINING_DETAIL,
         )
     claimed_by_session = _checked_claim_session(claimed_by_session)
+    from bernstein.core.security.tenant_gate import enforce_session_binding_for_request
+
+    enforce_session_binding_for_request(request, claimed_by_session)
     node_id = _checked_node_id(node_id)
     agent_role = _caller_agent_role(request)
     if agent_role is not None and role != agent_role:
@@ -1576,6 +1579,10 @@ async def claim_batch(body: BatchClaimRequest, request: Request) -> BatchClaimRe
         # ``POST /tasks/B/claim``.
         enforce_agent_task_scope_for_ids(request, body.task_ids)
         claim_session = _checked_claim_session(body.claimed_by_session)
+        from bernstein.core.security.tenant_gate import enforce_session_binding_for_request
+
+        enforce_session_binding_for_request(request, body.agent_id)
+        enforce_session_binding_for_request(request, claim_session)
         store = _get_store(request)
         tenant_id = _resolve_request_tenant_scope(request)
         # Tenant authorization is enforced inside store.claim_batch under
@@ -1638,6 +1645,9 @@ async def claim_task(
             detail=_DRAINING_DETAIL,
         )
     claimed_by_session = _checked_claim_session(claimed_by_session)
+    from bernstein.core.security.tenant_gate import enforce_session_binding_for_request
+
+    enforce_session_binding_for_request(request, claimed_by_session)
     node_id = _checked_node_id(node_id)
     # The by-ID path must not be a way around the pull path's health
     # gate: a claimant the registry knows is refused while it cannot
@@ -2935,6 +2945,7 @@ def get_bulletin(request: Request, since: float = 0.0) -> list[BulletinMessageRe
 @router.post("/channel/query", status_code=201)
 def post_channel_query(body: ChannelQueryRequest, request: Request) -> ChannelQueryResponse:
     """Post a coordination query targeted at an agent or role."""
+    tenant_id = _resolve_request_tenant_scope(request)
     q = _get_direct_channel(request).post_query(
         sender_agent=body.sender_agent,
         topic=body.topic,
@@ -2942,6 +2953,7 @@ def post_channel_query(body: ChannelQueryRequest, request: Request) -> ChannelQu
         target_agent=body.target_agent,
         target_role=body.target_role,
         ttl_seconds=body.ttl_seconds,
+        tenant_id=tenant_id,
     )
     return ChannelQueryResponse(
         id=q.id,
@@ -2963,10 +2975,12 @@ def post_channel_query(body: ChannelQueryRequest, request: Request) -> ChannelQu
 )
 def post_channel_response(query_id: str, body: ChannelResponseRequest, request: Request) -> ChannelResponseResponse:
     """Respond to a channel query."""
+    tenant_id = _resolve_request_tenant_scope(request)
     r = _get_direct_channel(request).post_response(
         query_id=query_id,
         responder_agent=body.responder_agent,
         content=body.content,
+        tenant_id=tenant_id,
     )
     if r is None:
         raise HTTPException(status_code=404, detail=f"Query '{query_id}' not found")
@@ -2984,7 +2998,8 @@ def get_channel_queries(
     request: Request, agent_id: str | None = None, role: str | None = None
 ) -> list[ChannelQueryResponse]:
     """Get pending queries, optionally filtered by agent_id or role."""
-    queries = _get_direct_channel(request).get_pending_queries(agent_id=agent_id, role=role)
+    tenant_id = _resolve_request_tenant_scope(request)
+    queries = _get_direct_channel(request).get_pending_queries(agent_id=agent_id, role=role, tenant_id=tenant_id)
     return [
         ChannelQueryResponse(
             id=q.id,
@@ -3006,7 +3021,8 @@ def get_channel_queries(
 )
 def get_channel_responses(query_id: str, request: Request) -> list[ChannelResponseResponse]:
     """Get all responses for a channel query."""
-    responses = _get_direct_channel(request).get_responses(query_id)
+    tenant_id = _resolve_request_tenant_scope(request)
+    responses = _get_direct_channel(request).get_responses(query_id, tenant_id=tenant_id)
     return [
         ChannelResponseResponse(
             id=r.id,

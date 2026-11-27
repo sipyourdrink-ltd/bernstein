@@ -132,6 +132,9 @@ async def claim_receipt(body: ClaimReceiptRequest, request: Request) -> dict[str
     tenant_id = _resolve_request_tenant_scope(request)
     claimer_id = _checked_claim_session(body.claimer_id)
     assert claimer_id is not None
+    from bernstein.core.security.tenant_gate import enforce_session_binding_for_request
+
+    enforce_session_binding_for_request(request, claimer_id)
     agent_role = _caller_agent_role(request)
     if agent_role is not None and body.role is not None and body.role != agent_role:
         raise HTTPException(status_code=403, detail="role mismatch: claim role differs from token role")

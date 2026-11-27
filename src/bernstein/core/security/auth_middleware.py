@@ -1393,16 +1393,14 @@ def _build_task_collection_route_patterns(app: Any) -> _CollectionRoutePatterns:
     )
 
 
-def _route_table_signature(app: Any) -> tuple[int, int, int]:
-    """Return an O(1) structural signature of *app*'s top-level route list."""
+def _route_table_signature(app: Any) -> tuple[int, ...]:
+    """Return a structural signature of *app*'s top-level route list."""
     router = getattr(app, "router", None)
     routes = getattr(router, "routes", None)
     if not isinstance(routes, list):
-        return (0, 0, 0)
+        return ()
     typed_routes = cast("list[object]", routes)
-    if not typed_routes:
-        return (0, 0, 0)
-    return (len(typed_routes), id(typed_routes[0]), id(typed_routes[-1]))
+    return tuple(id(route) for route in typed_routes)
 
 
 def _memoise_on_app_state[T](app: Any | None, attr: str, build: Callable[[Any], T]) -> T | tuple[()]:

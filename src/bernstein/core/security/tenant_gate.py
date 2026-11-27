@@ -30,6 +30,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
 from bernstein.core.approval.queue import get_default_queue
@@ -65,24 +66,24 @@ _SCIM_USER_PATTERNS_ATTR: Final[str] = "_tenant_gate_scim_user_route_patterns"
 _PLAN_PATTERNS_ATTR: Final[str] = "_tenant_gate_plan_route_patterns"
 _ACP_RUN_PATTERNS_ATTR: Final[str] = "_tenant_gate_acp_run_route_patterns"
 _HANDOFF_PATTERNS_ATTR: Final[str] = "_tenant_gate_handoff_route_patterns"
+_CHANNEL_QUERY_PATTERNS_ATTR: Final[str] = "_tenant_gate_channel_query_route_patterns"
 
 _SNAPSHOT_CACHE_ATTR: Final[str] = "_tenant_gate_agents_snapshot_cache"
 _REQ_SESSION_OWNERS_ATTR: Final[str] = "_tenant_gate_session_owners"
+_REQ_ADDRESSED_TASK_ATTR: Final[str] = "_tenant_gate_addressed_task"
 
 _SCIM_ERROR_SCHEMA: Final[str] = "urn:ietf:params:scim:api:messages:2.0:Error"
 _SCIM_MEDIA_TYPE: Final[str] = "application/scim+json"
 
 
-def _route_table_signature(app: Any) -> tuple[int, int, int]:
-    """Return an O(1) structural signature of *app*'s top-level route list."""
+def _route_table_signature(app: Any) -> tuple[int, ...]:
+    """Return a structural signature of *app*'s top-level route list."""
     router = getattr(app, "router", None)
     routes = getattr(router, "routes", None)
     if not isinstance(routes, list):
-        return (0, 0, 0)
+        return ()
     typed_routes = cast("list[object]", routes)
-    if not typed_routes:
-        return (0, 0, 0)
-    return (len(typed_routes), id(typed_routes[0]), id(typed_routes[-1]))
+    return tuple(id(route) for route in typed_routes)
 
 
 def _compile_param_pattern(template: str, param_names: tuple[str, ...]) -> tuple[re.Pattern[str], str] | None:
@@ -256,7 +257,7 @@ def _owners_from_runtime_snapshot(state: Any, store: Any, session_id: str) -> se
                 if task is not None:
                     entry_owners.add(normalize_tenant_id(getattr(task, "tenant_id", None)))
         # Pre-existing unattributed snapshot entries belong to the default tenant,
-        # never left open for adoption by a named tenant.
+        # never left open for rebinding by a named tenant.
         owners.update(entry_owners or {DEFAULT_TENANT_ID})
     return owners
 
@@ -367,7 +368,8 @@ def session_owner_tenants(
                         owners.add(normalize_tenant_id(getattr(task, "tenant_id", None)))
 
         # 2. Live store.agents entry (O(1)). An existing entry with tenant_id=None
-        # and no task owner belongs to DEFAULT_TENANT_ID and cannot be adopted.
+        # and no task owner belongs to DEFAULT_TENANT_ID; claim/bind routes
+        # refuse binding foreign or pre-existing default-owned sessions.
         agents_map = getattr(store, "agents", None)
         if isinstance(agents_map, dict):
             agent: Any = cast("dict[str, Any]", agents_map).get(session_id)
@@ -404,7 +406,7 @@ def session_owner_tenants(
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             logger.debug("tenant_gate: identity lookup failed (%s)", type(exc).__name__)
 
-    # 4. Stat-memoised runtime/agents.json snapshot + existing default log file check.
+    # 4. Stat-memoised runtime/agents.json snapshot + existing default log/heartbeat/approval check.
     owners.update(_owners_from_runtime_snapshot(state, store, session_id))
     if not owners:
         runtime_dir = _resolve_runtime_dir(state)
@@ -419,6 +421,12 @@ def session_owner_tenants(
             )
         ):
             owners.add(DEFAULT_TENANT_ID)
+    if not owners:
+        try:
+            if get_default_queue().list_pending(session_id=session_id):
+                owners.add(DEFAULT_TENANT_ID)
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.debug("tenant_gate: approval queue lookup failed (%s)", type(exc).__name__)
 
     if req_cache is not None:
         req_cache[session_id] = frozenset(owners)
@@ -438,12 +446,38 @@ def session_accessible_in_tenant(
     (task claim/assignment, agent identity, or prior default-safe session bind)
     attributes *session_id* exclusively to *effective_tenant*.  Unattributed or
     unknown session ids are reachable only in ``DEFAULT_TENANT_ID``, preventing
-    both cross-tenant orphan adoption and session-id squatting.
+    cross-tenant rebinding and unowned session-id pre-registration.
     """
     owners = session_owner_tenants(app, session_id, request=request)
     if owners:
         return owners == {effective_tenant}
     return effective_tenant == DEFAULT_TENANT_ID
+
+
+def enforce_session_binding_for_request(request: Request, session_id: str | None) -> None:
+    """Refuse binding *session_id* when owned by another tenant or another agent session.
+
+    Raises ``HTTPException(404)`` if *session_id* already has an owning tenant
+    set (including pre-existing unattributed runtime artifacts attributed to
+    ``DEFAULT_TENANT_ID``) and either:
+    * That owning set does not equal ``{caller effective tenant}``, or
+    * The caller authenticated with an agent JWT whose own id/session_id differs.
+    """
+    if not session_id:
+        return
+    app = request.scope.get("app") or getattr(request, "app", None)
+    effective_tenant = resolve_request_effective_tenant(request)
+    owners = session_owner_tenants(app, session_id, request=request)
+    if not owners:
+        return
+    if owners != {effective_tenant}:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+    agent_identity = getattr(getattr(request, "state", None), "agent_identity", None)
+    if agent_identity is not None and session_id not in {
+        getattr(agent_identity, "id", None),
+        getattr(agent_identity, "session_id", None),
+    }:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
 
 
 def a2a_task_owner_tenant(app: Any | None, a2a_task: Any) -> str | None:
@@ -575,6 +609,9 @@ def enforce_principal_tenant_scope(
         store = getattr(state, "store", None)
         if store is not None and hasattr(store, "get_task"):
             task = store.get_task(addressed_task_id)
+            req_state = getattr(request, "state", None)
+            if req_state is not None:
+                setattr(req_state, _REQ_ADDRESSED_TASK_ATTR, (addressed_task_id, task))
             if task is not None and normalize_tenant_id(getattr(task, "tenant_id", None)) != resolved:
                 return JSONResponse(status_code=404, content={"detail": f"Task '{addressed_task_id}' not found"})
 
@@ -640,10 +677,7 @@ def enforce_principal_tenant_scope(
             if identity is not None and not identity_accessible_in_tenant(app, identity, resolved):
                 return JSONResponse(status_code=404, content={"detail": f"Identity {identity_id!r} not found"})
             if identity is None and resolved != DEFAULT_TENANT_ID and path.rstrip("/").endswith("/audit"):
-                return JSONResponse(
-                    status_code=200,
-                    content={"identity_id": identity_id, "events": [], "total": 0},
-                )
+                return JSONResponse(status_code=404, content={"detail": f"Identity {identity_id!r} not found"})
 
     # 6. SCIM principal routes (/scim/v2/Users/{user_id})
     scim_patterns = _memoise_patterns(
@@ -734,5 +768,23 @@ def enforce_principal_tenant_scope(
                 request=request,
             ):
                 return JSONResponse(status_code=404, content={"detail": "unknown handoff token"})
+
+    # 10. Direct-channel query routes (/channel/{query_id}/...)
+    channel_patterns = _memoise_patterns(
+        app,
+        _CHANNEL_QUERY_PATTERNS_ATTR,
+        ("query_id",),
+        required_prefixes=("/channel/",),
+    )
+    channel_query_id = _match_param(path, channel_patterns)
+    if channel_query_id is not None:
+        resolved = _resolve_or_error(request)
+        if isinstance(resolved, JSONResponse):
+            return resolved
+        direct_channel = getattr(state, "direct_channel", None)
+        if direct_channel is not None and hasattr(direct_channel, "get_query"):
+            channel_query = direct_channel.get_query(channel_query_id)
+            if channel_query is not None and normalize_tenant_id(getattr(channel_query, "tenant_id", None)) != resolved:
+                return JSONResponse(status_code=404, content={"detail": f"Query '{channel_query_id}' not found"})
 
     return None

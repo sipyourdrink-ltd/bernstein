@@ -3863,14 +3863,15 @@ class TaskStore:
                 self._index_remove(task)
                 transition_task(task, TaskStatus.OPEN, actor="task_store", reason="force_claim")
                 task.priority = 0
+                task.claimed_by_session = None  # Clear ownership before re-indexing
                 self._index_add(task)
-            elif task.priority != 0:
-                # Already OPEN - re-index to refresh heap with priority=0.
+            elif task.priority != 0 or task.claimed_by_session is not None:
+                # Already OPEN - re-index to refresh heap/session buckets.
                 self._index_remove(task)
                 task.priority = 0
+                task.claimed_by_session = None  # Clear ownership before re-indexing
                 self._index_add(task)
             task.claimed_at = None  # Clear claim timestamp on force-claim
-            task.claimed_by_session = None  # Clear ownership on force-claim
             task.version += 1
             await self._append_jsonl(self._task_to_record(task))
             self._record_release_receipt(task, snapshot, release_path="force_claim", reason="force_claim")
