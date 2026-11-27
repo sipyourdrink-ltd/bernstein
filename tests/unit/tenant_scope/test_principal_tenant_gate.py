@@ -991,6 +991,9 @@ async def test_every_parameterized_route_is_classified_for_tenant_scope(fx: Fixt
         "/scim/v2/Users/{user_id}",
         "/acp/v0/runs/{run_id}",
         "/handoff/{token}",
+        "/review-board/runs/{run_id}",
+        "/missions/{mission_id}",
+        "/missions/{mission_id}/digest",
     }
     handler_scoped_templates = {
         "/administrative-runs/{run_id}",
@@ -1006,13 +1009,10 @@ async def test_every_parameterized_route_is_classified_for_tenant_scope(fx: Fixt
         "/cluster/nodes/{node_id}/heartbeat",
         "/cluster/nodes/{node_id}/uncordon",
         "/hooks/{session_id}",
-        "/missions/{mission_id}",
-        "/missions/{mission_id}/digest",
         "/observability/incident-timeline/{incident_id}",
         "/orchestrator/holds/{hold_id}",
         "/orchestrator/holds/{hold_id}/renew",
         "/quality/file-health/{file_path:path}",
-        "/review-board/runs/{run_id}",
         "/scim/v2/ResourceTypes/{resource_type_id}",
         "/scim/v2/Schemas/{schema_id}",
         "/sla/receipts/{receipt_id}/verify",
@@ -1035,6 +1035,36 @@ async def test_every_parameterized_route_is_classified_for_tenant_scope(fx: Fixt
         unclassified.append(stripped)
 
     assert unclassified == [], f"Unclassified parameterized routes require tenant-scope review: {unclassified}"
+
+    # Every {session_id} / {agent_id} route must declare its backing store, and
+    # every backing store must be registered as an owner source in tenant_gate.
+    from bernstein.core.security.tenant_gate import SESSION_DATA_STORES
+
+    session_route_data_sources: dict[str, str] = {
+        "/acp/v0/agents/{agent_id}": "static_discovery",
+        "/agents/{agent_id}/heartbeat": "runtime_heartbeat",
+        "/agents/{session_id}/kill": "runtime_log",
+        "/agents/{session_id}/logs": "runtime_log",
+        "/agents/{session_id}/stream": "runtime_log",
+        "/dashboard/peek/{session_id}": "stream_tail_buffer",
+        "/graduation/{session_id}": "graduation_store",
+        "/graduation/{session_id}/promote": "graduation_store",
+        "/graduation/{session_id}/record-event": "graduation_store",
+        "/hooks/{session_id}": "hook_sidecar",
+        "/sessions/{session_id}/peek": "stream_tail_buffer",
+        "/sessions/{session_id}/send": "agent_ipc_stdin",
+        "/team/{agent_id}": "team_state",
+    }
+    registered_owner_sources = {"static_discovery", *SESSION_DATA_STORES.keys()}
+    session_templates = {
+        re.sub(r"^/api/v\d+(?=/|$)", "", t, count=1) or "/"
+        for t in route_path_templates(fx.app)
+        if "{session_id}" in t or "{agent_id}" in t
+    }
+    missing_session_routes = sorted(session_templates - set(session_route_data_sources.keys()))
+    assert missing_session_routes == [], f"Session routes missing data-source mapping: {missing_session_routes}"
+    unregistered_stores = sorted(set(session_route_data_sources.values()) - registered_owner_sources)
+    assert unregistered_stores == [], f"Session route data sources not in SESSION_DATA_STORES: {unregistered_stores}"
 
 
 # ---------------------------------------------------------------------------
@@ -1378,3 +1408,223 @@ async def test_identity_audit_uniform_404_and_inplace_route_swap_and_force_claim
     await store.force_claim(fx.task_b_id)
     assert store._by_session.get("sess-swap-b") is None
     assert store.session_task_ids("sess-swap-b") == ()
+
+
+# ---------------------------------------------------------------------------
+# Session-keyed stores (graduation, team, peek, stdin pipe, hooks), /events,
+# /team roster, /review-board, /missions, /graduation/status, and agent first-bind
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio()
+async def test_claim_refuses_graduation_team_peek_stdin_and_hook_sessions(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """Named tenants cannot bind a session id present in any registered session-keyed store."""
+    import io
+
+    from bernstein.core.agents.agent_ipc import register_stdin_pipe, unregister_stdin_pipe
+    from bernstein.core.handoff import StreamTailBuffer
+    from bernstein.core.persistence.team_state import TeamStateStore
+    from bernstein.core.quality.graduation import GraduationRecord, GraduationStore
+
+    viewer_a = _credential(fx, "sso_viewer")
+    op_a = _credential(fx, "sso_operator")
+    admin_a = _sso_credential(fx.app, "sso-admin-a-stores", AuthRole.ADMIN, TENANT_A)
+    legacy = _credential(fx, "legacy_bearer")
+
+    # 1. GraduationStore (Q1)
+    GraduationStore(sdd_dir).save(GraduationRecord(session_id="grad-dflt-01"))
+    tid1 = await _create_tenant_a_task(fx)
+    assert (
+        await client.post(f"/tasks/{tid1}/claim", params={"claimed_by_session": "grad-dflt-01"}, headers=op_a.headers)
+    ).status_code == 404
+    assert (await client.get("/graduation/grad-dflt-01", headers=viewer_a.headers)).status_code == 404
+    assert (
+        await client.post("/graduation/grad-dflt-01/promote", headers=admin_a.headers, json={"reason": "test"})
+    ).status_code == 404
+    rec = GraduationStore(sdd_dir).load("grad-dflt-01")
+    assert rec is not None and rec.current_stage.value == "sandbox"
+    assert (await client.get("/graduation/grad-dflt-01", headers=legacy.headers)).status_code == 200
+
+    # 2. TeamStateStore + /team & /team/active rosters (Q2, N-G)
+    TeamStateStore(sdd_dir).on_spawn("team-dflt-01", "backend", model="DEFAULT-MODEL")
+    TeamStateStore(sdd_dir).on_spawn("backend-b0b0b0b0", "backend", model="TENANT-B-MODEL")
+    tid2 = await _create_tenant_a_task(fx)
+    assert (
+        await client.post(f"/tasks/{tid2}/claim", params={"claimed_by_session": "team-dflt-01"}, headers=op_a.headers)
+    ).status_code == 404
+    assert (await client.get("/team/team-dflt-01", headers=viewer_a.headers)).status_code == 404
+    assert (await client.get("/team/team-dflt-01", headers=legacy.headers)).status_code == 200
+    roster_a = await client.get("/team", headers=viewer_a.headers)
+    active_a = await client.get("/team/active", headers=viewer_a.headers)
+    assert roster_a.status_code == 200 and "team-dflt-01" not in roster_a.text and "TENANT-B-MODEL" not in roster_a.text
+    assert active_a.status_code == 200 and "team-dflt-01" not in active_a.text and "TENANT-B-MODEL" not in active_a.text
+
+    # 3. StreamTailBuffer (Q3)
+    StreamTailBuffer(sdd_dir.parent, "peek-dflt-01").append("stdout", "DEFAULT-PEEK-SECRET")
+    tid3 = await _create_tenant_a_task(fx)
+    assert (
+        await client.post(f"/tasks/{tid3}/claim", params={"claimed_by_session": "peek-dflt-01"}, headers=op_a.headers)
+    ).status_code == 404
+    assert (await client.get("/sessions/peek-dflt-01/peek", headers=viewer_a.headers)).status_code == 404
+    d_peek = await client.get("/sessions/peek-dflt-01/peek", headers=legacy.headers)
+    assert d_peek.status_code == 200 and "DEFAULT-PEEK-SECRET" in d_peek.text
+
+    # 4. In-process stdin pipe registry (/sessions/{sid}/send)
+    fake_pipe = io.BytesIO()
+    register_stdin_pipe("pipe-dflt-01", fake_pipe)
+    try:
+        tid4 = await _create_tenant_a_task(fx)
+        assert (
+            await client.post(
+                f"/tasks/{tid4}/claim", params={"claimed_by_session": "pipe-dflt-01"}, headers=op_a.headers
+            )
+        ).status_code == 404
+        assert (
+            await client.post("/sessions/pipe-dflt-01/send", headers=admin_a.headers, json={"text": "hello"})
+        ).status_code == 404
+        assert fake_pipe.getvalue() == b""
+    finally:
+        unregister_stdin_pipe("pipe-dflt-01")
+
+    # 5. Hook sidecar (.sdd/runtime/hooks/{sid}.jsonl)
+    hooks_dir = sdd_dir / "runtime" / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    (hooks_dir / "hook-dflt-01.jsonl").write_text('{"event":"PreToolUse"}\n', encoding="utf-8")
+    tid5 = await _create_tenant_a_task(fx)
+    assert (
+        await client.post(f"/tasks/{tid5}/claim", params={"claimed_by_session": "hook-dflt-01"}, headers=op_a.headers)
+    ).status_code == 404
+
+
+@pytest.mark.anyio()
+async def test_events_sse_isolates_tenant_progress_and_agent_updates(
+    fx: Fixture,
+    client: AsyncClient,
+) -> None:
+    """GET /events delivers tenant B progress/agent events only to tenant B, never tenant A (Q5)."""
+    import asyncio
+
+    viewer_a = _credential(fx, "sso_viewer")
+    op_b = _sso_credential(fx.app, "sso-op-b-sse", AuthRole.OPERATOR, TENANT_B)
+    store: Any = fx.app.state.store
+
+    async def _collect_sse(headers: dict[str, str], action: Any) -> tuple[int, str]:
+        sent: list[dict[str, Any]] = []
+        disconnect = asyncio.Event()
+        first = True
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal first
+            if first:
+                first = False
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def _send(msg: dict[str, Any]) -> None:
+            sent.append(msg)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/events",
+            "raw_path": b"/events",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()] + [(b"host", b"test")],
+            "client": ("127.0.0.1", 50000),
+            "server": ("test", 80),
+            "state": {},
+        }
+        task = asyncio.create_task(fx.app(scope, _receive, _send))
+        await asyncio.sleep(0.15)
+        await action()
+        await asyncio.sleep(0.15)
+        disconnect.set()
+        try:
+            await asyncio.wait_for(task, timeout=3)
+        except (TimeoutError, asyncio.CancelledError):
+            task.cancel()
+        status = next((int(m.get("status", 0)) for m in sent if m["type"] == "http.response.start"), 0)
+        body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body").decode(errors="replace")
+        return status, body
+
+    await store.claim_by_id(fx.task_b_id, claimed_by_session="sess-b-sse")
+
+    async def _tenant_b_activity() -> None:
+        await client.post(
+            f"/tasks/{fx.task_b_id}/progress",
+            headers=op_b.headers,
+            json={"message": "TENANT-B-PROGRESS-SECRET", "percent": 40},
+        )
+        await client.post(
+            "/agents/sess-b-sse/heartbeat",
+            headers=op_b.headers,
+            json={"role": "backend", "status": "working"},
+        )
+
+    status_a, body_a = await _collect_sse(viewer_a.headers, _tenant_b_activity)
+    assert status_a == 200
+    assert "TENANT-B-PROGRESS-SECRET" not in body_a
+    assert "sess-b-sse" not in body_a
+    assert fx.task_b_id not in body_a
+
+    status_b, body_b = await _collect_sse(op_b.headers, _tenant_b_activity)
+    assert status_b == 200
+    assert "TENANT-B-PROGRESS-SECRET" in body_b
+    assert "sess-b-sse" in body_b
+
+
+@pytest.mark.anyio()
+async def test_agent_jwt_first_bind_and_graduation_status_and_workspace_projections(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """Agent JWT rejects foreign claimed_by_session on first bind; /graduation/status & projections enforce scope."""
+    from bernstein.core.quality.graduation import GraduationRecord, GraduationStore
+    from bernstein.core.replay.journal import EventJournal
+
+    viewer_a = _credential(fx, "sso_viewer")
+    legacy = _credential(fx, "legacy_bearer")
+
+    # 1. Agent JWT first bind with fresh foreign session id (Q6c) -> 404
+    ta2 = await _create_tenant_a_task(fx)
+    ag = _agent_credential(fx.app, "backend-self-01", TENANT_A, [fx.task_a_id, ta2])
+    assert (
+        await client.post(
+            f"/tasks/{fx.task_a_id}/claim", params={"claimed_by_session": "backend-self-01"}, headers=ag.headers
+        )
+    ).status_code == 200
+    assert (
+        await client.post(f"/tasks/{ta2}/claim", params={"claimed_by_session": "other-fresh-sess"}, headers=ag.headers)
+    ).status_code == 404
+
+    # 2. /graduation/status returns 200 filtered to caller's tenant (N-I / Q13)
+    await _bind_session(fx, "sess-b-grad", fx.task_b_id)
+    GraduationStore(sdd_dir).save(GraduationRecord(session_id="sess-b-grad"))
+    GraduationStore(sdd_dir).save(GraduationRecord(session_id="grad-dflt-02"))
+    GraduationStore(sdd_dir).save(GraduationRecord(session_id="backend-self-01"))
+    st_a = await client.get("/graduation/status", headers=viewer_a.headers)
+    assert st_a.status_code == 200
+    assert "backend-self-01" in st_a.text
+    assert "sess-b-grad" not in st_a.text
+    assert "grad-dflt-02" not in st_a.text
+
+    # 3. /review-board/runs* and /missions* restricted to DEFAULT (Q11)
+    j = EventJournal("run-dflt-1", sdd_dir)
+    j.record("run_started", run_id="run-dflt-1", git_branch="main", git_sha="abc1234", config_hash="cfg")
+    rb_list_a = await client.get("/review-board/runs", headers=viewer_a.headers)
+    assert rb_list_a.status_code == 200 and rb_list_a.json() == {"runs": []}
+    assert (await client.get("/review-board/runs/run-dflt-1", headers=viewer_a.headers)).status_code == 404
+    assert (await client.get("/review-board/runs/run-dflt-1", headers=legacy.headers)).status_code == 200
+    m_list_a = await client.get("/missions", headers=viewer_a.headers)
+    assert m_list_a.status_code == 200 and m_list_a.json() == {"missions": []}
+    assert (await client.get("/missions/mission-dflt-1", headers=viewer_a.headers)).status_code == 404

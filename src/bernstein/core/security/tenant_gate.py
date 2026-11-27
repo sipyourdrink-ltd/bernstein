@@ -33,8 +33,9 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
+from bernstein.core.agents.agent_ipc import has_stdin_pipe
 from bernstein.core.approval.queue import get_default_queue
-from bernstein.core.handoff import HandoffTokenStore
+from bernstein.core.handoff import HandoffTokenStore, StreamTailBuffer
 from bernstein.core.routes.route_table import route_path_templates
 from bernstein.core.security.tenanting import (
     DEFAULT_TENANT_ID,
@@ -47,7 +48,7 @@ from bernstein.core.security.tenanting import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from fastapi import Request
 
@@ -56,6 +57,7 @@ logger = logging.getLogger(__name__)
 _TEMPLATE_PARAM_RE: Final[re.Pattern[str]] = re.compile(r"\{(?P<name>[^{}:]+)(?::(?P<convertor>[^{}]+))?\}")
 _SYNTHETIC_PREFIX: Final[str] = "synthetic-"
 _SESSION_EXCLUDED_PREFIXES: Final[tuple[str, ...]] = ("/hooks/", "/acp/v0/agents/")
+_SESSION_EXCLUDED_EXACT: Final[frozenset[str]] = frozenset({"/graduation/status", "/team/active"})
 _API_VERSION_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^/api/v\d+(?=/|$)")
 
 _SESSION_PATTERNS_ATTR: Final[str] = "_tenant_gate_session_route_patterns"
@@ -67,8 +69,11 @@ _PLAN_PATTERNS_ATTR: Final[str] = "_tenant_gate_plan_route_patterns"
 _ACP_RUN_PATTERNS_ATTR: Final[str] = "_tenant_gate_acp_run_route_patterns"
 _HANDOFF_PATTERNS_ATTR: Final[str] = "_tenant_gate_handoff_route_patterns"
 _CHANNEL_QUERY_PATTERNS_ATTR: Final[str] = "_tenant_gate_channel_query_route_patterns"
+_REVIEW_BOARD_RUN_PATTERNS_ATTR: Final[str] = "_tenant_gate_review_board_run_route_patterns"
+_MISSION_PATTERNS_ATTR: Final[str] = "_tenant_gate_mission_route_patterns"
 
 _SNAPSHOT_CACHE_ATTR: Final[str] = "_tenant_gate_agents_snapshot_cache"
+_TEAM_CACHE_ATTR: Final[str] = "_tenant_gate_team_ids_cache"
 _REQ_SESSION_OWNERS_ATTR: Final[str] = "_tenant_gate_session_owners"
 _REQ_ADDRESSED_TASK_ATTR: Final[str] = "_tenant_gate_addressed_task"
 
@@ -318,6 +323,137 @@ def _identity_store_for_state(state: Any) -> Any | None:
     return store
 
 
+def _is_safe_session_filename(session_id: str) -> bool:
+    return bool(session_id) and "/" not in session_id and "\\" not in session_id and ".." not in session_id
+
+
+def _resolve_sdd_dir(state: Any) -> Path | None:
+    sdd_dir = getattr(state, "sdd_dir", None)
+    if isinstance(sdd_dir, Path):
+        return sdd_dir
+    runtime_dir = _resolve_runtime_dir(state)
+    if runtime_dir is not None:
+        return runtime_dir.parent
+    workdir = getattr(state, "workdir", None)
+    if isinstance(workdir, Path):
+        return workdir / ".sdd"
+    return None
+
+
+def _team_member_ids(state: Any) -> frozenset[str]:
+    """Return all member agent_ids from ``.sdd/runtime/team.json`` memoised by stat."""
+    runtime_dir = _resolve_runtime_dir(state)
+    if runtime_dir is None:
+        return frozenset()
+    team_path = runtime_dir / "team.json"
+    try:
+        st = team_path.stat()
+    except OSError:
+        return frozenset()
+    stat_key = (st.st_mtime_ns, st.st_size)
+    cached: Any = getattr(state, _TEAM_CACHE_ATTR, None)
+    if isinstance(cached, tuple):
+        cached_pair = cast("tuple[object, ...]", cached)
+        if len(cached_pair) == 2 and cached_pair[0] == stat_key:
+            return cast("frozenset[str]", cached_pair[1])
+    try:
+        raw_obj: object = json.loads(team_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return frozenset()
+    if not isinstance(raw_obj, dict):
+        return frozenset()
+    members_obj = cast("dict[str, object]", raw_obj).get("members", [])
+    if not isinstance(members_obj, list):
+        return frozenset()
+    ids: set[str] = set()
+    for entry in cast("list[object]", members_obj):
+        if isinstance(entry, dict):
+            aid = cast("dict[str, object]", entry).get("agent_id")
+            if isinstance(aid, str) and aid:
+                ids.add(aid)
+    result = frozenset(ids)
+    setattr(state, _TEAM_CACHE_ATTR, (stat_key, result))
+    return result
+
+
+def _has_runtime_log(state: Any, session_id: str) -> bool:
+    runtime_dir = _resolve_runtime_dir(state)
+    return (
+        runtime_dir is not None
+        and _is_safe_session_filename(session_id)
+        and (runtime_dir / f"{session_id}.log").is_file()
+    )
+
+
+def _has_runtime_heartbeat(state: Any, session_id: str) -> bool:
+    runtime_dir = _resolve_runtime_dir(state)
+    return (
+        runtime_dir is not None
+        and _is_safe_session_filename(session_id)
+        and (runtime_dir / "heartbeats" / f"{session_id}.json").is_file()
+    )
+
+
+def _has_pending_approval(_state: Any, session_id: str) -> bool:
+    try:
+        return bool(get_default_queue().list_pending(session_id=session_id))
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.debug("tenant_gate: approval queue lookup failed (%s)", type(exc).__name__)
+        return False
+
+
+def _has_graduation_record(state: Any, session_id: str) -> bool:
+    sdd_dir = _resolve_sdd_dir(state)
+    return (
+        sdd_dir is not None
+        and _is_safe_session_filename(session_id)
+        and (sdd_dir / "graduation" / f"{session_id}.json").is_file()
+    )
+
+
+def _has_team_member(state: Any, session_id: str) -> bool:
+    return session_id in _team_member_ids(state)
+
+
+def _has_stream_tail_buffer(state: Any, session_id: str) -> bool:
+    workdir = _resolve_handoff_workdir(state)
+    if workdir is None or not _is_safe_session_filename(session_id):
+        return False
+    try:
+        return StreamTailBuffer(workdir, session_id).path.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _has_stdin_pipe_entry(_state: Any, session_id: str) -> bool:
+    return has_stdin_pipe(session_id)
+
+
+def _has_hook_sidecar(state: Any, session_id: str) -> bool:
+    runtime_dir = _resolve_runtime_dir(state)
+    return (
+        runtime_dir is not None
+        and _is_safe_session_filename(session_id)
+        and (runtime_dir / "hooks" / f"{session_id}.jsonl").is_file()
+    )
+
+
+#: Exhaustive registry of session-keyed data stores whose existing records
+#: attribute an otherwise unowned session id to ``DEFAULT_TENANT_ID``.
+#: Every ``{session_id}`` / ``{agent_id}`` route's backing store must be
+#: registered here (enforced by CI classification tests).
+SESSION_DATA_STORES: Final[dict[str, Callable[[Any, str], bool]]] = {
+    "runtime_log": _has_runtime_log,
+    "runtime_heartbeat": _has_runtime_heartbeat,
+    "approval_queue": _has_pending_approval,
+    "graduation_store": _has_graduation_record,
+    "team_state": _has_team_member,
+    "stream_tail_buffer": _has_stream_tail_buffer,
+    "agent_ipc_stdin": _has_stdin_pipe_entry,
+    "hook_sidecar": _has_hook_sidecar,
+}
+
+
 def session_owner_tenants(
     app: Any | None,
     session_id: str,
@@ -406,27 +542,13 @@ def session_owner_tenants(
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             logger.debug("tenant_gate: identity lookup failed (%s)", type(exc).__name__)
 
-    # 4. Stat-memoised runtime/agents.json snapshot + existing default log/heartbeat/approval check.
+    # 4. Stat-memoised runtime/agents.json snapshot + every registered session-keyed store.
     owners.update(_owners_from_runtime_snapshot(state, store, session_id))
     if not owners:
-        runtime_dir = _resolve_runtime_dir(state)
-        if (
-            runtime_dir is not None
-            and "/" not in session_id
-            and "\\" not in session_id
-            and ".." not in session_id
-            and (
-                (runtime_dir / f"{session_id}.log").is_file()
-                or (runtime_dir / "heartbeats" / f"{session_id}.json").is_file()
-            )
-        ):
-            owners.add(DEFAULT_TENANT_ID)
-    if not owners:
-        try:
-            if get_default_queue().list_pending(session_id=session_id):
+        for store_probe in SESSION_DATA_STORES.values():
+            if store_probe(state, session_id):
                 owners.add(DEFAULT_TENANT_ID)
-        except (OSError, ValueError, RuntimeError) as exc:
-            logger.debug("tenant_gate: approval queue lookup failed (%s)", type(exc).__name__)
+                break
 
     if req_cache is not None:
         req_cache[session_id] = frozenset(owners)
@@ -454,29 +576,38 @@ def session_accessible_in_tenant(
     return effective_tenant == DEFAULT_TENANT_ID
 
 
-def enforce_session_binding_for_request(request: Request, session_id: str | None) -> None:
-    """Refuse binding *session_id* when owned by another tenant or another agent session.
+def enforce_session_binding_for_request(
+    request: Request,
+    session_id: str | None,
+    *,
+    allow_fresh_agent_label: bool = False,
+) -> None:
+    """Refuse binding *session_id* when owned by another tenant or mismatched for an agent JWT.
 
-    Raises ``HTTPException(404)`` if *session_id* already has an owning tenant
-    set (including pre-existing unattributed runtime artifacts attributed to
-    ``DEFAULT_TENANT_ID``) and either:
-    * That owning set does not equal ``{caller effective tenant}``, or
-    * The caller authenticated with an agent JWT whose own id/session_id differs.
+    Raises ``HTTPException(404)`` if:
+    * The caller authenticated with an agent JWT whose own id/session_id differs
+      (immediately on first bind unless *allow_fresh_agent_label* is set for
+      unowned batch/receipt labels), or
+    * *session_id* already has an owning tenant set (including any existing
+      record in :data:`SESSION_DATA_STORES` attributed to ``DEFAULT_TENANT_ID``)
+      that does not equal ``{caller effective tenant}`` (or differs from an
+      agent JWT's own id).
     """
     if not session_id:
         return
+    agent_identity = getattr(getattr(request, "state", None), "agent_identity", None)
+    is_foreign_agent_id = agent_identity is not None and session_id not in {
+        getattr(agent_identity, "id", None),
+        getattr(agent_identity, "session_id", None),
+    }
+    if is_foreign_agent_id and not allow_fresh_agent_label:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
     app = request.scope.get("app") or getattr(request, "app", None)
     effective_tenant = resolve_request_effective_tenant(request)
     owners = session_owner_tenants(app, session_id, request=request)
     if not owners:
         return
-    if owners != {effective_tenant}:
-        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
-    agent_identity = getattr(getattr(request, "state", None), "agent_identity", None)
-    if agent_identity is not None and session_id not in {
-        getattr(agent_identity, "id", None),
-        getattr(agent_identity, "session_id", None),
-    }:
+    if owners != {effective_tenant} or is_foreign_agent_id:
         raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
 
 
@@ -616,13 +747,14 @@ def enforce_principal_tenant_scope(
                 return JSONResponse(status_code=404, content={"detail": f"Task '{addressed_task_id}' not found"})
 
     # 2. Session- / agent-addressed routes ({session_id} or {agent_id})
+    stripped_path = _API_VERSION_PREFIX_RE.sub("", path, count=1).rstrip("/") or "/"
     session_patterns = _memoise_patterns(
         app,
         _SESSION_PATTERNS_ATTR,
         ("session_id", "agent_id"),
         excluded_prefixes=_SESSION_EXCLUDED_PREFIXES,
     )
-    session_id = _match_param(path, session_patterns)
+    session_id = None if stripped_path in _SESSION_EXCLUDED_EXACT else _match_param(path, session_patterns)
     if session_id is not None:
         resolved = _resolve_or_error(request)
         if isinstance(resolved, JSONResponse):
@@ -786,5 +918,35 @@ def enforce_principal_tenant_scope(
             channel_query = direct_channel.get_query(channel_query_id)
             if channel_query is not None and normalize_tenant_id(getattr(channel_query, "tenant_id", None)) != resolved:
                 return JSONResponse(status_code=404, content={"detail": f"Query '{channel_query_id}' not found"})
+
+    # 11. Workspace-level review-board run routes (/review-board/runs/{run_id})
+    rb_patterns = _memoise_patterns(
+        app,
+        _REVIEW_BOARD_RUN_PATTERNS_ATTR,
+        ("run_id",),
+        required_prefixes=("/review-board/runs/",),
+    )
+    rb_run_id = _match_param(path, rb_patterns)
+    if rb_run_id is not None:
+        resolved = _resolve_or_error(request)
+        if isinstance(resolved, JSONResponse):
+            return resolved
+        if resolved != DEFAULT_TENANT_ID:
+            return JSONResponse(status_code=404, content={"detail": f"no journal for run: {rb_run_id}"})
+
+    # 12. Workspace-level mission routes (/missions/{mission_id}...)
+    mission_patterns = _memoise_patterns(
+        app,
+        _MISSION_PATTERNS_ATTR,
+        ("mission_id",),
+        required_prefixes=("/missions/",),
+    )
+    mission_id = _match_param(path, mission_patterns)
+    if mission_id is not None:
+        resolved = _resolve_or_error(request)
+        if isinstance(resolved, JSONResponse):
+            return resolved
+        if resolved != DEFAULT_TENANT_ID:
+            return JSONResponse(status_code=404, content={"detail": f"unknown mission: {mission_id}"})
 
     return None

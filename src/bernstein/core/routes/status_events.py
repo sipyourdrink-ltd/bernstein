@@ -61,8 +61,11 @@ def sse_events(request: Request) -> StreamingResponse:
     Includes disconnect detection via heartbeat pings and connection
     timeout handling to prevent leaked subscriber queues.
     """
+    from bernstein.core.routes.task_crud import _resolve_request_tenant_scope  # pyright: ignore[reportPrivateUsage]
+
+    tenant = _resolve_request_tenant_scope(request)
     sse_bus = _get_sse_bus(request)
-    queue = sse_bus.subscribe()
+    queue = sse_bus.subscribe(tenant_id=tenant)
 
     # Timeout for individual queue.get() calls - if no message arrives
     # within this window (including heartbeats), the connection is dead.

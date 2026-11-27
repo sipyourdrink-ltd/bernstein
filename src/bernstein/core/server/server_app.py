@@ -36,6 +36,7 @@ from bernstein.core.models import (
     Task,
 )
 from bernstein.core.protocols.a2a.server_receipts import build_receipt_issuer
+from bernstein.core.security.tenanting import normalize_tenant_id
 from bernstein.core.server.access_log import StructuredAccessLogMiddleware
 from bernstein.core.server.json_logging import setup_json_logging
 from bernstein.core.server.server_middleware import (
@@ -374,6 +375,7 @@ class SSEBus:
         self._subscriber_last_read: dict[int, float] = {}
         # map queue id -> owning IP so per-IP accounting works
         self._subscriber_ip: dict[int, str] = {}
+        self._subscriber_tenant: dict[int, str] = {}
         self._task_subscriptions: dict[int, tuple[str, str, frozenset[str]]] = {}
         self._max_buffer = max_buffer
         self._stale_timeout_s = stale_timeout_s
@@ -460,6 +462,7 @@ class SSEBus:
             raise PermissionError(f"SSE reconnect rate limit exceeded for {client_ip}")
         queue: asyncio.Queue[str] = asyncio.Queue(maxsize=self._max_buffer)
         self._subscribers.append(queue)
+        self._subscriber_tenant[id(queue)] = normalize_tenant_id(tenant_id)
         if task_role is not None:
             self._task_subscriptions[id(queue)] = (task_role, tenant_id, task_ids)
         self._subscriber_last_read[id(queue)] = time.time()
@@ -473,6 +476,7 @@ class SSEBus:
             self._subscribers.remove(queue)
         self._subscriber_last_read.pop(id(queue), None)
         self._subscriber_ip.pop(id(queue), None)
+        self._subscriber_tenant.pop(id(queue), None)
         self._task_subscriptions.pop(id(queue), None)
 
     def mark_read(self, queue: asyncio.Queue[str]) -> None:
@@ -523,6 +527,7 @@ class SSEBus:
             owner = self._subscriber_ip.get(id(queue))
             if owner is not None:
                 per_ip_used[owner] += queue.qsize()
+        event_tenant = normalize_tenant_id(tenant_id) if tenant_id is not None else "default"
         # Snapshot the subscriber list so mutations during publish (tests
         # exercise this) do not raise.
         for queue in self._subscribers.copy():
@@ -536,6 +541,10 @@ class SSEBus:
                     continue
             elif subscription is not None and event_type != "heartbeat":
                 continue
+            elif subscription is None and event_type != "heartbeat":
+                sub_tenant = self._subscriber_tenant.get(id(queue), "default")
+                if sub_tenant != event_tenant:
+                    continue
             owner = self._subscriber_ip.get(id(queue))
             if owner is not None and per_ip_used[owner] >= self._max_buffer_per_ip:
                 dropped += 1

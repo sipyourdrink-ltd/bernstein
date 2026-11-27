@@ -184,6 +184,7 @@ async def post_task_steer(task_id: str, body: TaskSteerPost, request: Request) -
                 "receipt_hash": outcome.receipt.receipt_hash,
             }
         ),
+        tenant_id=task.tenant_id,
     )
     logger.info(
         "task.steer recorded: task_id=%s kind=%s principal=%s scope=%s seq=%d",
