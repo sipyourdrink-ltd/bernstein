@@ -179,6 +179,7 @@ async def a2a_message(body: A2AMessageRequest, request: Request) -> A2AMessageRe
                 "recipient": message.recipient,
             }
         ),
+        tenant_id=task.tenant_id,
     )
     return a2a_message_to_response(message)
 

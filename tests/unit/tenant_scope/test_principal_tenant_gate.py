@@ -1066,6 +1066,38 @@ async def test_every_parameterized_route_is_classified_for_tenant_scope(fx: Fixt
     unregistered_stores = sorted(set(session_route_data_sources.values()) - registered_owner_sources)
     assert unregistered_stores == [], f"Session route data sources not in SESSION_DATA_STORES: {unregistered_stores}"
 
+    # Every route accepting a session/agent/claimer/run query parameter must also be classified.
+    from fastapi.routing import APIRoute
+
+    from bernstein.core.routes.route_table import iter_route_paths
+
+    reviewed_query_param_routes: dict[tuple[str, str], str] = {
+        ("/approvals/live-fragment", "session_id"): "approval_queue_tenant_filter",
+        ("/approvals/queue", "session_id"): "approval_queue_tenant_filter",
+        ("/channel/queries", "agent_id"): "direct_channel_tenant_filter",
+        ("/costs/token-breakdown", "session_id"): "cost_tracker_and_session_gate",
+        ("/events/thread", "run"): "workspace_default_only",
+        ("/tasks", "claimed_by_session"): "task_store_tenant_filter",
+        ("/tasks", "parent_session_id"): "task_store_tenant_filter",
+        ("/tasks/next/{role}", "claimed_by_session"): "session_binding_gate_and_task_filter",
+        ("/tasks/next/{role}", "parent_session_id"): "task_store_tenant_filter",
+        ("/tasks/search", "assigned_agent"): "task_store_tenant_filter",
+        ("/tasks/{task_id}/claim", "claimed_by_session"): "session_binding_gate_and_task_gate",
+    }
+    unclassified_query_params: list[tuple[str, str]] = []
+    for full_path, route in iter_route_paths(fx.app):
+        if not isinstance(route, APIRoute):
+            continue
+        canonical = re.sub(r"^/api/v\d+(?=/|$)", "", full_path, count=1) or "/"
+        for qp in route.dependant.query_params:
+            pname = qp.alias or qp.name
+            is_sensitive = pname in {"run", "run_id"} or any(tok in pname for tok in ("session", "agent", "claimer"))
+            if is_sensitive and (canonical, pname) not in reviewed_query_param_routes:
+                unclassified_query_params.append((canonical, pname))
+    assert unclassified_query_params == [], (
+        f"Unclassified routes with session/agent/claimer/run query params: {sorted(set(unclassified_query_params))}"
+    )
+
 
 # ---------------------------------------------------------------------------
 # Constant-time compare in re-exported BearerAuthMiddleware
@@ -1628,3 +1660,459 @@ async def test_agent_jwt_first_bind_and_graduation_status_and_workspace_projecti
     m_list_a = await client.get("/missions", headers=viewer_a.headers)
     assert m_list_a.status_code == 200 and m_list_a.json() == {"missions": []}
     assert (await client.get("/missions/mission-dflt-1", headers=viewer_a.headers)).status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Round 5 structural gates & regressions: SSEBus single gate, stream endpoint
+# enumeration, publish-site enforcement, /ws, /events/cost, /events/thread,
+# /costs/token-breakdown, and agent-JWT upfront refusal on claim-receipt/batch
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio()
+async def test_every_stream_endpoint_is_tenant_gated(fx: Fixture) -> None:
+    """Every SSE and WebSocket endpoint in create_app() must be classified and use the single gate."""
+    import ast
+    import inspect
+    import textwrap
+    from pathlib import Path
+
+    from fastapi.routing import APIRoute
+    from starlette.responses import StreamingResponse
+    from starlette.routing import WebSocketRoute
+
+    from bernstein.core.routes.route_table import iter_route_paths
+
+    classified_streams: dict[tuple[str, str], str] = {
+        ("WS", "/ws"): "sse_bus_connection_gate",
+        ("GET", "/events"): "sse_bus_connection_gate",
+        ("GET", "/events/cost"): "sse_bus_connection_gate",
+        ("GET", "/events/tasks"): "sse_bus_connection_gate",
+        ("GET", "/events/thread"): "workspace_default_only",
+        ("GET", "/agents/{session_id}/stream"): "tenant_gate_session",
+        ("GET", "/tasks/{task_id}/logs/stream"): "tenant_gate_task",
+        ("GET", "/dashboard/tasks/{task_id}/logs/stream"): "tenant_gate_task",
+    }
+
+    discovered: dict[tuple[str, str], Any] = {}
+    for full_path, route in iter_route_paths(fx.app):
+        canonical = re.sub(r"^/api/v\d+(?=/|$)", "", full_path, count=1) or "/"
+        if isinstance(route, WebSocketRoute):
+            discovered[("WS", canonical)] = route.endpoint
+            continue
+        if not isinstance(route, APIRoute):
+            continue
+        is_stream = False
+        rc = getattr(route, "response_class", None)
+        if (isinstance(rc, type) and issubclass(rc, StreamingResponse)) or any(
+            isinstance(resp, dict) and "text/event-stream" in str(resp)
+            for resp in (getattr(route, "responses", None) or {}).values()
+        ):
+            is_stream = True
+        else:
+            try:
+                src = inspect.getsource(route.endpoint)
+            except (OSError, TypeError):
+                src = ""
+            if "StreamingResponse(" in src or "text/event-stream" in src:
+                is_stream = True
+        if is_stream:
+            for method in sorted(route.methods or set()):
+                discovered[(method, canonical)] = route.endpoint
+
+    unclassified = sorted(set(discovered.keys()) - set(classified_streams.keys()))
+    assert unclassified == [], f"Unclassified stream endpoints require tenant-gate review: {unclassified}"
+    stale = sorted(set(classified_streams.keys()) - set(discovered.keys()))
+    assert stale == [], f"Stale stream classifications: {stale}"
+
+    # Every SSEBus-backed stream endpoint must subscribe via subscribe_for_connection, never bare subscribe().
+    for key, gate_kind in classified_streams.items():
+        if gate_kind != "sse_bus_connection_gate":
+            continue
+        endpoint = discovered[key]
+        tree = ast.parse(textwrap.dedent(inspect.getsource(endpoint)))
+        attrs = [
+            node.func.attr
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        ]
+        assert "subscribe_for_connection" in attrs, f"{key} must use SSEBus.subscribe_for_connection"
+        assert "subscribe" not in attrs, f"{key} must not bypass subscribe_for_connection via bare subscribe()"
+
+    # No route module under src/bernstein/core/routes may call bare .subscribe().
+    routes_root = Path(__file__).resolve().parents[3] / "src" / "bernstein" / "core" / "routes"
+    direct_route_subscribes: list[str] = []
+    for path in sorted(routes_root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "subscribe":
+                direct_route_subscribes.append(f"{path.name}:{node.lineno}")
+    assert direct_route_subscribes == [], (
+        f"Route handlers must use subscribe_for_connection instead of bare subscribe(): {direct_route_subscribes}"
+    )
+
+
+def test_every_sse_publish_site_carries_tenant_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every SSEBus.publish() call in src/bernstein must pass an explicit tenant_id, and runtime fails closed."""
+    import ast
+    from pathlib import Path
+
+    from bernstein.core.server import SSEBus
+
+    src_root = Path(__file__).resolve().parents[3] / "src" / "bernstein"
+    non_sse_publish_allowlist: set[tuple[str, int | None]] = set()
+    non_sse_files = {
+        "src/bernstein/cli/commands/memory_cmd.py",
+        "src/bernstein/core/volunteer/hub_app.py",
+    }
+
+    missing_tenant: list[str] = []
+    sse_publish_sites = 0
+    for path in sorted(src_root.rglob("*.py")):
+        rel = str(path.relative_to(src_root.parent.parent))
+        if rel in non_sse_files:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "publish":
+                if (rel, node.lineno) in non_sse_publish_allowlist:
+                    continue
+                sse_publish_sites += 1
+                kw = next((k for k in node.keywords if k.arg == "tenant_id"), None)
+                if kw is None:
+                    missing_tenant.append(f"{rel}:{node.lineno} (missing tenant_id)")
+                elif isinstance(kw.value, ast.Constant) and (
+                    kw.value.value is None or (isinstance(kw.value.value, str) and not kw.value.value.strip())
+                ):
+                    missing_tenant.append(f"{rel}:{node.lineno} (empty/None tenant_id)")
+
+    assert sse_publish_sites >= 30, f"Expected >=30 SSE publish sites, found {sse_publish_sites}"
+    assert missing_tenant == [], f"SSEBus.publish() sites missing tenant_id: {missing_tenant}"
+
+    # Runtime enforcement on SSEBus.subscribe and SSEBus.publish
+    bus = SSEBus()
+    with pytest.raises(TypeError):
+        bus.subscribe()  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="tenant_id"):
+        bus.subscribe(tenant_id="")
+    with pytest.raises(ValueError, match="tenant_id"):
+        bus.subscribe(tenant_id="   ")
+
+    q_default = bus.subscribe(tenant_id="default")
+    q_a = bus.subscribe(tenant_id=TENANT_A)
+    q_b = bus.subscribe(tenant_id=TENANT_B)
+
+    # Missing keyword argument is a TypeError everywhere.
+    with pytest.raises(TypeError):
+        bus.publish("task_update", "{}")  # type: ignore[call-arg]
+
+    # Blank/None tenant_id raises ValueError in test mode.
+    with pytest.raises(ValueError, match="tenant_id"):
+        bus.publish("task_update", "{}", tenant_id="")
+    with pytest.raises(ValueError, match="tenant_id"):
+        bus.publish("task_update", "{}", tenant_id=None)  # type: ignore[arg-type]
+
+    # Production mode (outside pytest) fails closed: delivers to zero subscribers.
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    bus.publish("task_update", '{"secret":"drop-none"}', tenant_id=None)  # type: ignore[arg-type]
+    bus.publish("task_update", '{"secret":"drop-empty"}', tenant_id="")
+    bus.publish("task_update", '{"secret":"drop-bad"}', tenant_id="../evil")
+    assert q_default.empty() and q_a.empty() and q_b.empty()
+
+    # Heartbeat broadcast reaches every tenant.
+    bus.publish_heartbeat('{"ts": 1}')
+    assert "heartbeat" in q_default.get_nowait()
+    assert "heartbeat" in q_a.get_nowait()
+    assert "heartbeat" in q_b.get_nowait()
+
+
+@pytest.mark.anyio()
+async def test_r1b_r2_r3_ws_cost_and_events_streams_isolate_tenants(
+    fx: Fixture,
+    client: AsyncClient,
+) -> None:
+    """/ws, /events/cost, and /events isolate tenants; tenant B receives all its own events (R1b, R2, R3)."""
+    import asyncio
+
+    viewer_a = _credential(fx, "sso_viewer")
+    op_a = _credential(fx, "sso_operator")
+    op_b = _sso_credential(fx.app, "sso-op-b-r5", AuthRole.OPERATOR, TENANT_B)
+    legacy = _credential(fx, "legacy_bearer")
+    store: Any = fx.app.state.store
+
+    # Create fresh tasks across default, tenant A, and tenant B.
+    from bernstein.core.server.server_models import TaskCreate
+
+    task_d = await store.create(TaskCreate(title="dflt-r5", description="d", role="backend", tenant_id="default"))
+    task_b_cancel = await store.create(
+        TaskCreate(title="b-cancel", description="b", role="backend", tenant_id=TENANT_B)
+    )
+    task_b_block = await store.create(TaskCreate(title="b-block", description="b", role="backend", tenant_id=TENANT_B))
+    task_a_own = await store.create(TaskCreate(title="a-own", description="a", role="backend", tenant_id=TENANT_A))
+    await store.claim_by_id(task_d.id, claimed_by_session="sess-d-r5")
+    await store.claim_by_id(task_a_own.id, claimed_by_session="sess-a-r5")
+    await store.claim_by_id(task_b_block.id, claimed_by_session="sess-b-r5")
+
+    async def _collect_sse_path(path: str, headers: dict[str, str], action: Any) -> tuple[int, str]:
+        sent: list[dict[str, Any]] = []
+        disconnect = asyncio.Event()
+        first = True
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal first
+            if first:
+                first = False
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def _send(msg: dict[str, Any]) -> None:
+            sent.append(msg)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()] + [(b"host", b"test")],
+            "client": ("127.0.0.1", 50001),
+            "server": ("test", 80),
+            "state": {},
+        }
+        task = asyncio.create_task(fx.app(scope, _receive, _send))
+        await asyncio.sleep(0.12)
+        await action()
+        await asyncio.sleep(0.12)
+        disconnect.set()
+        try:
+            await asyncio.wait_for(task, timeout=3)
+        except (TimeoutError, asyncio.CancelledError):
+            task.cancel()
+        status = next((int(m.get("status", 0)) for m in sent if m["type"] == "http.response.start"), 0)
+        body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body").decode(errors="replace")
+        return status, body
+
+    async def _collect_ws(headers: dict[str, str], action: Any, query: str = "") -> list[dict[str, Any]]:
+        sent: list[dict[str, Any]] = []
+        disconnect = asyncio.Event()
+        connected = False
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal connected
+            if not connected:
+                connected = True
+                return {"type": "websocket.connect"}
+            await disconnect.wait()
+            return {"type": "websocket.disconnect", "code": 1000}
+
+        async def _send(msg: dict[str, Any]) -> None:
+            sent.append(msg)
+
+        scope = {
+            "type": "websocket",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": "ws",
+            "path": "/ws",
+            "raw_path": b"/ws",
+            "query_string": query.encode(),
+            "root_path": "",
+            "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()] + [(b"host", b"test")],
+            "client": ("127.0.0.1", 50002),
+            "server": ("test", 80),
+            "subprotocols": [],
+            "state": {},
+        }
+        task = asyncio.create_task(fx.app(scope, _receive, _send))
+        await asyncio.sleep(0.12)
+        if action is not None:
+            await action()
+            await asyncio.sleep(0.12)
+        disconnect.set()
+        try:
+            await asyncio.wait_for(task, timeout=3)
+        except (TimeoutError, asyncio.CancelledError):
+            task.cancel()
+        return sent
+
+    # R2: Tenant A on /ws must receive ZERO default or tenant-B events, and MUST receive tenant-A events.
+    async def _ws_events() -> None:
+        await client.post(
+            f"/tasks/{task_d.id}/progress",
+            headers=legacy.headers,
+            json={"message": "DEFAULT-WS-SECRET", "percent": 20},
+        )
+        await client.post(
+            "/bulletin",
+            headers=op_b.headers,
+            json={"agent_id": "sess-b-bul", "type": "status", "content": "TENANT-B-BULLETIN-SECRET"},
+        )
+        await client.post(
+            f"/tasks/{task_b_cancel.id}/cancel",
+            headers=op_b.headers,
+            json={"reason": "cancel-b"},
+        )
+        await client.post(
+            f"/tasks/{task_a_own.id}/progress",
+            headers=op_a.headers,
+            json={"message": "TENANT-A-OWN-WS", "percent": 50},
+        )
+
+    ws_frames = await _collect_ws(viewer_a.headers, _ws_events)
+    ws_text = "\n".join(str(m.get("text", "")) for m in ws_frames if m["type"] == "websocket.send")
+    assert any(m["type"] == "websocket.accept" for m in ws_frames)
+    assert "DEFAULT-WS-SECRET" not in ws_text
+    assert "TENANT-B-BULLETIN-SECRET" not in ws_text
+    assert "sess-b-bul" not in ws_text
+    assert task_b_cancel.id not in ws_text
+    assert task_d.id not in ws_text
+    assert "TENANT-A-OWN-WS" in ws_text
+
+    # Cross-tenant query override on /ws is refused before accept.
+    ws_denied = await _collect_ws(viewer_a.headers, None, query=f"tenant={TENANT_B}")
+    assert not any(m["type"] == "websocket.accept" for m in ws_denied)
+    assert any(m["type"] == "websocket.close" for m in ws_denied)
+
+    # R1b: Tenant B on /events receives its own block, bulletin, and cancel events.
+    async def _b_own_events() -> None:
+        r_block = await client.post(
+            f"/tasks/{task_b_block.id}/block",
+            headers=op_b.headers,
+            json={"reason": "block-b"},
+        )
+        assert r_block.status_code == 200
+        r_bul = await client.post(
+            "/bulletin",
+            headers=op_b.headers,
+            json={"agent_id": "sess-b-own", "type": "status", "content": "TENANT-B-OWN-BULLETIN"},
+        )
+        assert r_bul.status_code == 201
+
+    st_b, body_b = await _collect_sse_path("/events", op_b.headers, _b_own_events)
+    assert st_b == 200
+    assert task_b_block.id in body_b
+    assert "TENANT-B-OWN-BULLETIN" in body_b
+
+    # R3: /events/cost isolates default live_cost_update from tenant A, while delivering tenant A's own cost updates.
+    async def _cost_bulletins() -> None:
+        await client.post(
+            "/bulletin",
+            headers=legacy.headers,
+            json={"agent_id": "cost-dflt", "type": "status", "content": "live_cost_update DEFAULT-COST-99.99"},
+        )
+        await client.post(
+            "/bulletin",
+            headers=op_a.headers,
+            json={"agent_id": "cost-a", "type": "status", "content": "live_cost_update TENANT-A-COST-1.23"},
+        )
+
+    st_cost_a, body_cost_a = await _collect_sse_path("/events/cost", viewer_a.headers, _cost_bulletins)
+    assert st_cost_a == 200
+    assert "DEFAULT-COST-99.99" not in body_cost_a
+    assert "TENANT-A-COST-1.23" in body_cost_a
+
+
+@pytest.mark.anyio()
+async def test_r4_r5_r8_thread_stream_token_breakdown_and_agent_claim_upfront_refusal(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """Regressions for R4 (/events/thread), R5 (/costs/token-breakdown), and R8 (claim-receipt/batch)."""
+    from bernstein.core.cost.cost_tracker import CostTracker
+    from bernstein.core.replay.journal import EventJournal
+
+    viewer_a = _credential(fx, "sso_viewer")
+    op_a = _credential(fx, "sso_operator")
+    legacy = _credential(fx, "legacy_bearer")
+
+    # R4: /events/thread?run= denies named tenants with 404 (matching /review-board/runs/{id}).
+    journal = EventJournal("run-dflt-r4", sdd_dir)
+    journal.record("run_started", run_id="run-dflt-r4", git_branch="main", git_sha="abc1234", config_hash="cfg")
+    journal.record("task_claimed", task_id="t-r4", agent_id="agent-r4", model="DEFAULT-THREAD-SECRET")
+    for path in ("/events/thread", "/api/v1/events/thread"):
+        denied = await client.get(path, params={"run": "run-dflt-r4"}, headers=viewer_a.headers)
+        assert denied.status_code == 404
+        assert "DEFAULT-THREAD-SECRET" not in denied.text
+
+    # R5: /costs/token-breakdown scopes list + single-session fallback, and cost-only default ids cannot be bound.
+    tr = CostTracker(run_id="run-cost-r5", budget_usd=0.0)
+    tr.record(
+        agent_id="tok-dflt-01",
+        task_id="t-d",
+        model="DEFAULT-MODEL-TOK",
+        input_tokens=111,
+        output_tokens=7,
+        tenant_id="default",
+    )
+    tr.record(
+        agent_id="tok-a-01",
+        task_id=fx.task_a_id,
+        model="TENANT-A-MODEL-TOK",
+        input_tokens=222,
+        output_tokens=9,
+        tenant_id=TENANT_A,
+    )
+    tr.save(sdd_dir)
+
+    a_all = await client.get("/costs/token-breakdown", headers=viewer_a.headers)
+    assert a_all.status_code == 200
+    assert "tok-dflt-01" not in a_all.text
+    assert "tok-a-01" in a_all.text
+
+    a_foreign_one = await client.get(
+        "/costs/token-breakdown", params={"session_id": "tok-dflt-01"}, headers=viewer_a.headers
+    )
+    assert a_foreign_one.status_code == 404
+    a_own_one = await client.get("/costs/token-breakdown", params={"session_id": "tok-a-01"}, headers=viewer_a.headers)
+    assert a_own_one.status_code == 200 and "tok-a-01" in a_own_one.text
+
+    d_all = await client.get("/costs/token-breakdown", headers=legacy.headers)
+    assert d_all.status_code == 200
+    assert "tok-dflt-01" in d_all.text and "tok-a-01" not in d_all.text
+
+    tid_bind = await _create_tenant_a_task(fx)
+    bind_cost_only = await client.post(
+        f"/tasks/{tid_bind}/claim", params={"claimed_by_session": "tok-dflt-01"}, headers=op_a.headers
+    )
+    assert bind_cost_only.status_code == 404
+
+    # R8: Agent JWT must refuse a foreign fresh label UP FRONT (404 on first bind) on claim-receipt and claim-batch.
+    t1 = await _create_tenant_a_task(fx)
+    t2 = await _create_tenant_a_task(fx)
+    agent = _agent_credential(fx.app, "agent-own-r8", TENANT_A, [t1, t2])
+
+    receipt_foreign = await client.post(
+        "/tasks/claim-receipt",
+        headers=agent.headers,
+        json={"claimer_id": "foreign-fresh-r8", "role": "backend"},
+    )
+    assert receipt_foreign.status_code == 404
+
+    batch_foreign = await client.post(
+        "/tasks/claim-batch",
+        headers=agent.headers,
+        json={"task_ids": [t1], "agent_id": "foreign-fresh-batch-r8"},
+    )
+    assert batch_foreign.status_code == 404
+
+    # Own agent id still succeeds on both endpoints.
+    receipt_own = await client.post(
+        "/tasks/claim-receipt",
+        headers=agent.headers,
+        json={"claimer_id": "agent-own-r8", "role": "backend"},
+    )
+    assert receipt_own.status_code == 200 and receipt_own.json()["granted"] is True
+    claimed_id = receipt_own.json()["taskId"]
+    remaining_id = t2 if claimed_id == t1 else t1
+    batch_own = await client.post(
+        "/tasks/claim-batch",
+        headers=agent.headers,
+        json={"task_ids": [remaining_id], "agent_id": "agent-own-r8"},
+    )
+    assert batch_own.status_code == 200 and batch_own.json()["claimed"] == [remaining_id]

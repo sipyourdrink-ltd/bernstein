@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from fastapi import Request
+    from starlette.requests import HTTPConnection
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,7 @@ _MISSION_PATTERNS_ATTR: Final[str] = "_tenant_gate_mission_route_patterns"
 
 _SNAPSHOT_CACHE_ATTR: Final[str] = "_tenant_gate_agents_snapshot_cache"
 _TEAM_CACHE_ATTR: Final[str] = "_tenant_gate_team_ids_cache"
+_COST_CACHE_ATTR: Final[str] = "_tenant_gate_cost_ids_cache"
 _REQ_SESSION_OWNERS_ATTR: Final[str] = "_tenant_gate_session_owners"
 _REQ_ADDRESSED_TASK_ATTR: Final[str] = "_tenant_gate_addressed_task"
 
@@ -158,8 +160,8 @@ def _match_param(path: str, patterns: Sequence[tuple[re.Pattern[str], str]]) -> 
     return None
 
 
-def resolve_request_effective_tenant(request: Request, requested_tenant: str | None = None) -> str:
-    """Resolve the authorized effective tenant for *request*."""
+def resolve_request_effective_tenant(request: HTTPConnection, requested_tenant: str | None = None) -> str:
+    """Resolve the authorized effective tenant for an HTTP or WebSocket connection."""
     app = request.scope.get("app") or getattr(request, "app", None)
     state = getattr(app, "state", None)
     registry = getattr(state, "tenant_registry", None)
@@ -438,6 +440,63 @@ def _has_hook_sidecar(state: Any, session_id: str) -> bool:
     )
 
 
+def _default_cost_agent_ids(state: Any) -> frozenset[str]:
+    """Return agent ids present in ``default``-tenant cost files, stat-memoised."""
+    runtime_dir = _resolve_runtime_dir(state)
+    if runtime_dir is None:
+        return frozenset()
+    costs_dir = runtime_dir / "costs"
+    if not costs_dir.is_dir():
+        return frozenset()
+    stat_entries: list[tuple[str, int, int]] = []
+    files: list[Path] = []
+    for path in sorted(costs_dir.glob("*.json")):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        stat_entries.append((path.name, st.st_mtime_ns, st.st_size))
+        files.append(path)
+    stat_key = tuple(stat_entries)
+    cached: Any = getattr(state, _COST_CACHE_ATTR, None)
+    if isinstance(cached, tuple):
+        cached_pair = cast("tuple[object, ...]", cached)
+        if len(cached_pair) == 2 and cached_pair[0] == stat_key:
+            return cast("frozenset[str]", cached_pair[1])
+    ids: set[str] = set()
+    for path in files:
+        try:
+            raw_obj: object = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw_obj, dict):
+            continue
+        usages = cast("dict[str, object]", raw_obj).get("usages", [])
+        if not isinstance(usages, list):
+            continue
+        for entry in cast("list[object]", usages):
+            if not isinstance(entry, dict):
+                continue
+            usage_dict = cast("dict[str, object]", entry)
+            raw_tenant = usage_dict.get("tenant_id")
+            if isinstance(raw_tenant, str) and raw_tenant.strip():
+                usage_tenant = normalize_tenant_id(raw_tenant)
+            else:
+                usage_tenant = DEFAULT_TENANT_ID
+            if usage_tenant != DEFAULT_TENANT_ID:
+                continue
+            aid = usage_dict.get("agent_id")
+            if isinstance(aid, str) and aid:
+                ids.add(aid)
+    result = frozenset(ids)
+    setattr(state, _COST_CACHE_ATTR, (stat_key, result))
+    return result
+
+
+def _has_default_cost_usage(state: Any, session_id: str) -> bool:
+    return session_id in _default_cost_agent_ids(state)
+
+
 #: Exhaustive registry of session-keyed data stores whose existing records
 #: attribute an otherwise unowned session id to ``DEFAULT_TENANT_ID``.
 #: Every ``{session_id}`` / ``{agent_id}`` route's backing store must be
@@ -451,6 +510,7 @@ SESSION_DATA_STORES: Final[dict[str, Callable[[Any, str], bool]]] = {
     "stream_tail_buffer": _has_stream_tail_buffer,
     "agent_ipc_stdin": _has_stdin_pipe_entry,
     "hook_sidecar": _has_hook_sidecar,
+    "cost_tracker": _has_default_cost_usage,
 }
 
 
@@ -579,35 +639,30 @@ def session_accessible_in_tenant(
 def enforce_session_binding_for_request(
     request: Request,
     session_id: str | None,
-    *,
-    allow_fresh_agent_label: bool = False,
 ) -> None:
     """Refuse binding *session_id* when owned by another tenant or mismatched for an agent JWT.
 
     Raises ``HTTPException(404)`` if:
     * The caller authenticated with an agent JWT whose own id/session_id differs
-      (immediately on first bind unless *allow_fresh_agent_label* is set for
-      unowned batch/receipt labels), or
+      (immediately on first bind across every claim/bind route), or
     * *session_id* already has an owning tenant set (including any existing
       record in :data:`SESSION_DATA_STORES` attributed to ``DEFAULT_TENANT_ID``)
-      that does not equal ``{caller effective tenant}`` (or differs from an
-      agent JWT's own id).
+      that does not equal ``{caller effective tenant}``.
     """
     if not session_id:
         return
     agent_identity = getattr(getattr(request, "state", None), "agent_identity", None)
-    is_foreign_agent_id = agent_identity is not None and session_id not in {
+    if agent_identity is not None and session_id not in {
         getattr(agent_identity, "id", None),
         getattr(agent_identity, "session_id", None),
-    }
-    if is_foreign_agent_id and not allow_fresh_agent_label:
+    }:
         raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
     app = request.scope.get("app") or getattr(request, "app", None)
     effective_tenant = resolve_request_effective_tenant(request)
     owners = session_owner_tenants(app, session_id, request=request)
     if not owners:
         return
-    if owners != {effective_tenant} or is_foreign_agent_id:
+    if owners != {effective_tenant}:
         raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
 
 

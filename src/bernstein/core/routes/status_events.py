@@ -61,11 +61,13 @@ def sse_events(request: Request) -> StreamingResponse:
     Includes disconnect detection via heartbeat pings and connection
     timeout handling to prevent leaked subscriber queues.
     """
-    from bernstein.core.routes.task_crud import _resolve_request_tenant_scope  # pyright: ignore[reportPrivateUsage]
-
-    tenant = _resolve_request_tenant_scope(request)
     sse_bus = _get_sse_bus(request)
-    queue = sse_bus.subscribe(tenant_id=tenant)
+    try:
+        queue = sse_bus.subscribe_for_connection(request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # Timeout for individual queue.get() calls - if no message arrives
     # within this window (including heartbeats), the connection is dead.
@@ -111,22 +113,25 @@ async def task_events(
 
     Initial heartbeat acknowledges registration. No replay; disconnect ends the subscription.
     """
-    from bernstein.core.routes.task_crud import _resolve_request_tenant_scope  # pyright: ignore[reportPrivateUsage]
+    from bernstein.core.server.server_app import SSEReconnectRateLimitError
 
-    tenant = _resolve_request_tenant_scope(request)
     identity = getattr(request.state, "agent_identity", None)
     if identity is not None and identity.role != role:
         raise HTTPException(status_code=403, detail="Agent may subscribe only to its own role")
     bus = _get_sse_bus(request)
     try:
-        queue = bus.subscribe(
+        queue = bus.subscribe_for_connection(
+            request,
             client_ip=request.client.host if request.client else "unknown",
             task_role=role,
-            tenant_id=tenant,
             task_ids=frozenset(getattr(identity, "task_ids", None) or ()),
         )
-    except PermissionError as exc:
+    except SSEReconnectRateLimitError as exc:
         raise HTTPException(status_code=429, detail="SSE reconnect rate limit exceeded") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     async def generate() -> AsyncGenerator[str, None]:
         try:
@@ -197,6 +202,11 @@ async def thread_events(
     carry no ``id`` and never move a client's cursor. The stream ends if
     the journal file disappears (for example after retention pruning).
     """
+    from bernstein.core.routes.task_crud import _resolve_request_tenant_scope  # pyright: ignore[reportPrivateUsage]
+    from bernstein.core.security.tenanting import DEFAULT_TENANT_ID
+
+    if _resolve_request_tenant_scope(request) != DEFAULT_TENANT_ID:
+        raise HTTPException(status_code=404, detail="run journal not found")
     try:
         journal_path = run_journal_path(_get_sdd_dir(request), run)
     except JournalPathError as exc:
@@ -291,7 +301,8 @@ def get_badge(request: Request) -> JSONResponse:
     # Task counts.  The badge publishes a figure rather than a row, but the
     # figure is still computed over whichever rows this reads, so the read is
     # narrowed to the caller's tenant scope.
-    tasks = store.list_tasks(tenant_id=_resolve_request_tenant_scope(request))
+    tenant_id = _resolve_request_tenant_scope(request)
+    tasks = store.list_tasks(tenant_id=tenant_id)
     completed = sum(1 for t in tasks if t.status == TaskStatus.DONE)
     failed = sum(1 for t in tasks if t.status == TaskStatus.FAILED)
 
@@ -301,7 +312,7 @@ def get_badge(request: Request) -> JSONResponse:
     if costs_dir.exists():
         cost_files = sorted(costs_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
         if cost_files:
-            tracker = CostTracker.load(sdd_dir, cost_files[0].stem)
+            tracker = CostTracker.load(sdd_dir, cost_files[0].stem, tenant_id=tenant_id)
             if tracker:
                 total_cost = tracker.spent_usd
 

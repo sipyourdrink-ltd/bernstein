@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-    from fastapi import Request
+    from starlette.requests import HTTPConnection
 
 DEFAULT_TENANT_ID = "default"
 
@@ -474,7 +474,7 @@ REQUEST_TENANT_CROSS_SCOPE_ATTR: Final[str] = "tenant_cross_scope"
 TENANT_OVERRIDE_HEADER: Final[str] = "x-tenant-id"
 
 
-def bind_request_tenant(request: Request, tenant_id: str | None, *, cross_tenant: bool = False) -> str:
+def bind_request_tenant(request: HTTPConnection, tenant_id: str | None, *, cross_tenant: bool = False) -> str:
     """Bind the authenticated tenant scope onto *request*.
 
     Call this from the authentication layer only, once a credential has been
@@ -483,7 +483,7 @@ def bind_request_tenant(request: Request, tenant_id: str | None, *, cross_tenant
     the single point at which a principal's tenant is established.
 
     Args:
-        request: The request being authenticated.
+        request: The request or WebSocket connection being authenticated.
         tenant_id: Tenant the validated credential is bound to.  ``None`` or
             blank normalizes to :data:`DEFAULT_TENANT_ID`.
         cross_tenant: Whether this principal holds the operator scope that
@@ -499,7 +499,7 @@ def bind_request_tenant(request: Request, tenant_id: str | None, *, cross_tenant
     return normalized
 
 
-def request_tenant_id(request: Request) -> str:
+def request_tenant_id(request: HTTPConnection) -> str:
     """Return the trusted tenant ID bound to *request* by authentication.
 
     The value comes from :func:`bind_request_tenant` and therefore from the
@@ -519,7 +519,7 @@ def request_tenant_id(request: Request) -> str:
     return DEFAULT_TENANT_ID
 
 
-def request_tenant_cross_scope(request: Request) -> bool:
+def request_tenant_cross_scope(request: HTTPConnection) -> bool:
     """Return whether *request*'s principal may select another tenant.
 
     Only credentials the authentication layer marked with an operator scope
@@ -530,7 +530,7 @@ def request_tenant_cross_scope(request: Request) -> bool:
     return bool(getattr(request.state, REQUEST_TENANT_CROSS_SCOPE_ATTR, False))
 
 
-def requested_tenant_override(request: Request) -> str | None:
+def requested_tenant_override(request: HTTPConnection) -> str | None:
     """Return the caller-supplied tenant selector, or None when absent.
 
     The value is untrusted input.  Pass it to :func:`resolve_tenant_scope` as

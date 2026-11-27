@@ -201,8 +201,9 @@ def post_task_artifact(task_id: str, body: TaskArtifactPost, request: Request) -
                 "journal_index": record.journal_index,
             }
         ),
+        tenant_id=task.tenant_id,
     )
-    _publish_progress(request, task_id)
+    _publish_progress(request, task_id, tenant_id=task.tenant_id)
     logger.info(
         "task.artifact posted: task_id=%s key=%s type=%s version=%d",
         for_log(task_id),
@@ -330,11 +331,11 @@ def _decode_content(
     return decoded if isinstance(decoded, dict) else None
 
 
-def _publish_progress(request: Request, task_id: str) -> None:
+def _publish_progress(request: Request, task_id: str, *, tenant_id: str) -> None:
     """Publish the recomputed progress vector over SSE (best-effort)."""
     try:
         vector = build_progress_response(_sdd_dir(request), task_id).model_dump()
     except Exception as exc:  # intentional-broad-except: progress delivery never blocks a post
         logger.debug("task.progress projection failed: %s", type(exc).__name__)
         return
-    _get_sse_bus(request).publish("task.progress", json.dumps(vector))
+    _get_sse_bus(request).publish("task.progress", json.dumps(vector), tenant_id=tenant_id)
