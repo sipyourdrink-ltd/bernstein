@@ -36,11 +36,14 @@ default when `--server-url` and `BERNSTEIN_SERVER_URL` are unset, or loopback
 `EventJournal` events as `session/update` notifications, bridge runtime
 approval gates over `session/request_permission` (prompting `"run agent turn"`
 with `allow_once` / `reject_once` only for embedded turns; non-turn
-`allow_always` rules promoted through `await_tool_call` / `gate_tool_call`
-persist in workspace `.bernstein/always_allow.yaml`), support persisted
-`session/load` replay (`loadSession: true`, always resetting loaded sessions to
-`manual` mode with an empty `session.always_allowed_tools` set; capped at 2,000
-updates / 16 MiB after reading the full journal), provide
+`allow_always` rules promoted through `await_tool_call` / `gate_tool_call` are
+written to workspace `.bernstein/always_allow.yaml` with an unkeyed `sha256` pin
+in `.sdd/config/always_allow.manifest.json`, and apply across restarts unless
+`.sdd/config/always_allow.yaml` takes precedence), support persisted
+`session/load` replay (`loadSession: true`, never reading back persisted `mode`
+or `always_allowed_tools` so loaded sessions always start in `manual` mode with
+an empty `session.always_allowed_tools` set; capped at 2,000 updates / 16 MiB
+after reading the full journal), provide
 `bernstein acp serve --setup` terminal-auth adapter-readiness checks and
 default `authenticate("bernstein-setup")`, and attach workspace
 `auth_headers()` to `--server-url` requests on `stdio` only (#8213).
