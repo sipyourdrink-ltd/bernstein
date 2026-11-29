@@ -575,19 +575,51 @@ def _handle_workflow_run(
 ) -> tuple[list[dict[str, Any]], DirectTriggerGate | None] | JSONResponse:
     """Map a GitHub ``workflow_run/completed`` event to task payloads, governed by ``triggers.yaml``.
 
-    Returns a JSONResponse early when the retry cap is reached or when a
-    matching ``github_workflow_run`` trigger suppresses the run.
+    Evaluates ``triggers.yaml`` governance before invoking ``workflow_run_to_task``
+    so suppressed, deduplicated, cooled-down, or policy-unavailable deliveries
+    do not spawn ``gh run view --log-failed`` or git blame/diff subprocesses.
     """
     from bernstein.github_app.ci_router import MAX_CI_RETRIES
     from bernstein.github_app.mapper import workflow_run_to_task
 
-    run: dict[str, Any] = event.payload.get("workflow_run", {})
+    raw_run = event.payload.get("workflow_run")
+    run: dict[str, Any] = raw_run if isinstance(raw_run, dict) else {}
     if run.get("conclusion") != "failure":
         return [], None
 
-    head_branch: str = run.get("head_branch", "")
+    head_branch = _first_text(run.get("head_branch"))
+    workflow_name = _first_text(run.get("name")) or "CI"
+    pending = gate_direct_trigger(
+        request,
+        _workflow_run_trigger_event(event, tenant_id=tenant_id),
+        summary=f"workflow_run {workflow_name} on {head_branch} by {event.sender}",
+        reconcile_dedup=True,
+    )
+    if pending is not None and pending.gate.suppressed:
+        # GitHub does not automatically retry failed (5xx) webhook deliveries.
+        # Returning 503 marks the delivery as failed in GitHub's webhook log
+        # instead of recording a false 200 OK; operators recover by fixing
+        # triggers.yaml and manually redelivering from the GitHub webhook's
+        # Recent Deliveries log (or via the GitHub REST API).
+        if pending.policy_unavailable:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": f"GitHub trigger policy unavailable ({pending.gate.reason})",
+                },
+            )
+        if pending.unconfirmed_dedup:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "GitHub workflow_run delivery outcome is unconfirmed"},
+            )
+        record_direct_trigger_fire(pending)
+        return _suppressed_github_response(event, pending.gate)
+
     retry_count = _count_ci_fix_attempts(store, head_branch, tenant_id)
     if retry_count >= MAX_CI_RETRIES:
+        if pending is not None:
+            release_direct_trigger_reservation(pending)
         safe_branch = head_branch.replace("\n", "").replace("\r", "")[:200]
         logger.warning(
             "CI fix retry cap reached for branch %r (%d/%d) - skipping",
@@ -605,36 +637,12 @@ def _handle_workflow_run(
                 "skipped_reason": f"max_retries_reached ({retry_count}/{MAX_CI_RETRIES})",
             },
         )
+
     task_payloads = list(workflow_run_to_task(event, retry_count=retry_count))
     if not task_payloads:
+        if pending is not None:
+            release_direct_trigger_reservation(pending)
         return task_payloads, None
-
-    workflow_name = _first_text(run.get("name")) or "CI"
-    pending = gate_direct_trigger(
-        request,
-        _workflow_run_trigger_event(event, tenant_id=tenant_id),
-        summary=f"workflow_run {workflow_name} on {head_branch} by {event.sender}",
-        reconcile_dedup=True,
-    )
-    if pending is None:
-        return task_payloads, None
-    if pending.gate.suppressed:
-        if pending.policy_unavailable:
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "detail": (
-                        f"GitHub trigger policy unavailable ({pending.gate.trigger_name}: {pending.gate.reason})"
-                    ),
-                },
-            )
-        if pending.unconfirmed_dedup:
-            return JSONResponse(
-                status_code=503,
-                content={"detail": "GitHub workflow_run delivery outcome is unconfirmed"},
-            )
-        record_direct_trigger_fire(pending)
-        return _suppressed_github_response(event, pending.gate)
     return task_payloads, pending
 
 
@@ -698,6 +706,14 @@ def _handle_push(event: Any, request: Request) -> tuple[list[dict[str, Any]], Di
     if pending is None:
         return task_payloads, None
     if pending.gate.suppressed:
+        if pending.policy_unavailable:
+            # Fail closed with 503 (never a silent 200 drop) when triggers.yaml
+            # is unreadable, malformed, or quarantined; operators redeliver from
+            # GitHub's webhook delivery log after repairing the policy file.
+            return JSONResponse(
+                status_code=503,
+                content={"detail": f"GitHub trigger policy unavailable ({pending.gate.reason})"},
+            )
         return _suppressed_github_response(event, pending.gate)
     return task_payloads, pending
 

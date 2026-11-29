@@ -844,6 +844,7 @@ async def test_corrupt_or_unreadable_triggers_yaml_fails_closed_on_slack(
     assert resp.status_code == 503
     expected_reason = "declaration quarantined" if corrupt_mode == "quarantined" else "trigger policy unavailable"
     assert expected_reason in resp.json().get("detail", "")
+    assert "bad-slack-rule" not in resp.json().get("detail", "")
     assert (await client.get("/tasks?status=open")).json() == []
 
 
@@ -891,4 +892,199 @@ async def test_corrupt_or_unreadable_triggers_yaml_fails_closed_on_workflow_run(
     assert resp.status_code == 503
     expected_reason = "declaration quarantined" if corrupt_mode == "quarantined" else "trigger policy unavailable"
     assert expected_reason in resp.json().get("detail", "")
+    assert "bad-ci-rule" not in resp.json().get("detail", "")
     assert (await client.get("/tasks?status=open")).json() == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("sender", ["alice", "bernstein[bot]", "github-actions[bot]"])
+async def test_workflow_run_governed_for_builtin_bot_senders_same_as_human(
+    client: AsyncClient, sdd_dir: Path, sender: str
+) -> None:
+    """B1 regression: bernstein[bot] and github-actions[bot] enforce cooldown and dedup instead of bypassing."""
+    _write_triggers(
+        sdd_dir,
+        {
+            "triggers": [
+                {
+                    "name": "ci-cooldown",
+                    "source": "github_workflow_run",
+                    "enabled": True,
+                    "filters": {},
+                    "conditions": {"cooldown_s": 3600},
+                }
+            ]
+        },
+    )
+
+    first = await _post_workflow_run(
+        client,
+        workflow_name="CI",
+        head_branch="b1",
+        head_sha="sha-bot-1",
+        run_id=7001,
+        run_attempt=1,
+        sender=sender,
+    )
+    assert first.status_code == 200
+    assert first.json()["tasks_created"] == 1
+
+    # Duplicate delivery of the same run is suppressed.
+    replay = await _post_workflow_run(
+        client,
+        workflow_name="CI",
+        head_branch="b1",
+        head_sha="sha-bot-1",
+        run_id=7001,
+        run_attempt=1,
+        sender=sender,
+    )
+    assert replay.status_code == 200
+    assert replay.json()["tasks_created"] == 0
+    assert "deduplicated" in replay.json()["skipped_reason"]
+
+    # Second failed run inside the cooldown window is suppressed for bot senders just like alice.
+    second = await _post_workflow_run(
+        client,
+        workflow_name="CI",
+        head_branch="b2",
+        head_sha="sha-bot-2",
+        run_id=7002,
+        run_attempt=1,
+        sender=sender,
+    )
+    assert second.status_code == 200
+    assert second.json()["tasks_created"] == 0
+    assert "cooldown" in second.json()["skipped_reason"]
+
+
+@pytest.mark.anyio
+async def test_workflow_run_explicit_exclude_senders_suppresses_instead_of_bypassing(
+    client: AsyncClient, sdd_dir: Path
+) -> None:
+    """Explicit filters.exclude_senders in triggers.yaml suppresses matching direct tasks instead of failing open."""
+    _write_triggers(
+        sdd_dir,
+        {
+            "triggers": [
+                {
+                    "name": "ci-exclude-bot",
+                    "source": "github_workflow_run",
+                    "enabled": True,
+                    "filters": {"exclude_senders": ["noisy-ci-bot"]},
+                    "conditions": {"cooldown_s": 300},
+                }
+            ]
+        },
+    )
+
+    resp = await _post_workflow_run(
+        client,
+        workflow_name="CI",
+        head_branch="main",
+        head_sha="sha-excluded",
+        run_id=7101,
+        sender="noisy-ci-bot",
+    )
+    assert resp.status_code == 200
+    assert resp.json()["tasks_created"] == 0
+    assert resp.json()["skipped_reason"] == "trigger_suppressed (ci-exclude-bot: sender excluded)"
+
+
+@pytest.mark.anyio
+async def test_workflow_run_suppressed_and_503_deliveries_do_not_run_gh_subprocess(
+    client: AsyncClient, sdd_dir: Path
+) -> None:
+    """S1 regression: suppressed (cooldown/dedup) and 503 deliveries never invoke gh subprocess or mapper side effects."""
+    import subprocess as sp
+
+    _write_triggers(
+        sdd_dir,
+        {
+            "triggers": [
+                {
+                    "name": "ci-pre-mapper-gate",
+                    "source": "github_workflow_run",
+                    "enabled": True,
+                    "filters": {"conclusion": "failure"},
+                    "conditions": {"cooldown_s": 3600},
+                }
+            ]
+        },
+    )
+
+    # 1. Allowed first delivery runs mapper once.
+    first_body = _workflow_run_body(workflow_name="CI", head_branch="b1", head_sha="sha-s1-1", run_id=8001)
+    first_headers = {"X-GitHub-Event": "workflow_run", "X-Hub-Signature-256": _gh_sign(first_body)}
+    with (
+        patch("bernstein.adapters.ci.github_actions.download_github_actions_log", return_value=_RUFF_LOG) as dl_mock,
+        patch("bernstein.github_app.ci_router.get_commit_files", return_value=[]),
+        patch("bernstein.github_app.ci_router.get_commit_diff", return_value=""),
+        patch("bernstein.github_app.ci_router.get_commit_message", return_value=""),
+    ):
+        first = await client.post("/webhooks/github", content=first_body, headers=first_headers)
+    assert first.status_code == 200
+    assert first.json()["tasks_created"] == 1
+    assert dl_mock.call_count == 1
+
+    # 2. Deduplicated redelivery and cooled-down second run must not invoke subprocess.run (gh / git).
+    second_body = _workflow_run_body(workflow_name="CI", head_branch="b2", head_sha="sha-s1-2", run_id=8002)
+    second_headers = {"X-GitHub-Event": "workflow_run", "X-Hub-Signature-256": _gh_sign(second_body)}
+    with patch.object(
+        sp, "run", side_effect=AssertionError("gh/git subprocess must not run when gated out")
+    ) as sp_mock:
+        dedup_resp = await client.post("/webhooks/github", content=first_body, headers=first_headers)
+        cooldown_resp = await client.post("/webhooks/github", content=second_body, headers=second_headers)
+
+        # 3. Corrupt triggers.yaml (503) must also gate before any gh/git subprocess runs.
+        (sdd_dir / "config" / "triggers.yaml").write_text("", encoding="utf-8")
+        third_body = _workflow_run_body(workflow_name="CI", head_branch="b3", head_sha="sha-s1-3", run_id=8003)
+        third_headers = {"X-GitHub-Event": "workflow_run", "X-Hub-Signature-256": _gh_sign(third_body)}
+        unavailable_resp = await client.post("/webhooks/github", content=third_body, headers=third_headers)
+
+    assert dedup_resp.status_code == 200
+    assert "deduplicated" in dedup_resp.json()["skipped_reason"]
+    assert cooldown_resp.status_code == 200
+    assert "cooldown" in cooldown_resp.json()["skipped_reason"]
+    assert unavailable_resp.status_code == 503
+    assert sp_mock.call_count == 0
+
+
+@pytest.mark.anyio
+async def test_workflow_run_empty_mapper_output_releases_dedup_reservation_for_manual_redelivery(
+    client: AsyncClient, sdd_dir: Path
+) -> None:
+    """When workflow_run_to_task returns [] (e.g. transient log failure), manual redelivery is not blocked."""
+    _write_triggers(
+        sdd_dir,
+        {
+            "triggers": [
+                {
+                    "name": "ci-empty-mapper",
+                    "source": "github_workflow_run",
+                    "enabled": True,
+                    "filters": {"conclusion": "failure"},
+                    "conditions": {"cooldown_s": 300},
+                }
+            ]
+        },
+    )
+    body = _workflow_run_body(workflow_name="CI", head_branch="main", head_sha="sha-empty-1", run_id=8101)
+    headers = {"X-GitHub-Event": "workflow_run", "X-Hub-Signature-256": _gh_sign(body)}
+
+    with patch("bernstein.adapters.ci.github_actions.download_github_actions_log", return_value=""):
+        empty_resp = await client.post("/webhooks/github", content=body, headers=headers)
+    assert empty_resp.status_code == 200
+    assert empty_resp.json()["tasks_created"] == 0
+    assert TriggerManager(sdd_dir).get_fire_history() == []
+
+    # Manual redelivery once logs are available creates the ci-fix task cleanly.
+    with (
+        patch("bernstein.adapters.ci.github_actions.download_github_actions_log", return_value=_RUFF_LOG),
+        patch("bernstein.github_app.ci_router.get_commit_files", return_value=[]),
+        patch("bernstein.github_app.ci_router.get_commit_diff", return_value=""),
+        patch("bernstein.github_app.ci_router.get_commit_message", return_value=""),
+    ):
+        redelivered = await client.post("/webhooks/github", content=body, headers=headers)
+    assert redelivered.status_code == 200
+    assert redelivered.json()["tasks_created"] == 1

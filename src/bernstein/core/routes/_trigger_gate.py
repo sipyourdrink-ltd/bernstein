@@ -96,12 +96,15 @@ def gate_direct_trigger(
     """Evaluate ``triggers.yaml`` governance for a direct-route ``TriggerEvent``.
 
     Returns ``None`` when no ``triggers.yaml`` is configured or no enabled rule
-    matches *event* (transparent pass-through). Returns a
+    matches *event* (transparent pass-through; note that ``triggers: []`` passes
+    through while an empty/malformed file fails closed). Returns a
     :class:`DirectTriggerGate` when a rule matches or when the policy file is
     corrupt/unreadable/quarantined (failing closed with ``gate.suppressed == True``).
     When *reconcile_dedup* is ``True``, a ``deduplicated`` suppression is checked
     against ``fire_log.jsonl`` so unconfirmed reservations set
-    ``unconfirmed_dedup=True`` for retryable ``503`` handling.
+    ``unconfirmed_dedup=True`` and callers return HTTP ``503`` rather than a
+    false ``200`` suppression (allowing Slack's up-to-3 automatic retries or
+    manual operator redelivery from GitHub's webhook delivery log).
     """
     from bernstein.core.orchestration.trigger_manager import TriggerGateResult, compute_dedup_key
 
@@ -112,7 +115,7 @@ def gate_direct_trigger(
     cooldown_scope = raw_scope if isinstance(raw_scope, str) and raw_scope else None
     try:
         gate = mgr.gate_direct_task(event)
-    except (OSError, OverflowError, TypeError, ValueError):
+    except (OSError, OverflowError, ValueError):
         logger.warning("Could not evaluate %s trigger policy", event.source, exc_info=True)
         gate = TriggerGateResult("triggers.yaml", True, "trigger policy unavailable", None)
         return DirectTriggerGate(

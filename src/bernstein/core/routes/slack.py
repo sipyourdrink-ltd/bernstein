@@ -293,14 +293,15 @@ async def slack_events(request: Request) -> JSONResponse:
             reconcile_dedup=True,
         )
         if pending_gate is not None and pending_gate.gate.suppressed:
+            # Slack automatically retries 5xx event_callback deliveries up to 3
+            # times; sustained 5xx responses can cause Slack to disable event
+            # subscriptions, so operators should repair triggers.yaml within the
+            # retry window (url_verification stays 200 above).
             if pending_gate.policy_unavailable:
                 return JSONResponse(
                     status_code=503,
                     content={
-                        "detail": (
-                            "Slack trigger policy unavailable "
-                            f"({pending_gate.gate.trigger_name}: {pending_gate.gate.reason})"
-                        ),
+                        "detail": f"Slack trigger policy unavailable ({pending_gate.gate.reason})",
                     },
                 )
             if pending_gate.unconfirmed_dedup:
