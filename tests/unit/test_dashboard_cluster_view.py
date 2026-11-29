@@ -611,6 +611,10 @@ async def test_agents_panel_drops_the_cluster_section_off_cluster(monkeypatch: p
 
     app = BernsteinApp()
     async with app.run_test() as pilot:
+        while app._poll_worker is not None:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
         app._apply_data(_frame({"nodes": [], "reachable": True}))
         await pilot.pause()
         assert app.query("Static#cluster-nodes")
