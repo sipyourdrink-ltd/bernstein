@@ -26,13 +26,13 @@ import shlex
 import subprocess
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from bernstein.core.config.platform_compat import IS_WINDOWS, kill_process_group
 from bernstein.core.persistence.workspace import is_workspace_trusted
@@ -279,9 +279,10 @@ def load_node_state(workdir: Path, run_id: str, node_id: str) -> dict[str, Any] 
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data: Any = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
+    return cast(dict[str, Any], data) if isinstance(data, dict) else None
 
 
 def load_spec_snapshot(workdir: Path, run_id: str) -> dict[str, Any] | None:
@@ -290,9 +291,10 @@ def load_spec_snapshot(workdir: Path, run_id: str) -> dict[str, Any] | None:
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data: Any = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
+    return cast(dict[str, Any], data) if isinstance(data, dict) else None
 
 
 def record_run_complete(workdir: Path, run_id: str, succeeded: bool) -> None:
@@ -344,10 +346,10 @@ def _default_audit_emitter(event_type: str, resource_id: str, details: dict[str,
 
 def _read_loop_json(path: Path) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value: Any = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(value, dict):
             raise ValueError("expected an object")
-        return value
+        return cast(dict[str, Any], value)
     except (OSError, UnicodeError, ValueError) as exc:
         raise WorkflowRunError(f"unreadable command-loop checkpoint {path.name}") from exc
 
@@ -392,8 +394,12 @@ class _CommandLoopState:
         state.iteration, state.phase = index, phase
         if phase in ("command finished", "terminal"):
             try:
-                payload = data["result"]
-                state.result = NodeExecution(**{**payload, "status": NodeStatus(payload["status"])})
+                raw_result: object = data["result"]
+                if not isinstance(raw_result, dict):
+                    raise TypeError("expected result object")
+                result_payload = cast(dict[str, Any], raw_result)
+                result_data: dict[str, Any] = {**result_payload, "status": NodeStatus(result_payload["status"])}
+                state.result = NodeExecution(**result_data)
                 if state.result.node_id != node.id or state.result.iterations not in (0, index):
                     raise ValueError("node or iteration mismatch")
                 if phase == "command finished" and (
@@ -407,7 +413,7 @@ class _CommandLoopState:
     def write(self, phase: str, iteration: int, result: NodeExecution | None = None) -> None:
         from bernstein.core.persistence.atomic_write import write_atomic_json
 
-        payload = {
+        payload: dict[str, Any] = {
             "version": 1,
             "node_id": self.node_id,
             "spec_digest": self.digest,
@@ -510,24 +516,7 @@ class WorkflowRunner:
             WorkflowRunError: The run is already finished, the spec
                 digest does not match, or no prior run state exists.
         """
-        if run_id is None:
-            raise WorkflowRunError("resume requires a run_id to re-enter a prior run")
-
-        # --- spec digest validation ---
-        snapshot = load_spec_snapshot(self._workdir, run_id)
-        if snapshot is None:
-            raise WorkflowRunError(
-                f"no workflow run state for run {run_id} under {self._workdir / STATE_DIR_RELPATH}; "
-                "start a new run with `bernstein workflow run` instead"
-            )
-        recorded_digest = snapshot["spec_digest"]
-        current_digest = spec_digest(spec)
-        if current_digest != recorded_digest:
-            raise WorkflowRunError(
-                f"refusing to resume workflow run {run_id}: spec digest mismatch - "
-                f"recorded {recorded_digest[:16]}... but current spec hashes to {current_digest[:16]}...; "
-                "the manifest changed between run start and resume"
-            )
+        recorded_digest = spec_digest(spec)
 
         # --- refuse to resume a finished run ---
         completion = run_complete_marker_exists(self._workdir, run_id)
@@ -813,7 +802,9 @@ class WorkflowRunner:
     # ----- internal helpers -------------------------------------------------
 
     @contextmanager
-    def _entry(self, spec: WorkflowSpec, run_id: str, *, new_allowed: bool) -> Iterator[Callable[[], None]]:
+    def _entry(
+        self, spec: WorkflowSpec, run_id: str, *, new_allowed: bool
+    ) -> Generator[Callable[[], None], None, None]:
         from bernstein.core.persistence.atomic_write import write_atomic_json
         from bernstein.core.persistence.file_locks import LockTimeout, cross_process_lock
 
@@ -835,8 +826,18 @@ class WorkflowRunner:
                 snapshot = load_spec_snapshot(self._workdir, run_id)
             except UnicodeError as exc:
                 raise WorkflowRunError(f"unreadable manifest snapshot for workflow run {run_id}") from exc
-            if snapshot_path.exists() and (not isinstance(snapshot, dict) or snapshot.get("spec_digest") != digest):
-                raise WorkflowRunError(f"workflow run {run_id}: spec digest mismatch or unreadable manifest snapshot")
+            if snapshot_path.exists():
+                if snapshot is None:
+                    raise WorkflowRunError(f"unreadable manifest snapshot for workflow run {run_id}")
+                recorded_digest = snapshot.get("spec_digest")
+                if not isinstance(recorded_digest, str) or not recorded_digest:
+                    raise WorkflowRunError(f"unreadable manifest snapshot for workflow run {run_id}")
+                if recorded_digest != digest:
+                    raise WorkflowRunError(
+                        f"refusing to resume workflow run {run_id}: spec digest mismatch - "
+                        f"recorded {recorded_digest[:16]}... but current spec hashes to {digest[:16]}...; "
+                        "the manifest changed between run start and resume"
+                    )
             marker = _read_loop_json(origin) if origin.exists() else None
             if marker is not None and marker not in (initializing_marker, active_marker, previous_marker):
                 raise WorkflowRunError(f"workflow run {run_id}: invalid command-loop manifest marker")
@@ -845,6 +846,11 @@ class WorkflowRunner:
                 (marker is not None and not initializing) or any(path != origin for path in state_dir.glob("*.json"))
             ):
                 raise WorkflowRunError(f"uncertain state for {run_id}: original manifest is missing")
+            if snapshot is None and not new_allowed:
+                raise WorkflowRunError(
+                    f"no workflow run state for run {run_id} under {self._workdir / STATE_DIR_RELPATH}; "
+                    "start a new run with `bernstein workflow run` instead"
+                )
             fresh = snapshot is None and marker is None and new_allowed
 
             def before_effects() -> None:
@@ -911,23 +917,24 @@ class WorkflowRunner:
         initialize: list[_CommandLoopState] = []
         promote: list[NodeExecution] = []
         blocked: set[str] = set()
+        aborted = False
         for layer in spec.topological_order():
-            abort = False
+            layer_aborted = aborted
             for node in layer:
+                if layer_aborted and not node.always_run:
+                    blocked.add(node.id)
+                    continue
                 try:
                     saved = load_node_state(self._workdir, run_id, node.id)
                 except UnicodeError as exc:
                     raise WorkflowRunError(f"unreadable saved node {node.id} in workflow run {run_id}") from exc
                 if saved is not None:
-                    if (
-                        not isinstance(saved, dict)
-                        or saved.get("spec_digest") != digest
-                        or saved.get("node_id") != node.id
-                    ):
+                    if saved.get("spec_digest") != digest or saved.get("node_id") != node.id:
                         raise WorkflowRunError(f"invalid saved node {node.id} in workflow run {run_id}")
                     status = saved.get("status")
                     if status == NodeStatus.FAILED:
-                        abort = True
+                        aborted = True
+                        blocked.add(node.id)
                     elif status == NodeStatus.SKIPPED and not saved.get("condition_skipped"):
                         blocked.add(node.id)
                     elif status not in (NodeStatus.SUCCESS, NodeStatus.SKIPPED):
@@ -935,7 +942,7 @@ class WorkflowRunner:
                     continue
                 if (directory / f"{node.id}{NODE_STATE_SUFFIX}").exists():
                     raise WorkflowRunError(f"unreadable saved node {node.id} in workflow run {run_id}")
-                if blocked.intersection(node.depends_on):
+                if not node.always_run and blocked.intersection(node.depends_on):
                     blocked.add(node.id)
                     continue
                 if node.kind != "command" or node.loop is None:
@@ -958,11 +965,10 @@ class WorkflowRunner:
                     assert state.result is not None
                     promote.append(state.result)
                     if state.result.status == NodeStatus.FAILED:
-                        abort = True
+                        aborted = True
+                        blocked.add(node.id)
                     elif state.result.status == NodeStatus.SKIPPED and not state.result.condition_skipped:
                         blocked.add(node.id)
-            if abort:
-                break
         return initialize, promote
 
     @staticmethod
@@ -1118,7 +1124,7 @@ class WorkflowRunner:
             if state.phase == "command finished":
                 assert state.result is not None
                 result = state.result
-            else:
+            elif state.phase == "ready":
                 state.write("running command", index)
                 result = self._execute_once(node, goal=goal, run_id=run_id, iteration=index)
                 result.iterations = index
@@ -1126,6 +1132,10 @@ class WorkflowRunner:
                     state.write("terminal", index, result)
                     return result
                 state.write("command finished", index, result)
+            else:
+                raise WorkflowRunError(
+                    f"unexpected command-loop phase for {node.id}, iteration {state.iteration} ({state.phase})"
+                )
             try:
                 stopped = self._command_loop_predicate(loop.until, state, "checking until")
             except subprocess.TimeoutExpired:
@@ -1156,8 +1166,12 @@ class WorkflowRunner:
         if node.kind != "command" or node.loop is None:
             return self._evaluate_when(node, run_id)
         state = self._loop_state(node, run_id)
-        if state.phase != "new":
+        if state.phase in {"ready", "command finished"}:
             return None
+        if state.phase != "new":
+            raise WorkflowRunError(
+                f"unexpected command-loop phase for {node.id}, iteration {state.iteration} ({state.phase})"
+            )
         if node.when is not None:
             outcome = self._evaluate_when(node, run_id, loop_state=state)
             if outcome is not None:
