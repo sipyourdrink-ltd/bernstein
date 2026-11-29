@@ -731,14 +731,23 @@ def test_s6_http_same_ip_allows_legacy_and_v1_coexistence_with_per_session_guard
     )
     try:
         ready = False
-        for _ in range(150):
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
             try:
                 with socket.create_connection(("127.0.0.1", acp_port), timeout=0.2):
                     ready = True
                     break
             except OSError:
                 time.sleep(0.05)
-        assert ready, f"acp serve --http did not listen on 127.0.0.1:{acp_port}"
+        if not ready:
+            stderr_tail = ""
+            if proc.poll() is not None and proc.stderr is not None:
+                stderr_tail = proc.stderr.read().decode("utf-8", errors="replace")
+            raise AssertionError(
+                f"acp serve --http did not listen on 127.0.0.1:{acp_port} (rc={proc.returncode}, stderr={stderr_tail!r})"
+            )
 
         # Connection 1: v1 initialize
         r1 = _raw_post(acp_port, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
