@@ -214,7 +214,7 @@ Mengapa penjadwal menggunakan Python murni dan konsekuensi rancangannya: [mengap
 Pemeriksaan `can_spawn()` pada pelacak biaya mengembalikan `False` ketika pengeluaran kumulatif setelah koreksi mencapai atau melampaui ambang penghentian anggaran yang ditetapkan, meskipun tidak ada token baru yang dilaporkan. Setelah sistem dimulai ulang, jumlah token yang tersimpan saja tidak cukup untuk mengetahui kembali biaya kumulatif persis yang sebelumnya dilaporkan untuk kombinasi agen, tugas, dan model tertentu.
 
 ### perintah sehari-hari
-<!-- l10n: en="everyday commands" hash="sha256:db85124a3e75" -->
+<!-- l10n: en="everyday commands" hash="sha256:95264e6f86f5" -->
 
 ```bash
 cd your-project
@@ -236,7 +236,9 @@ bernstein workflow run idea-to-pr -g "Add JWT auth"   # prints run_id
 bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non-completed node
 ```
 
-Status eksekusi disimpan sebagai checkpoint ke `.sdd/runs/<run_id>/` pada setiap node. Melanjutkan eksekusi akan memvalidasi digest manifes pada awal eksekusi, sehingga perubahan spesifikasi akan ditolak, bukan dijalankan diam-diam sebagai manifes yang berbeda. Node pembersihan dapat menetapkan `always_run: true` agar dijalankan setelah kegagalan perintah atau pengiriman tanpa mengubah eksekusi yang dibatalkan menjadi keberhasilan (pembatasan penyelesaian agent dilacak di [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639)). Lihat [manifes workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md). Saat melanjutkan, berikan kembali nilai `-g` yang sama agar `{goal}` diganti dalam prompt node yang belum selesai.
+Status eksekusi disimpan sebagai checkpoint ke `runs/<run_id>/` pada setiap node. Melanjutkan eksekusi akan memvalidasi digest manifes pada awal eksekusi, sehingga perubahan spesifikasi akan ditolak, bukan dijalankan diam-diam sebagai manifes yang berbeda. Node pembersihan dapat menetapkan `always_run: true` agar dijalankan setelah kegagalan perintah atau pengiriman tanpa mengubah eksekusi yang dibatalkan menjadi keberhasilan (pembatasan penyelesaian agent dilacak di [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639)). Lihat [manifes workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md). Saat melanjutkan, berikan kembali nilai `-g` yang sama agar `{goal}` diganti dalam prompt node yang belum selesai.
+
+Perulangan perintah dilanjutkan dari titik pemeriksaan terakhir dengan batas iterasi semula. Jika perintah mungkin sudah dijalankan atau kondisi mungkin sudah diperiksa tanpa hasil yang tersimpan, proses pelanjutan berhenti. Proses pelanjutan juga berhenti jika titik pemeriksaan hilang dan perulangan mungkin sudah dimulai. Periksa dampaknya sebelum memulai eksekusi baru.
 
 `bernstein compliance controls` menampilkan rangkaian uji untuk setiap kontrol dan pengukuran lengkap terakhir jika tersedia. [Cakupan tolok ukur](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/compliance/regulator-mapped-packs.md#cli-inspection)
 
