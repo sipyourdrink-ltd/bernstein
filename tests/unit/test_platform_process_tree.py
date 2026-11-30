@@ -654,7 +654,6 @@ class TestReapOwnedProcessTree:
         fake_proc = MagicMock()
         fake_proc.pid = 7788
         fake_proc.returncode = None
-        fake_proc.poll.side_effect = [None, 0, 0]
 
         def _poll_set() -> int | None:
             fake_proc.returncode = 0

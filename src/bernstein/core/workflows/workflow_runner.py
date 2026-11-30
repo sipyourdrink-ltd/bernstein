@@ -35,6 +35,7 @@ import uuid
 from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -58,17 +59,80 @@ logger = logging.getLogger(__name__)
 _PREDICATE_TIMEOUT_SECONDS = 30
 _DEFAULT_MAX_COMMAND_OUTPUT_BYTES = 4 * 1024 * 1024
 _TRUNCATED_OUTPUT_NOTICE = "\n...[truncated: command output exceeded limit]...\n"
+_WIN_PIPE_EOF_ERRORS = frozenset({109, 233})  # ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED
+_LAYER_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar("_LAYER_CANCEL_EVENT", default=None)
+
+
+def _empty_bytes_list() -> list[bytes]:
+    return []
 
 
 @dataclass
 class _PipeDrainState:
     """Thread-safe bounded accumulator for one command stream."""
 
-    chunks: list[bytes] = field(default_factory=list)
+    chunks: list[bytes] = field(default_factory=_empty_bytes_list)
     captured_bytes: int = 0
     truncated: bool = False
     eof: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _win_pipe_kernel32() -> Any:
+    """Return kernel32 with ``use_last_error=True`` (Windows only; seam for POSIX unit tests)."""
+    import ctypes
+
+    return ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+
+
+def _win_osfhandle(fd: int) -> int:
+    """Return the underlying Win32 ``HANDLE`` integer for *fd* (Windows only)."""
+    import msvcrt
+
+    return int(msvcrt.get_osfhandle(fd))  # type: ignore[attr-defined]
+
+
+def _win_last_error() -> int:
+    """Return the thread-local Win32 ``ctypes.get_last_error()`` value (Windows only)."""
+    import ctypes
+
+    return int(ctypes.get_last_error())  # type: ignore[attr-defined]
+
+
+def _drain_pipe_windows(
+    stream: IO[bytes],
+    state: _PipeDrainState,
+    stop_readers: threading.Event,
+    append_capped: Callable[[_PipeDrainState, bytes], None],
+) -> None:
+    """Drain a Windows pipe via ``PeekNamedPipe`` + ``os.read``, failing closed on non-EOF errors."""
+    import ctypes
+
+    try:
+        fd = stream.fileno()
+        win_handle = ctypes.c_void_p(_win_osfhandle(fd))
+        kernel32 = _win_pipe_kernel32()
+        avail = ctypes.c_uint32(0)
+        while not stop_readers.is_set():
+            avail.value = 0
+            ok = bool(kernel32.PeekNamedPipe(win_handle, None, 0, None, ctypes.byref(avail), None))
+            if not ok:
+                if _win_last_error() in _WIN_PIPE_EOF_ERRORS:
+                    state.eof = True
+                break
+            if avail.value > 0:
+                chunk = os.read(fd, min(int(avail.value), 65536))
+                if not chunk:
+                    state.eof = True
+                    break
+                append_capped(state, chunk)
+            else:
+                stop_readers.wait(0.02)
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            stream.close()
 
 
 # ---------------------------------------------------------------------------
@@ -564,10 +628,7 @@ def _load_validated_node_state(
     """Load and strictly validate ``<node_id>.node.json``, raising :class:`WorkflowRunError` on corruption."""
     state_dir = _run_state_dir(workdir, run_id)
     path = state_dir / f"{node_id}{NODE_STATE_SUFFIX}"
-    try:
-        saved = load_node_state(workdir, run_id, node_id)
-    except UnicodeError as exc:
-        raise WorkflowRunError(f"unreadable saved node {node_id} in workflow run {run_id}") from exc
+    saved = load_node_state(workdir, run_id, node_id)
     if saved is None:
         if path.exists():
             raise WorkflowRunError(f"unreadable saved node {node_id} in workflow run {run_id}")
@@ -771,7 +832,6 @@ class WorkflowRunner:
         self._max_parallel = max_parallel
         self._env = env
         self._max_output_bytes = max_output_bytes
-        self._cancel_event = threading.Event()
 
     # ----- public entry -----------------------------------------------------
 
@@ -1514,21 +1574,28 @@ class WorkflowRunner:
         Returns:
             One :class:`NodeExecution` per input node.
         """
+        cancel_event = threading.Event()
         if len(nodes) == 1:
-            return [self._execute_node(nodes[0], goal=goal, run_id=run_id)]
+            return [self._execute_node(nodes[0], goal=goal, run_id=run_id, cancel_event=cancel_event)]
 
         cap = self._max_parallel if self._max_parallel is not None else max(1, min(len(nodes), 8))
         results: list[NodeExecution] = []
-        self._cancel_event.clear()
         with ThreadPoolExecutor(max_workers=cap, thread_name_prefix="workflow") as pool:
             futures: dict[Future[NodeExecution], WorkflowNode] = {
-                pool.submit(self._execute_node, node, goal=goal, run_id=run_id): node for node in nodes
+                pool.submit(
+                    self._execute_node,
+                    node,
+                    goal=goal,
+                    run_id=run_id,
+                    cancel_event=cancel_event,
+                ): node
+                for node in nodes
             }
             try:
                 for future in as_completed(futures):
                     results.append(future.result())
-            except KeyboardInterrupt:
-                self._cancel_event.set()
+            except BaseException:
+                cancel_event.set()
                 for pending in futures:
                     pending.cancel()
                 raise
@@ -1543,6 +1610,7 @@ class WorkflowRunner:
         *,
         goal: str,
         run_id: str,
+        cancel_event: threading.Event | None = None,
     ) -> NodeExecution:
         """Run a single node, including any loop iterations.
 
@@ -1550,42 +1618,51 @@ class WorkflowRunner:
             node: The node to execute.
             goal: Goal text for prompt substitution.
             run_id: Run identifier for audit events.
+            cancel_event: Optional per-layer cancellation signal shared across
+                sibling workers so layer failure/interrupt aborts in-flight commands.
 
         Returns:
             The terminal :class:`NodeExecution` for this node.
         """
-        if node.interactive:
-            self._audit("workflow.interactive_blocked", node.id, {"run_id": run_id})
-            raise NotImplementedError(
-                f"node {node.id!r} requires an interactive approval gate; approval gates ship in #1110",
-            )
+        active_cancel = cancel_event if cancel_event is not None else _LAYER_CANCEL_EVENT.get()
+        if active_cancel is not None and active_cancel.is_set():
+            raise KeyboardInterrupt
+        token = _LAYER_CANCEL_EVENT.set(active_cancel)
+        try:
+            if node.interactive:
+                self._audit("workflow.interactive_blocked", node.id, {"run_id": run_id})
+                raise NotImplementedError(
+                    f"node {node.id!r} requires an interactive approval gate; approval gates ship in #1110",
+                )
 
-        self._audit(
-            "workflow.node_start",
-            node.id,
-            {"run_id": run_id, "kind": node.kind, "loop": node.loop is not None},
-        )
-        start = time.monotonic()
-        result: NodeExecution
-        if node.loop is not None:
-            result = self._execute_loop_node(node, node.loop, goal=goal, run_id=run_id)
-        else:
-            result = self._execute_once(node, goal=goal, run_id=run_id, iteration=1)
-            result.iterations = 1
-        result.wall_time_seconds = time.monotonic() - start
-        finish_details: dict[str, Any] = {
-            "run_id": run_id,
-            "status": result.status.value,
-            "iterations": result.iterations,
-            "exit_code": result.exit_code,
-            "wall_time_seconds": round(result.wall_time_seconds, 3),
-        }
-        if result.cleanup_confirmed is not None:
-            finish_details["cleanup_confirmed"] = result.cleanup_confirmed
-        if result.reap_receipt is not None:
-            finish_details["reap_receipt"] = result.reap_receipt
-        self._audit("workflow.node_finish", node.id, finish_details)
-        return result
+            self._audit(
+                "workflow.node_start",
+                node.id,
+                {"run_id": run_id, "kind": node.kind, "loop": node.loop is not None},
+            )
+            start = time.monotonic()
+            result: NodeExecution
+            if node.loop is not None:
+                result = self._execute_loop_node(node, node.loop, goal=goal, run_id=run_id)
+            else:
+                result = self._execute_once(node, goal=goal, run_id=run_id, iteration=1)
+                result.iterations = 1
+            result.wall_time_seconds = time.monotonic() - start
+            finish_details: dict[str, Any] = {
+                "run_id": run_id,
+                "status": result.status.value,
+                "iterations": result.iterations,
+                "exit_code": result.exit_code,
+                "wall_time_seconds": round(result.wall_time_seconds, 3),
+            }
+            if result.cleanup_confirmed is not None:
+                finish_details["cleanup_confirmed"] = result.cleanup_confirmed
+            if result.reap_receipt is not None:
+                finish_details["reap_receipt"] = result.reap_receipt
+            self._audit("workflow.node_finish", node.id, finish_details)
+            return result
+        finally:
+            _LAYER_CANCEL_EVENT.reset(token)
 
     def _execute_loop_node(
         self,
@@ -1833,6 +1910,7 @@ class WorkflowRunner:
         command: str,
         timeout_seconds: int,
         deadline: float,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Wait for pipe EOF first, then reap the command leader process.
 
@@ -1842,13 +1920,14 @@ class WorkflowRunner:
         ``stdout`` or ``stderr`` open, preventing the kernel from recycling
         ``pgid == proc.pid`` before timeout reaping runs.
         """
+        active_cancel = cancel_event if cancel_event is not None else _LAYER_CANCEL_EVENT.get()
 
         def _remaining() -> float:
             return max(0.0, deadline - time.monotonic())
 
         for reader in (out_thread, err_thread):
             while reader.is_alive():
-                if self._cancel_event.is_set():
+                if active_cancel is not None and active_cancel.is_set():
                     raise KeyboardInterrupt
                 rem = _remaining()
                 if rem <= 0.0:
@@ -1861,7 +1940,7 @@ class WorkflowRunner:
                 reader.join(timeout=min(rem, 0.05))
 
         while True:
-            if self._cancel_event.is_set():
+            if active_cancel is not None and active_cancel.is_set():
                 raise KeyboardInterrupt
             rem = _remaining()
             wait_slice = 0.02 if rem <= 0.0 else min(rem, 0.05)
@@ -1872,7 +1951,14 @@ class WorkflowRunner:
                 if _remaining() <= 0.0:
                     raise subprocess.TimeoutExpired(command, timeout_seconds) from None
 
-    def _execute_command(self, node: WorkflowNode, *, run_id: str = "", iteration: int = 1) -> NodeExecution:
+    def _execute_command(
+        self,
+        node: WorkflowNode,
+        *,
+        run_id: str = "",
+        iteration: int = 1,
+        cancel_event: threading.Event | None = None,
+    ) -> NodeExecution:
         """Execute a command-typed node inside an owned process group / job.
 
         Uses ``shell=True`` so manifest authors can write idiomatic bash
@@ -1886,6 +1972,9 @@ class WorkflowRunner:
         anything.
         """
         assert node.command is not None
+        active_cancel = cancel_event if cancel_event is not None else _LAYER_CANCEL_EVENT.get()
+        if active_cancel is not None and active_cancel.is_set():
+            raise KeyboardInterrupt
         try:
             self._require_trusted_workspace(node.id, "command")
         except UntrustedWorkspaceError as exc:
@@ -1926,32 +2015,7 @@ class WorkflowRunner:
                 state.eof = True
                 return
             if IS_WINDOWS:
-                try:
-                    import ctypes
-                    import msvcrt
-
-                    fd = stream.fileno()
-                    win_handle: Any = msvcrt.get_osfhandle(fd)  # type: ignore[attr-defined]
-                    kernel32: Any = ctypes.windll.kernel32  # type: ignore[attr-defined]
-                    avail = ctypes.c_uint32(0)
-                    while not stop_readers.is_set():
-                        ok = bool(kernel32.PeekNamedPipe(win_handle, None, 0, None, ctypes.byref(avail), None))
-                        if not ok:
-                            state.eof = True
-                            break
-                        if avail.value > 0:
-                            chunk = os.read(fd, min(int(avail.value), 65536))
-                            if not chunk:
-                                state.eof = True
-                                break
-                            _append_capped(state, chunk)
-                        else:
-                            stop_readers.wait(0.02)
-                except OSError:
-                    pass
-                finally:
-                    with contextlib.suppress(OSError):
-                        stream.close()
+                _drain_pipe_windows(stream, state, stop_readers, _append_capped)
                 return
 
             import selectors
@@ -1992,6 +2056,30 @@ class WorkflowRunner:
                 if candidate_job.create():
                     job = candidate_job
 
+            started_threads: list[threading.Thread] = []
+            out_started = False
+            err_started = False
+
+            def _reap_and_close_readers(target_proc: subprocess.Popen[Any]) -> tuple[ProcessReapReceipt, bool]:
+                receipt = self._reap_command_tree(target_proc, job=job)
+                eof_deadline = time.monotonic() + 0.15
+                for t in started_threads:
+                    t.join(timeout=max(0.0, eof_deadline - time.monotonic()))
+                stop_readers.set()
+                for t in started_threads:
+                    t.join(timeout=0.5)
+                if not out_started and target_proc.stdout is not None:
+                    with contextlib.suppress(OSError):
+                        target_proc.stdout.close()
+                if not err_started and target_proc.stderr is not None:
+                    with contextlib.suppress(OSError):
+                        target_proc.stderr.close()
+                pipes_closed = out_state.eof and err_state.eof and all(not t.is_alive() for t in started_threads)
+                if receipt.confirmed_dead and pipes_closed:
+                    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                        target_proc.wait(timeout=0.05)
+                return receipt, pipes_closed
+
             # SECURITY: shell=True required because command-typed workflow nodes are
             # manifest-authored bash strings using idiomatic pipes/redirects/&&; not user input.
             popen_kwargs: dict[str, Any] = {
@@ -2002,35 +2090,13 @@ class WorkflowRunner:
                 "bufsize": 0,
                 **process_group_popen_kwargs(),
             }
+            if active_cancel is not None and active_cancel.is_set():
+                raise KeyboardInterrupt
             proc = subprocess.Popen(
                 node.command,
                 shell=True,  # nosemgrep: python.lang.security.audit.subprocess-shell-true.subprocess-shell-true
                 **popen_kwargs,
             )
-            started_threads: list[threading.Thread] = []
-            out_started = False
-            err_started = False
-
-            def _reap_and_close_readers() -> tuple[ProcessReapReceipt, bool]:
-                receipt = self._reap_command_tree(proc, job=job)
-                eof_deadline = time.monotonic() + 0.15
-                for t in started_threads:
-                    t.join(timeout=max(0.0, eof_deadline - time.monotonic()))
-                stop_readers.set()
-                for t in started_threads:
-                    t.join(timeout=0.5)
-                if not out_started and proc.stdout is not None:
-                    with contextlib.suppress(OSError):
-                        proc.stdout.close()
-                if not err_started and proc.stderr is not None:
-                    with contextlib.suppress(OSError):
-                        proc.stderr.close()
-                pipes_closed = out_state.eof and err_state.eof and all(not t.is_alive() for t in started_threads)
-                if receipt.confirmed_dead and pipes_closed:
-                    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                        proc.wait(timeout=0.05)
-                return receipt, pipes_closed
-
             try:
                 if job is not None and not job.assign(proc.pid):
                     logger.warning(
@@ -2065,9 +2131,10 @@ class WorkflowRunner:
                     command=node.command,
                     timeout_seconds=node.timeout_seconds,
                     deadline=deadline,
+                    cancel_event=active_cancel,
                 )
             except subprocess.TimeoutExpired:
-                receipt, pipes_closed = _reap_and_close_readers()
+                receipt, pipes_closed = _reap_and_close_readers(proc)
                 confirmed = receipt.confirmed_dead and pipes_closed
                 details = {**receipt.to_details(), "pipes_closed": pipes_closed}
                 self._audit(
@@ -2096,7 +2163,7 @@ class WorkflowRunner:
                     reap_receipt=dict(details),
                 )
             except KeyboardInterrupt:
-                receipt, pipes_closed = _reap_and_close_readers()
+                receipt, pipes_closed = _reap_and_close_readers(proc)
                 confirmed = receipt.confirmed_dead and pipes_closed
                 details = {**receipt.to_details(), "pipes_closed": pipes_closed}
                 self._audit(
@@ -2126,7 +2193,7 @@ class WorkflowRunner:
                         )
                 raise
             except BaseException:
-                _reap_and_close_readers()
+                _reap_and_close_readers(proc)
                 raise
 
         exit_code = proc.returncode if proc.returncode is not None else 1

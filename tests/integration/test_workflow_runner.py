@@ -27,7 +27,12 @@ from bernstein.core.workflows import (
     WorkflowSpec,
     load_workflow_spec_from_text,
 )
-from bernstein.core.workflows.workflow_runner import load_node_state, record_spec_snapshot
+from bernstein.core.workflows.workflow_runner import (
+    NodeExecution,
+    load_node_state,
+    record_node_state,
+    record_spec_snapshot,
+)
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -1833,10 +1838,6 @@ nodes:
     assert len(confirmed_events) == 1
     assert confirmed_events[0]["cleanup_confirmed"] is True
 
-    fast_spec_same_digest = spec
-    # Replace sleep command is not allowed (digest mismatch), so let's verify a quick resumable spec:
-    assert fast_spec_same_digest is spec
-
 
 def test_keyboard_interrupt_confirmed_reap_remains_resumable_and_parallel_layer_cancels(
     runner_workdir: Path,
@@ -1919,6 +1920,36 @@ nodes:
     assert pid_b.exists()
     assert process_alive(int(pid_b.read_text(encoding="utf-8").strip())) is False
 
+    # 3) B1 (R2): reusing the same WorkflowRunner on a 1-node run() or 1-ready-node resume() must succeed.
+    after_single = runner.run(quick_spec, run_id="single-after-parallel-kbint")
+    assert after_single.succeeded is True
+    assert "resumed-ok" in after_single.nodes[0].stdout
+
+    par_one_left_spec = _spec_from(
+        """
+name: b1-r2-par-resume
+description: "Parallel spec with one checkpointed node leaving 1 ready node"
+version: "1.0.0"
+nodes:
+  - id: done_sib
+    command: "echo done-ok"
+    timeout_seconds: 5
+  - id: pending_sib
+    command: "echo pending-ok"
+    timeout_seconds: 5
+"""
+    )
+    digest = record_spec_snapshot(runner_workdir, "par-resume-one-ready", par_one_left_spec)
+    record_node_state(
+        runner_workdir,
+        "par-resume-one-ready",
+        NodeExecution(node_id="done_sib", status=NodeStatus.SUCCESS, exit_code=0, stdout="done-ok\n"),
+        digest,
+    )
+    resumed_one = runner.resume(par_one_left_spec, run_id="par-resume-one-ready")
+    assert resumed_one.succeeded is True
+    assert any("pending-ok" in n.stdout for n in resumed_one.nodes)
+
 
 def test_command_exiting_at_deadline_boundary_drains_buffered_stdout_without_spurious_timeout(
     runner_workdir: Path,
@@ -1950,3 +1981,178 @@ nodes:
     node = execution.nodes[0]
     assert node.status == NodeStatus.SUCCESS
     assert "boundary-ok" in node.stdout
+
+
+def test_parallel_layer_unrecoverable_error_cancels_sibling_and_pre_cancelled_skips_popen(
+    runner_workdir: Path,
+    captured_audit: tuple[list[tuple[str, str, dict[str, Any]]], Callable[..., None]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N4 (R2) + S1 (R2): unrecoverable sibling exceptions cancel parallel commands, and pre-set cancel skips Popen."""
+    import json
+    import subprocess
+    import threading
+    import time
+    from unittest.mock import MagicMock
+
+    from bernstein.core.config.platform_compat import process_alive
+    from bernstein.core.workflows.workflow_runner import shell_join
+
+    pid_file = runner_workdir / "err_sibling.pid"
+    slow_script = runner_workdir / "err_sibling.py"
+    slow_script.write_text(
+        "import os, pathlib, sys, time\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(20)\n",
+        encoding="utf-8",
+    )
+    cmd_slow = shell_join([sys.executable, str(slow_script), str(pid_file)])
+    par_err_spec = _spec_from(
+        f"""
+name: n4-r2-parallel-error
+description: "Unrecoverable sibling failure cancels parallel command"
+version: "1.0.0"
+nodes:
+  - id: boom_node
+    command: "true"
+    timeout_seconds: 10
+  - id: slow_sib
+    command: {json.dumps(cmd_slow)}
+    timeout_seconds: 20
+"""
+    )
+    real_wait = WorkflowRunner._wait_for_command_completion
+
+    def _boom_on_trigger(self: WorkflowRunner, proc: Any, out_t: Any, err_t: Any, **kw: Any) -> None:
+        if kw.get("command") == "true":
+            deadline_wait = time.monotonic() + 3.0
+            while not pid_file.exists() and time.monotonic() < deadline_wait:
+                time.sleep(0.02)
+            raise RuntimeError("unrecoverable sibling boom")
+        real_wait(self, proc, out_t, err_t, **kw)
+
+    log, emitter = captured_audit
+    runner = _build_runner(workdir=runner_workdir, audit=emitter)
+    t0 = time.monotonic()
+    with monkeypatch.context() as mp:
+        mp.setattr(WorkflowRunner, "_wait_for_command_completion", _boom_on_trigger)
+        with pytest.raises(RuntimeError, match="unrecoverable sibling boom"):
+            runner.run(par_err_spec, run_id="parallel-runtime-boom")
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 4.5, f"parallel unrecoverable error hung for {elapsed:.2f}s"
+    assert pid_file.exists()
+    assert process_alive(int(pid_file.read_text(encoding="utf-8").strip())) is False
+
+    # Reusing the same runner on a 1-node spec right after must succeed cleanly.
+    quick_spec = _spec_from(
+        """
+name: quick-after-boom
+description: "Single node after parallel RuntimeError"
+version: "1.0.0"
+nodes:
+  - id: ok
+    command: "echo ok-after-boom"
+    timeout_seconds: 5
+"""
+    )
+    after = runner.run(quick_spec, run_id="ok-after-boom")
+    assert after.succeeded is True
+    assert "ok-after-boom" in after.nodes[0].stdout
+
+    # S1 (R2): pre-cancelled event must abort before subprocess.Popen or workflow.node_start.
+    log.clear()
+    cancelled = threading.Event()
+    cancelled.set()
+    mock_popen = MagicMock(side_effect=AssertionError("subprocess.Popen must not be called when cancelled"))
+    with monkeypatch.context() as mp2:
+        mp2.setattr(subprocess, "Popen", mock_popen)
+        with pytest.raises(KeyboardInterrupt):
+            runner._execute_command(quick_spec.nodes[0], run_id="pre-cancel-cmd", cancel_event=cancelled)
+        mock_popen.assert_not_called()
+        with pytest.raises(KeyboardInterrupt):
+            runner._execute_node(quick_spec.nodes[0], goal="", run_id="pre-cancel-node", cancel_event=cancelled)
+        mock_popen.assert_not_called()
+    assert [ev for ev, _, _ in log if ev == "workflow.node_start"] == []
+
+
+def test_windows_drain_pipe_uses_pointer_handle_and_fails_closed_on_non_eof_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2 (R2): Windows pipe drain uses c_void_p handle, resets avail, and fails closed on non-EOF errors."""
+    import ctypes
+    import os
+    import threading
+    from unittest.mock import MagicMock
+
+    import bernstein.core.workflows.workflow_runner as wr
+
+    handle_64 = 0x1_8000_0042  # > 0x7fffffff: overflows 32-bit c_int if passed raw
+    seen_handles: list[Any] = []
+    seen_initial_avails: list[int] = []
+
+    # 1) Read buffered bytes, verify avail resets to 0 on next poll, then EOF on ERROR_BROKEN_PIPE (109).
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b"win-chunk")
+    os.close(w_fd)
+    stream = os.fdopen(r_fd, "rb", buffering=0)
+    state = wr._PipeDrainState()
+    stop_readers = threading.Event()
+    calls = 0
+
+    def _peek_broken_pipe(
+        h_pipe: Any,
+        _buf: Any,
+        _buf_size: Any,
+        _bytes_read: Any,
+        avail_ptr: Any,
+        _bytes_left: Any,
+    ) -> int:
+        nonlocal calls
+        calls += 1
+        seen_handles.append(h_pipe)
+        seen_initial_avails.append(int(avail_ptr._obj.value))
+        if calls == 1:
+            avail_ptr._obj.value = 9
+            return 1
+        if calls == 2:
+            # Leave avail_ptr._obj.value untouched; _drain_pipe_windows must have reset it to 0.
+            return 1
+        return 0
+
+    fake_k32 = MagicMock()
+    fake_k32.PeekNamedPipe.side_effect = _peek_broken_pipe
+    monkeypatch.setattr(wr, "_win_osfhandle", lambda _fd: handle_64)
+    monkeypatch.setattr(wr, "_win_pipe_kernel32", lambda: fake_k32)
+    monkeypatch.setattr(wr, "_win_last_error", lambda: 109)  # ERROR_BROKEN_PIPE
+
+    wr._drain_pipe_windows(stream, state, stop_readers, lambda st, data: st.chunks.append(data))
+    assert stream.closed is True
+    assert state.eof is True
+    assert b"".join(state.chunks) == b"win-chunk"
+    assert isinstance(seen_handles[0], ctypes.c_void_p)
+    assert seen_handles[0].value == handle_64
+    assert seen_initial_avails == [0, 0, 0]
+
+    # 2) ERROR_PIPE_NOT_CONNECTED (233) also marks clean EOF.
+    r2_fd, w2_fd = os.pipe()
+    os.close(w2_fd)
+    stream2 = os.fdopen(r2_fd, "rb", buffering=0)
+    state2 = wr._PipeDrainState()
+    fake_k32.PeekNamedPipe.side_effect = None
+    fake_k32.PeekNamedPipe.return_value = 0
+    monkeypatch.setattr(wr, "_win_last_error", lambda: 233)
+    wr._drain_pipe_windows(stream2, state2, threading.Event(), lambda st, data: st.chunks.append(data))
+    assert stream2.closed is True
+    assert state2.eof is True
+
+    # 3) Non-EOF errors like ERROR_INVALID_HANDLE (6) or ERROR_ACCESS_DENIED (5) fail closed (eof=False).
+    for non_eof_err in (6, 5):
+        r3_fd, w3_fd = os.pipe()
+        os.close(w3_fd)
+        stream3 = os.fdopen(r3_fd, "rb", buffering=0)
+        state3 = wr._PipeDrainState()
+        monkeypatch.setattr(wr, "_win_last_error", lambda err=non_eof_err: err)
+        wr._drain_pipe_windows(stream3, state3, threading.Event(), lambda st, data: st.chunks.append(data))
+        assert stream3.closed is True
+        assert state3.eof is False
