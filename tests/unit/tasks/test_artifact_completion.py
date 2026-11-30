@@ -601,3 +601,220 @@ def test_artifact_agent_card_lives_at_a_portable_path_the_gate_reads(tmp_path: P
     cards, failures = _load_cards(sdd / "agents")
     assert failures == []
     assert cards[(ARTIFACT_AGENT_ID, ARTIFACT_KID)].public_key_pem == card.public_key_pem
+
+
+# ---------------------------------------------------------------------------
+# Descriptor-anchored containment & ingestion integrity
+# ---------------------------------------------------------------------------
+
+
+def test_interleaved_component_swaps_never_reach_parser_or_mint_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import sys
+
+    from bernstein.core.tasks.artifact_completion import CONTAINED_READ_SUPPORTED
+
+    if sys.platform.startswith("win") or not CONTAINED_READ_SUPPORTED:
+        pytest.skip("requires POSIX descriptor-anchored containment")
+
+    outside = tmp_path / "outside"
+    (outside / "nested").mkdir(parents=True)
+    (outside / "report.md").write_text("OUTSIDE FIXTURE", encoding="utf-8")
+    (outside / "nested" / "report.md").write_text("OUTSIDE FIXTURE", encoding="utf-8")
+
+    for swap_step in (0, 1, 2):
+        workdir = tmp_path / f"work-{swap_step}"
+        (workdir / "out" / "nested").mkdir(parents=True)
+        (workdir / "out" / "nested" / "report.md").write_text("INSIDE FIXTURE", encoding="utf-8")
+        task = _task(task_id=f"T-swap-{swap_step}", output_path="out/nested/report.md")
+
+        def inject_swap(step: int, _comp: str, *, wd: Path = workdir, target: int = swap_step) -> None:
+            if step != target:
+                return
+            if target == 0:
+                (wd / "out").rename(tmp_path / f"orig-out-{target}")
+                (wd / "out").symlink_to(outside, target_is_directory=True)
+            elif target == 1:
+                (wd / "out" / "nested").rename(tmp_path / f"orig-nested-{target}")
+                (wd / "out" / "nested").symlink_to(outside, target_is_directory=True)
+            else:
+                os.unlink(wd / "out" / "nested" / "report.md")
+                (wd / "out" / "nested" / "report.md").symlink_to(outside / "report.md")
+
+        monkeypatch.setattr(
+            "bernstein.core.tasks.artifact_completion.load_artifact",
+            lambda t, w, _hook=inject_swap: load_artifact(t, w, _before_step=_hook),
+        )
+        completion = _run(workdir, task)
+        assert completion.ok is False
+        assert completion.receipt is None
+        assert any("resolves outside the task workdir" in f for f in completion.failures)
+        assert load_receipt(workdir / ARTIFACT_SINK_RELPATH, task.id) is None
+        assert not (workdir / ".sdd" / "lineage" / "log.jsonl").exists()
+
+
+def test_replaced_base_workdir_symlink_and_hardlink_are_refused(tmp_path: Path) -> None:
+    import os
+    import sys
+
+    from bernstein.core.tasks.artifact_completion import CONTAINED_READ_SUPPORTED
+
+    if sys.platform.startswith("win") or not CONTAINED_READ_SUPPORTED:
+        pytest.skip("requires POSIX symlink/hardlink semantics")
+
+    outside = tmp_path / "outside"
+    (outside / "out").mkdir(parents=True)
+    (outside / "out" / "report.md").write_text("OUTSIDE SECRET", encoding="utf-8")
+
+    symlink_workdir = tmp_path / "workdir-link"
+    symlink_workdir.symlink_to(outside, target_is_directory=True)
+    task = _task(output_path="out/report.md")
+
+    sdd = tmp_path / "separate-sdd"
+    completion = complete_artifact_task(task, symlink_workdir, sdd_dir=sdd, operator_hmac_key=_OPERATOR_KEY)
+    assert completion.ok is False
+    assert completion.receipt is None
+    assert any("resolves outside the task workdir" in f for f in completion.failures)
+
+    # Replacing the base path AFTER root_fd is opened keeps reading the original workdir inode.
+    real_workdir = tmp_path / "real-workdir"
+    (real_workdir / "out").mkdir(parents=True)
+    (real_workdir / "out" / "report.md").write_text("INSIDE BODY", encoding="utf-8")
+
+    def swap_base_after_anchor(step: int, _comp: str) -> None:
+        if step == 0:
+            moved = tmp_path / "moved-real-workdir"
+            real_workdir.rename(moved)
+            real_workdir.symlink_to(outside, target_is_directory=True)
+
+    assert load_artifact(task, real_workdir, _before_step=swap_base_after_anchor) == "INSIDE BODY"
+
+    # Hardlink planted inside workdir pointing to an outside file is refused.
+    hl_workdir = tmp_path / "hl-workdir"
+    (hl_workdir / "out").mkdir(parents=True)
+    os.link(outside / "out" / "report.md", hl_workdir / "out" / "report.md")
+    hl_completion = _run(hl_workdir, task)
+    assert hl_completion.ok is False
+    assert hl_completion.receipt is None
+    assert any("resolves outside the task workdir" in f for f in hl_completion.failures)
+
+
+def test_fifo_unreadable_oversize_and_concurrent_mutation_mint_no_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import sys
+    import threading
+
+    task = _task(output_path="out/report.md")
+
+    # 1. Oversized output fails cleanly without minting a receipt.
+    over_dir = tmp_path / "oversize"
+    _write(over_dir, "out/report.md", "x" * 200)
+    with pytest.raises(ArtifactCompletionError, match="exceeds the 64-byte limit"):
+        load_artifact(task, over_dir, max_bytes=64)
+
+    # 2. Concurrent producer write during ingestion fails closed with no receipt.
+    unstable_dir = tmp_path / "unstable"
+    _write(unstable_dir, "out/report.md", "settled?")
+
+    def producer_append() -> None:
+        with (unstable_dir / "out" / "report.md").open("a", encoding="utf-8") as fh:
+            fh.write(" extra")
+
+    monkeypatch.setattr(
+        "bernstein.core.tasks.artifact_completion.load_artifact",
+        lambda t, w: load_artifact(t, w, _during_read=producer_append),
+    )
+    unstable_completion = _run(unstable_dir, task)
+    assert unstable_completion.ok is False
+    assert unstable_completion.receipt is None
+    assert any("changed while being read" in f for f in unstable_completion.failures)
+    assert load_receipt(unstable_dir / ARTIFACT_SINK_RELPATH, task.id) is None
+    monkeypatch.undo()
+
+    if sys.platform.startswith("win"):
+        return
+
+    # 3. FIFO at output path returns promptly without stalling and mints no receipt.
+    fifo_dir = tmp_path / "fifo"
+    (fifo_dir / "out").mkdir(parents=True)
+    os.mkfifo(fifo_dir / "out" / "report.md")
+    done = threading.Event()
+    fifo_result: list[ArtifactCompletion] = []
+
+    def run_fifo() -> None:
+        fifo_result.append(_run(fifo_dir, task))
+        done.set()
+
+    threading.Thread(target=run_fifo, daemon=True).start()
+    assert done.wait(timeout=5.0), "complete_artifact_task stalled on FIFO output"
+    assert fifo_result[0].ok is False
+    assert fifo_result[0].receipt is None
+    assert any("not a regular file" in f for f in fifo_result[0].failures)
+
+    # 4. Unreadable regular file fails completion cleanly instead of crashing.
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        unreadable_dir = tmp_path / "unreadable"
+        _write(unreadable_dir, "out/report.md", "secret")
+        target = unreadable_dir / "out" / "report.md"
+        target.chmod(0o000)
+        try:
+            unreadable_completion = _run(unreadable_dir, task)
+            assert unreadable_completion.ok is False
+            assert unreadable_completion.receipt is None
+            assert any("could not be read" in f for f in unreadable_completion.failures)
+        finally:
+            target.chmod(0o600)
+
+
+def test_strict_artifact_containment_env_refuses_when_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bernstein.core.persistence.anchored_read as ar
+
+    task = _task(output_path="out/report.md")
+    _write(tmp_path, "out/report.md", "body")
+    monkeypatch.setattr(ar, "CONTAINED_READ_SUPPORTED", False)
+    monkeypatch.setenv("BERNSTEIN_STRICT_ARTIFACT_CONTAINMENT", "1")
+
+    completion = _run(tmp_path, task)
+    assert completion.ok is False
+    assert completion.receipt is None
+    assert any("not supported on this platform" in f for f in completion.failures)
+
+
+def test_deep_symlink_chain_exceeding_fd_depth_cap_mints_no_receipt_and_leaks_no_fds(
+    tmp_path: Path,
+) -> None:
+    """B1/S4 regression on complete_artifact_task: deep-tree symlink is refused cleanly without fd leak."""
+    import os
+    import sys
+
+    from bernstein.core.persistence.anchored_read import CONTAINED_READ_SUPPORTED, MAX_CONTAINED_DEPTH
+
+    if sys.platform.startswith("win") or not CONTAINED_READ_SUPPORTED:
+        pytest.skip("requires POSIX descriptor-anchored containment")
+
+    fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else ("/dev/fd" if os.path.isdir("/dev/fd") else "")
+    before = len(os.listdir(fd_dir)) if fd_dir else -1
+
+    workdir = tmp_path / "deep-ws"
+    cur = workdir
+    for i in range(MAX_CONTAINED_DEPTH + 6):
+        cur = cur / f"lvl{i}"
+        cur.mkdir(parents=True, exist_ok=True)
+    (cur / "report.md").write_text("deep body", encoding="utf-8")
+    rel_chain = "/".join(f"lvl{i}" for i in range(MAX_CONTAINED_DEPTH + 6)) + "/report.md"
+    (workdir / "out").mkdir(exist_ok=True)
+    (workdir / "out" / "report.md").symlink_to(f"../{rel_chain}")
+
+    task = _task(output_path="out/report.md")
+    completion = _run(workdir, task)
+    assert completion.ok is False
+    assert completion.receipt is None
+    assert any("resolves outside the task workdir" in f for f in completion.failures)
+    if before >= 0:
+        assert len(os.listdir(fd_dir)) == before
