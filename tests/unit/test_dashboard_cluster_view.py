@@ -12,6 +12,7 @@ actually return.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import time
@@ -112,7 +113,7 @@ async def _drain_initial_poll(app: BernsteinApp, pilot: Pilot[Any], monkeypatch:
         return orig_run_worker(work, *args, **kwargs)
 
     monkeypatch.setattr(app, "run_worker", _block_periodic_polls)
-    while app._poll_worker is not None:
+    while app._poll_worker is not None and app.is_running and not app._poll_worker.is_cancelled:
         await app.workers.wait_for_complete()
         await pilot.pause()
 
@@ -643,6 +644,30 @@ async def test_agents_panel_drops_the_cluster_section_off_cluster(monkeypatch: p
         await pilot.pause()
         assert not app.query("Static#cluster-nodes")
         assert app.query("Static#no-agents")
+
+
+@pytest.mark.asyncio
+async def test_drain_initial_poll_surfaces_apply_data_exception_without_hanging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BERNSTEIN_SERVER_URL", LOCAL)
+    monkeypatch.setattr(dashboard_app, "_fetch_all", lambda: _frame(None))
+
+    app = BernsteinApp()
+
+    def _boom(_data: dict[str, Any]) -> None:
+        raise RuntimeError("boom in _apply_data")
+
+    monkeypatch.setattr(app, "_apply_data", _boom)
+
+    drained = False
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="boom in _apply_data"):
+        async with app.run_test() as pilot:
+            await asyncio.wait_for(_drain_initial_poll(app, pilot, monkeypatch), timeout=2.0)
+            drained = True
+    assert drained is True
+    assert time.monotonic() - started < 2.0
 
 
 def test_remote_view_cannot_hot_restart_into_a_local_orchestrator(monkeypatch: pytest.MonkeyPatch) -> None:
