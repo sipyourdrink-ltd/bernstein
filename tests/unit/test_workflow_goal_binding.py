@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -27,6 +28,7 @@ from bernstein.core.workflows import (
 from bernstein.core.workflows.workflow_runner import (
     load_spec_snapshot,
     record_node_state,
+    record_run_complete,
     record_spec_snapshot,
     spec_digest,
 )
@@ -79,7 +81,9 @@ def test_interrupted_run_refuses_changed_goal_before_effects(tmp_path: Path, ent
     assert spawner.spawn_for_tasks.call_args.args[0][0].description == "continue " + _GOAL
     assert any(e[2].get("goal") == _GOAL for e in events)
     assert _files(tmp_path, "partial")["first.node.json"] == before["first.node.json"]
-    assert load_spec_snapshot(tmp_path, "partial")["goal_digest"] == hashlib.sha256(_GOAL.encode()).hexdigest()
+    saved_snapshot = load_spec_snapshot(tmp_path, "partial")
+    assert saved_snapshot is not None
+    assert saved_snapshot["goal_digest"] == hashlib.sha256(_GOAL.encode()).hexdigest()
     initial = json.loads(before["spec_snapshot.json"])
     assert set(initial) == {"version", "spec_name", "spec_version", "spec_digest", "node_ids", "source", "goal_digest"}
     assert _GOAL not in initial.values()
@@ -226,12 +230,12 @@ def test_missing_snapshot_checks_run_progress_inside_initialization_lock(
     surviving = {}
 
     @contextmanager
-    def publish_progress_before_lock_is_yielded(lock_path: Path):
-        with lock(lock_path):
+    def publish_progress_before_lock_is_yielded(lock_path: Path, timeout: float | None = None):
+        with lock(lock_path, timeout=timeout):
             if progress == "node":
                 record_node_state(tmp_path, "partial", NodeExecution("retained", NodeStatus.SUCCESS), spec_digest(spec))
             else:
-                (lock_path.parent / "run_complete.json").write_text('{"succeeded": true}', encoding="utf-8")
+                record_run_complete(tmp_path, "partial", True)
             surviving.update(_files(tmp_path, "partial"))
             yield
 
@@ -371,4 +375,182 @@ def test_different_goal_initializers_publish_one_winner(tmp_path: Path) -> None:
         results = dict(pool.map(start, ["alpha-test", "beta-test"]))
     assert set(results) == {"winner", "rejected"}
     assert dispatches == [results["winner"]]
-    assert load_spec_snapshot(tmp_path, "race")["goal_digest"] == hashlib.sha256(results["winner"].encode()).hexdigest()
+    winner_snapshot = load_spec_snapshot(tmp_path, "race")
+    assert winner_snapshot is not None
+    assert winner_snapshot["goal_digest"] == hashlib.sha256(results["winner"].encode()).hexdigest()
+
+
+def test_losing_goal_contender_leaves_no_loop_initialization_record_and_cannot_exceed_max_iterations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduces the combined #7882 + #7883 contention hazard:
+    a contender losing the goal check must never leave command_loops.json in
+    'initializing' state or cause a later resume to run 3 iterations on a limit of 2.
+    """
+    from bernstein.core.persistence.atomic_write import write_atomic_json
+    from bernstein.core.workflows import workflow_runner as wr
+
+    loop_manifest = """name: loop-goal-race
+description: Command loop with max_iterations=2
+version: "1.0.0"
+nodes:
+  - id: loop
+    command: body
+    loop:
+      until: stop_check
+      max_iterations: 2
+  - id: summary
+    depends_on: [loop]
+    agent: backend
+    prompt: "Summarize {goal}"
+"""
+    spec = load_workflow_spec_from_text(loop_manifest)
+    digest = spec_digest(spec)
+    body_runs = 0
+
+    def fake_execute_once(_self: WorkflowRunner, node: Any, *, goal: str, run_id: str, iteration: int) -> NodeExecution:
+        nonlocal body_runs
+        body_runs += 1
+        return NodeExecution(node_id=node.id, status=NodeStatus.SUCCESS, exit_code=0, stdout=f"iter-{body_runs}")
+
+    monkeypatch.setattr(WorkflowRunner, "_execute_once", fake_execute_once)
+    monkeypatch.setattr(WorkflowRunner, "_loop_predicate_passes", lambda _self, _pred: False)
+
+    # 1. Cross-version contention: a pre-loop-marker (#7883-only) winner publishes
+    # spec_snapshot.json for "winner-goal" and executes iteration 1 while the
+    # combined runner attempts to initialize the same run_id with "loser-goal".
+    real_init_snapshot = wr._initialize_snapshot
+
+    def winner_publishes_during_snapshot_race(
+        workdir: Path,
+        run_id: str,
+        s: Any,
+        source: str | None,
+        d: str,
+        g_digest: str | None,
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any], bool]:
+        nonlocal body_runs
+        snap_path = workdir / "runs" / run_id / "spec_snapshot.json"
+        if not snap_path.exists():
+            write_atomic_json(
+                snap_path,
+                {
+                    "version": 1,
+                    "spec_name": s.name,
+                    "spec_version": s.version,
+                    "spec_digest": d,
+                    "node_ids": [n.id for n in s.nodes],
+                    "source": source,
+                    "goal_digest": hashlib.sha256(b"winner-goal").hexdigest(),
+                },
+            )
+            # Winner already ran iteration 1 before being interrupted without .loop.json.
+            body_runs += 1
+        return real_init_snapshot(workdir, run_id, s, source, d, g_digest, **kwargs)
+
+    with monkeypatch.context() as race_ctx:
+        race_ctx.setattr(wr, "_initialize_snapshot", winner_publishes_during_snapshot_race)
+        with pytest.raises(WorkflowRunError, match="goal mismatch"):
+            WorkflowRunner(workdir=tmp_path).run(spec, run_id="race-2", goal="loser-goal")
+
+    assert body_runs == 1
+    # Contender must have rolled back any tentative command_loops.json initialization marker.
+    assert set(_files(tmp_path, "race-2")) == {"spec_snapshot.json"}
+
+    # Later resume with "winner-goal" must refuse uncertain legacy loop rather than
+    # running iterations 2 and 3 (which would total 3 iterations on max_iterations=2).
+    for entry in ("resume", "run"):
+        with pytest.raises(WorkflowRunError, match="uncertain legacy command loop loop"):
+            getattr(WorkflowRunner(workdir=tmp_path), entry)(spec, run_id="race-2", goal="winner-goal")
+    assert body_runs == 1
+
+    # 2. Combined-runner checkpointed loop interrupted after iteration 1:
+    # goal-mismatched contenders fail closed without touching checkpoints, and
+    # resuming with the original goal runs only iteration 2 (2 total, never 3).
+    body_runs = 0
+
+    def stop_after_iter_1(event: str, *_args: Any) -> None:
+        if event == "workflow.loop_continue":
+            raise KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+        WorkflowRunner(workdir=tmp_path, audit_emitter=stop_after_iter_1).run(
+            spec, run_id="checkpointed-2", goal="winner-goal"
+        )
+    assert body_runs == 1
+    saved_after_iter_1 = _files(tmp_path, "checkpointed-2")
+    assert {"spec_snapshot.json", "command_loops.json", "loop.loop.json"} <= set(saved_after_iter_1)
+
+    for entry in ("resume", "run"):
+        with pytest.raises(WorkflowRunError, match="goal mismatch"):
+            getattr(WorkflowRunner(workdir=tmp_path), entry)(spec, run_id="checkpointed-2", goal="loser-goal")
+        assert _files(tmp_path, "checkpointed-2") == saved_after_iter_1
+    assert body_runs == 1
+
+    spawner = Mock()
+    spawner.spawn_for_tasks.return_value = SimpleNamespace(id="summary-session")
+    resumed_exec = WorkflowRunner(workdir=tmp_path, spawner=spawner).resume(
+        spec, run_id="checkpointed-2", goal="winner-goal"
+    )
+    assert not resumed_exec.succeeded
+    assert resumed_exec.nodes[0].iterations == 2
+    assert body_runs == 2
+
+    # 3. Defense-in-depth: even if an unpatched contender previously left a stale
+    # command_loops.json {"phase": "initializing"} without matching goal_digest,
+    # resume refuses rather than trusting the foreign initialization marker.
+    body_runs = 1
+    stale_dir = tmp_path / "runs" / "stale-init"
+    write_atomic_json(
+        stale_dir / "spec_snapshot.json",
+        {
+            "version": 1,
+            "spec_name": spec.name,
+            "spec_version": spec.version,
+            "spec_digest": digest,
+            "node_ids": [n.id for n in spec.nodes],
+            "source": spec.name,
+            "goal_digest": hashlib.sha256(b"winner-goal").hexdigest(),
+        },
+    )
+    for bad_marker in (
+        {"version": 2, "spec_digest": digest, "phase": "initializing"},
+        {
+            "version": 2,
+            "spec_digest": digest,
+            "phase": "initializing",
+            "goal_digest": hashlib.sha256(b"loser-goal").hexdigest(),
+        },
+    ):
+        write_atomic_json(stale_dir / "command_loops.json", bad_marker)
+        for entry in ("resume", "run"):
+            with pytest.raises(WorkflowRunError, match="command-loop initialization conflicts"):
+                getattr(WorkflowRunner(workdir=tmp_path), entry)(spec, run_id="stale-init", goal="winner-goal")
+        assert body_runs == 1
+
+
+def test_legacy_always_run_agent_prompt_with_goal_is_refused(tmp_path: Path) -> None:
+    """An always_run agent node referencing {goal} remains reachable after an upstream failure."""
+    manifest = """name: legacy-cleanup-goal
+description: Cleanup prompt uses goal
+version: "1.0.0"
+nodes:
+  - id: build
+    command: "exit 1"
+  - id: notify
+    depends_on: [build]
+    always_run: true
+    agent: backend
+    prompt: "Report failure for {goal}"
+"""
+    spec = load_workflow_spec_from_text(manifest)
+    digest = record_spec_snapshot(tmp_path, "legacy-ar", spec)
+    record_node_state(tmp_path, "legacy-ar", NodeExecution("build", NodeStatus.FAILED, exit_code=1), digest)
+    spawner = Mock()
+    runner = WorkflowRunner(workdir=tmp_path, spawner=spawner)
+    for entry in ("resume", "run"):
+        with pytest.raises(WorkflowRunError, match="no original goal binding"):
+            getattr(runner, entry)(spec, run_id="legacy-ar", goal="guessed-goal")
+    spawner.spawn_for_tasks.assert_not_called()

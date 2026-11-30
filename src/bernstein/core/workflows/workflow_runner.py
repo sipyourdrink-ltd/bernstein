@@ -18,12 +18,16 @@ Notes:
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import logging
+import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Generator
@@ -241,14 +245,66 @@ def _check_spec_digest(snapshot: dict[str, Any], current: str, run_id: str) -> N
         )
 
 
+def _run_lock_path(workdir: Path, run_id: str) -> Path:
+    return workdir / ".sdd" / "runtime" / "workflow-run-locks" / f"{_validated_run_id(run_id)}.lock"
+
+
+def _write_exclusive_json(path: Path, payload: dict[str, Any]) -> bool:
+    """Publish *payload* to *path* only if *path* does not yet exist.
+
+    Writes and fsyncs a sibling temporary file first, then links it to *path*
+    so readers never observe a partial write and an already-published snapshot
+    is never overwritten.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_str = tempfile.mkstemp(prefix=f"{path.name}.tmp.{os.getpid()}.", dir=str(path.parent))
+    tmp_path = Path(tmp_str)
+    try:
+        try:
+            os.write(fd, encoded)
+            with contextlib.suppress(OSError):
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp_path, path)
+            return True
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            if exc.errno not in {
+                getattr(errno, "EXDEV", None),
+                getattr(errno, "EPERM", None),
+                getattr(errno, "EACCES", None),
+                getattr(errno, "EOPNOTSUPP", None),
+                getattr(errno, "ENOSYS", None),
+            }:
+                raise
+            if path.exists():
+                return False
+            os.replace(tmp_path, path)
+            return True
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def _initialize_snapshot(
-    workdir: Path, run_id: str, spec: WorkflowSpec, source: str | None, digest: str, goal_digest: str | None
+    workdir: Path,
+    run_id: str,
+    spec: WorkflowSpec,
+    source: str | None,
+    digest: str,
+    goal_digest: str | None,
+    *,
+    already_locked: bool = False,
+    ignore_origin: Path | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Return the original snapshot and whether this caller published it."""
-    from bernstein.core.persistence.atomic_write import write_atomic_json
     from bernstein.core.persistence.file_locks import cross_process_lock
 
     path = _run_state_dir(workdir, run_id) / SPEC_SNAPSHOT_FILE
+    legacy_lock = path.with_suffix(".lock")
 
     def read_existing() -> dict[str, Any]:
         existing = load_spec_snapshot(workdir, run_id)
@@ -259,10 +315,14 @@ def _initialize_snapshot(
 
     if path.exists():
         return read_existing(), False
-    with cross_process_lock(path.with_suffix(".lock")):
+    with ExitStack() as stack:
+        if not already_locked:
+            stack.enter_context(cross_process_lock(_run_lock_path(workdir, run_id)))
+            if legacy_lock.exists():
+                stack.enter_context(cross_process_lock(legacy_lock))
         if path.exists():
             return read_existing(), False
-        if _has_run_progress(path.parent):
+        if _has_run_progress(path.parent, ignore_origin=ignore_origin):
             raise WorkflowRunError(
                 f"cannot resume workflow run {run_id}: missing {SPEC_SNAPSHOT_FILE}; "
                 "restore the original snapshot or start a new run with a new run ID"
@@ -277,21 +337,51 @@ def _initialize_snapshot(
         }
         if goal_digest is not None:
             snapshot["goal_digest"] = goal_digest
-        write_atomic_json(path, snapshot)
+        if not _write_exclusive_json(path, snapshot):
+            return read_existing(), False
         return snapshot, True
 
 
-def _has_run_progress(state_dir: Path) -> bool:
+def _has_run_progress(state_dir: Path, *, ignore_origin: Path | None = None) -> bool:
     """Look for published checkpoints regardless of the incoming manifest's node IDs."""
+    if not state_dir.exists():
+        return False
     return any(
-        entry.name.endswith(NODE_STATE_SUFFIX) or entry.name == RUN_COMPLETE_FILE for entry in state_dir.iterdir()
+        entry != ignore_origin
+        and (
+            entry.name.endswith(NODE_STATE_SUFFIX)
+            or entry.name.endswith(".loop.json")
+            or entry.name in {RUN_COMPLETE_FILE, "command_loops.json"}
+        )
+        for entry in state_dir.iterdir()
     )
 
 
-def record_spec_snapshot(workdir: Path, run_id: str, spec: WorkflowSpec, manifest_source: str | None = None) -> str:
+def record_spec_snapshot(
+    workdir: Path,
+    run_id: str,
+    spec: WorkflowSpec,
+    manifest_source: str | None = None,
+    *,
+    goal_digest: str | None = None,
+    _already_locked: bool = False,
+    _ignore_origin: Path | None = None,
+    _out_result: list[tuple[dict[str, Any], bool]] | None = None,
+) -> str:
     """Record the first manifest snapshot, preserving the original no-goal helper format."""
     digest = spec_digest(spec)
-    _initialize_snapshot(workdir, run_id, spec, manifest_source, digest, None)
+    snap, published = _initialize_snapshot(
+        workdir,
+        run_id,
+        spec,
+        manifest_source,
+        digest,
+        goal_digest,
+        already_locked=_already_locked,
+        ignore_origin=_ignore_origin,
+    )
+    if _out_result is not None:
+        _out_result.append((snap, published))
     return digest
 
 
@@ -520,7 +610,7 @@ class WorkflowRunner:
         """Resume a saved workflow under its run's execution lock."""
         if run_id is None:
             raise WorkflowRunError("resume requires a run_id to re-enter a prior run")
-        with self._entry(spec, run_id, new_allowed=False) as before_effects:
+        with self._entry(spec, run_id, goal=goal, new_allowed=False) as before_effects:
             return self._resume(spec, goal=goal, run_id=run_id, before_effects=before_effects)
 
     def _resume(
@@ -529,7 +619,7 @@ class WorkflowRunner:
         *,
         goal: str = "",
         run_id: str,
-        before_effects: Callable[[], None],
+        before_effects: Callable[[str], None],
     ) -> WorkflowExecution:
         """Resume a workflow run from the first non-completed node.
 
@@ -565,41 +655,11 @@ class WorkflowRunner:
             WorkflowRunError: The run is already finished, the spec
                 digest does not match, or no prior run state exists.
         """
-        snapshot = load_spec_snapshot(self._workdir, run_id)
-        if snapshot is None:
-            raise WorkflowRunError(
-                f"no workflow run state for run {run_id} under {self._workdir / STATE_DIR_RELPATH}: "
-                f"{SPEC_SNAPSHOT_FILE} is missing or unreadable; "
-                "restore the original snapshot or start a new run with `bernstein workflow run`"
-            )
         recorded_digest = spec_digest(spec)
-        _check_spec_digest(snapshot, recorded_digest, run_id)
-
-        # --- refuse to resume a finished run ---
-        completion = run_complete_marker_exists(self._workdir, run_id)
-        if completion is not None:
-            self._audit(
-                "workflow.resume_refused",
-                spec.name,
-                {"run_id": run_id, "reason": "run already completed"},
-            )
-            raise WorkflowRunError(
-                f"workflow run {run_id} already completed; cannot resume a finished run, start a new run instead"
-            )
-
-        self._check_goal(snapshot, spec, run_id, _goal_digest(goal))
-
-        # Now run the actual workflow logic, skipping completed nodes.
         execution = WorkflowExecution(spec_name=spec.name, run_id=run_id)
         start = time.monotonic()
 
-        self._audit(
-            "workflow.resume",
-            spec.name,
-            {"run_id": run_id, "node_count": len(spec.nodes), "goal": goal},
-        )
-
-        before_effects()
+        before_effects("workflow.resume")
         results: dict[str, NodeExecution] = {}
         layers = spec.topological_order()
         aborted = False
@@ -696,7 +756,7 @@ class WorkflowRunner:
     ) -> WorkflowExecution:
         """Run a new or interrupted workflow."""
         rid = run_id or uuid.uuid4().hex[:12]
-        with self._entry(spec, rid, new_allowed=True) as before_effects:
+        with self._entry(spec, rid, goal=goal, new_allowed=True) as before_effects:
             return self._run(spec, goal=goal, run_id=rid, before_effects=before_effects)
 
     def _run(
@@ -705,7 +765,7 @@ class WorkflowRunner:
         *,
         goal: str = "",
         run_id: str,
-        before_effects: Callable[[], None],
+        before_effects: Callable[[str], None],
     ) -> WorkflowExecution:
         """Execute ``spec`` end-to-end, with state persistence for resume.
 
@@ -752,25 +812,8 @@ class WorkflowRunner:
         execution = WorkflowExecution(spec_name=spec.name, run_id=rid)
         start = time.monotonic()
 
-        # --- persistence bootstrap ---
-        # Refuse to resume a run that already completed.
-        if run_complete_marker_exists(self._workdir, rid) is not None:
-            self._audit(
-                "workflow.resume_refused",
-                spec.name,
-                {"run_id": rid, "reason": "run already completed"},
-            )
-            raise WorkflowRunError(
-                f"workflow run {rid} already completed; cannot resume a finished run, start a new run instead"
-            )
-
         spec_digest_result = spec_digest(spec)
-        before_effects()
-        self._audit(
-            "workflow.start",
-            spec.name,
-            {"run_id": rid, "node_count": len(spec.nodes), "goal": goal},
-        )
+        before_effects("workflow.start")
         results: dict[str, NodeExecution] = {}
         layers = spec.topological_order()
         aborted = False
@@ -862,79 +905,219 @@ class WorkflowRunner:
 
     @contextmanager
     def _entry(
-        self, spec: WorkflowSpec, run_id: str, *, new_allowed: bool
-    ) -> Generator[Callable[[], None], None, None]:
+        self,
+        spec: WorkflowSpec,
+        run_id: str,
+        *,
+        goal: str,
+        new_allowed: bool,
+    ) -> Generator[Callable[[str], None], None, None]:
         from bernstein.core.persistence.atomic_write import write_atomic_json
         from bernstein.core.persistence.file_locks import LockTimeout, cross_process_lock
 
         state_dir = _run_state_dir(self._workdir, _validated_run_id(run_id))
-        lock = self._workdir / ".sdd" / "runtime" / "workflow-run-locks" / f"{run_id}.lock"
+        lock = _run_lock_path(self._workdir, run_id)
+        legacy_snapshot_lock = state_dir / "spec_snapshot.lock"
         loops = any(node.kind == "command" and node.loop is not None for node in spec.nodes)
         digest = spec_digest(spec)
+        goal_hash = _goal_digest(goal)
+
+        def _refuse_if_completed() -> None:
+            if run_complete_marker_exists(self._workdir, run_id) is not None:
+                self._audit(
+                    "workflow.resume_refused",
+                    spec.name,
+                    {"run_id": run_id, "reason": "run already completed"},
+                )
+                raise WorkflowRunError(
+                    f"workflow run {run_id} already completed; cannot resume a finished run, start a new run instead"
+                )
+
         with ExitStack() as held:
+            holding_legacy_lock = False
             try:
                 held.enter_context(cross_process_lock(lock, timeout=0 if loops else None))
+                if legacy_snapshot_lock.exists():
+                    held.enter_context(cross_process_lock(legacy_snapshot_lock, timeout=0 if loops else None))
+                    holding_legacy_lock = True
             except LockTimeout as exc:
                 raise WorkflowRunError(f"workflow run {run_id} already has an active caller") from exc
+
             snapshot_path = state_dir / SPEC_SNAPSHOT_FILE
             origin = state_dir / "command_loops.json"
-            initializing_marker = {"version": 2, "spec_digest": digest, "phase": "initializing"}
-            active_marker = {**initializing_marker, "phase": "active"}
+            initializing_marker = {
+                "version": 2,
+                "spec_digest": digest,
+                "phase": "initializing",
+                "goal_digest": goal_hash,
+            }
+            active_marker = {"version": 2, "spec_digest": digest, "phase": "active"}
             previous_marker = {"version": 1, "spec_digest": digest}
-            try:
-                snapshot = load_spec_snapshot(self._workdir, run_id)
-            except UnicodeError as exc:
-                raise WorkflowRunError(f"unreadable manifest snapshot for workflow run {run_id}") from exc
-            if snapshot_path.exists():
-                if snapshot is None:
-                    raise WorkflowRunError(f"unreadable manifest snapshot for workflow run {run_id}")
-                recorded_digest = snapshot.get("spec_digest")
-                if not isinstance(recorded_digest, str) or not recorded_digest:
-                    raise WorkflowRunError(f"unreadable manifest snapshot for workflow run {run_id}")
-                if recorded_digest != digest:
-                    raise WorkflowRunError(
-                        f"refusing to resume workflow run {run_id}: spec digest mismatch - "
-                        f"recorded {recorded_digest[:16]}... but current spec hashes to {digest[:16]}...; "
-                        "the manifest changed between run start and resume"
-                    )
-            marker = _read_loop_json(origin) if origin.exists() else None
-            if marker is not None and marker not in (initializing_marker, active_marker, previous_marker):
-                raise WorkflowRunError(f"workflow run {run_id}: invalid command-loop manifest marker")
-            initializing = marker == initializing_marker
-            if snapshot is None and (
-                (marker is not None and not initializing) or any(path != origin for path in state_dir.glob("*.json"))
-            ):
-                raise WorkflowRunError(f"uncertain state for {run_id}: original manifest is missing")
-            if snapshot is None and not new_allowed:
-                raise WorkflowRunError(
-                    f"no workflow run state for run {run_id} under {self._workdir / STATE_DIR_RELPATH}; "
-                    "start a new run with `bernstein workflow run` instead"
-                )
-            fresh = snapshot is None and marker is None and new_allowed
 
-            def before_effects() -> None:
-                initialize: list[_CommandLoopState] = []
-                promote: list[NodeExecution] = []
-                if loops:
-                    if initializing and (
-                        any(state_dir.glob(f"*{NODE_STATE_SUFFIX}"))
-                        or any(_read_loop_json(path).get("phase") != "new" for path in state_dir.glob("*.loop.json"))
-                    ):
-                        raise WorkflowRunError(
-                            f"workflow run {run_id}: progress found during command-loop initialization"
-                        )
-                    initialize, promote = self._preflight_loops(
-                        spec,
-                        run_id,
-                        state_dir,
-                        digest,
-                        undispatched=fresh or initializing,
-                        legacy=marker is None and not fresh,
-                    )
-                    if fresh:
-                        write_atomic_json(origin, initializing_marker)
+            if snapshot_path.exists():
+                snapshot = load_spec_snapshot(self._workdir, run_id)
                 if snapshot is None:
-                    record_spec_snapshot(self._workdir, run_id, spec, manifest_source=spec.name)
+                    if not new_allowed:
+                        raise WorkflowRunError(
+                            f"no workflow run state for run {run_id} under {self._workdir / STATE_DIR_RELPATH}: "
+                            f"{SPEC_SNAPSHOT_FILE} is missing or unreadable; "
+                            "restore the original snapshot or start a new run with `bernstein workflow run`"
+                        )
+                    raise WorkflowRunError(f"unreadable manifest snapshot for workflow run {run_id}")
+                _check_spec_digest(snapshot, digest, run_id)
+                _refuse_if_completed()
+                self._check_goal(snapshot, spec, run_id, goal_hash)
+            else:
+                snapshot = None
+
+            marker = _read_loop_json(origin) if origin.exists() else None
+            initializing = False
+            if marker is not None:
+                if marker in (active_marker, previous_marker):
+                    initializing = False
+                elif (
+                    marker.get("version") == 2
+                    and marker.get("spec_digest") == digest
+                    and marker.get("phase") == "initializing"
+                    and set(marker) <= {"version", "spec_digest", "phase", "goal_digest"}
+                ):
+                    marker_goal = marker.get("goal_digest")
+                    if marker_goal is not None and (
+                        not isinstance(marker_goal, str) or re.fullmatch(r"[0-9a-f]{64}", marker_goal) is None
+                    ):
+                        raise WorkflowRunError(f"workflow run {run_id}: invalid command-loop manifest marker")
+                    if snapshot is not None:
+                        if "goal_digest" in snapshot:
+                            if marker_goal != snapshot["goal_digest"]:
+                                raise WorkflowRunError(
+                                    f"workflow run {run_id}: command-loop initialization conflicts with recorded goal"
+                                )
+                        elif marker_goal is not None:
+                            raise WorkflowRunError(
+                                f"workflow run {run_id}: command-loop initialization conflicts with legacy snapshot"
+                            )
+                    elif marker_goal is not None and marker_goal != goal_hash:
+                        raise WorkflowRunError(
+                            f"goal mismatch for workflow run {run_id}; repeat the exact original goal"
+                        )
+                    initializing = True
+                else:
+                    raise WorkflowRunError(f"workflow run {run_id}: invalid command-loop manifest marker")
+
+            if snapshot is None:
+                if (marker is not None and not initializing) or _has_run_progress(state_dir, ignore_origin=origin):
+                    raise WorkflowRunError(
+                        f"cannot resume workflow run {run_id}: missing {SPEC_SNAPSHOT_FILE}; "
+                        "restore the original snapshot or start a new run with a new run ID"
+                    )
+                if not new_allowed:
+                    raise WorkflowRunError(
+                        f"no workflow run state for run {run_id} under {self._workdir / STATE_DIR_RELPATH}: "
+                        f"{SPEC_SNAPSHOT_FILE} is missing or unreadable; "
+                        "restore the original snapshot or start a new run with `bernstein workflow run`"
+                    )
+
+            fresh = snapshot is None and marker is None and new_allowed
+            initialize: list[_CommandLoopState] = []
+            promote: list[NodeExecution] = []
+            if loops:
+                if initializing and (
+                    any(state_dir.glob(f"*{NODE_STATE_SUFFIX}"))
+                    or any(_read_loop_json(path).get("phase") != "new" for path in state_dir.glob("*.loop.json"))
+                ):
+                    raise WorkflowRunError(f"workflow run {run_id}: progress found during command-loop initialization")
+                initialize, promote = self._preflight_loops(
+                    spec,
+                    run_id,
+                    state_dir,
+                    digest,
+                    undispatched=fresh or initializing,
+                    legacy=marker is None and not fresh,
+                )
+
+            def before_effects(start_event: str) -> None:
+                nonlocal snapshot, fresh, initializing, initialize, promote, holding_legacy_lock
+                snapshot_written = False
+                if snapshot is None:
+                    if not holding_legacy_lock and legacy_snapshot_lock.exists():
+                        try:
+                            held.enter_context(cross_process_lock(legacy_snapshot_lock, timeout=0 if loops else None))
+                            holding_legacy_lock = True
+                        except LockTimeout as exc:
+                            raise WorkflowRunError(f"workflow run {run_id} already has an active caller") from exc
+                    if snapshot_path.exists() or _has_run_progress(
+                        state_dir, ignore_origin=origin if initializing else None
+                    ):
+                        snapshot, snapshot_written = _initialize_snapshot(
+                            self._workdir,
+                            run_id,
+                            spec,
+                            spec.name,
+                            digest,
+                            goal_hash,
+                            already_locked=True,
+                            ignore_origin=origin if initializing else None,
+                        )
+                        _refuse_if_completed()
+                        self._check_goal(snapshot, spec, run_id, goal_hash)
+                        fresh = False
+                        initializing = False
+                        if loops:
+                            initialize, promote = self._preflight_loops(
+                                spec,
+                                run_id,
+                                state_dir,
+                                digest,
+                                undispatched=False,
+                                legacy=marker is None,
+                            )
+                    else:
+                        wrote_origin = False
+                        if loops and fresh:
+                            write_atomic_json(origin, initializing_marker)
+                            wrote_origin = True
+                        out_box: list[tuple[dict[str, Any], bool]] = []
+                        record_spec_snapshot(
+                            self._workdir,
+                            run_id,
+                            spec,
+                            manifest_source=spec.name,
+                            goal_digest=goal_hash,
+                            _already_locked=True,
+                            _ignore_origin=origin if (wrote_origin or initializing) else None,
+                            _out_result=out_box,
+                        )
+                        if out_box:
+                            snapshot, snapshot_written = out_box[0]
+                        else:
+                            loaded_after = load_spec_snapshot(self._workdir, run_id)
+                            snapshot = loaded_after or {}
+                            snapshot_written = loaded_after is not None
+                        if not snapshot_written:
+                            if wrote_origin:
+                                with contextlib.suppress(OSError, WorkflowRunError):
+                                    if origin.exists() and _read_loop_json(origin) == initializing_marker:
+                                        origin.unlink(missing_ok=True)
+                            fresh = False
+                            initializing = False
+                            _refuse_if_completed()
+                            self._check_goal(snapshot, spec, run_id, goal_hash)
+                            if loops:
+                                initialize, promote = self._preflight_loops(
+                                    spec,
+                                    run_id,
+                                    state_dir,
+                                    digest,
+                                    undispatched=False,
+                                    legacy=True,
+                                )
+
+                self._audit(
+                    start_event,
+                    spec.name,
+                    {"run_id": run_id, "node_count": len(spec.nodes), "goal": goal},
+                )
+                if snapshot_written:
                     self._audit(
                         "workflow.spec_snapshot_recorded",
                         spec.name,
@@ -1046,27 +1229,31 @@ class WorkflowRunner:
     def _legacy_goal_needed(self, spec: WorkflowSpec, run_id: str) -> bool:
         """Could an unfinished prompt consume the goal? Never evaluate a predicate here."""
         unblocked: set[str] = set()
+        aborted = False
         for layer in spec.topological_order():
-            abort_after_layer = False
+            layer_aborted = aborted
+            halted_by_interactive = False
             for node in layer:
+                if layer_aborted and not node.always_run:
+                    continue
                 saved = load_node_state(self._workdir, run_id, node.id)
                 if saved is not None:
                     status = NodeStatus(saved["status"])
                     if status == NodeStatus.FAILED:
-                        abort_after_layer = True
+                        aborted = True
                     elif self._dep_satisfied(
                         NodeExecution(node.id, status, condition_skipped=saved.get("condition_skipped", False))
                     ):
                         unblocked.add(node.id)
-                elif unblocked.issuperset(node.depends_on):
+                elif node.always_run or unblocked.issuperset(node.depends_on):
                     if node.interactive and node.when is None:
                         # An unconditional interactive gate stops the runner in this layer.
-                        abort_after_layer = True
+                        halted_by_interactive = True
                     elif not node.interactive and node.agent is not None and "{goal}" in (node.prompt or ""):
                         return True
                     # An unexecuted node may succeed or be intentionally condition-skipped.
                     unblocked.add(node.id)
-            if abort_after_layer:
+            if halted_by_interactive:
                 break
         return False
 
