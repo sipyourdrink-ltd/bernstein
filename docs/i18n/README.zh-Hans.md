@@ -214,7 +214,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 如果更正后的累计支出达到或超过配置的预算停止阈值，即使没有报告新增的词元，费用跟踪器的 `can_spawn()` 检查也会返回 `False`。重启后，仅凭保存的词元计数无法还原此前针对特定智能体、任务和模型组合报告的确切累计费用。
 
 ### 日常命令
-<!-- l10n: en="everyday commands" hash="sha256:663a0bf0089f" -->
+<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
 
 ```bash
 cd your-project
@@ -236,7 +236,7 @@ bernstein workflow run idea-to-pr -g "Add JWT auth"   # prints run_id
 bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non-completed node
 ```
 
-直接运行工作流命令时，检查点存放在当前工作目录下的 `runs/<run_id>/`。恢复运行时会验证原始清单的摘要。若已记录目标摘要，即使使用 `-m`，也要原样提供最初的 `-g` 值。如果原始目标为空，或者旧运行中剩余的智能体提示词都无法使用 `{goal}`，则可以省略 `-g`。 [工作流清单](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md) 清理节点可以设置 `always_run: true`，以便在命令或调度失败后继续执行，同时不会将已中止的运行变为成功（智能体完成门控在 [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639) 中跟踪）。
+直接运行工作流命令时，检查点存放在当前工作目录下的 `runs/<run_id>/`。恢复运行时会验证原始清单的摘要。若已记录目标摘要，即使使用 `-m`，也要原样提供最初的 `-g` 值。如果原始目标为空，或者旧运行中剩余的智能体提示词都无法使用 `{goal}`，则可以省略 `-g`。 见[工作流清单](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md)。 清理节点可以设置 `always_run: true`，以便在命令或调度失败后继续执行，同时不会将已中止的运行变为成功（智能体完成门控在 [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639) 中跟踪）。
 
 命令循环从最后一个检查点恢复，并沿用原有的迭代次数上限。如果某条命令可能已经执行或某个条件可能已经求值，但结果没有保存，恢复过程就会停止。如果循环可能已经开始，缺少检查点也会使恢复停止。开始新的运行前，请先检查该操作造成的影响。
 

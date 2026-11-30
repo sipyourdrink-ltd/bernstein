@@ -214,7 +214,7 @@ Pourquoi l'ordonnanceur est en pur Python et quels sont les compromis associés 
 La vérification `can_spawn()` du module de suivi des coûts renvoie `False` lorsque les dépenses cumulées après correction atteignent ou dépassent le seuil d’arrêt budgétaire configuré, même si aucun nouveau jeton n’a été signalé. Après un redémarrage, les compteurs de jetons enregistrés ne suffisent pas à reconstituer le coût cumulé exact précédemment déclaré pour une combinaison donnée d’agent, de tâche et de modèle.
 
 ### commandes courantes
-<!-- l10n: en="everyday commands" hash="sha256:663a0bf0089f" -->
+<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
 
 ```bash
 cd your-project
@@ -236,7 +236,7 @@ bernstein workflow run idea-to-pr -g "Add JWT auth"   # prints run_id
 bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non-completed node
 ```
 
-Les commandes directes de workflow enregistrent les points de contrôle dans `runs/<run_id>/`, relatif au répertoire de travail courant. La reprise vérifie l’empreinte du manifeste original. Si l’empreinte de l’objectif est enregistrée, redonnez la valeur exacte de `-g`, y compris avec `-m`. Vous pouvez omettre `-g` si l’objectif initial était vide ou si aucune invite d’agent restante d’une ancienne exécution ne peut utiliser `{goal}`. [manifestes de workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md) Les nœuds de nettoyage peuvent définir `always_run: true` pour s'exécuter après un échec de commande ou de répartition sans transformer une exécution abandonnée en succès (le contrôle d'achèvement d'agent est suivi dans [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639)).
+Les commandes directes de workflow enregistrent les points de contrôle dans `runs/<run_id>/`, relatif au répertoire de travail courant. La reprise vérifie l’empreinte du manifeste original. Si l’empreinte de l’objectif est enregistrée, redonnez la valeur exacte de `-g`, y compris avec `-m`. Vous pouvez omettre `-g` si l’objectif initial était vide ou si aucune invite d’agent restante d’une ancienne exécution ne peut utiliser `{goal}`. Consultez [manifestes de workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md). Les nœuds de nettoyage peuvent définir `always_run: true` pour s'exécuter après un échec de commande ou de répartition sans transformer une exécution abandonnée en succès (le contrôle d'achèvement d'agent est suivi dans [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639)).
 
 Une boucle de commandes reprend à son dernier point de contrôle en conservant la limite d’itérations initiale. Si une commande a pu être exécutée ou une condition évaluée sans que le résultat soit enregistré, la reprise s’arrête. La reprise s’arrête également si un point de contrôle manque alors que la boucle a pu commencer. Vérifiez les effets avant de lancer une nouvelle exécution.
 

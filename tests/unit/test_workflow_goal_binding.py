@@ -554,3 +554,299 @@ nodes:
         with pytest.raises(WorkflowRunError, match="no original goal binding"):
             getattr(runner, entry)(spec, run_id="legacy-ar", goal="guessed-goal")
     spawner.spawn_for_tasks.assert_not_called()
+
+
+@pytest.mark.parametrize("entry", ["resume", "run"])
+def test_legacy_terminal_loop_checkpoint_governs_goal_reachability_without_premature_promotion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+) -> None:
+    """Combined #7882 + #7883 boundary:
+    (a) durable failed .loop.json unblocks legacy recovery past a later-layer goal descendant;
+    (b) an eligible same-layer goal-bearing sibling still refuses before .loop.json promotion;
+    (c) durable .loop.json alone without spec_snapshot.json refuses recovery;
+    (d) pre-publication initializing marker alone allows a fresh run() start while refusing resume().
+    """
+    from bernstein.core.persistence.atomic_write import write_atomic_json
+    from bernstein.core.workflows import workflow_runner as wr
+
+    manifest = """name: legacy-loop-boundary
+description: Durable loop terminal state vs goal prompts
+version: "1.0.0"
+nodes:
+  - id: loop
+    command: body
+    loop:
+      until: stop_check
+      max_iterations: 2
+  - id: sibling
+    agent: backend
+    prompt: "Parallel {goal}"
+  - id: summary
+    depends_on: [loop]
+    agent: backend
+    prompt: "Summarize {goal}"
+"""
+    spec = load_workflow_spec_from_text(manifest)
+    digest = spec_digest(spec)
+    monkeypatch.setattr(
+        WorkflowRunner,
+        "_execute_once",
+        lambda _self, node, **_kw: NodeExecution(node_id=node.id, status=NodeStatus.SUCCESS, exit_code=0),
+    )
+    monkeypatch.setattr(WorkflowRunner, "_loop_predicate_passes", lambda _self, _pred: True)
+
+    # (d) Pre-publication initializing marker alone: refuses resume(), allows fresh run().
+    init_dir = tmp_path / "runs" / "init-only"
+    write_atomic_json(
+        init_dir / "command_loops.json",
+        {
+            "version": 2,
+            "spec_digest": digest,
+            "phase": "initializing",
+            "goal_digest": hashlib.sha256(_GOAL.encode("utf-8")).hexdigest(),
+        },
+    )
+    init_before = _files(tmp_path, "init-only")
+    spawner_init = Mock()
+    spawner_init.spawn_for_tasks.side_effect = lambda _tasks: SimpleNamespace(id="sess")
+    if entry == "resume":
+        with pytest.raises(WorkflowRunError, match="no workflow run state"):
+            WorkflowRunner(workdir=tmp_path, spawner=spawner_init).resume(spec, run_id="init-only", goal=_GOAL)
+        assert _files(tmp_path, "init-only") == init_before
+    else:
+        finished = WorkflowRunner(workdir=tmp_path, spawner=spawner_init).run(spec, run_id="init-only", goal=_GOAL)
+        assert finished.succeeded
+        assert json.loads((init_dir / "command_loops.json").read_text(encoding="utf-8"))["phase"] == "active"
+
+    # (c) Durable .loop.json as sole surviving progress without spec_snapshot.json refuses recovery.
+    orphan_dir = tmp_path / "runs" / "orphan-loop"
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    wr._CommandLoopState(orphan_dir / "loop.loop.json", "loop", digest).write(
+        "terminal",
+        2,
+        NodeExecution("loop", NodeStatus.FAILED, iterations=2, exit_code=1, error="exhausted"),
+    )
+    orphan_before = _files(tmp_path, "orphan-loop")
+    with pytest.raises(WorkflowRunError, match=r"spec_snapshot\.json"):
+        getattr(WorkflowRunner(workdir=tmp_path, spawner=Mock()), entry)(spec, run_id="orphan-loop", goal=_GOAL)
+    assert _files(tmp_path, "orphan-loop") == orphan_before
+
+    # (b) Legacy snapshot + durable failed loop.loop.json + unexecuted same-layer goal-bearing sibling:
+    # must refuse BEFORE promoting loop.loop.json to loop.node.json (files byte-identical).
+    record_spec_snapshot(tmp_path, "leg-boundary", spec)
+    leg_dir = tmp_path / "runs" / "leg-boundary"
+    write_atomic_json(leg_dir / "command_loops.json", {"version": 2, "spec_digest": digest, "phase": "active"})
+    wr._CommandLoopState(leg_dir / "loop.loop.json", "loop", digest).write(
+        "terminal",
+        2,
+        NodeExecution("loop", NodeStatus.FAILED, iterations=2, exit_code=1, error="exhausted"),
+    )
+    sibling_pending_before = _files(tmp_path, "leg-boundary")
+    spawner = Mock()
+    events: list[Any] = []
+    runner = WorkflowRunner(workdir=tmp_path, spawner=spawner, audit_emitter=lambda *e: events.append(e))
+    with pytest.raises(WorkflowRunError, match="no original goal binding"):
+        getattr(runner, entry)(spec, run_id="leg-boundary", goal=_GOAL)
+    assert _files(tmp_path, "leg-boundary") == sibling_pending_before
+    assert "loop.node.json" not in _files(tmp_path, "leg-boundary")
+    assert events == []
+    spawner.spawn_for_tasks.assert_not_called()
+
+    # (a) Once same-layer sibling is already completed, durable failed loop.loop.json blocks
+    # later-layer goal-bearing summary, so legacy recovery succeeds without needing {goal}.
+    record_node_state(
+        tmp_path,
+        "leg-boundary",
+        NodeExecution("sibling", NodeStatus.SUCCESS, session_id="done-sibling"),
+        digest,
+    )
+    recovered = getattr(runner, entry)(spec, run_id="leg-boundary")
+    assert not recovered.succeeded
+    by_id = {n.node_id: n for n in recovered.nodes}
+    assert by_id["loop"].status == NodeStatus.FAILED
+    assert by_id["sibling"].status == NodeStatus.SUCCESS
+    assert by_id["summary"].status == NodeStatus.SKIPPED
+    assert "loop.node.json" in _files(tmp_path, "leg-boundary")
+    spawner.spawn_for_tasks.assert_not_called()
+
+
+def test_contender_snapshot_validation_error_rolls_back_tentative_loop_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Should-fix 1 + Nit 2: if record_spec_snapshot raises WorkflowRunError (e.g. spec digest
+    mismatch against a concurrent winner), tentative command_loops.json is unlinked so the
+    winner's resume is unpoisoned; and lost-race preflight reports non-legacy when origin exists.
+    """
+    from bernstein.core.persistence.atomic_write import write_atomic_json
+    from bernstein.core.workflows import workflow_runner as wr
+
+    base_manifest = """name: race-spec
+description: Spec mismatch during contention
+version: "1.0.0"
+nodes:
+  - id: loop
+    command: body
+    loop:
+      until: stop_check
+      max_iterations: {cap}
+"""
+    spec_winner = load_workflow_spec_from_text(base_manifest.format(cap=2))
+    spec_loser = load_workflow_spec_from_text(base_manifest.format(cap=3))
+    winner_digest = spec_digest(spec_winner)
+
+    monkeypatch.setattr(
+        WorkflowRunner,
+        "_execute_once",
+        lambda _self, node, **_kw: NodeExecution(node_id=node.id, status=NodeStatus.SUCCESS, exit_code=0),
+    )
+    monkeypatch.setattr(WorkflowRunner, "_loop_predicate_passes", lambda _self, _pred: True)
+
+    real_init = wr._initialize_snapshot
+
+    def winner_publishes_different_spec(
+        workdir: Path,
+        run_id: str,
+        s: Any,
+        source: str | None,
+        d: str,
+        g_digest: str | None,
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any], bool]:
+        snap_path = workdir / "runs" / run_id / "spec_snapshot.json"
+        if not snap_path.exists():
+            write_atomic_json(
+                snap_path,
+                {
+                    "version": 1,
+                    "spec_name": spec_winner.name,
+                    "spec_version": spec_winner.version,
+                    "spec_digest": winner_digest,
+                    "node_ids": [n.id for n in spec_winner.nodes],
+                    "source": spec_winner.name,
+                    "goal_digest": hashlib.sha256(b"winner").hexdigest(),
+                },
+            )
+            write_atomic_json(
+                snap_path.parent / "command_loops.json",
+                {"version": 2, "spec_digest": winner_digest, "phase": "active"},
+            )
+            wr._CommandLoopState(snap_path.parent / "loop.loop.json", "loop", winner_digest).write("ready", 1)
+        return real_init(workdir, run_id, s, source, d, g_digest, **kwargs)
+
+    with monkeypatch.context() as race_ctx:
+        race_ctx.setattr(wr, "_initialize_snapshot", winner_publishes_different_spec)
+        # Seed empty run dir without command_loops.json so loser enters fresh=True and sets wrote_origin=True,
+        # then test both when loser wrote tentative origin (no prior origin) and when winner wrote active origin.
+        with pytest.raises(WorkflowRunError, match="spec digest mismatch"):
+            WorkflowRunner(workdir=tmp_path).run(spec_loser, run_id="race-spec-clean", goal="loser")
+
+    # Also test pure tentative-origin rollback when winner only wrote spec_snapshot.json (no winner command_loops.json).
+    def winner_publishes_spec_only(
+        workdir: Path,
+        run_id: str,
+        s: Any,
+        source: str | None,
+        d: str,
+        g_digest: str | None,
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any], bool]:
+        snap_path = workdir / "runs" / run_id / "spec_snapshot.json"
+        if not snap_path.exists():
+            write_atomic_json(
+                snap_path,
+                {
+                    "version": 1,
+                    "spec_name": spec_winner.name,
+                    "spec_version": spec_winner.version,
+                    "spec_digest": winner_digest,
+                    "node_ids": [n.id for n in spec_winner.nodes],
+                    "source": spec_winner.name,
+                    "goal_digest": hashlib.sha256(b"winner").hexdigest(),
+                },
+            )
+        return real_init(workdir, run_id, s, source, d, g_digest, **kwargs)
+
+    with monkeypatch.context() as race_ctx2:
+        race_ctx2.setattr(wr, "_initialize_snapshot", winner_publishes_spec_only)
+        with pytest.raises(WorkflowRunError, match="spec digest mismatch"):
+            WorkflowRunner(workdir=tmp_path).run(spec_loser, run_id="race-spec-only", goal="loser")
+    assert set(_files(tmp_path, "race-spec-only")) == {"spec_snapshot.json"}
+
+    # Winner on race-spec-clean was not poisoned by loser's spec_digest and completes cleanly!
+    resumed = WorkflowRunner(workdir=tmp_path).resume(spec_winner, run_id="race-spec-clean", goal="winner")
+    assert resumed.succeeded
+
+    # Nit 2: modern winner wrote spec_snapshot.json + active command_loops.json (missing loop.loop.json)
+    # during lost race with same spec & goal -> error says "uncertain command loop", not "uncertain legacy".
+    def modern_winner_without_loop_file(
+        workdir: Path,
+        run_id: str,
+        s: Any,
+        source: str | None,
+        d: str,
+        g_digest: str | None,
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any], bool]:
+        snap_path = workdir / "runs" / run_id / "spec_snapshot.json"
+        if not snap_path.exists():
+            write_atomic_json(
+                snap_path,
+                {
+                    "version": 1,
+                    "spec_name": s.name,
+                    "spec_version": s.version,
+                    "spec_digest": d,
+                    "node_ids": [n.id for n in s.nodes],
+                    "source": source,
+                    "goal_digest": g_digest,
+                },
+            )
+            write_atomic_json(
+                snap_path.parent / "command_loops.json",
+                {"version": 2, "spec_digest": d, "phase": "active"},
+            )
+        return real_init(workdir, run_id, s, source, d, g_digest, **kwargs)
+
+    with monkeypatch.context() as race_ctx3:
+        race_ctx3.setattr(wr, "_initialize_snapshot", modern_winner_without_loop_file)
+        with pytest.raises(WorkflowRunError, match="uncertain command loop loop") as modern_exc:
+            WorkflowRunner(workdir=tmp_path).run(spec_winner, run_id="race-modern", goal="winner")
+    assert "legacy" not in str(modern_exc.value)
+
+
+@pytest.mark.parametrize("entry", ["resume", "run"])
+@pytest.mark.parametrize(
+    "bad_bytes",
+    [
+        pytest.param(b"\xff\xfe", id="invalid-utf8"),
+        pytest.param(b"{corrupt-json", id="invalid-json"),
+        pytest.param(b"{}", id="missing-fields"),
+        pytest.param(b'{"node_id": "first", "status": "bogus"}', id="invalid-status"),
+    ],
+)
+def test_legacy_goal_check_fails_closed_on_corrupt_or_invalid_node_checkpoint(
+    tmp_path: Path,
+    entry: str,
+    bad_bytes: bytes,
+) -> None:
+    """Should-fix 2: corrupt/non-UTF-8/invalid <node_id>.node.json in a legacy run must raise WorkflowRunError."""
+    spec = load_workflow_spec_from_text(_MANIFEST.replace("continue {goal}", "static"))
+    digest = record_spec_snapshot(tmp_path, "corrupt-node", spec)
+    node_file = tmp_path / "runs" / "corrupt-node" / "first.node.json"
+    if bad_bytes == b'{"node_id": "first", "status": "bogus"}':
+        payload = json.dumps({"spec_digest": digest, "node_id": "first", "status": "bogus"}).encode("utf-8")
+    else:
+        payload = bad_bytes
+    node_file.write_bytes(payload)
+    before = _files(tmp_path, "corrupt-node")
+
+    spawner = Mock()
+    spawner.spawn_for_tasks.side_effect = lambda _tasks: SimpleNamespace(id="unexpected")
+    runner = WorkflowRunner(workdir=tmp_path, spawner=spawner)
+    with pytest.raises(WorkflowRunError, match=r"(unreadable|invalid) saved node"):
+        getattr(runner, entry)(spec, run_id="corrupt-node", goal=_GOAL)
+    assert _files(tmp_path, "corrupt-node") == before
+    spawner.spawn_for_tasks.assert_not_called()

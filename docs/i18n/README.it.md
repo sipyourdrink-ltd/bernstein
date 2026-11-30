@@ -214,7 +214,7 @@ Perché lo scheduler è in puro Python e quali sono i compromessi adottati: [per
 Il controllo `can_spawn()` del modulo di monitoraggio dei costi restituisce `False` quando la spesa cumulativa dopo la rettifica raggiunge o supera la soglia di arresto configurata per il budget, anche se non sono stati segnalati nuovi token. Dopo un riavvio, i soli conteggi dei token salvati non consentono di ricostruire il costo cumulativo esatto comunicato in precedenza per una determinata combinazione di agente, attività e modello.
 
 ### comandi quotidiani
-<!-- l10n: en="everyday commands" hash="sha256:663a0bf0089f" -->
+<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
 
 ```bash
 cd your-project
@@ -236,7 +236,7 @@ bernstein workflow run idea-to-pr -g "Add JWT auth"   # prints run_id
 bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non-completed node
 ```
 
-I comandi diretti del workflow salvano i checkpoint in `runs/<run_id>/` rispetto alla directory di lavoro corrente. La ripresa verifica l’impronta del manifesto originale. Se l’impronta dell’obiettivo è registrata, fornisci esattamente il valore iniziale di `-g`, anche con `-m`. Puoi omettere `-g` se l’obiettivo iniziale era vuoto o se nessun prompt agente rimanente di una vecchia esecuzione può usare `{goal}`. [manifesti dei workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md) I nodi di pulizia possono impostare `always_run: true` per essere eseguiti dopo un errore di comando o di smistamento senza trasformare un'esecuzione interrotta in un successo (il gating del completamento degli agenti è tracciato in [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639)).
+I comandi diretti del workflow salvano i checkpoint in `runs/<run_id>/` rispetto alla directory di lavoro corrente. La ripresa verifica l’impronta del manifesto originale. Se l’impronta dell’obiettivo è registrata, fornisci esattamente il valore iniziale di `-g`, anche con `-m`. Puoi omettere `-g` se l’obiettivo iniziale era vuoto o se nessun prompt agente rimanente di una vecchia esecuzione può usare `{goal}`. Consulta [manifesti dei workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md). I nodi di pulizia possono impostare `always_run: true` per essere eseguiti dopo un errore di comando o di smistamento senza trasformare un'esecuzione interrotta in un successo (il gating del completamento degli agenti è tracciato in [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639)).
 
 Un ciclo di comandi riprende dall’ultimo punto di controllo mantenendo il limite di iterazioni originale. Se un comando potrebbe essere stato eseguito o una condizione valutata senza che il risultato sia stato salvato, la ripresa si interrompe. La ripresa si interrompe anche se manca un punto di controllo e il ciclo potrebbe essere già iniziato. Verifica gli effetti prima di avviare una nuova esecuzione.
 

@@ -214,7 +214,7 @@ Zamanlayıcının neden saf Python olduğu ve bunun getirdiği ödünleşimler: 
 Düzeltilmiş toplam harcama bütçe için belirlenen durdurma eşiğine ulaştığında veya bu eşiği aştığında, yeni token bildirilmemiş olsa bile maliyet izleyicisinin `can_spawn()` denetimi `False` döndürür. Yeniden başlatıldıktan sonra, belirli bir ajan, görev ve model birleşimi için daha önce bildirilen kesin toplam maliyet yalnızca kayıtlı token sayılarından çıkarılamaz.
 
 ### günlük komutlar
-<!-- l10n: en="everyday commands" hash="sha256:663a0bf0089f" -->
+<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
 
 ```bash
 cd your-project
@@ -236,7 +236,7 @@ bernstein workflow run idea-to-pr -g "Add JWT auth"   # prints run_id
 bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non-completed node
 ```
 
-Doğrudan workflow komutları kontrol noktalarını geçerli çalışma dizinine göre `runs/<run_id>/` altında kaydeder. Sürdürme sırasında özgün manifestin özeti doğrulanır. Hedef özeti kayıtlıysa `-m` ile birlikte kullanıldığında da özgün `-g` değerini aynen verin. Özgün hedef boşsa veya eski bir çalıştırmada kalan ajan istemlerinin hiçbiri `{goal}` kullanamıyorsa `-g` seçeneğini atlayabilirsiniz. [workflow manifestleri](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md) Temizleme düğümleri, bir komut veya dağıtım hatasından sonra yarıda kesilen bir çalıştırmayı başarıya dönüştürmeden çalışmak üzere `always_run: true` ayarlayabilir (ajan tamamlama kapı kontrolü [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639) içinde takip edilmektedir).
+Doğrudan workflow komutları kontrol noktalarını geçerli çalışma dizinine göre `runs/<run_id>/` altında kaydeder. Sürdürme sırasında özgün manifestin özeti doğrulanır. Hedef özeti kayıtlıysa `-m` ile birlikte kullanıldığında da özgün `-g` değerini aynen verin. Özgün hedef boşsa veya eski bir çalıştırmada kalan ajan istemlerinin hiçbiri `{goal}` kullanamıyorsa `-g` seçeneğini atlayabilirsiniz. Bkz. [workflow manifestleri](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md). Temizleme düğümleri, bir komut veya dağıtım hatasından sonra yarıda kesilen bir çalıştırmayı başarıya dönüştürmeden çalışmak üzere `always_run: true` ayarlayabilir (ajan tamamlama kapı kontrolü [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639) içinde takip edilmektedir).
 
 Komut döngüsü, ilk yineleme sınırını koruyarak son kontrol noktasından devam eder. Sonucu kaydedilmeden bir komut çalıştırılmış veya bir koşul değerlendirilmiş olabilirse devam işlemi durur. Döngü zaten başlamış olabilecekse eksik bir kontrol noktası da devam işlemini durdurur. Yeni bir çalıştırma başlatmadan önce işlemin etkilerini inceleyin.
 

@@ -214,7 +214,7 @@ Por que o agendador é Python puro e quais são os trade-offs: [por que determin
 A verificação `can_spawn()` do módulo de acompanhamento de custos retorna `False` quando o gasto acumulado após a correção atinge ou ultrapassa o limite de parada configurado para o orçamento, mesmo que nenhum novo token tenha sido informado. Após uma reinicialização, as contagens de tokens salvas, por si só, não permitem reconstruir o custo acumulado exato informado anteriormente para uma determinada combinação de agente, tarefa e modelo.
 
 ### comandos do dia a dia
-<!-- l10n: en="everyday commands" hash="sha256:663a0bf0089f" -->
+<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
 
 ```bash
 cd your-project
@@ -236,7 +236,7 @@ bernstein workflow run idea-to-pr -g "Add JWT auth"   # prints run_id
 bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non-completed node
 ```
 
-Os comandos diretos de workflow salvam checkpoints em `runs/<run_id>/`, relativo ao diretório de trabalho atual. A retomada valida o digest do manifesto original. Se o digest do objetivo estiver registrado, informe exatamente o valor original de `-g`, inclusive com `-m`. Você pode omitir `-g` se o objetivo original estava vazio ou se nenhum prompt de agente restante de uma execução antiga puder usar `{goal}`. [manifestos de workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md) Nós de limpeza podem definir `always_run: true` para executar após uma falha de comando ou de despacho sem transformar uma execução abortada em sucesso (o controle de conclusão de agente é acompanhado em [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639)).
+Os comandos diretos de workflow salvam checkpoints em `runs/<run_id>/`, relativo ao diretório de trabalho atual. A retomada valida o digest do manifesto original. Se o digest do objetivo estiver registrado, informe exatamente o valor original de `-g`, inclusive com `-m`. Você pode omitir `-g` se o objetivo original estava vazio ou se nenhum prompt de agente restante de uma execução antiga puder usar `{goal}`. Veja [manifestos de workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md). Nós de limpeza podem definir `always_run: true` para executar após uma falha de comando ou de despacho sem transformar uma execução abortada em sucesso (o controle de conclusão de agente é acompanhado em [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639)).
 
 Um laço de comandos é retomado a partir do último ponto de verificação e mantém o limite original de iterações. Se um comando pode ter sido executado ou uma condição avaliada sem que o resultado tenha sido salvo, a retomada é interrompida. A retomada também é interrompida se faltar um ponto de verificação e o laço já puder ter começado. Verifique os efeitos antes de iniciar uma nova execução.
 

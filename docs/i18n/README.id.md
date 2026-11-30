@@ -214,7 +214,7 @@ Mengapa penjadwal menggunakan Python murni dan konsekuensi rancangannya: [mengap
 Pemeriksaan `can_spawn()` pada pelacak biaya mengembalikan `False` ketika pengeluaran kumulatif setelah koreksi mencapai atau melampaui ambang penghentian anggaran yang ditetapkan, meskipun tidak ada token baru yang dilaporkan. Setelah sistem dimulai ulang, jumlah token yang tersimpan saja tidak cukup untuk mengetahui kembali biaya kumulatif persis yang sebelumnya dilaporkan untuk kombinasi agen, tugas, dan model tertentu.
 
 ### perintah sehari-hari
-<!-- l10n: en="everyday commands" hash="sha256:663a0bf0089f" -->
+<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
 
 ```bash
 cd your-project
@@ -236,7 +236,7 @@ bernstein workflow run idea-to-pr -g "Add JWT auth"   # prints run_id
 bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non-completed node
 ```
 
-Perintah workflow langsung menyimpan checkpoint di `runs/<run_id>/` relatif terhadap direktori kerja saat ini. Saat dilanjutkan, digest manifes asli divalidasi. Jika digest tujuan tercatat, masukkan nilai asli `-g` secara persis, termasuk saat memakai `-m`. Anda dapat menghilangkan `-g` jika tujuan awal kosong atau jika tidak ada prompt agen yang tersisa pada eksekusi lama yang dapat menggunakan `{goal}`. [manifes workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md) Node pembersihan dapat menetapkan `always_run: true` agar dijalankan setelah kegagalan perintah atau pengiriman tanpa mengubah eksekusi yang dibatalkan menjadi keberhasilan (pembatasan penyelesaian agent dilacak di [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639)).
+Perintah workflow langsung menyimpan checkpoint di `runs/<run_id>/` relatif terhadap direktori kerja saat ini. Saat dilanjutkan, digest manifes asli divalidasi. Jika digest tujuan tercatat, masukkan nilai asli `-g` secara persis, termasuk saat memakai `-m`. Anda dapat menghilangkan `-g` jika tujuan awal kosong atau jika tidak ada prompt agen yang tersisa pada eksekusi lama yang dapat menggunakan `{goal}`. Lihat [manifes workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md). Node pembersihan dapat menetapkan `always_run: true` agar dijalankan setelah kegagalan perintah atau pengiriman tanpa mengubah eksekusi yang dibatalkan menjadi keberhasilan (pembatasan penyelesaian agent dilacak di [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639)).
 
 Perulangan perintah dilanjutkan dari titik pemeriksaan terakhir dengan batas iterasi semula. Jika perintah mungkin sudah dijalankan atau kondisi mungkin sudah diperiksa tanpa hasil yang tersimpan, proses pelanjutan berhenti. Proses pelanjutan juga berhenti jika titik pemeriksaan hilang dan perulangan mungkin sudah dimulai. Periksa dampaknya sebelum memulai eksekusi baru.
 

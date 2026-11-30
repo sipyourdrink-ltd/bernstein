@@ -214,7 +214,7 @@ Waarom de planner in puur Python is geschreven en welke afwegingen daarbij horen
 De controle `can_spawn()` van de kostenregistratie geeft `False` terug wanneer de gecorrigeerde totale uitgaven de ingestelde stopgrens voor het budget bereiken of overschrijden, ook als er geen nieuwe tokens zijn gemeld. Na een herstart zijn de opgeslagen tokenaantallen alleen niet voldoende om de exacte cumulatieve kosten te reconstrueren die eerder voor een bepaalde combinatie van agent, taak en model zijn gemeld.
 
 ### dagelijkse commando's
-<!-- l10n: en="everyday commands" hash="sha256:663a0bf0089f" -->
+<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
 
 ```bash
 cd your-project
@@ -236,7 +236,7 @@ bernstein workflow run idea-to-pr -g "Add JWT auth"   # prints run_id
 bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non-completed node
 ```
 
-De directe workflowopdrachten bewaren checkpoints in `runs/<run_id>/`, relatief aan de huidige werkmap. Bij hervatten wordt de digest van het oorspronkelijke manifest gecontroleerd. Geef exact de oorspronkelijke waarde van `-g` op als de digest van het doel is vastgelegd, ook bij gebruik van `-m`. Je kunt `-g` weglaten als het oorspronkelijke doel leeg was of als bij een oudere run geen resterende agentprompt `{goal}` kan gebruiken. [workflow-manifesten](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md) Opruimknooppunten kunnen `always_run: true` instellen om na een commando- of dispatchfout uit te voeren zonder een afgebroken run in een succes te veranderen (gating voor agentvoltooiing wordt bijgehouden in [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639)).
+De directe workflowopdrachten bewaren checkpoints in `runs/<run_id>/`, relatief aan de huidige werkmap. Bij hervatten wordt de digest van het oorspronkelijke manifest gecontroleerd. Geef exact de oorspronkelijke waarde van `-g` op als de digest van het doel is vastgelegd, ook bij gebruik van `-m`. Je kunt `-g` weglaten als het oorspronkelijke doel leeg was of als bij een oudere run geen resterende agentprompt `{goal}` kan gebruiken. Zie [workflow-manifesten](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md). Opruimknooppunten kunnen `always_run: true` instellen om na een commando- of dispatchfout uit te voeren zonder een afgebroken run in een succes te veranderen (gating voor agentvoltooiing wordt bijgehouden in [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639)).
 
 Een opdrachtlus wordt vanaf het laatste controlepunt hervat met behoud van de oorspronkelijke iteratielimiet. Als een opdracht mogelijk is uitgevoerd of een voorwaarde mogelijk is getoetst zonder dat het resultaat is opgeslagen, stopt de hervatting. De hervatting stopt ook als een controlepunt ontbreekt terwijl de lus al begonnen kan zijn. Controleer de gevolgen voordat u een nieuwe uitvoering start.
 

@@ -30,7 +30,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
@@ -262,7 +262,10 @@ def _write_exclusive_json(path: Path, payload: dict[str, Any]) -> bool:
     tmp_path = Path(tmp_str)
     try:
         try:
-            os.write(fd, encoded)
+            view = memoryview(encoded)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
             with contextlib.suppress(OSError):
                 os.fsync(fd)
         finally:
@@ -419,7 +422,7 @@ def load_node_state(workdir: Path, run_id: str, node_id: str) -> dict[str, Any] 
         return None
     try:
         data: Any = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     return cast(dict[str, Any], data) if isinstance(data, dict) else None
 
@@ -966,7 +969,8 @@ class WorkflowRunner:
                     raise WorkflowRunError(f"unreadable manifest snapshot for workflow run {run_id}")
                 _check_spec_digest(snapshot, digest, run_id)
                 _refuse_if_completed()
-                self._check_goal(snapshot, spec, run_id, goal_hash)
+                if "goal_digest" in snapshot:
+                    self._check_goal(snapshot, spec, run_id, goal_hash, digest=digest)
             else:
                 snapshot = None
 
@@ -1034,6 +1038,8 @@ class WorkflowRunner:
                     undispatched=fresh or initializing,
                     legacy=marker is None and not fresh,
                 )
+            if snapshot is not None and "goal_digest" not in snapshot:
+                self._check_goal(snapshot, spec, run_id, goal_hash, digest=digest, promoted=promote)
 
             def before_effects(start_event: str) -> None:
                 nonlocal snapshot, fresh, initializing, initialize, promote, holding_legacy_lock
@@ -1059,7 +1065,8 @@ class WorkflowRunner:
                             ignore_origin=origin if initializing else None,
                         )
                         _refuse_if_completed()
-                        self._check_goal(snapshot, spec, run_id, goal_hash)
+                        if "goal_digest" in snapshot:
+                            self._check_goal(snapshot, spec, run_id, goal_hash, digest=digest)
                         fresh = False
                         initializing = False
                         if loops:
@@ -1069,24 +1076,37 @@ class WorkflowRunner:
                                 state_dir,
                                 digest,
                                 undispatched=False,
-                                legacy=marker is None,
+                                legacy=not origin.exists(),
                             )
+                        if "goal_digest" not in snapshot:
+                            self._check_goal(snapshot, spec, run_id, goal_hash, digest=digest, promoted=promote)
                     else:
                         wrote_origin = False
+
+                        def _rollback_tentative_origin() -> None:
+                            if wrote_origin:
+                                with contextlib.suppress(OSError, WorkflowRunError):
+                                    if origin.exists() and _read_loop_json(origin) == initializing_marker:
+                                        origin.unlink(missing_ok=True)
+
                         if loops and fresh:
                             write_atomic_json(origin, initializing_marker)
                             wrote_origin = True
                         out_box: list[tuple[dict[str, Any], bool]] = []
-                        record_spec_snapshot(
-                            self._workdir,
-                            run_id,
-                            spec,
-                            manifest_source=spec.name,
-                            goal_digest=goal_hash,
-                            _already_locked=True,
-                            _ignore_origin=origin if (wrote_origin or initializing) else None,
-                            _out_result=out_box,
-                        )
+                        try:
+                            record_spec_snapshot(
+                                self._workdir,
+                                run_id,
+                                spec,
+                                manifest_source=spec.name,
+                                goal_digest=goal_hash,
+                                _already_locked=True,
+                                _ignore_origin=origin if (wrote_origin or initializing) else None,
+                                _out_result=out_box,
+                            )
+                        except WorkflowRunError:
+                            _rollback_tentative_origin()
+                            raise
                         if out_box:
                             snapshot, snapshot_written = out_box[0]
                         else:
@@ -1094,14 +1114,12 @@ class WorkflowRunner:
                             snapshot = loaded_after or {}
                             snapshot_written = loaded_after is not None
                         if not snapshot_written:
-                            if wrote_origin:
-                                with contextlib.suppress(OSError, WorkflowRunError):
-                                    if origin.exists() and _read_loop_json(origin) == initializing_marker:
-                                        origin.unlink(missing_ok=True)
+                            _rollback_tentative_origin()
                             fresh = False
                             initializing = False
                             _refuse_if_completed()
-                            self._check_goal(snapshot, spec, run_id, goal_hash)
+                            if "goal_digest" in snapshot:
+                                self._check_goal(snapshot, spec, run_id, goal_hash, digest=digest)
                             if loops:
                                 initialize, promote = self._preflight_loops(
                                     spec,
@@ -1109,8 +1127,10 @@ class WorkflowRunner:
                                     state_dir,
                                     digest,
                                     undispatched=False,
-                                    legacy=True,
+                                    legacy=not origin.exists(),
                                 )
+                            if "goal_digest" not in snapshot:
+                                self._check_goal(snapshot, spec, run_id, goal_hash, digest=digest, promoted=promote)
 
                 self._audit(
                     start_event,
@@ -1213,21 +1233,39 @@ class WorkflowRunner:
                         blocked.add(node.id)
         return initialize, promote
 
-    def _check_goal(self, snapshot: dict[str, Any], spec: WorkflowSpec, run_id: str, goal_digest: str) -> None:
+    def _check_goal(
+        self,
+        snapshot: dict[str, Any],
+        spec: WorkflowSpec,
+        run_id: str,
+        goal_digest: str,
+        *,
+        digest: str,
+        promoted: Sequence[NodeExecution] = (),
+    ) -> None:
         if "goal_digest" in snapshot:
             recorded = snapshot["goal_digest"]
             if not isinstance(recorded, str) or re.fullmatch(r"[0-9a-f]{64}", recorded) is None:
                 raise WorkflowRunError(f"invalid goal binding in workflow run {run_id}")
             if recorded != goal_digest:
                 raise WorkflowRunError(f"goal mismatch for workflow run {run_id}; repeat the exact original goal")
-        elif self._legacy_goal_needed(spec, run_id):
+        elif self._legacy_goal_needed(spec, run_id, digest=digest, promoted=promoted):
             raise WorkflowRunError(
                 f"workflow run {run_id} has no original goal binding for a remaining prompt; "
                 "review the retained results and start a new run"
             )
 
-    def _legacy_goal_needed(self, spec: WorkflowSpec, run_id: str) -> bool:
+    def _legacy_goal_needed(
+        self,
+        spec: WorkflowSpec,
+        run_id: str,
+        *,
+        digest: str,
+        promoted: Sequence[NodeExecution] = (),
+    ) -> bool:
         """Could an unfinished prompt consume the goal? Never evaluate a predicate here."""
+        state_dir = _run_state_dir(self._workdir, run_id)
+        promoted_by_id = {res.node_id: res for res in promoted}
         unblocked: set[str] = set()
         aborted = False
         for layer in spec.topological_order():
@@ -1236,14 +1274,30 @@ class WorkflowRunner:
             for node in layer:
                 if layer_aborted and not node.always_run:
                     continue
-                saved = load_node_state(self._workdir, run_id, node.id)
+                try:
+                    saved = load_node_state(self._workdir, run_id, node.id)
+                except UnicodeError as exc:
+                    raise WorkflowRunError(f"unreadable saved node {node.id} in workflow run {run_id}") from exc
+                existing: NodeExecution | None = None
                 if saved is not None:
-                    status = NodeStatus(saved["status"])
-                    if status == NodeStatus.FAILED:
+                    if saved.get("spec_digest") != digest or saved.get("node_id") != node.id:
+                        raise WorkflowRunError(f"invalid saved node {node.id} in workflow run {run_id}")
+                    raw_status = saved.get("status")
+                    if raw_status not in (NodeStatus.SUCCESS, NodeStatus.FAILED, NodeStatus.SKIPPED):
+                        raise WorkflowRunError(f"invalid saved node status for {node.id}")
+                    cond_skipped = saved.get("condition_skipped", False)
+                    if not isinstance(cond_skipped, bool):
+                        raise WorkflowRunError(f"invalid saved node {node.id} in workflow run {run_id}")
+                    existing = NodeExecution(node.id, NodeStatus(raw_status), condition_skipped=cond_skipped)
+                elif (state_dir / f"{node.id}{NODE_STATE_SUFFIX}").exists():
+                    raise WorkflowRunError(f"unreadable saved node {node.id} in workflow run {run_id}")
+                elif node.id in promoted_by_id:
+                    existing = promoted_by_id[node.id]
+
+                if existing is not None:
+                    if existing.status == NodeStatus.FAILED:
                         aborted = True
-                    elif self._dep_satisfied(
-                        NodeExecution(node.id, status, condition_skipped=saved.get("condition_skipped", False))
-                    ):
+                    elif self._dep_satisfied(existing):
                         unblocked.add(node.id)
                 elif node.always_run or unblocked.issuperset(node.depends_on):
                     if node.interactive and node.when is None:
