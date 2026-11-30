@@ -73,6 +73,22 @@ def _clean_stale_runtime(workdir: Path) -> None:
     # A stop marker belongs to the run that wrote it. Left behind, it would make
     # this run's watchdog decline to restart an orchestrator that really crashed.
     (runtime_dir / "spawner-deliberate-stop").unlink(missing_ok=True)
+    (runtime_dir / ".finalizing").unlink(missing_ok=True)
+    (runtime_dir / ".finalized").unlink(missing_ok=True)
+
+    # Reconcile and clear any dead singleton owner record from a prior run;
+    # per-run closure-owner.json files under .sdd/runs/<run_id>/ stay intact.
+    with suppress(Exception):
+        from bernstein.core.orchestration.run_closure_owner import (
+            owner_path,
+            read_spawner_run_owner,
+            reconcile_positively_dead_owner,
+        )
+
+        stale_owner = read_spawner_run_owner(workdir / ".sdd")
+        if stale_owner is not None and not _is_alive(stale_owner.pid):
+            reconcile_positively_dead_owner(workdir=workdir, dead_pid=stale_owner.pid)
+            owner_path(workdir / ".sdd").unlink(missing_ok=True)
 
     # Preserve logs across runs, but rotate oversized ones.
     for log_name in ("server.log", "spawner.log"):

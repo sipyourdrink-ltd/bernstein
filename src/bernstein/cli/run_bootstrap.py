@@ -1635,38 +1635,140 @@ def _poll_no_plan_after_spawn() -> dict[str, Any] | None:
 
 #: Ceiling for the terminal-state wait when the caller names no other.
 _RUN_WAIT_DEFAULT_S = 3600.0
+#: Bounded post-quiescence grace window for ``run_completed`` / ``.finalized``
+#: before ``--wait`` gives up on a hung or unfinalized orchestrator.
+_JOURNAL_FINALIZATION_GRACE_S = 30.0
 
 
-def _is_run_journal_finalized(workdir: Path | None = None) -> bool:
-    """Whether the active foreground run has journaled ``run_completed``.
+def _read_positive_pid(pidfile: Path) -> int | None:
+    """Read a positive integer PID from *pidfile*, or ``None`` if absent/invalid."""
+    try:
+        value = int(pidfile.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _classify_run_owner(
+    sdd_dir: Path,
+    *,
+    not_before: float | None = None,
+) -> tuple[str, Any]:
+    """Classify ``spawner-run-owner.json`` as ``absent``, ``stale``, ``corrupt``, or ``active``."""
+    from bernstein.core.orchestration.run_closure_owner import owner_path, read_spawner_run_owner
+    from bernstein.core.platform_compat import process_alive
+
+    path = owner_path(sdd_dir)
+    try:
+        owner_mtime = path.stat().st_mtime
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "corrupt", None
+
+    owner = read_spawner_run_owner(sdd_dir)
+    if owner is None:
+        if not_before is not None and owner_mtime < not_before:
+            return "stale", None
+        return "corrupt", None
+
+    spawner_pid = _read_positive_pid(sdd_dir / "runtime" / "spawner.pid")
+    if spawner_pid is not None and spawner_pid != owner.pid:
+        return "stale", None
+
+    if not_before is not None and owner_mtime < not_before and not process_alive(owner.pid):
+        return "stale", None
+
+    return "active", owner
+
+
+def _is_finalizing_sentinel_satisfied(runtime_dir: Path, run_id: str) -> bool:
+    """Return True unless an active ``.finalizing`` sentinel lacks a matching ``.finalized``."""
+    import json
+
+    finalizing = runtime_dir / ".finalizing"
+    try:
+        finalizing_stat = finalizing.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+    finalized = runtime_dir / ".finalized"
+    try:
+        finalized_stat = finalized.stat()
+        raw_text = finalized.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError:
+        parsed = None
+
+    if isinstance(parsed, dict) and "run_id" in parsed:
+        return parsed.get("run_id") == run_id
+
+    return finalized_stat.st_mtime_ns >= finalizing_stat.st_mtime_ns
+
+
+def _is_run_journal_finalized(
+    workdir: Path | None = None,
+    *,
+    not_before: float | None = None,
+) -> bool:
+    """Whether the active foreground run has journaled ``run_completed`` and finished ``.finalizing``.
 
     When ``.sdd/runtime/spawner-run-owner.json`` binds this workdir to a
     foreground run, wait-mode callers must confirm that the orchestrator
     actually flushed ``run_completed`` (and finished any in-progress
     ``.finalizing`` section) before declaring completion (issue #6089).
 
-    When no foreground owner record exists (for example, mocked or remote
-    servers without a local ``.sdd`` tree), no local journal can lag behind
-    HTTP ``/status``, so the check does not block completion.
+    When no foreground owner record exists on disk (for example, mocked or
+    remote servers without a local ``.sdd`` tree), no local journal can lag
+    behind HTTP ``/status``, so the check does not block completion.
     """
-    from bernstein.core.orchestration.run_closure_owner import read_spawner_run_owner
     from bernstein.core.replay.journal import contained_run_journal, load_events
 
     root = Path.cwd() if workdir is None else Path(workdir)
     sdd_dir = root / ".sdd"
-    owner = read_spawner_run_owner(sdd_dir)
-    if owner is None:
+    owner_state, owner = _classify_run_owner(sdd_dir, not_before=not_before)
+    if owner_state == "absent":
         return True
+    if owner_state != "active" or owner is None:
+        return False
     journal_path = contained_run_journal(sdd_dir / "runs", owner.run_id)
     if journal_path is None:
         return False
-    events = load_events(journal_path).events
+    try:
+        events = load_events(journal_path).events
+    except OSError as exc:
+        logger.warning("Could not read run journal %s while waiting for finalization: %s", journal_path, exc)
+        return False
     if not any(
         event.get("event") == "run_completed" and event.get("run_id") in (None, "", owner.run_id) for event in events
     ):
         return False
-    runtime_dir = sdd_dir / "runtime"
-    return not ((runtime_dir / ".finalizing").exists() and not (runtime_dir / ".finalized").exists())
+    return _is_finalizing_sentinel_satisfied(sdd_dir / "runtime", owner.run_id)
+
+
+def _is_active_owner_positively_dead(
+    sdd_dir: Path,
+    *,
+    not_before: float | None = None,
+    health_payload: Any = None,
+) -> bool:
+    """Return True when this run's attributed owner PID is positively dead and unvetoed."""
+    from bernstein.core.platform_compat import process_alive
+
+    owner_state, owner = _classify_run_owner(sdd_dir, not_before=not_before)
+    if owner_state != "active" or owner is None:
+        return False
+    if _spawner_liveness_from_health(health_payload) == LIVENESS_ALIVE:
+        return False
+    return not process_alive(owner.pid)
 
 
 def _wait_for_run_completion(
@@ -1761,8 +1863,69 @@ def _wait_for_run_completion(
     gone_polls = 0
     gone_pid: int | None = None
     quiescent_since: float | None = None
+    finalization_wait_since: float | None = None
+    finalization_wait_logged = False
+    owner_seen_alive = False
     shutdown_signaled = False
     pending_quiescent_payload: dict[str, Any] | None = None
+
+    def _send_shutdown_once(reason: str) -> None:
+        nonlocal shutdown_signaled
+        if not shutdown_signaled:
+            _signal_orchestrator_shutdown(reason=reason)
+            shutdown_signaled = True
+
+    def _resolve_quiescent_finalization(mono_now: float, health_obj: Any = None) -> dict[str, Any] | None:
+        nonlocal finalization_wait_logged, owner_seen_alive
+        assert pending_quiescent_payload is not None
+        sdd_dir = Path.cwd() / ".sdd"
+        owner_not_before = None if owner_seen_alive else _CLI_RUN_EPOCH
+        owner_state, owner = _classify_run_owner(sdd_dir, not_before=owner_not_before)
+        if (
+            owner_state == "active"
+            and owner is not None
+            and not _is_active_owner_positively_dead(sdd_dir, not_before=owner_not_before, health_payload=health_obj)
+        ):
+            owner_seen_alive = True
+            owner_not_before = None
+
+        if _is_run_journal_finalized(not_before=owner_not_before):
+            _send_shutdown_once("cli detected run completion (quiescent and finalized)")
+            return pending_quiescent_payload
+
+        if _is_active_owner_positively_dead(sdd_dir, not_before=owner_not_before, health_payload=health_obj):
+            # Re-check once after observing death in case the orchestrator exited
+            # immediately after writing .finalized.
+            if _is_run_journal_finalized(not_before=owner_not_before):
+                _send_shutdown_once("cli detected run completion (quiescent and finalized)")
+                return pending_quiescent_payload
+            logger.warning(
+                "run_completion_journal_unfinalized_dead_owner: quiescent board observed, "
+                "but orchestrator exited before completing journal finalization",
+            )
+            _send_shutdown_once("cli detected dead orchestrator before journal finalization")
+            return {**pending_quiescent_payload, "journal_finalized": False}
+
+        if (
+            finalization_wait_since is not None
+            and (mono_now - finalization_wait_since) >= _JOURNAL_FINALIZATION_GRACE_S
+        ):
+            logger.warning(
+                "run_completion_journal_finalization_timed_out after %.0fs: quiescent board observed, "
+                "but journal finalization did not complete",
+                mono_now - finalization_wait_since,
+            )
+            _send_shutdown_once("cli journal finalization grace window expired")
+            return {**pending_quiescent_payload, "journal_finalized": False}
+
+        if not finalization_wait_logged:
+            logger.info(
+                "run_completion_waiting_for_journal: quiescent board observed, "
+                "waiting up to %.0fs for run_completed journal finalization",
+                _JOURNAL_FINALIZATION_GRACE_S,
+            )
+            finalization_wait_logged = True
+        return None
 
     def _reset_streak(reason: str, **fields: Any) -> None:
         nonlocal gone_since, gone_last_seen, gone_polls, gone_pid
@@ -1786,11 +1949,13 @@ def _wait_for_run_completion(
         status_payload = server_get("/status")
         health_payload = server_get("/health")
         if not (isinstance(status_payload, dict) and isinstance(health_payload, dict)):
-            # Once quiescence has already been confirmed and shutdown signaled,
-            # the server may exit while the orchestrator finishes flushing its
-            # terminal journal event.
-            if pending_quiescent_payload is not None and _is_run_journal_finalized():
-                return pending_quiescent_payload
+            # Once quiescence has already been observed, the server may exit
+            # while the orchestrator finishes flushing its terminal journal
+            # event (or after both processes died).
+            if pending_quiescent_payload is not None:
+                resolved = _resolve_quiescent_finalization(mono, health_payload)
+                if resolved is not None:
+                    return resolved
             # Not an observation. The window may only be satisfied by time in
             # which a recovery restart was possible and would have been seen,
             # and a server this CLI cannot reach is exactly the state in which
@@ -1839,25 +2004,22 @@ def _wait_for_run_completion(
 
             if not quiescent:
                 pending_quiescent_payload = None
+                finalization_wait_since = None
+                finalization_wait_logged = False
             else:
                 pending_quiescent_payload = status_payload
-                if not shutdown_signaled:
+                if finalization_wait_since is None:
+                    finalization_wait_since = mono
                     logger.info(
-                        "run_completion_detected: total=%d open=%d claimed=%d agent_count=%d "
-                        "- sending belt-and-braces shutdown signal",
+                        "run_completion_detected: total=%d open=%d claimed=%d agent_count=%d",
                         total,
                         open_count,
                         claimed_count,
                         agent_count,
                     )
-                    _signal_orchestrator_shutdown(reason="cli detected run completion (quiescent)")
-                    shutdown_signaled = True
-                if _is_run_journal_finalized():
-                    return status_payload
-                logger.info(
-                    "run_completion_waiting_for_journal: quiescent board observed, "
-                    "waiting for run_completed journal finalization",
-                )
+                resolved = _resolve_quiescent_finalization(mono, health_payload)
+                if resolved is not None:
+                    return resolved
 
             # Second terminal state: the orchestrator is gone while declared
             # tasks are still non-terminal (issue #3010: the agent produced no
@@ -1936,6 +2098,18 @@ def _wait_for_run_completion(
                     _ORCHESTRATOR_GONE_CONFIRM_WINDOW_S,
                 )
         time.sleep(poll_interval_s)
+    if pending_quiescent_payload is not None:
+        owner_not_before = None if owner_seen_alive else _CLI_RUN_EPOCH
+        if _is_run_journal_finalized(not_before=owner_not_before):
+            _send_shutdown_once("cli detected run completion (quiescent and finalized)")
+            return pending_quiescent_payload
+        logger.warning(
+            "run_completion_wait_timed_out_unfinalized after %.0fs: quiescent board observed, "
+            "but journal finalization did not complete before wait deadline",
+            timeout_s,
+        )
+        _send_shutdown_once("cli wait deadline expired before journal finalization")
+        return {**pending_quiescent_payload, "journal_finalized": False}
     logger.info(
         "run_completion_wait_timed_out after %.0fs: no terminal state observed -- the run is "
         "still in flight in the background. Returning no verdict; callers must not treat this "
