@@ -321,6 +321,8 @@ async def slack_events(request: Request) -> JSONResponse:
             )
         try:
             task = await store.create(task_create)
+        # intentional-broad-except: release trigger reservation on any store.create
+        # failure before re-raising so failed deliveries do not leak cooldown state.
         except Exception:
             if pending_gate is not None:
                 release_direct_trigger_reservation(pending_gate)

@@ -827,6 +827,8 @@ async def github_webhook(request: Request) -> JSONResponse:
         for payload in task_payloads:
             task = await store.create(TaskCreate(**payload, tenant_id=tenant_id))
             created_ids.append(task.id)
+    # intentional-broad-except: release trigger reservation on any TaskCreate or
+    # store.create failure when zero tasks persisted, then re-raise unchanged.
     except Exception:
         if pending_gate is not None and not created_ids:
             release_direct_trigger_reservation(pending_gate)
