@@ -219,6 +219,40 @@ can't crash the manifest validator or vice versa. `init` scaffolds a
 blank manifest and round-trips it through the parser before writing, so
 the scaffold can never fail its own `validate`.
 
+## Command timeouts and process cleanup
+
+Command-typed nodes run inside an isolated process group on POSIX
+(`start_new_session=True`) and a `WindowsJobObject` / process-tree
+wrapper on Windows. Output streams (`stdout` and `stderr`) are drained
+by non-blocking cancellable readers with a 4 MiB per-stream retention
+cap, and pipe EOF is awaited before `proc.wait()` so an exited POSIX
+session leader stays as a kernel-pinned zombie across the entire
+`timeout_seconds` window when descendants inherit pipes. When
+`timeout_seconds` expires or the runner receives `KeyboardInterrupt`
+(including signalling active worker threads in multi-node parallel
+layers via the runner's cancellation event):
+
+1. **Graceful stop first:** the runner delivers `SIGTERM` to the owned
+   process group while the leader still pins the group ID (or requests
+   graceful Windows tree stop) and polls while reaping the direct shell
+   child (`proc.poll()`).
+2. **Force escalation:** if any descendant remains alive past the grace
+   window, the runner escalates to `SIGKILL` on POSIX or
+   `TerminateJobObject` on an assigned `WindowsJobObject` and polls OS
+   observations (`ESRCH` on the POSIX process group, or
+   `QueryInformationJobObject` `ActiveProcesses == 0` on Windows).
+3. **Confirmed vs unconfirmed termination:** `NodeExecution.cleanup_confirmed`
+   (mirrored into `<node_id>.node.json` and `workflow.node_finish`,
+   `workflow.command_timeout_reap`, and `workflow.command_interrupt_reap`
+   audit events) is `True` only when **both** OS group/job exit **and**
+   pipe EOF were observed. If a detached survivor keeps pipes open, if
+   Windows Job Object attachment failed before wrapper exit, or if
+   surviving processes cannot be confirmed dead, reader threads cancel
+   cleanly and close their read descriptors, `cleanup_confirmed` is
+   `False`, downstream `always_run` nodes are skipped, and
+   `bernstein workflow resume` refuses re-entry fail-closed (including
+   on malformed or tampered cleanup fields).
+
 ## Legacy DSL
 
 `bernstein workflow show <name>` inspects the older conditional-DAG DSL
