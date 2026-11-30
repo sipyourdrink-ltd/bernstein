@@ -6,6 +6,7 @@ import json
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -25,6 +26,12 @@ type RequestEndpoint = tuple[str, list[tuple[str, dict[str, Any]]]]
 @pytest.fixture
 def request_endpoint(monkeypatch: pytest.MonkeyPatch) -> Iterator[RequestEndpoint]:
     """Record serialized SDK requests without credentials or external services."""
+    # The repository's agents/ directory is importable as a namespace package
+    # even when the optional SDK is absent. Check its distribution first.
+    try:
+        version("openai-agents")
+    except PackageNotFoundError:
+        pytest.skip("requires the optional openai-agents SDK")
     sdk = pytest.importorskip("agents")
     openai = pytest.importorskip("openai")
     requests: list[tuple[str, dict[str, Any]]] = []
