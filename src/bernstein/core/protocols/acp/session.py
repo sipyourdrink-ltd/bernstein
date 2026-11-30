@@ -292,117 +292,161 @@ def save_persisted_session(session: ACPSession) -> Path | None:
     return target
 
 
+JournalStatIdentity = tuple[int, int]
+
+
+def resolve_session_journal_target(
+    sdd_dir: Path,
+    run_id: str,
+) -> tuple[Path | None, JournalStatIdentity | None, bool]:
+    """Resolve ``<sdd_dir>/runs/<run_id>/journal.jsonl`` and its ``(st_dev, st_ino)``.
+
+    Returns ``(journal_path, expected_inode, ok)``. ``ok`` is ``False`` when
+    *run_id* is unsafe, when any component (``.sdd``, ``runs``, ``<run_id>``, or
+    ``journal.jsonl``) is a symlink/junction/reparse point or resolves away from
+    its canonical segment name, or when ``journal.jsonl`` has ``st_ino == 0``,
+    ``st_nlink != 1``, or is non-regular (FIFO, directory, device).
+    ``(None, None, True)`` means no journal exists yet.
+    """
+    from bernstein.core.replay.journal import is_symlink_or_reparse_point
+
+    if run_id in {".", ".."} or not _SAFE_ID_RE.match(run_id):
+        return None, None, False
+    if is_symlink_or_reparse_point(sdd_dir):
+        return None, None, False
+    if not sdd_dir.exists():
+        return None, None, True
+    if not sdd_dir.is_dir():
+        return None, None, False
+
+    runs_dir = sdd_dir / "runs"
+    if is_symlink_or_reparse_point(runs_dir):
+        return None, None, False
+    if not runs_dir.exists():
+        return None, None, True
+    if not runs_dir.is_dir():
+        return None, None, False
+
+    run_dir = runs_dir / run_id
+    if is_symlink_or_reparse_point(run_dir):
+        return None, None, False
+    if not run_dir.exists():
+        try:
+            canonical_sdd = sdd_dir.resolve()
+            canonical_runs = runs_dir.resolve()
+        except OSError:
+            return None, None, False
+        if canonical_runs != canonical_sdd / "runs":
+            return None, None, False
+        return None, None, True
+    if not run_dir.is_dir():
+        return None, None, False
+
+    try:
+        canonical_sdd = sdd_dir.resolve()
+        canonical_runs = runs_dir.resolve()
+        canonical_run_dir = run_dir.resolve()
+        if canonical_runs != canonical_sdd / "runs":
+            return None, None, False
+        if canonical_run_dir != canonical_runs / run_id:
+            return None, None, False
+        jpath = contained_path(canonical_run_dir, JOURNAL_FILENAME, label="acp session journal")
+    except (OSError, ValueError, PathContainmentError):
+        return None, None, False
+    # ``contained_path`` follows links, so a ``journal.jsonl`` that is itself a
+    # symlink or reparse point resolves away from its canonical location; a
+    # looped link stays a symlink. Refuse both.
+    if jpath.parent != canonical_run_dir or jpath.name != JOURNAL_FILENAME or is_symlink_or_reparse_point(jpath):
+        return None, None, False
+    try:
+        st = jpath.lstat()
+    except FileNotFoundError:
+        return None, None, True
+    except OSError:
+        return None, None, False
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_ino == 0:
+        return None, None, False
+    return jpath, (st.st_dev, st.st_ino), True
+
+
 def resolve_session_journal_path(sdd_dir: Path, run_id: str) -> tuple[Path | None, bool]:
     """Resolve ``<sdd_dir>/runs/<run_id>/journal.jsonl`` contained strictly under ``<run_id>``.
 
     Returns ``(journal_path, ok)``. ``ok`` is ``False`` when *run_id* is unsafe,
     when any component (``.sdd``, ``runs``, ``<run_id>``, or ``journal.jsonl``)
     is a symlink or escapes ``<sdd_dir>/runs/<run_id>``, or when ``journal.jsonl``
-    is a hardlink (``st_nlink > 1``) or a non-regular entry such as a FIFO or a
+    is a hardlink (``st_nlink != 1``) or a non-regular entry such as a FIFO or a
     directory named ``journal.jsonl``. ``(None, True)`` means no journal exists
     yet.
     """
-    if run_id in {".", ".."} or not _SAFE_ID_RE.match(run_id):
-        return None, False
-    if sdd_dir.is_symlink():
-        return None, False
-    if not sdd_dir.exists():
-        return None, True
-    if not sdd_dir.is_dir():
-        return None, False
-
-    runs_dir = sdd_dir / "runs"
-    if runs_dir.is_symlink():
-        return None, False
-    if not runs_dir.exists():
-        return None, True
-    if not runs_dir.is_dir():
-        return None, False
-
-    run_dir = runs_dir / run_id
-    if run_dir.is_symlink():
-        return None, False
-    if not run_dir.exists():
-        return None, True
-    if not run_dir.is_dir():
-        return None, False
-
-    try:
-        canonical_run_dir = run_dir.resolve()
-        jpath = contained_path(canonical_run_dir, JOURNAL_FILENAME, label="acp session journal")
-    except (OSError, ValueError, PathContainmentError):
-        return None, False
-    # ``contained_path`` follows links, so a ``journal.jsonl`` that is itself a
-    # symlink - even one aimed at a sibling inside the run dir - resolves away
-    # from its own canonical location; a looped link stays a symlink. Refuse both.
-    if jpath.parent != canonical_run_dir or jpath.name != JOURNAL_FILENAME or jpath.is_symlink():
-        return None, False
-    try:
-        st = jpath.lstat()
-    except FileNotFoundError:
-        return None, True
-    except OSError:
-        return None, False
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
-        return None, False
-    return jpath, True
+    jpath, _inode, ok = resolve_session_journal_target(sdd_dir, run_id)
+    return jpath, ok
 
 
-def load_persisted_session(cwd: str, session_id: str) -> tuple[ACPSession | None, Path | None]:
-    """Load persisted :class:`ACPSession` and its ``journal.jsonl`` path from *cwd*.
+def load_persisted_session_target(
+    cwd: str,
+    session_id: str,
+) -> tuple[ACPSession | None, Path | None, JournalStatIdentity | None]:
+    """Load persisted :class:`ACPSession`, its ``journal.jsonl`` path, and ``(st_dev, st_ino)``.
 
     Only loads sessions explicitly persisted under ``<cwd>/.sdd/runtime/acp_sessions/``
     whose recorded ``session_id``, absolute canonical ``cwd``, and ``run_id`` match
     *session_id* and *cwd* (preventing non-ACP CLI run replay or cross-workspace rebinding).
     """
     if "\x00" in cwd:
-        return None, None
+        return None, None, None
     workdir = Path(cwd)
     if not workdir.is_absolute() or not workdir.is_dir():
-        return None, None
+        return None, None, None
 
     canonical_cwd = workdir.resolve()
     sdd_dir = canonical_cwd / ".sdd"
     meta_path = _persisted_session_path(canonical_cwd, session_id)
     if meta_path is None or not meta_path.is_file():
-        return None, None
+        return None, None, None
 
     try:
         raw = json.loads(meta_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
-            return None, None
+            return None, None, None
         raw_dict = cast("dict[str, Any]", raw)
         recorded_sid = raw_dict.get("session_id")
         recorded_cwd = raw_dict.get("cwd")
         if not isinstance(recorded_sid, str) or recorded_sid != session_id:
             logger.warning("acp.session metadata id mismatch in %s", meta_path)
-            return None, None
+            return None, None, None
         if not isinstance(recorded_cwd, str) or "\x00" in recorded_cwd:
             logger.warning("acp.session metadata invalid cwd in %s", meta_path)
-            return None, None
+            return None, None, None
         recorded_cwd_path = Path(recorded_cwd)
         if not recorded_cwd_path.is_absolute() or recorded_cwd_path.resolve() != canonical_cwd:
             logger.warning("acp.session metadata cwd mismatch in %s", meta_path)
-            return None, None
+            return None, None, None
 
         expected_run_id = sanitize_session_run_id(session_id)
         recorded_run_id = raw_dict.get("run_id")
         if recorded_run_id is not None and (not isinstance(recorded_run_id, str) or recorded_run_id != expected_run_id):
             logger.warning("acp.session metadata run_id mismatch in %s", meta_path)
-            return None, None
+            return None, None, None
 
         sess = ACPSession.from_persisted_dict(raw_dict, cwd_override=str(canonical_cwd))
         if sess.run_id != expected_run_id:
             logger.warning("acp.session resolved run_id mismatch in %s", meta_path)
-            return None, None
-        jpath, journal_ok = resolve_session_journal_path(sdd_dir, sess.run_id)
+            return None, None, None
+        jpath, expected_inode, journal_ok = resolve_session_journal_target(sdd_dir, sess.run_id)
         if not journal_ok:
             logger.warning("acp.session rejected uncontained journal for %s", meta_path)
-            return None, None
-        return sess, jpath
+            return None, None, None
+        return sess, jpath, expected_inode
     except (OSError, json.JSONDecodeError, KeyError, ValueError, TypeError) as exc:
         logger.warning("acp.session unreadable metadata %s: %s", meta_path, exc)
-        return None, None
+        return None, None, None
+
+
+def load_persisted_session(cwd: str, session_id: str) -> tuple[ACPSession | None, Path | None]:
+    """Load persisted :class:`ACPSession` and its ``journal.jsonl`` path from *cwd*."""
+    sess, jpath, _inode = load_persisted_session_target(cwd, session_id)
+    return sess, jpath
 
 
 class ACPSessionStore:
