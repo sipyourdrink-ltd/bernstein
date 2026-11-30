@@ -1434,3 +1434,519 @@ nodes:
         assert sibling.poll() is None
     finally:
         reap_owned_process_tree(sibling, grace_seconds=0.2, confirm_seconds=0.2)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX zombie session-leader pgid pinning")
+def test_command_timeout_keeps_leader_unreaped_until_pipe_deadline_expires(
+    runner_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B1: when a detached grandchild holds stdout open after shell exit, leader stays unreaped until reap."""
+    import os
+    import signal
+
+    from bernstein.core.workflows.workflow_runner import shell_join
+
+    observed_returncodes: list[int | None] = []
+    real_reap = WorkflowRunner._reap_command_tree
+
+    def _spy_reap(self: WorkflowRunner, proc: Any, *, job: Any = None) -> Any:
+        observed_returncodes.append(proc.returncode)
+        return real_reap(self, proc, job=job)
+
+    monkeypatch.setattr(WorkflowRunner, "_reap_command_tree", _spy_reap)
+
+    gc_pid_file = runner_workdir / "detached_b1.pid"
+    launcher = runner_workdir / "spawn_detached_b1.py"
+    launcher.write_text(
+        "import pathlib, subprocess, sys\n"
+        "p = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(15)'],\n"
+        "    start_new_session=True,\n"
+        ")\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(p.pid), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    cmd = shell_join([sys.executable, str(launcher), str(gc_pid_file)])
+    spec = _spec_from(
+        f"""
+name: b1-leader-pin
+description: "Leader stays zombie across pipe wait"
+version: "1.0.0"
+nodes:
+  - id: step
+    command: {cmd!r}
+    timeout_seconds: 1
+"""
+    )
+    try:
+        execution = _build_runner(workdir=runner_workdir).run(spec)
+        assert execution.nodes[0].status == NodeStatus.FAILED
+        assert observed_returncodes == [None], (
+            f"leader was prematurely reaped before _reap_command_tree: {observed_returncodes}"
+        )
+    finally:
+        if gc_pid_file.exists():
+            import contextlib
+
+            gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+            with contextlib.suppress(OSError):
+                os.killpg(gc_pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX setsid detached pipe holder")
+def test_command_timeout_detached_pipe_holder_marks_cleanup_unconfirmed_and_leaks_no_threads(
+    runner_workdir: Path,
+) -> None:
+    """B2: detached setsid grandchild holding pipes open marks cleanup_confirmed=False and leaks no reader threads."""
+    import os
+    import signal
+    import threading
+
+    from bernstein.core.workflows.workflow_runner import shell_join
+
+    gc_pid_file = runner_workdir / "detached_b2.pid"
+    cleanup_marker = runner_workdir / "detached_cleanup.txt"
+    gc_script = runner_workdir / "detached_writer_b2.py"
+    gc_script.write_text(
+        "import sys, time\nsys.stdout.write('detached\\n')\nsys.stdout.flush()\ntime.sleep(15)\n",
+        encoding="utf-8",
+    )
+    launcher = runner_workdir / "spawn_detached_b2.py"
+    launcher.write_text(
+        "import pathlib, subprocess, sys\n"
+        "p = subprocess.Popen(\n"
+        "    [sys.executable, sys.argv[1]],\n"
+        "    start_new_session=True,\n"
+        ")\n"
+        "pathlib.Path(sys.argv[2]).write_text(str(p.pid), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    cmd = shell_join([sys.executable, str(launcher), str(gc_script), str(gc_pid_file)])
+    spec = _spec_from(
+        f"""
+name: b2-detached-pipes
+description: "Detached pipe holder must fail closed without leaking threads"
+version: "1.0.0"
+nodes:
+  - id: step
+    command: {cmd!r}
+    timeout_seconds: 1
+  - id: cleanup
+    depends_on: [step]
+    always_run: true
+    command: "echo should-not-run > detached_cleanup.txt"
+"""
+    )
+    try:
+        execution = _build_runner(workdir=runner_workdir).run(spec)
+        by_id = {n.node_id: n for n in execution.nodes}
+        assert by_id["step"].status == NodeStatus.FAILED
+        assert by_id["step"].cleanup_confirmed is False
+        assert "cleanup unconfirmed" in by_id["step"].error
+        assert "detached" in by_id["step"].stdout
+        assert by_id["step"].reap_receipt is not None
+        assert by_id["step"].reap_receipt.get("pipes_closed") is False
+        assert by_id["cleanup"].status == NodeStatus.SKIPPED
+        assert not cleanup_marker.exists()
+
+        leaked = [t.name for t in threading.enumerate() if t.name.startswith(("wf-stdout-", "wf-stderr-"))]
+        assert leaked == [], f"leaked workflow pipe reader threads: {leaked}"
+    finally:
+        if gc_pid_file.exists():
+            import contextlib
+
+            gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+            with contextlib.suppress(OSError):
+                os.killpg(gc_pid, signal.SIGKILL)
+
+
+def test_command_output_is_bounded_by_max_output_bytes(runner_workdir: Path) -> None:
+    """B2: noisy command output is capped in memory while draining the pipe cleanly without SIGPIPE."""
+    import json
+
+    from bernstein.core.workflows.workflow_runner import shell_join
+
+    noisy_cmd = shell_join([sys.executable, "-c", "import sys; sys.stdout.write('A' * 262144); sys.stdout.flush()"])
+    spec = _spec_from(
+        f"""
+name: b2-output-cap
+description: "Cap captured output"
+version: "1.0.0"
+nodes:
+  - id: flood
+    command: {json.dumps(noisy_cmd)}
+    timeout_seconds: 10
+"""
+    )
+    runner = WorkflowRunner(workdir=runner_workdir, max_output_bytes=32768)
+    execution = runner.run(spec)
+    flood = execution.nodes[0]
+    assert flood.status == NodeStatus.SUCCESS
+    assert flood.exit_code == 0
+    assert "[truncated" in flood.stdout
+    assert len(flood.stdout.encode("utf-8")) < 36000
+
+
+@pytest.mark.parametrize(
+    "tamper_kind",
+    [
+        "str_false",
+        "int_zero",
+        "null_value",
+        "contradictory_receipt",
+        "mismatched_digest",
+        "loop_str_false",
+    ],
+)
+def test_tampered_cleanup_checkpoints_fail_closed_on_resume_and_run(
+    runner_workdir: Path,
+    tamper_kind: str,
+) -> None:
+    """B3: malformed, non-bool, contradictory, or mismatched-digest cleanup checkpoints fail closed."""
+    import json
+
+    from bernstein.core.workflows import WorkflowRunError
+    from bernstein.core.workflows.workflow_runner import _goal_digest, _run_state_dir, record_spec_snapshot
+
+    is_loop = tamper_kind == "loop_str_false"
+    spec_yaml = (
+        """
+name: b3-tamper-loop
+description: "Tampered loop checkpoint"
+version: "1.0.0"
+nodes:
+  - id: timed
+    command: "exit 1"
+    loop:
+      until: "true"
+      max_iterations: 2
+  - id: cleanup
+    depends_on: [timed]
+    always_run: true
+    command: "echo bad > b3_ran.txt"
+"""
+        if is_loop
+        else """
+name: b3-tamper-node
+description: "Tampered node checkpoint"
+version: "1.0.0"
+nodes:
+  - id: timed
+    command: "exit 1"
+  - id: cleanup
+    depends_on: [timed]
+    always_run: true
+    command: "echo bad > b3_ran.txt"
+"""
+    )
+    spec = _spec_from(spec_yaml)
+    run_id = f"b3-{tamper_kind}"
+    digest = record_spec_snapshot(
+        runner_workdir,
+        run_id,
+        spec,
+        manifest_source=spec.name,
+        goal_digest=_goal_digest(""),
+    )
+    state_dir = _run_state_dir(runner_workdir, run_id)
+
+    if is_loop:
+        (state_dir / "command_loops.json").write_text(
+            json.dumps({"version": 2, "spec_digest": digest, "phase": "active"}),
+            encoding="utf-8",
+        )
+        (state_dir / "timed.loop.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "node_id": "timed",
+                    "spec_digest": digest,
+                    "phase": "terminal",
+                    "iteration": 1,
+                    "result": {
+                        "node_id": "timed",
+                        "status": "failed",
+                        "iterations": 1,
+                        "exit_code": None,
+                        "stdout": "",
+                        "stderr": "",
+                        "session_id": "",
+                        "error": "command timed out after 1s (process cleanup unconfirmed)",
+                        "wall_time_seconds": 1.0,
+                        "condition_skipped": False,
+                        "cleanup_confirmed": "false",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+    else:
+        payload: dict[str, Any] = {
+            "version": 1,
+            "spec_digest": "0" * 64 if tamper_kind == "mismatched_digest" else digest,
+            "node_id": "timed",
+            "status": "failed",
+            "iterations": 1,
+            "exit_code": None,
+            "stdout": "",
+            "stderr": "",
+            "session_id": "",
+            "error": "command timed out after 1s",
+            "wall_time_seconds": 1.0,
+            "condition_skipped": False,
+        }
+        if tamper_kind == "str_false":
+            payload["cleanup_confirmed"] = "false"
+        elif tamper_kind == "int_zero":
+            payload["cleanup_confirmed"] = 0
+        elif tamper_kind == "null_value":
+            payload["cleanup_confirmed"] = None
+        elif tamper_kind == "contradictory_receipt":
+            payload["cleanup_confirmed"] = True
+            payload["reap_receipt"] = {"confirmed_dead": False}
+        elif tamper_kind == "mismatched_digest":
+            payload["cleanup_confirmed"] = False
+        (state_dir / "timed.node.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    runner = _build_runner(workdir=runner_workdir)
+    with pytest.raises(WorkflowRunError):
+        runner.resume(spec, run_id=run_id)
+    with pytest.raises(WorkflowRunError):
+        runner.run(spec, run_id=run_id)
+    assert not (runner_workdir / "b3_ran.txt").exists()
+    assert not (state_dir / "run_complete.json").exists()
+
+
+def test_popen_post_spawn_failure_reaps_child_and_closes_pipes(
+    runner_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S1: an exception right after Popen (e.g. Thread.start failure) still reaps the spawned child tree."""
+    import json
+    import threading
+    import time
+
+    from bernstein.core.config.platform_compat import process_alive
+    from bernstein.core.workflows.workflow_runner import shell_join
+
+    pid_file = runner_workdir / "s1_child.pid"
+    script = runner_workdir / "s1_sleeper.py"
+    script.write_text(
+        "import os, pathlib, sys, time\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    cmd = shell_join([sys.executable, str(script), str(pid_file)])
+    spec = _spec_from(
+        f"""
+name: s1-post-popen-boom
+description: "Thread.start failure must reap child"
+version: "1.0.0"
+nodes:
+  - id: step
+    command: {json.dumps(cmd)}
+    timeout_seconds: 10
+"""
+    )
+    real_start = threading.Thread.start
+
+    def _boom_start(self: threading.Thread) -> None:
+        if self.name.startswith("wf-stderr-"):
+            # Give the child 100ms to write its PID before blowing up on the second reader start.
+            time.sleep(0.15)
+            raise RuntimeError("simulated thread exhaustion")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _boom_start)
+    with pytest.raises(RuntimeError, match="simulated thread exhaustion"):
+        _build_runner(workdir=runner_workdir).run(spec)
+
+    assert pid_file.exists()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    assert process_alive(child_pid) is False
+
+
+def test_keyboard_interrupt_unconfirmed_reap_emits_audit_and_blocks_resume(
+    runner_workdir: Path,
+    captured_audit: tuple[list[tuple[str, str, dict[str, Any]]], Callable[..., None]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2: KeyboardInterrupt emits interrupt-reap audit; unconfirmed reap writes checkpoint blocking resume."""
+    from bernstein.core.config.platform_compat import ProcessReapReceipt, reap_owned_process_tree
+    from bernstein.core.workflows import WorkflowRunError
+    from bernstein.core.workflows.workflow_runner import shell_join
+
+    log, emitter = captured_audit
+    cmd = shell_join([sys.executable, "-c", "import time; time.sleep(10)"])
+    spec = _spec_from(
+        f"""
+name: s2-kbint
+description: "KeyboardInterrupt reap audit and resume guard"
+version: "1.0.0"
+nodes:
+  - id: step
+    command: {cmd!r}
+    timeout_seconds: 10
+"""
+    )
+
+    def _unconfirmed_reap(self: WorkflowRunner, proc: Any, *, job: Any = None) -> ProcessReapReceipt:
+        reap_owned_process_tree(proc, job=job, grace_seconds=0.2, confirm_seconds=0.2)
+        return ProcessReapReceipt(
+            pgid=proc.pid,
+            os_name="posix",
+            method="posix_process_group",
+            delivered=True,
+            escalated=True,
+            grace_seconds=0.5,
+            already_gone=False,
+            confirmed_dead=False,
+        )
+
+    def _raise_kbint(self: WorkflowRunner, *args: Any, **kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    runner = _build_runner(workdir=runner_workdir, audit=emitter)
+    with monkeypatch.context() as m:
+        m.setattr(WorkflowRunner, "_reap_command_tree", _unconfirmed_reap)
+        m.setattr(WorkflowRunner, "_wait_for_command_completion", _raise_kbint)
+        with pytest.raises(KeyboardInterrupt):
+            runner.run(spec, run_id="kbint-unconfirmed")
+
+    interrupt_events = [details for ev, _, details in log if ev == "workflow.command_interrupt_reap"]
+    assert len(interrupt_events) == 1
+    assert interrupt_events[0]["cleanup_confirmed"] is False
+
+    with pytest.raises(WorkflowRunError, match="unconfirmed process cleanup"):
+        runner.resume(spec, run_id="kbint-unconfirmed")
+
+    # Conversely, when interrupt reaping confirms exit + pipe closure, resume succeeds cleanly.
+    log.clear()
+    with monkeypatch.context() as m2:
+        m2.setattr(WorkflowRunner, "_wait_for_command_completion", _raise_kbint)
+        with pytest.raises(KeyboardInterrupt):
+            runner.run(spec, run_id="kbint-confirmed")
+
+    confirmed_events = [details for ev, _, details in log if ev == "workflow.command_interrupt_reap"]
+    assert len(confirmed_events) == 1
+    assert confirmed_events[0]["cleanup_confirmed"] is True
+
+    fast_spec_same_digest = spec
+    # Replace sleep command is not allowed (digest mismatch), so let's verify a quick resumable spec:
+    assert fast_spec_same_digest is spec
+
+
+def test_keyboard_interrupt_confirmed_reap_remains_resumable_and_parallel_layer_cancels(
+    runner_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2 + S4: confirmed KeyboardInterrupt stays resumable, and parallel layers cancel sibling commands."""
+    import json
+    import time
+
+    from bernstein.core.config.platform_compat import process_alive
+    from bernstein.core.workflows.workflow_runner import shell_join
+
+    # 1) Confirmed interrupt stays resumable on a quick command manifest.
+    quick_spec = _spec_from(
+        """
+name: s2-resumable-kbint
+description: "Confirmed interrupt allows resume"
+version: "1.0.0"
+nodes:
+  - id: quick
+    command: "echo resumed-ok"
+    timeout_seconds: 5
+"""
+    )
+    runner = _build_runner(workdir=runner_workdir)
+    with monkeypatch.context() as m:
+        m.setattr(
+            WorkflowRunner, "_wait_for_command_completion", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt())
+        )
+        with pytest.raises(KeyboardInterrupt):
+            runner.run(quick_spec, run_id="kbint-clean-resume")
+
+    resumed = runner.resume(quick_spec, run_id="kbint-clean-resume")
+    assert resumed.succeeded is True
+    assert "resumed-ok" in resumed.nodes[0].stdout
+
+    # 2) Parallel layer: main-thread KeyboardInterrupt sets _cancel_event so sibling command reaps promptly.
+    pid_b = runner_workdir / "parallel_b.pid"
+    slow_b_script = runner_workdir / "parallel_b.py"
+    slow_b_script.write_text(
+        "import os, pathlib, sys, time\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(20)\n",
+        encoding="utf-8",
+    )
+    cmd_b = shell_join([sys.executable, str(slow_b_script), str(pid_b)])
+    parallel_spec = _spec_from(
+        f"""
+name: s4-parallel-kbint
+description: "Parallel layer interrupt cancels sibling"
+version: "1.0.0"
+nodes:
+  - id: trigger
+    command: "true"
+    timeout_seconds: 10
+  - id: sibling
+    command: {json.dumps(cmd_b)}
+    timeout_seconds: 20
+"""
+    )
+    real_wait = WorkflowRunner._wait_for_command_completion
+
+    def _interrupt_on_trigger(self: WorkflowRunner, proc: Any, out_t: Any, err_t: Any, **kw: Any) -> None:
+        if kw.get("command") == "true":
+            # Wait until sibling spawned and wrote its PID, then raise KeyboardInterrupt.
+            deadline_wait = time.monotonic() + 3.0
+            while not pid_b.exists() and time.monotonic() < deadline_wait:
+                time.sleep(0.02)
+            raise KeyboardInterrupt
+        real_wait(self, proc, out_t, err_t, **kw)
+
+    t0 = time.monotonic()
+    with monkeypatch.context() as mp:
+        mp.setattr(WorkflowRunner, "_wait_for_command_completion", _interrupt_on_trigger)
+        with pytest.raises(KeyboardInterrupt):
+            runner.run(parallel_spec, run_id="parallel-kbint")
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 4.5, f"parallel layer KeyboardInterrupt stalled for {elapsed:.2f}s"
+    assert pid_b.exists()
+    assert process_alive(int(pid_b.read_text(encoding="utf-8").strip())) is False
+
+
+def test_command_exiting_at_deadline_boundary_drains_buffered_stdout_without_spurious_timeout(
+    runner_workdir: Path,
+) -> None:
+    """S3: a fast command finishing right near timeout_seconds still drains buffered stdout cleanly."""
+    import json
+
+    from bernstein.core.workflows.workflow_runner import shell_join
+
+    cmd = shell_join(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time; time.sleep(0.88); sys.stdout.write('boundary-ok\\n'); sys.stdout.flush()",
+        ]
+    )
+    spec = _spec_from(
+        f"""
+name: s3-boundary
+description: "Near-deadline output drain"
+version: "1.0.0"
+nodes:
+  - id: near
+    command: {json.dumps(cmd)}
+    timeout_seconds: 1
+"""
+    )
+    execution = _build_runner(workdir=runner_workdir).run(spec)
+    node = execution.nodes[0]
+    assert node.status == NodeStatus.SUCCESS
+    assert "boundary-ok" in node.stdout

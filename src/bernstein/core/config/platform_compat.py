@@ -875,30 +875,96 @@ def reap_owned_process_tree(
     if IS_WINDOWS:
         if pgid <= 0:
             return _receipt(delivered=False, escalated=False)
+        leader_already_reaped = proc.returncode is not None
+        if not leader_already_reaped:
+            _poll_leader()
+            leader_already_reaped = proc.returncode is not None
+
+        job_supervised = job is not None and job.assigned
         receipt = reap_process_group(pgid, grace_seconds=grace_seconds, poll_interval=poll_interval)
-        job_active = job is not None and job.active
-        job_killed = False
-        if job is not None and job_active:
-            job_killed = job.terminate()
+
+        if not job_supervised:
+            # If the caller supplied a Job Object that failed to attach, or if
+            # the lead wrapper had already exited without Job Object supervision,
+            # Windows cannot observe or terminate orphaned descendants.
+            if job is not None or leader_already_reaped or receipt.already_gone:
+                return _receipt(
+                    delivered=receipt.delivered,
+                    escalated=receipt.escalated,
+                    already_gone=False,
+                    confirmed_dead=False,
+                )
+            _poll_leader()
+            return ProcessReapReceipt(
+                pgid=pgid,
+                os_name=receipt.os_name,
+                method=receipt.method,
+                delivered=receipt.delivered,
+                escalated=receipt.escalated,
+                grace_seconds=grace_seconds,
+                already_gone=receipt.already_gone,
+                confirmed_dead=receipt.confirmed_dead,
+            )
+
+        assert job is not None
+        active = job.active_processes()
+        if active == 0:
+            # Graceful tree stop (or natural exit) left zero processes in the job;
+            # do not force-escalate via TerminateJobObject (N5).
+            _poll_leader()
+            if proc.returncode is None and confirm_seconds > 0:
+                win_deadline = time.monotonic() + confirm_seconds
+                while time.monotonic() < win_deadline:
+                    _poll_leader()
+                    if proc.returncode is not None:
+                        break
+                    time.sleep(poll_interval)
+            confirmed = receipt.confirmed_dead or proc.returncode is not None
+            return ProcessReapReceipt(
+                pgid=pgid,
+                os_name=receipt.os_name,
+                method=receipt.method,
+                delivered=receipt.delivered,
+                escalated=receipt.escalated,
+                grace_seconds=grace_seconds,
+                already_gone=receipt.already_gone,
+                confirmed_dead=confirmed,
+            )
+
+        job_killed = job.terminate()
         _poll_leader()
-        if proc.returncode is None and confirm_seconds > 0:
+        final_active = job.active_processes() if job_killed else active
+        if job_killed and confirm_seconds > 0 and (proc.returncode is None or final_active != 0):
             win_deadline = time.monotonic() + confirm_seconds
             while time.monotonic() < win_deadline:
                 _poll_leader()
-                if proc.returncode is not None:
+                final_active = job.active_processes()
+                if proc.returncode is not None and final_active == 0:
                     break
                 time.sleep(poll_interval)
-        confirmed = (receipt.confirmed_dead or proc.returncode is not None) and (not job_active or job_killed)
+            _poll_leader()
+            if final_active != 0:
+                final_active = job.active_processes()
+
+        confirmed = bool(job_killed) and final_active == 0 and (receipt.confirmed_dead or proc.returncode is not None)
         return ProcessReapReceipt(
             pgid=pgid,
             os_name=receipt.os_name,
             method=receipt.method,
-            delivered=receipt.delivered or job_killed,
-            escalated=receipt.escalated or job_killed,
+            delivered=receipt.delivered or bool(job_killed),
+            escalated=True,
             grace_seconds=grace_seconds,
-            already_gone=receipt.already_gone and not job_killed,
+            already_gone=False,
             confirmed_dead=confirmed,
         )
+
+    if proc.returncode is not None:
+        logger.warning(
+            "Refusing to signal process group %d after leader already reaped (returncode=%r)",
+            pgid,
+            proc.returncode,
+        )
+        return _receipt(delivered=False, escalated=False, already_gone=False, confirmed_dead=False)
 
     my_pgid = os.getpgrp() if hasattr(os, "getpgrp") else -1
     if pgid <= 1 or pgid == my_pgid:
@@ -909,10 +975,8 @@ def reap_owned_process_tree(
         )
         return _receipt(delivered=False, escalated=False)
 
-    _poll_leader()
-    if _group_observed_gone(pgid):
-        return _receipt(delivered=False, escalated=False, already_gone=True, confirmed_dead=True)
-
+    # Deliver SIGTERM before polling proc so an exited zombie leader still pins
+    # pgid in the kernel at signal delivery time (B1).
     if not kill_process_group(pgid, signal.SIGTERM):
         _poll_leader()
         gone = _group_observed_gone(pgid)
@@ -1556,6 +1620,7 @@ def process_group_popen_kwargs() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 # Win32 constants used by the Job Object primitives.
+_WIN_JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
 _WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _WIN_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _WIN_PROCESS_SET_QUOTA = 0x0100
@@ -1643,11 +1708,17 @@ class WindowsJobObject:
 
     def __init__(self) -> None:
         self._handle: int | None = None
+        self._assigned: bool = False
 
     @property
     def active(self) -> bool:
         """Return ``True`` when this instance holds an open Job Object handle."""
         return self._handle is not None
+
+    @property
+    def assigned(self) -> bool:
+        """Return ``True`` when at least one process was assigned to this open job."""
+        return self._handle is not None and self._assigned
 
     @staticmethod
     def available() -> bool:
@@ -1665,6 +1736,8 @@ class WindowsJobObject:
             ``True`` when the job was created and configured.
         """
         self._require_windows()
+        if self._handle is not None:
+            self.close()
         import ctypes
 
         kernel32 = _win_kernel32()
@@ -1684,6 +1757,7 @@ class WindowsJobObject:
             kernel32.CloseHandle(handle)
             return False
         self._handle = int(handle)
+        self._assigned = False
         return True
 
     def assign(self, pid: int) -> bool:
@@ -1707,9 +1781,54 @@ class WindowsJobObject:
         if not proc:
             return False
         try:
-            return bool(kernel32.AssignProcessToJobObject(self._handle, proc))
+            joined = bool(kernel32.AssignProcessToJobObject(self._handle, proc))
+            if joined:
+                self._assigned = True
+            return joined
         finally:
             kernel32.CloseHandle(proc)
+
+    def active_processes(self) -> int | None:
+        """Query the number of active processes currently inside this Job Object.
+
+        Returns:
+            Active process count (``0`` once every member has exited), or
+            ``None`` when the job is closed or ``QueryInformationJobObject``
+            failed to observe the job state.
+        """
+        self._require_windows()
+        if self._handle is None:
+            return None
+        import ctypes
+
+        class _JobBasicAccountingInfo(ctypes.Structure):
+            _fields_ = (
+                ("TotalUserTime", ctypes.c_int64),
+                ("TotalKernelTime", ctypes.c_int64),
+                ("ThisPeriodTotalUserTime", ctypes.c_int64),
+                ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+                ("TotalPageFaultCount", ctypes.c_uint32),
+                ("TotalProcesses", ctypes.c_uint32),
+                ("ActiveProcesses", ctypes.c_uint32),
+                ("TotalTerminatedProcesses", ctypes.c_uint32),
+            )
+
+        info = _JobBasicAccountingInfo()
+        kernel32 = _win_kernel32()
+        try:
+            ok = kernel32.QueryInformationJobObject(
+                self._handle,
+                _WIN_JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+                None,
+            )
+        except Exception as exc:
+            logger.debug("QueryInformationJobObject failed: %s", exc)
+            return None
+        if not ok:
+            return None
+        return int(info.ActiveProcesses)
 
     def terminate(self, exit_code: int = 1) -> bool:
         """Terminate every process in the job in a single kernel call.
@@ -1732,11 +1851,15 @@ class WindowsJobObject:
         With ``KILL_ON_JOB_CLOSE`` set, closing the last handle also
         terminates any processes still in the job.
         """
-        if self._handle is None:
+        handle, self._handle = self._handle, None
+        self._assigned = False
+        if handle is None:
             return
         if IS_WINDOWS:
-            _win_kernel32().CloseHandle(self._handle)
-        self._handle = None
+            try:
+                _win_kernel32().CloseHandle(handle)
+            except Exception as exc:  # pragma: no cover - teardown must not raise
+                logger.debug("Could not close job handle %d: %s", handle, exc)
 
     def __enter__(self) -> WindowsJobObject:
         return self
