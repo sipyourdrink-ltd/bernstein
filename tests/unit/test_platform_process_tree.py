@@ -27,6 +27,7 @@ from bernstein.core.platform_compat import (
     kill_process_group_graceful,
     process_group_alive,
     process_group_popen_kwargs,
+    reap_owned_process_tree,
     reap_process_group,
 )
 
@@ -452,3 +453,74 @@ class TestAdapterKillReceipt:
         assert isinstance(receipt, ProcessReapReceipt)
         assert receipt.pgid == 31337
         assert receipt.delivered is False
+
+
+# ---------------------------------------------------------------------------
+# reap_owned_process_tree
+# ---------------------------------------------------------------------------
+
+
+class TestReapOwnedProcessTree:
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX session-leader zombie reap")
+    def test_posix_graceful_exit_reaps_zombie_leader_without_sigkill(self) -> None:
+        """Polling proc.poll() clears the zombie leader so SIGTERM confirms exit without SIGKILL."""
+        import sys
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **process_group_popen_kwargs(),  # type: ignore[arg-type]
+        )
+        receipt = reap_owned_process_tree(proc, grace_seconds=0.8, confirm_seconds=0.3, poll_interval=0.02)
+        assert receipt.delivered is True
+        assert receipt.escalated is False
+        assert receipt.confirmed_dead is True
+        assert proc.returncode is not None
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX caller-pgid safety guard")
+    def test_posix_refuses_caller_own_pgid(self) -> None:
+        """Never signals pgid <= 1 or the caller's own process group."""
+        import os
+
+        fake_proc = MagicMock()
+        fake_proc.pid = os.getpgrp()
+        with patch(f"{_PC}.kill_process_group") as mock_kpg:
+            receipt = reap_owned_process_tree(fake_proc)
+        mock_kpg.assert_not_called()
+        assert receipt.delivered is False
+        assert receipt.confirmed_dead is False
+
+    @patch(f"{_PC}.IS_WINDOWS", True)
+    def test_windows_terminates_active_job_even_after_leader_exits(self) -> None:
+        """When the lead shell wrapper already exited, an active Job Object still terminates descendants."""
+        fake_proc = MagicMock()
+        fake_proc.pid = 7788
+        fake_proc.returncode = 0
+        fake_proc.poll.return_value = 0
+
+        lead_receipt = ProcessReapReceipt(
+            pgid=7788,
+            os_name="windows",
+            method="windows_process_tree",
+            delivered=False,
+            escalated=False,
+            grace_seconds=0.5,
+            already_gone=True,
+            confirmed_dead=True,
+        )
+        kernel32 = MagicMock()
+        kernel32.CreateJobObjectW.return_value = 9001
+        kernel32.SetInformationJobObject.return_value = 1
+        kernel32.TerminateJobObject.return_value = 1
+        with (
+            patch(f"{_PC}._win_kernel32", return_value=kernel32),
+            patch(f"{_PC}.reap_process_group", return_value=lead_receipt),
+        ):
+            with WindowsJobObject() as job:
+                assert job.create() is True
+                receipt = reap_owned_process_tree(fake_proc, job=job, grace_seconds=0.1, confirm_seconds=0.1)
+        kernel32.TerminateJobObject.assert_called_once_with(9001, 1)
+        assert receipt.delivered is True
+        assert receipt.escalated is True
+        assert receipt.confirmed_dead is True

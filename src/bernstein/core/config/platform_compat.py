@@ -812,6 +812,149 @@ def reap_process_group(
         )
 
 
+def reap_owned_process_tree(
+    proc: subprocess.Popen[Any],
+    *,
+    job: WindowsJobObject | None = None,
+    grace_seconds: float = 0.5,
+    confirm_seconds: float = 0.5,
+    poll_interval: float = 0.02,
+) -> ProcessReapReceipt:
+    """Reap a child ``Popen`` launched in its own process group or Windows Job.
+
+    Unlike :func:`reap_process_group`, the caller here is the direct parent of
+    *proc* (spawned with :func:`process_group_popen_kwargs`).  Holding *proc*
+    eliminates PID/PGID reuse for the entire reap window and lets each poll
+    tick reap a zombie group leader via ``proc.poll()``.  Without that
+    ``poll()``, an exited POSIX session leader stays a zombie in *pgid* so
+    ``killpg(pgid, 0)`` continues reporting a live/unobservable group across
+    both the ``SIGTERM`` grace window and post-``SIGKILL`` confirmation.
+
+    On Windows, if *job* holds an active :class:`WindowsJobObject`, the job is
+    also terminated so grandchildren that outlived the lead shell wrapper are
+    reaped even when ``taskkill /T`` can no longer walk the exited parent's PID.
+
+    Args:
+        proc: Direct child ``Popen`` started in an isolated group/session.
+        job: Optional :class:`WindowsJobObject` supervising *proc* on Windows.
+        grace_seconds: Grace window after ``SIGTERM`` before ``SIGKILL``.
+        confirm_seconds: Bounded observation window after force-kill delivery
+            for the kernel to finish tearing down group members.
+        poll_interval: Sleep interval between liveness/confirmation polls.
+
+    Returns:
+        A :class:`ProcessReapReceipt` whose ``confirmed_dead`` is ``True``
+        only when group/tree exit was affirmatively observed.
+    """
+    pgid = proc.pid
+    os_name = _detect_os_name()
+    method = _REAP_METHOD_WINDOWS if IS_WINDOWS else _REAP_METHOD_POSIX
+
+    def _receipt(
+        *,
+        delivered: bool,
+        escalated: bool,
+        already_gone: bool = False,
+        confirmed_dead: bool = False,
+    ) -> ProcessReapReceipt:
+        return ProcessReapReceipt(
+            pgid=pgid,
+            os_name=os_name,
+            method=method,
+            delivered=delivered,
+            escalated=escalated,
+            grace_seconds=grace_seconds,
+            already_gone=already_gone,
+            confirmed_dead=confirmed_dead,
+        )
+
+    def _poll_leader() -> None:
+        with contextlib.suppress(OSError):
+            proc.poll()
+
+    if IS_WINDOWS:
+        if pgid <= 0:
+            return _receipt(delivered=False, escalated=False)
+        receipt = reap_process_group(pgid, grace_seconds=grace_seconds, poll_interval=poll_interval)
+        job_active = job is not None and job.active
+        job_killed = False
+        if job is not None and job_active:
+            job_killed = job.terminate()
+        _poll_leader()
+        if proc.returncode is None and confirm_seconds > 0:
+            win_deadline = time.monotonic() + confirm_seconds
+            while time.monotonic() < win_deadline:
+                _poll_leader()
+                if proc.returncode is not None:
+                    break
+                time.sleep(poll_interval)
+        confirmed = (receipt.confirmed_dead or proc.returncode is not None) and (not job_active or job_killed)
+        return ProcessReapReceipt(
+            pgid=pgid,
+            os_name=receipt.os_name,
+            method=receipt.method,
+            delivered=receipt.delivered or job_killed,
+            escalated=receipt.escalated or job_killed,
+            grace_seconds=grace_seconds,
+            already_gone=receipt.already_gone and not job_killed,
+            confirmed_dead=confirmed,
+        )
+
+    my_pgid = os.getpgrp() if hasattr(os, "getpgrp") else -1
+    if pgid <= 1 or pgid == my_pgid:
+        logger.warning(
+            "Refusing to reap non-isolated process group %d (caller pgid=%d)",
+            pgid,
+            my_pgid,
+        )
+        return _receipt(delivered=False, escalated=False)
+
+    _poll_leader()
+    if _group_observed_gone(pgid):
+        return _receipt(delivered=False, escalated=False, already_gone=True, confirmed_dead=True)
+
+    if not kill_process_group(pgid, signal.SIGTERM):
+        _poll_leader()
+        gone = _group_observed_gone(pgid)
+        return _receipt(delivered=False, escalated=False, already_gone=gone, confirmed_dead=gone)
+
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        _poll_leader()
+        if _group_observed_gone(pgid):
+            return _receipt(delivered=True, escalated=False, confirmed_dead=True)
+        time.sleep(poll_interval)
+
+    _poll_leader()
+    if _group_observed_gone(pgid):
+        return _receipt(delivered=True, escalated=False, confirmed_dead=True)
+
+    logger.warning(
+        "Process group %d did not exit within %.1fs of SIGTERM; sending SIGKILL",
+        pgid,
+        grace_seconds,
+    )
+    kill_sig = signal.SIGKILL if is_signal_supported("SIGKILL") else 9
+    forced = kill_process_group(pgid, kill_sig)
+    if not forced and proc.returncode is None:
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+    confirm_deadline = time.monotonic() + max(0.0, confirm_seconds)
+    while time.monotonic() < confirm_deadline:
+        _poll_leader()
+        if _group_observed_gone(pgid):
+            return _receipt(delivered=True, escalated=True, confirmed_dead=True)
+        time.sleep(poll_interval)
+
+    _poll_leader()
+    return _receipt(
+        delivered=True,
+        escalated=True,
+        confirmed_dead=_group_observed_gone(pgid),
+    )
+
+
 def process_alive(pid: int | None) -> bool:
     """Check whether a process is still running, cross-platform.
 
@@ -1500,6 +1643,11 @@ class WindowsJobObject:
 
     def __init__(self) -> None:
         self._handle: int | None = None
+
+    @property
+    def active(self) -> bool:
+        """Return ``True`` when this instance holds an open Job Object handle."""
+        return self._handle is not None
 
     @staticmethod
     def available() -> bool:

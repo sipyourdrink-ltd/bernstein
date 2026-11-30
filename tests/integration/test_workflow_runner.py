@@ -1180,3 +1180,257 @@ nodes:
     assert by_id["receipt"].status == NodeStatus.SKIPPED
     assert (runner_workdir / "cleanup.txt").read_text().strip() == "resumed-cleanup"
     assert not (runner_workdir / "receipt.txt").exists()
+
+
+# ---------------------------------------------------------------------------
+# Command-node timeout process-tree cleanup (#8256)
+# ---------------------------------------------------------------------------
+
+
+def test_command_timeout_reaps_descendant_before_late_workspace_write(runner_workdir: Path) -> None:
+    """A timed-out command node reaps child processes so they cannot mutate the workspace later."""
+    import time
+
+    from bernstein.core.config.platform_compat import process_alive
+    from bernstein.core.workflows.workflow_runner import shell_join
+
+    pid_file = runner_workdir / "child.pid"
+    late_file = runner_workdir / "late.txt"
+    script = runner_workdir / "slow_writer.py"
+    script.write_text(
+        "import os, pathlib, sys, time\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(2.0)\n"
+        "pathlib.Path(sys.argv[2]).write_text('escaped', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    cmd = f"{shell_join([sys.executable, str(script), str(pid_file), str(late_file)])}; true"
+    spec = _spec_from(
+        f"""
+name: timeout-reap-child
+description: "Descendant must not write after timeout"
+version: "1.0.0"
+nodes:
+  - id: step
+    command: {cmd!r}
+    timeout_seconds: 1
+"""
+    )
+    runner = _build_runner(workdir=runner_workdir)
+    execution = runner.run(spec)
+    step = execution.nodes[0]
+
+    assert execution.succeeded is False
+    assert step.status == NodeStatus.FAILED
+    assert step.exit_code is None
+    assert "timed out" in step.error
+
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    # Sleep past the child's 2.0s write deadline to prove no post-timeout write occurs.
+    time.sleep(1.3)
+    assert not late_file.exists()
+    assert process_alive(child_pid) is False
+
+    assert step.cleanup_confirmed is True
+    assert step.reap_receipt is not None
+    assert step.reap_receipt["confirmed_dead"] is True
+
+
+def test_command_timeout_does_not_hang_on_grandchild_holding_inherited_pipes(runner_workdir: Path) -> None:
+    """A grandchild inheriting stdout/stderr after shell exit cannot stall timeout cleanup."""
+    import time
+
+    from bernstein.core.config.platform_compat import process_alive
+    from bernstein.core.workflows.workflow_runner import shell_join
+
+    pid_file = runner_workdir / "grandchild.pid"
+    grandchild_script = runner_workdir / "grandchild.py"
+    grandchild_script.write_text(
+        "import os, pathlib, sys, time\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "sys.stdout.write('before-timeout\\n')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(12.0)\n",
+        encoding="utf-8",
+    )
+    launcher_script = runner_workdir / "launcher.py"
+    launcher_script.write_text(
+        "import subprocess, sys, time\nsubprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\ntime.sleep(0.1)\n",
+        encoding="utf-8",
+    )
+    cmd = shell_join([sys.executable, str(launcher_script), str(grandchild_script), str(pid_file)])
+    spec = _spec_from(
+        f"""
+name: timeout-inherited-pipes
+description: "Backgrounded grandchild keeps pipes open"
+version: "1.0.0"
+nodes:
+  - id: step
+    command: {cmd!r}
+    timeout_seconds: 1
+"""
+    )
+    runner = _build_runner(workdir=runner_workdir)
+    started = time.monotonic()
+    execution = runner.run(spec)
+    elapsed = time.monotonic() - started
+    step = execution.nodes[0]
+
+    assert elapsed < 4.5, f"runner stalled for {elapsed:.2f}s waiting on inherited pipe"
+    assert step.status == NodeStatus.FAILED
+    assert step.exit_code is None
+    assert "before-timeout" in step.stdout
+    assert step.cleanup_confirmed is True
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    assert process_alive(grandchild_pid) is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM/SIGKILL escalation")
+def test_command_timeout_escalates_to_sigkill_when_descendant_ignores_sigterm(runner_workdir: Path) -> None:
+    """A descendant ignoring SIGTERM is escalated to SIGKILL before writing post-timeout state."""
+    import time
+
+    from bernstein.core.config.platform_compat import process_alive
+    from bernstein.core.workflows.workflow_runner import shell_join
+
+    pid_file = runner_workdir / "stubborn.pid"
+    sentinel = runner_workdir / "stubborn_wrote.txt"
+    script = runner_workdir / "stubborn.py"
+    script.write_text(
+        "import os, pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(2.5)\n"
+        "pathlib.Path(sys.argv[2]).write_text('survived', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    cmd = shell_join([sys.executable, str(script), str(pid_file), str(sentinel)])
+    spec = _spec_from(
+        f"""
+name: timeout-sigkill-escalation
+description: "SIGTERM-ignoring child must be SIGKILLed"
+version: "1.0.0"
+nodes:
+  - id: stubborn
+    command: {cmd!r}
+    timeout_seconds: 1
+"""
+    )
+    runner = _build_runner(workdir=runner_workdir)
+    execution = runner.run(spec)
+    node = execution.nodes[0]
+
+    assert node.status == NodeStatus.FAILED
+    assert node.cleanup_confirmed is True
+    assert node.reap_receipt is not None
+    assert node.reap_receipt["escalated"] is True
+    assert node.reap_receipt["confirmed_dead"] is True
+    stubborn_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    assert process_alive(stubborn_pid) is False
+    time.sleep(1.5)
+    assert not sentinel.exists()
+
+
+def test_command_timeout_unconfirmed_cleanup_blocks_always_run_and_resume(
+    runner_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unconfirmed timeout cleanup surfaces clearly, skips always_run, and refuses unsafe resume."""
+    from bernstein.core.config.platform_compat import ProcessReapReceipt, reap_owned_process_tree
+    from bernstein.core.workflows import WorkflowRunError
+    from bernstein.core.workflows.workflow_runner import RUN_COMPLETE_FILE, _run_state_dir, shell_join
+
+    def _fake_unconfirmed_reap(self: WorkflowRunner, proc: Any, *, job: Any = None) -> ProcessReapReceipt:
+        # Actually reap the real test sleep process so we leave no orphan in test runners,
+        # then return an unconfirmed receipt to verify the runner's fail-closed contract.
+        reap_owned_process_tree(proc, job=job, grace_seconds=0.2, confirm_seconds=0.2)
+        return ProcessReapReceipt(
+            pgid=proc.pid,
+            os_name="posix",
+            method="posix_process_group",
+            delivered=True,
+            escalated=True,
+            grace_seconds=0.5,
+            already_gone=False,
+            confirmed_dead=False,
+        )
+
+    monkeypatch.setattr(WorkflowRunner, "_reap_command_tree", _fake_unconfirmed_reap)
+
+    cleanup_marker = runner_workdir / "always_ran.txt"
+    timed_cmd = shell_join([sys.executable, "-c", "import time; time.sleep(5)"])
+    spec = _spec_from(
+        f"""
+name: unconfirmed-cleanup
+description: "Unconfirmed survivor blocks always_run and resume"
+version: "1.0.0"
+nodes:
+  - id: timed
+    command: {timed_cmd!r}
+    timeout_seconds: 1
+  - id: cleanup
+    depends_on: [timed]
+    always_run: true
+    command: "echo ran > always_ran.txt"
+"""
+    )
+    run_id = "unconfirmed-run-1"
+    runner = _build_runner(workdir=runner_workdir)
+    execution = runner.run(spec, run_id=run_id)
+    by_id = {n.node_id: n for n in execution.nodes}
+
+    assert execution.succeeded is False
+    assert by_id["timed"].status == NodeStatus.FAILED
+    assert by_id["timed"].cleanup_confirmed is False
+    assert "cleanup unconfirmed" in by_id["timed"].error
+    assert by_id["cleanup"].status == NodeStatus.SKIPPED
+    assert not cleanup_marker.exists()
+
+    # Simulate an interrupted run where timed.node.json was written before run_complete.json.
+    (_run_state_dir(runner_workdir, run_id) / RUN_COMPLETE_FILE).unlink()
+    with pytest.raises(WorkflowRunError, match="unconfirmed process cleanup"):
+        runner.resume(spec, run_id=run_id)
+    with pytest.raises(WorkflowRunError, match="unconfirmed process cleanup"):
+        runner.run(spec, run_id=run_id)
+
+
+def test_command_timeout_never_signals_unrelated_sibling_process(
+    runner_workdir: Path,
+    tmp_path: Path,
+) -> None:
+    """Timeout cleanup only targets the command node's owned group/job, leaving unrelated processes intact."""
+    from bernstein.core.config.platform_compat import (
+        process_alive,
+        process_group_popen_kwargs,
+        reap_owned_process_tree,
+    )
+
+    sibling_dir = tmp_path / "unrelated"
+    sibling_dir.mkdir()
+    sibling = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        cwd=str(sibling_dir),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        **process_group_popen_kwargs(),  # type: ignore[arg-type]
+    )
+    try:
+        spec = _spec_from(
+            f"""
+name: isolated-timeout
+description: "Must not touch sibling process"
+version: "1.0.0"
+nodes:
+  - id: slow
+    command: "{sys.executable} -c 'import time; time.sleep(5)'"
+    timeout_seconds: 1
+"""
+        )
+        runner = _build_runner(workdir=runner_workdir)
+        execution = runner.run(spec)
+        assert execution.nodes[0].status == NodeStatus.FAILED
+        assert execution.nodes[0].cleanup_confirmed is True
+        assert process_alive(sibling.pid) is True
+        assert sibling.poll() is None
+    finally:
+        reap_owned_process_tree(sibling, grace_seconds=0.2, confirm_seconds=0.2)

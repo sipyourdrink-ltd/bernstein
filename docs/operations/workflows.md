@@ -219,6 +219,30 @@ can't crash the manifest validator or vice versa. `init` scaffolds a
 blank manifest and round-trips it through the parser before writing, so
 the scaffold can never fail its own `validate`.
 
+## Command timeouts and process cleanup
+
+Command-typed nodes run inside an isolated process group on POSIX
+(`start_new_session=True`) and a `WindowsJobObject` / process-tree
+wrapper on Windows, with unbuffered pipe readers bounded by
+`timeout_seconds`. When `timeout_seconds` expires (or the runner
+receives `KeyboardInterrupt`):
+
+1. **Graceful stop first:** the runner sends `SIGTERM` to the owned
+   process group (or requests graceful Windows tree stop) and polls
+   briefly while reaping the direct shell child (`proc.poll()`).
+2. **Force escalation:** if any descendant remains alive past the grace
+   window, the runner escalates to `SIGKILL` / `TerminateJobObject` and
+   observes whether the group or job actually left the system.
+3. **Confirmed vs unconfirmed termination:** `NodeExecution.cleanup_confirmed`
+   (mirrored into `<node_id>.node.json` and `workflow.node_finish` /
+   `workflow.command_timeout_reap` audit events) is `True` only when OS
+   exit was observed (`ESRCH` on the process group or exited Windows
+   handles/job). If surviving processes cannot be confirmed dead,
+   `cleanup_confirmed` is `False`, downstream `always_run` nodes are
+   skipped so they cannot collide with an active workspace writer, and
+   `bernstein workflow resume` refuses re-entry until the operator
+   verifies no processes remain and starts a new run.
+
 ## Legacy DSL
 
 `bernstein workflow show <name>` inspects the older conditional-DAG DSL

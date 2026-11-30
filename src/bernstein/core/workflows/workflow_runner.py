@@ -28,6 +28,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Generator, Sequence
@@ -36,9 +37,16 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import IO, TYPE_CHECKING, Any, cast
 
-from bernstein.core.config.platform_compat import IS_WINDOWS, kill_process_group
+from bernstein.core.config.platform_compat import (
+    IS_WINDOWS,
+    ProcessReapReceipt,
+    WindowsJobObject,
+    kill_process_group,
+    process_group_popen_kwargs,
+    reap_owned_process_tree,
+)
 from bernstein.core.persistence.workspace import is_workspace_trusted
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -136,6 +144,8 @@ class NodeExecution:
     error: str = ""
     wall_time_seconds: float = 0.0
     condition_skipped: bool = False
+    cleanup_confirmed: bool | None = None
+    reap_receipt: dict[str, Any] | None = None
 
 
 @dataclass
@@ -410,6 +420,12 @@ def record_node_state(workdir: Path, run_id: str, node_exec: NodeExecution, spec
         "wall_time_seconds": node_exec.wall_time_seconds,
         "condition_skipped": node_exec.condition_skipped,
     }
+    cleanup_confirmed = getattr(node_exec, "cleanup_confirmed", None)
+    if cleanup_confirmed is not None:
+        payload["cleanup_confirmed"] = cleanup_confirmed
+    reap_receipt = getattr(node_exec, "reap_receipt", None)
+    if reap_receipt is not None:
+        payload["reap_receipt"] = reap_receipt
     from bernstein.core.persistence.atomic_write import write_atomic_json
 
     write_atomic_json(state_dir / f"{node_exec.node_id}.node.json", payload)
@@ -666,13 +682,19 @@ class WorkflowRunner:
         results: dict[str, NodeExecution] = {}
         layers = spec.topological_order()
         aborted = False
+        unconfirmed_cleanup = False
 
         for layer in layers:
             layer_aborted = aborted
+            layer_unconfirmed = unconfirmed_cleanup
             ready_nodes: list[WorkflowNode] = []
             for node in layer:
-                if layer_aborted and not node.always_run:
-                    skipped = NodeExecution(node_id=node.id, status=NodeStatus.SKIPPED)
+                if layer_unconfirmed or (layer_aborted and not node.always_run):
+                    skipped = NodeExecution(
+                        node_id=node.id,
+                        status=NodeStatus.SKIPPED,
+                        error="skipped: prior node process cleanup unconfirmed" if layer_unconfirmed else "",
+                    )
                     results[node.id] = skipped
                     execution.nodes.append(skipped)
                     continue
@@ -693,12 +715,16 @@ class WorkflowRunner:
                         error=persisted.get("error", ""),
                         wall_time_seconds=persisted.get("wall_time_seconds", 0.0),
                         condition_skipped=persisted.get("condition_skipped", False),
+                        cleanup_confirmed=persisted.get("cleanup_confirmed"),
+                        reap_receipt=persisted.get("reap_receipt"),
                     )
                     results[node.id] = existing
                     execution.nodes.append(existing)
                     # If this node failed, abort downstream processing
                     if existing.status == NodeStatus.FAILED:
                         aborted = True
+                    if existing.cleanup_confirmed is False:
+                        unconfirmed_cleanup = True
                     # If node succeeded or was condition-skipped, don't re-execute
                     # downstream nodes need to see the aborted flag only if FAILED
                     elif existing.status == NodeStatus.SUCCESS or existing.status == NodeStatus.SKIPPED:
@@ -733,6 +759,8 @@ class WorkflowRunner:
                 record_node_state(self._workdir, run_id, node_exec, recorded_digest)
                 if node_exec.status == NodeStatus.FAILED:
                     aborted = True
+                if node_exec.cleanup_confirmed is False:
+                    unconfirmed_cleanup = True
 
         execution.wall_time_seconds = time.monotonic() - start
         execution.succeeded = not aborted and all(
@@ -820,13 +848,19 @@ class WorkflowRunner:
         results: dict[str, NodeExecution] = {}
         layers = spec.topological_order()
         aborted = False
+        unconfirmed_cleanup = False
 
         for layer in layers:
             layer_aborted = aborted
+            layer_unconfirmed = unconfirmed_cleanup
             ready_nodes: list[WorkflowNode] = []
             for node in layer:
-                if layer_aborted and not node.always_run:
-                    skipped = NodeExecution(node_id=node.id, status=NodeStatus.SKIPPED)
+                if layer_unconfirmed or (layer_aborted and not node.always_run):
+                    skipped = NodeExecution(
+                        node_id=node.id,
+                        status=NodeStatus.SKIPPED,
+                        error="skipped: prior node process cleanup unconfirmed" if layer_unconfirmed else "",
+                    )
                     results[node.id] = skipped
                     execution.nodes.append(skipped)
                     continue
@@ -847,12 +881,16 @@ class WorkflowRunner:
                         error=persisted.get("error", ""),
                         wall_time_seconds=persisted.get("wall_time_seconds", 0.0),
                         condition_skipped=persisted.get("condition_skipped", False),
+                        cleanup_confirmed=persisted.get("cleanup_confirmed"),
+                        reap_receipt=persisted.get("reap_receipt"),
                     )
                     results[node.id] = existing
                     execution.nodes.append(existing)
                     # If this node failed, abort downstream processing
                     if existing.status == NodeStatus.FAILED:
                         aborted = True
+                    if existing.cleanup_confirmed is False:
+                        unconfirmed_cleanup = True
                     # If node succeeded or was condition-skipped, don't re-execute
                     # downstream nodes need to see the aborted flag only if FAILED
                     elif existing.status == NodeStatus.SUCCESS or existing.status == NodeStatus.SKIPPED:
@@ -887,6 +925,8 @@ class WorkflowRunner:
                 record_node_state(self._workdir, rid, node_exec, spec_digest_result)
                 if node_exec.status == NodeStatus.FAILED:
                     aborted = True
+                if node_exec.cleanup_confirmed is False:
+                    unconfirmed_cleanup = True
 
         execution.wall_time_seconds = time.monotonic() - start
         execution.succeeded = not aborted and all(
@@ -936,6 +976,37 @@ class WorkflowRunner:
                     f"workflow run {run_id} already completed; cannot resume a finished run, start a new run instead"
                 )
 
+        def _refuse_if_unconfirmed_cleanup(promoted: Sequence[NodeExecution] = ()) -> None:
+            for node in spec.nodes:
+                with contextlib.suppress(UnicodeError):
+                    saved = load_node_state(self._workdir, run_id, node.id)
+                    if (
+                        saved is not None
+                        and saved.get("spec_digest") == digest
+                        and saved.get("node_id") == node.id
+                        and saved.get("cleanup_confirmed") is False
+                    ):
+                        self._audit(
+                            "workflow.resume_refused",
+                            spec.name,
+                            {"run_id": run_id, "node_id": node.id, "reason": "unconfirmed process cleanup"},
+                        )
+                        raise WorkflowRunError(
+                            f"cannot resume workflow run {run_id}: node {node.id} has unconfirmed process cleanup; "
+                            "verify no processes remain before starting a new run"
+                        )
+            for res in promoted:
+                if res.cleanup_confirmed is False:
+                    self._audit(
+                        "workflow.resume_refused",
+                        spec.name,
+                        {"run_id": run_id, "node_id": res.node_id, "reason": "unconfirmed process cleanup"},
+                    )
+                    raise WorkflowRunError(
+                        f"cannot resume workflow run {run_id}: node {res.node_id} has unconfirmed process cleanup; "
+                        "verify no processes remain before starting a new run"
+                    )
+
         with ExitStack() as held:
             holding_legacy_lock = False
             try:
@@ -969,6 +1040,7 @@ class WorkflowRunner:
                     raise WorkflowRunError(f"unreadable manifest snapshot for workflow run {run_id}")
                 _check_spec_digest(snapshot, digest, run_id)
                 _refuse_if_completed()
+                _refuse_if_unconfirmed_cleanup()
                 if "goal_digest" in snapshot:
                     self._check_goal(snapshot, spec, run_id, goal_hash, digest=digest)
             else:
@@ -1038,6 +1110,7 @@ class WorkflowRunner:
                     undispatched=fresh or initializing,
                     legacy=marker is None and not fresh,
                 )
+                _refuse_if_unconfirmed_cleanup(promote)
             if snapshot is not None and "goal_digest" not in snapshot:
                 self._check_goal(snapshot, spec, run_id, goal_hash, digest=digest, promoted=promote)
 
@@ -1065,6 +1138,7 @@ class WorkflowRunner:
                             ignore_origin=origin if initializing else None,
                         )
                         _refuse_if_completed()
+                        _refuse_if_unconfirmed_cleanup()
                         if "goal_digest" in snapshot:
                             self._check_goal(snapshot, spec, run_id, goal_hash, digest=digest)
                         fresh = False
@@ -1078,6 +1152,7 @@ class WorkflowRunner:
                                 undispatched=False,
                                 legacy=not origin.exists(),
                             )
+                            _refuse_if_unconfirmed_cleanup(promote)
                         if "goal_digest" not in snapshot:
                             self._check_goal(snapshot, spec, run_id, goal_hash, digest=digest, promoted=promote)
                     else:
@@ -1118,6 +1193,7 @@ class WorkflowRunner:
                             fresh = False
                             initializing = False
                             _refuse_if_completed()
+                            _refuse_if_unconfirmed_cleanup()
                             if "goal_digest" in snapshot:
                                 self._check_goal(snapshot, spec, run_id, goal_hash, digest=digest)
                             if loops:
@@ -1129,6 +1205,7 @@ class WorkflowRunner:
                                     undispatched=False,
                                     legacy=not origin.exists(),
                                 )
+                                _refuse_if_unconfirmed_cleanup(promote)
                             if "goal_digest" not in snapshot:
                                 self._check_goal(snapshot, spec, run_id, goal_hash, digest=digest, promoted=promote)
 
@@ -1396,17 +1473,18 @@ class WorkflowRunner:
             result = self._execute_once(node, goal=goal, run_id=run_id, iteration=1)
             result.iterations = 1
         result.wall_time_seconds = time.monotonic() - start
-        self._audit(
-            "workflow.node_finish",
-            node.id,
-            {
-                "run_id": run_id,
-                "status": result.status.value,
-                "iterations": result.iterations,
-                "exit_code": result.exit_code,
-                "wall_time_seconds": round(result.wall_time_seconds, 3),
-            },
-        )
+        finish_details: dict[str, Any] = {
+            "run_id": run_id,
+            "status": result.status.value,
+            "iterations": result.iterations,
+            "exit_code": result.exit_code,
+            "wall_time_seconds": round(result.wall_time_seconds, 3),
+        }
+        if result.cleanup_confirmed is not None:
+            finish_details["cleanup_confirmed"] = result.cleanup_confirmed
+        if result.reap_receipt is not None:
+            finish_details["reap_receipt"] = result.reap_receipt
+        self._audit("workflow.node_finish", node.id, finish_details)
         return result
 
     def _execute_loop_node(
@@ -1628,17 +1706,33 @@ class WorkflowRunner:
         surface them without aborting the whole DAG via exception.
         """
         if node.kind == "command":
-            return self._execute_command(node)
+            return self._execute_command(node, run_id=run_id)
         return self._execute_agent(node, goal=goal, run_id=run_id, iteration=iteration)
 
-    def _execute_command(self, node: WorkflowNode) -> NodeExecution:
-        """Shell out for a command-typed node.
+    def _reap_command_tree(
+        self,
+        proc: subprocess.Popen[Any],
+        *,
+        job: WindowsJobObject | None = None,
+    ) -> ProcessReapReceipt:
+        """Reap a command node's owned process group / Windows job tree."""
+        return reap_owned_process_tree(
+            proc,
+            job=job,
+            grace_seconds=0.5,
+            confirm_seconds=0.5,
+            poll_interval=0.02,
+        )
+
+    def _execute_command(self, node: WorkflowNode, *, run_id: str = "") -> NodeExecution:
+        """Shell out for a command-typed node inside an owned process group / job.
 
         Uses ``shell=True`` so manifest authors can write idiomatic bash
-        (pipes, redirects, &&).  ``timeout_seconds`` becomes a hard
-        ``subprocess.TimeoutExpired`` boundary; on timeout we surface
-        a FAILED node with ``exit_code=None`` so the upstream runner
-        treats it as a definite failure.
+        (pipes, redirects, &&).  ``timeout_seconds`` bounds both the shell
+        exit and output pipe EOF: on timeout or ``KeyboardInterrupt`` the
+        entire owned process group (POSIX) or Job Object / process tree
+        (Windows) is reaped and ``cleanup_confirmed`` records whether exit
+        was affirmatively observed.
 
         An untrusted workspace yields a FAILED node without spawning
         anything.
@@ -1648,36 +1742,120 @@ class WorkflowRunner:
             self._require_trusted_workspace(node.id, "command")
         except UntrustedWorkspaceError as exc:
             return NodeExecution(node_id=node.id, status=NodeStatus.FAILED, exit_code=None, error=str(exc))
-        try:
+
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+
+        def _drain_pipe(stream: IO[bytes] | None, sink: list[bytes]) -> None:
+            if stream is None:
+                return
+            try:
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
+                    sink.append(chunk)
+            except OSError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    stream.close()
+
+        deadline: float = time.monotonic() + node.timeout_seconds
+
+        def _remaining() -> float:
+            return max(0.0, deadline - time.monotonic())
+
+        with ExitStack() as stack:
+            job: WindowsJobObject | None = None
+            if WindowsJobObject.available():
+                candidate_job = stack.enter_context(WindowsJobObject())
+                if candidate_job.create():
+                    job = candidate_job
+
             # SECURITY: shell=True required because command-typed workflow nodes are
             # manifest-authored bash strings using idiomatic pipes/redirects/&&; not user input.
-            proc = subprocess.run(
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(self._workdir),
+                "env": self._env,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "bufsize": 0,
+                **process_group_popen_kwargs(),
+            }
+            proc = subprocess.Popen(
                 node.command,
                 shell=True,  # nosemgrep: python.lang.security.audit.subprocess-shell-true.subprocess-shell-true
-                cwd=str(self._workdir),
-                env=self._env,
-                capture_output=True,
-                check=False,
-                text=True,
-                timeout=node.timeout_seconds,
+                **popen_kwargs,
             )
-        except subprocess.TimeoutExpired as exc:
-            return NodeExecution(
-                node_id=node.id,
-                status=NodeStatus.FAILED,
-                exit_code=None,
-                stdout=(exc.stdout or "") if isinstance(exc.stdout, str) else "",
-                stderr=(exc.stderr or "") if isinstance(exc.stderr, str) else "",
-                error=f"command timed out after {node.timeout_seconds}s",
+            if job is not None:
+                job.assign(proc.pid)
+
+            out_thread = threading.Thread(
+                target=_drain_pipe,
+                args=(proc.stdout, stdout_chunks),
+                name=f"wf-stdout-{node.id}",
+                daemon=True,
             )
-        status = NodeStatus.SUCCESS if proc.returncode == 0 else NodeStatus.FAILED
+            err_thread = threading.Thread(
+                target=_drain_pipe,
+                args=(proc.stderr, stderr_chunks),
+                name=f"wf-stderr-{node.id}",
+                daemon=True,
+            )
+            out_thread.start()
+            err_thread.start()
+
+            try:
+                proc.wait(timeout=_remaining())
+                for reader in (out_thread, err_thread):
+                    rem = _remaining()
+                    reader.join(timeout=rem)
+                    if reader.is_alive():
+                        raise subprocess.TimeoutExpired(node.command, node.timeout_seconds or 0)
+            except KeyboardInterrupt:
+                self._reap_command_tree(proc, job=job)
+                out_thread.join(timeout=0.1)
+                err_thread.join(timeout=0.1)
+                raise
+            except subprocess.TimeoutExpired:
+                receipt = self._reap_command_tree(proc, job=job)
+                out_thread.join(timeout=0.1)
+                err_thread.join(timeout=0.1)
+                if receipt.confirmed_dead:
+                    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                        proc.wait(timeout=0.05)
+                details = receipt.to_details()
+                self._audit(
+                    "workflow.command_timeout_reap",
+                    node.id,
+                    {"run_id": run_id, "timeout_seconds": node.timeout_seconds, **details},
+                )
+                error = (
+                    f"command timed out after {node.timeout_seconds}s"
+                    if receipt.confirmed_dead
+                    else f"command timed out after {node.timeout_seconds}s (process cleanup unconfirmed)"
+                )
+                return NodeExecution(
+                    node_id=node.id,
+                    status=NodeStatus.FAILED,
+                    exit_code=None,
+                    stdout=b"".join(stdout_chunks).decode("utf-8", errors="replace"),
+                    stderr=b"".join(stderr_chunks).decode("utf-8", errors="replace"),
+                    error=error,
+                    cleanup_confirmed=receipt.confirmed_dead,
+                    reap_receipt=dict(details),
+                )
+
+        exit_code = proc.returncode if proc.returncode is not None else 1
+        status = NodeStatus.SUCCESS if exit_code == 0 else NodeStatus.FAILED
         return NodeExecution(
             node_id=node.id,
             status=status,
-            exit_code=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-            error="" if status == NodeStatus.SUCCESS else f"exit {proc.returncode}",
+            exit_code=exit_code,
+            stdout=b"".join(stdout_chunks).decode("utf-8", errors="replace"),
+            stderr=b"".join(stderr_chunks).decode("utf-8", errors="replace"),
+            error="" if status == NodeStatus.SUCCESS else f"exit {exit_code}",
         )
 
     def _execute_agent(
