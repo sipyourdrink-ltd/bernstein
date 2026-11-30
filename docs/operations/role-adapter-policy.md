@@ -34,9 +34,8 @@ adapter and 0 for an allowed one.
 
 ## Scope
 
-This configures the existing policy predicate and its CLI. It does not change
-how an orchestrator loads policy or which spawn/resume paths consult it.
-Enforcement on those paths must be established separately. Missing, unreadable
-or malformed policy files retain the existing unrestricted fallback; storing a
-default in this file does not make policy-file deletion fail closed. A startup
-requirement outside the policy file is a separate opt-in contract.
+Runtime spawn, cached-adapter lookup, provider failover, isolation/bridge/in-process backends, and crash-resume paths in `AgentSpawner` load `.sdd/security/role_adapter_policy.json` from the active workspace root on each dispatch and enforce it before starting any agent process. When invoked from a project subdirectory with the default `--policy-file`, the CLI (`show`, `set`, `test`) discovers the same workspace root so CLI checks and runtime enforcement inspect the exact same file.
+
+- **Distributed cluster workers:** `bernstein worker` enforces the policy file located inside **each worker node's** `<workdir>/.sdd/security/role_adapter_policy.json`. Operators running distributed workers must deploy the policy file to every worker node; a worker node with no local policy file remains unrestricted by default.
+- **Role-less CLI utilities:** Direct adapter commands that execute outside `AgentSpawner` without a task role (such as `bernstein adapter test`, `bernstein compare`, and comparative benchmarks) are not governed by `role_adapter_policy.json`.
+- **Fail-closed & file protection:** A genuinely absent policy file remains unrestricted by default; an unreadable, symlinked, non-regular, oversized, or malformed policy file fails closed in both runtime dispatch and the CLI (`show`, `set`, `test`). Because unsandboxed local agents with write access to `.sdd/security` could delete the file, operators requiring strict local isolation should restrict filesystem write permissions on `.sdd/security/role_adapter_policy.json` (or run agents inside sandboxed backends). A startup requirement that mandates a policy file's presence remains a separate opt-in contract.
