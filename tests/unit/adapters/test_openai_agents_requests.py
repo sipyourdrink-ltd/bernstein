@@ -211,7 +211,7 @@ def test_standard_gpt5_mini_preserves_responses_fix(
 
 
 @pytest.mark.parametrize("model", ["gpt-5-mini", "gpt-5-mini-2025-08-07", "kimi-k2.5"])
-def test_custom_endpoint_omits_incompatible_profile_temperature(
+def test_custom_endpoint_omits_profile_temperature(
     tmp_path: Path,
     request_endpoint: RequestEndpoint,
     model: str,
@@ -237,7 +237,7 @@ def test_unconfigured_output_cap_is_omitted(
 
 
 @pytest.mark.parametrize("origin", ["mcp", "role"])
-@pytest.mark.parametrize("model,temperature", [("gpt-5-mini", 0.3), ("kimi-k2.5", 1.0)])
+@pytest.mark.parametrize("model,temperature", [("gpt-5-mini", 0.3), ("kimi-k2.5", 1.0), ("custom-alias", 0.0)])
 def test_custom_endpoint_preserves_explicit_sampling_and_large_cap(
     tmp_path: Path,
     request_endpoint: RequestEndpoint,
@@ -245,50 +245,95 @@ def test_custom_endpoint_preserves_explicit_sampling_and_large_cap(
     model: str,
     temperature: float,
 ) -> None:
-    # Equality with the implicit GPT-5 mini temperature must not turn an
-    # operator choice into a default. Explicit-invalid policy remains unchanged.
+    # Values equal to profile defaults, including zero, are still explicit
+    # operator choices. The custom endpoint decides which values it accepts.
     base_url, requests = request_endpoint
-    explicit = {"temperature": temperature, "max_tokens": 200_000}
-    manifest = _manifest(
-        tmp_path,
-        model,
-        base_url,
-        settings=explicit if origin == "mcp" else None,
-        role_policy=explicit if origin == "role" else None,
-        with_mode_profile=True,
-    )
+    explicit = {"temperature": temperature, "top_p": 0.8, "top_k": 40, "max_tokens": 200_000}
+    profile = ModeProfile(name="deep", system_prompt_preamble="", temperature=temperature, top_p=0.8, top_k=40)
+    with patch("bernstein.core.agents.spawner_prompt.select_mode", return_value=profile):
+        manifest = _manifest(
+            tmp_path,
+            model,
+            base_url,
+            settings=explicit if origin == "mcp" else None,
+            role_policy=explicit if origin == "role" else None,
+            with_mode_profile=True,
+        )
     assert run(manifest) == EXIT_OK
     assert len(requests) == 1
     body = requests[0][1]
     assert body["temperature"] == temperature
+    assert body["top_p"] == 0.8
+    assert body["top_k"] == 40
     assert body["max_completion_tokens" if model == "gpt-5-mini" else "max_tokens"] == 200_000
 
 
-def test_profile_top_p_is_omitted_but_profile_token_cap_is_preserved(
+@pytest.mark.parametrize("model", ["gpt-5-mini", "custom-alias"])
+def test_profile_sampling_is_omitted_but_profile_token_cap_is_preserved(
     tmp_path: Path,
     request_endpoint: RequestEndpoint,
+    model: str,
 ) -> None:
     base_url, requests = request_endpoint
-    profile = ModeProfile(name="deep", system_prompt_preamble="", temperature=0.3, top_p=0.8, max_tokens=2048)
+    profile = ModeProfile(name="deep", system_prompt_preamble="", temperature=0.3, top_p=0.8, top_k=40, max_tokens=2048)
     with patch("bernstein.core.agents.spawner_prompt.select_mode", return_value=profile):
-        manifest = _manifest(tmp_path, "gpt-5-mini", base_url, with_mode_profile=True)
+        manifest = _manifest(tmp_path, model, base_url, with_mode_profile=True)
     assert run(manifest) == EXIT_OK
     assert len(requests) == 1
     body = requests[0][1]
     assert "temperature" not in body
     assert "top_p" not in body
-    assert body["max_completion_tokens"] == 2048
+    assert "top_k" not in body
+    assert body["max_completion_tokens" if model == "gpt-5-mini" else "max_tokens"] == 2048
 
 
-@pytest.mark.parametrize("model,temperature", [("compatible-model", 0.2), ("vendor/gpt-5-mini", 0.3)])
-def test_other_model_keeps_its_profile_defaults(
+@pytest.mark.parametrize(
+    "custom_endpoint,model",
+    [
+        (False, "compatible-model"),
+        (False, "custom-alias"),
+        (True, "compatible-model"),
+        (True, "vendor/gpt-5-mini"),
+        (True, "custom-alias"),
+    ],
+)
+def test_any_model_omits_unrequested_profile_defaults(
     tmp_path: Path,
     request_endpoint: RequestEndpoint,
     model: str,
-    temperature: float,
+    custom_endpoint: bool,
 ) -> None:
     base_url, requests = request_endpoint
-    manifest = _manifest(tmp_path, model, base_url, with_mode_profile=True)
+    profile = ModeProfile(name="deep", system_prompt_preamble="", temperature=0.3, top_p=0.8, top_k=40)
+    with patch("bernstein.core.agents.spawner_prompt.select_mode", return_value=profile):
+        manifest = _manifest(tmp_path, model, base_url if custom_endpoint else None, with_mode_profile=True)
     assert run(manifest) == EXIT_OK
     assert len(requests) == 1
-    assert requests[0][1]["temperature"] == temperature
+    path, body = requests[0]
+    assert path == ("/v1/chat/completions" if custom_endpoint else "/v1/responses")
+    assert not {
+        "temperature",
+        "top_p",
+        "top_k",
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+    }.intersection(body)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_council_manifest_preserves_only_explicit_sampling(tmp_path: Path, explicit: bool) -> None:
+    sampling = {"temperature": 0.3, "top_p": 0.8, "top_k": 40}
+    council = {"candidates": [{"model": "custom-alias"}], "judge": {"model": "judge-alias"}}
+    profile = ModeProfile(name="deep", system_prompt_preamble="", **sampling)
+    with patch("bernstein.core.agents.spawner_prompt.select_mode", return_value=profile):
+        manifest = _manifest(
+            tmp_path,
+            "custom-alias",
+            None,
+            settings={"council": council, **(sampling if explicit else {})},
+            with_mode_profile=True,
+        )
+    assert manifest.council == council
+    for key, value in sampling.items():
+        assert getattr(manifest, key) == (value if explicit else None)

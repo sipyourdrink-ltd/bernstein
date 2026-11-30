@@ -339,13 +339,11 @@ class OpenAIAgentsAdapter(PluginAdapter):
         # completion caps supplied through mcp_config (including role/mode
         # settings folded by the spawner) belong in the request manifest.
         implicit = (mcp_config or {}).get("_mode_sampling_params", [])
-        if isinstance(implicit, list) and "council" not in overrides:
-            unsupported_defaults = {
-                "gpt-5-mini": ("temperature", "top_p"),
-                "gpt-5-mini-2025-08-07": ("temperature", "top_p"),
-                "kimi-k2.5": ("temperature",),
-            }.get(model_config.model, ())
-            for key in unsupported_defaults:
+        if isinstance(implicit, list):
+            # Endpoint aliases and council members can have different
+            # parameter rules. Leave unrequested sampling to the provider;
+            # explicit role/per-spawn settings are not marked implicit.
+            for key in ("temperature", "top_p", "top_k"):
                 if key in implicit:
                     overrides.pop(key, None)
 
@@ -524,7 +522,7 @@ class OpenAIAgentsAdapter(PluginAdapter):
         # line without cross-referencing the (worktree-local, cleanup-prone)
         # manifest JSON file.
         _max_tokens_val = manifest.get("max_tokens")
-        _max_tokens_str = "default:200000" if _max_tokens_val is None else str(_max_tokens_val)
+        _max_tokens_str = "provider-default" if _max_tokens_val is None else str(_max_tokens_val)
         logger.info(
             "openai_agents spawn_manifest_summary session=%s: model=%s, custom_endpoint=%s, "
             "credential env var=%s, max_tokens=%s, tool_source=%s, tool_count=%d",

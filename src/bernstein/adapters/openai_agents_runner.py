@@ -1182,7 +1182,7 @@ def _build_model_settings_kwargs(
     Only fields present in the manifest are emitted so an all-``None``
     manifest yields an empty dict and the runner skips ``ModelSettings``
     entirely (exactly today's behavior).  ``top_k`` is not a first-class
-    ``ModelSettings`` field in the SDK, so it travels via ``extra_args``
+    ``ModelSettings`` field in the SDK, so it travels via ``extra_body``
     for OpenAI-compatible endpoints that accept it.
 
     ``max_tokens`` is forwarded only when the SDK's ``ModelSettings`` exposes
@@ -1210,7 +1210,7 @@ def _build_model_settings_kwargs(
         if manifest.top_p is not None:
             kwargs["top_p"] = manifest.top_p
     if manifest.top_k is not None:
-        kwargs["extra_args"] = {"top_k": manifest.top_k}
+        kwargs["extra_body"] = {"top_k": manifest.top_k}
     if manifest.max_tokens and _model_settings_accepts(model_settings_cls, "max_tokens"):
         if base_url and manifest.council is None and manifest.model in _GPT5_MINI_MODELS:
             # The SDK serializes ModelSettings.max_tokens literally on Chat

@@ -3595,7 +3595,7 @@ class AgentSpawner:
         if gate_adapter_name == "openai_agents":
             # Preserve provenance through the MCP merge: an explicit setting
             # equal to a mode default is still an operator choice. The adapter
-            # may omit incompatible defaults without dropping that choice.
+            # can omit defaults without dropping that choice.
             merged["_mode_sampling_params"] = sorted(profile_sampling.intersection(filled))
         logger.info(
             "_apply_sampling_overrides: role=%r gate_adapter=%r (provider_name=%r) folded_keys=%s "
