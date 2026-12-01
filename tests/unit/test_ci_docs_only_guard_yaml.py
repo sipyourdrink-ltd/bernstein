@@ -272,3 +272,21 @@ def test_macos_nightly_does_not_duplicate_push_runs_and_covers_wheel_smokes() ->
     assert "uv build --wheel" in run_script
     assert "pipx install" in run_script
     assert "uv tool install" in run_script
+
+
+def test_macos_jobs_target_intel_pool_not_saturated_arm64_pool() -> None:
+    """Darwin jobs must target `macos-15-intel` rather than the starved `macos-latest` arm64 pool.
+
+    GitHub's hosted `macos-latest` (`arm64`) pool experiences >15-minute capacity
+    droughts (`Due to capacity constraints, jobs targeting macOS arm64 runners may
+    experience longer queue times`), abandoning even single-job `adapter-integration-macos`
+    runs with `result=abandoned`. Standard public-repo `macos-15-intel` (x64 Darwin,
+    4 cores / 14 GB RAM) exercises the same `sys.platform == 'darwin'` kernel/framework
+    surface from a separate hardware pool.
+    """
+    ci_doc = yaml.safe_load(CI_WF.read_text(encoding="utf-8"))
+    nightly_doc = yaml.safe_load(MACOS_NIGHTLY_WF.read_text(encoding="utf-8"))
+
+    assert ci_doc["jobs"]["adapter-integration-macos"]["runs-on"] == "macos-15-intel"
+    assert ci_doc["jobs"]["test-macos"]["runs-on"] == "macos-15-intel"
+    assert nightly_doc["jobs"]["test-macos-nightly"]["runs-on"] == "macos-15-intel"

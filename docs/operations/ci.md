@@ -157,8 +157,10 @@ with `sys.platform == "darwin"` branches).
 
 ### What runs when
 
-The two macOS jobs are `test-macos` (four sharded macOS runners capped at
-`max-parallel: 2`, the whole suite) and `adapter-integration-macos` (one short job).
+The two macOS jobs are `test-macos` (four sharded `macos-15-intel` runners
+capped at `max-parallel: 2`, the whole suite) and `adapter-integration-macos`
+(one short `macos-15-intel` job); targeting standard hosted Intel macOS
+avoids GitHub's >15-minute `macos-latest` (`arm64`) broker queue abandonment.
 
 | Event | macOS jobs trigger? | Notes |
 |-------|---------------------|-------|

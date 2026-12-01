@@ -31,7 +31,9 @@ permissions:
 jobs:
   test-macos-nightly:
     name: Test (macOS, Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
-    runs-on: macos-latest
+    # Target standard hosted Intel macOS (`macos-15-intel`, 4 cores / 14 GB RAM)
+    # rather than `macos-latest` (`arm64`) to avoid >15m arm64 broker abandonment.
+    runs-on: macos-15-intel
     timeout-minutes: 90
     permissions:
       contents: read
@@ -90,9 +92,11 @@ jobs:
       - name: Smoke built wheel with pipx and uv tool
         # Exercises the built wheel (`pipx install` and `uv tool install`)
         # on macOS inside shard 1 so `ci.yml` does not have to acquire three
-        # extra `macos-latest` VMs on every trunk push and cadence dispatch.
+        # extra macOS VMs on every trunk push and cadence dispatch.
         if: matrix.shard == 1
         shell: bash
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
           set -euo pipefail
           SMOKE_DIR="$(mktemp -d)"
@@ -108,9 +112,7 @@ jobs:
 
           export PIPX_HOME="$SMOKE_DIR/pipx-home"
           export PIPX_BIN_DIR="$SMOKE_DIR/pipx-bin"
-          UV_TOOL_DIR="$SMOKE_DIR/pipx-bootstrap" \
-          UV_TOOL_BIN_DIR="$SMOKE_DIR/pipx-bootstrap-bin" \
-            uv tool run pipx install --python "$(uv python find 3.13)" "$WHEEL"
+          uv tool run pipx install --python "$(uv python find "${PYTHON_VERSION}")" "$WHEEL"
           "$PIPX_BIN_DIR/bernstein" --version
           "$PIPX_BIN_DIR/bernstein" --help >/dev/null
           "$PIPX_BIN_DIR/verify-audit-receipt" --help >/dev/null
@@ -132,7 +134,7 @@ jobs:
           UV_SMOKE_TOOLS="$SMOKE_DIR/uv-tools"
           UV_SMOKE_BIN="$SMOKE_DIR/uv-bin"
           UV_TOOL_DIR="$UV_SMOKE_TOOLS" UV_TOOL_BIN_DIR="$UV_SMOKE_BIN" \
-            uv tool install --python 3.13 "$WHEEL"
+            uv tool install --python "${PYTHON_VERSION}" "$WHEEL"
           "$UV_SMOKE_BIN/bernstein" --version
           "$UV_SMOKE_BIN/bernstein" --help >/dev/null
           "$UV_SMOKE_BIN/verify-audit-receipt" --help >/dev/null

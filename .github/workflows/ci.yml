@@ -2041,7 +2041,10 @@ jobs:
       (github.event_name == 'push' ||
        needs.determine-changes.outputs.macos_sensitive == 'true' ||
        contains(github.event.pull_request.labels.*.name, 'macos-needed'))
-    runs-on: macos-latest
+    # Target standard hosted Intel macOS (`macos-15-intel`, 4 cores / 14 GB RAM)
+    # rather than `macos-latest` (`arm64`), whose capacity-starved broker queue
+    # abandons jobs after 15 minutes with `result=abandoned`.
+    runs-on: macos-15-intel
     timeout-minutes: 15
     permissions:
       contents: read
@@ -2575,7 +2578,7 @@ jobs:
     # (`ci-gate.name == "CI gate"`). Per-push macOS coverage now shards
     # the full file list across all 4 cells instead of running a fixed
     # quarter of it.
-    name: Test (macos-latest, Python 3.13, shard ${{ matrix.shard }})
+    name: Test (macos-15-intel, Python 3.13, shard ${{ matrix.shard }})
     needs: [lint, determine-changes, plan-affected-tests]
     if: >-
       ${{ !cancelled() &&
@@ -2586,7 +2589,9 @@ jobs:
           github.event_name != 'merge_group' &&
           (needs.determine-changes.outputs.macos_sensitive == 'true' ||
            contains(github.event.pull_request.labels.*.name, 'macos-needed')) }}
-    runs-on: macos-latest
+    # Target standard hosted Intel macOS (`macos-15-intel`, 4 cores / 14 GB RAM)
+    # rather than `macos-latest` (`arm64`) to avoid >15m arm64 broker abandonment.
+    runs-on: macos-15-intel
     timeout-minutes: 90
     permissions:
       contents: read
