@@ -1003,7 +1003,7 @@ jobs:
       - name: Upload built wheel for downstream install-smoke jobs
         # Shared artifact consumed by install-smoke-pipx and
         # install-smoke-uv. Building once and reusing avoids running
-        # `uv build` on every matrix cell (2 cells on PRs, 6 on push)
+        # `uv build` on every matrix cell (2 cells on PRs, 3 on push)
         # and ensures every smoke runs against bit-identical wheels.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1040,18 +1040,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PR and merge-queue lanes install one representative cell
-        # (ubuntu / 3.13): the packaging regression class this job
-        # catches (package-data, console_scripts, entry points) is OS-
-        # and interpreter-agnostic in practice, so one cell is enough
-        # pre-merge signal. The full 4-cell matrix runs on every push
-        # to main and on dispatch, which covers the same commits after
-        # they land without holding a queue slot on a macOS runner.
-        os: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
+        # Pure-Python (`py3-none-any.whl`) packaging checks (package-data,
+        # console_scripts, entry points) stay on ubuntu-latest across all
+        # events: hosted `macos-latest` (arm64) capacity saturation abandons
+        # queued jobs after 15 minutes (`result=abandoned`), turning `CI gate`
+        # red on trunk pushes and 45-minute cadence dispatches. Per-push macOS
+        # runtime execution runs via `adapter-integration-macos`, and macOS
+        # wheel install-smoke runs inside `ci-macos-nightly.yml` shard 1
+        # without acquiring an extra macOS VM.
+        os: ["ubuntu-latest"]
         # Matrix tracks `requires-python = ">=3.12"` in pyproject.toml.
-        # 3.11 is intentionally excluded: pipx / uv install would refuse
-        # the wheel for a Python the package does not support, which
-        # would just confirm the floor we already pin.
+        # PR and merge-queue lanes install 3.13; push and workflow_dispatch
+        # exercise both 3.12 and 3.13.
         python-version: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && fromJSON('["3.12", "3.13"]') || fromJSON('["3.13"]') }}
     steps:
       - name: Harden runner (audit mode)
@@ -1188,9 +1188,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PR lane: ubuntu only; both OS cells run on push to main and on
-        # dispatch (see the install-smoke-pipx matrix note above).
-        os: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
+        # Ubuntu-only across all events; macOS `uv tool install` wheel smoke
+        # runs inside `ci-macos-nightly.yml` shard 1 (see install-smoke-pipx).
+        os: ["ubuntu-latest"]
     steps:
       - name: Harden runner (audit mode)
         if: runner.os == 'Linux'
@@ -2597,6 +2597,10 @@ jobs:
       BERNSTEIN_TEST_FILE_TIMEOUT_SECONDS: "600"
     strategy:
       fail-fast: false
+      # Cap concurrent hosted `macos-latest` (arm64) shards at 2 so shards 3-4
+      # do not sit queued past GitHub's 15-minute broker acquisition timeout
+      # while shards 1-2 (~25m full suite) occupy the available VMs.
+      max-parallel: 2
       matrix:
         python-version: ["3.13"]
         shard: [1, 2, 3, 4]
