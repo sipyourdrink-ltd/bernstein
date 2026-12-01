@@ -20,10 +20,10 @@ remain required.
 |-------|--------|-------|
 | Per-PR macOS matrix | Gated (#1468) | `.github/workflows/ci.yml` |
 | Per-PR Python matrix | 3.13 only; 3.12 on cadenced full-main runs | `.github/workflows/ci.yml` |
-| Per-PR install smoke | 1 pipx + 1 uv cell; full 6 on push | `.github/workflows/ci.yml` |
+| Per-PR install smoke | 1 pipx + 1 uv cell on ubuntu; 2 pipx + 1 uv on push/dispatch; macOS wheel smoke in nightly shard 1 | `.github/workflows/ci.yml` |
 | `install-smoke-rpm` gating | Path-gated (#3947); skips diffs it cannot regress | `.github/workflows/ci.yml` |
 | RPM smoke safety net | Daily, regardless of diff | `.github/workflows/install-smoke-rpm-nightly.yml` |
-| macOS safety net | Nightly + push-on-sensitive | `.github/workflows/ci-macos-nightly.yml` |
+| macOS safety net | Nightly + manual dispatch (`max-parallel: 2`, incl. built-wheel smoke on shard 1) | `.github/workflows/ci-macos-nightly.yml` |
 | Required check | Single `CI gate` job | `.github/workflows/ci.yml` |
 | Gate-evasion floor | Required on quality/corpus/benchmark/tool/baseline changes (#6154) | `.github/gate-evasion-baseline.json` |
 | Post-merge full suite | Current `main`, every 45 minutes when CI-relevant pushes landed | `.github/workflows/ci-post-merge-cadence.yml` |
@@ -157,8 +157,10 @@ with `sys.platform == "darwin"` branches).
 
 ### What runs when
 
-The two macOS jobs are `test-macos` (four sharded macOS runners, the
-whole suite) and `adapter-integration-macos` (one short job).
+The two macOS jobs are `test-macos` (four sharded `macos-15-intel` runners
+capped at `max-parallel: 2`, the whole suite) and `adapter-integration-macos`
+(one short `macos-15-intel` job); targeting standard hosted Intel macOS
+avoids GitHub's >15-minute `macos-latest` (`arm64`) broker queue abandonment.
 
 | Event | macOS jobs trigger? | Notes |
 |-------|---------------------|-------|
@@ -191,9 +193,10 @@ The planner job `determine-changes` in `ci.yml` sets
 - `.github/workflows/ci.yml`
 - `.github/workflows/ci-macos-nightly.yml`
 
-Keep this list in sync with the classifier in `determine-changes` and
-the `push` path filter in `ci-macos-nightly.yml`. The two are
-deliberately duplicated so the nightly remains self-contained.
+Keep this list in sync with the classifier in `determine-changes`.
+`ci-macos-nightly.yml` carries no `push` trigger because `ci.yml`'s
+`test-macos` and `adapter-integration-macos` already cover macOS-sensitive
+pushes to `main`.
 
 ### Operator levers
 
@@ -210,19 +213,24 @@ A failed scheduled run of `ci-macos-nightly.yml` opens (or comments
 on) a tracking issue labelled `ci-macos-nightly`. The issue is
 re-used while the break persists; close it after the fix lands.
 
-Manual dispatch and push-event runs do NOT open issues, to keep the
+Manual dispatch runs do NOT open issues, to keep the
 operator-driven feedback loop quiet.
 
 ## Python and install-smoke matrix policy
 
-The `test`, `install-smoke-pipx`, and `install-smoke-uv` matrices are
-event-conditional (via `fromJSON` expressions on `github.event_name`):
+The `test` and `install-smoke-pipx` matrices are
+event-conditional (via `fromJSON` expressions on `github.event_name`),
+while `install-smoke-pipx` and `install-smoke-uv` stay on `ubuntu-latest`
+in `ci.yml` so pure-Python wheel smokes do not contend for hosted
+`macos-latest` (`arm64`) runners against GitHub's 15-minute broker
+acquisition timeout (macOS built-wheel `pipx` + `uv tool` smoke runs
+inside `ci-macos-nightly.yml` shard 1 without an extra VM acquisition):
 
 | Job | PR lane | merge_group | ordinary main push | workflow_dispatch / release push |
 |-----|---------|-------------|--------------------|----------------------------------|
 | `test` | ubuntu + windows, Python 3.13 (12 jobs) | ubuntu, Python 3.13 (8 jobs) | skipped | ubuntu 3.12 + 3.13 and windows 3.13 (20 jobs) |
-| `install-smoke-pipx` | ubuntu / 3.13 (1 cell) | ubuntu / 3.13 (1 cell) | ubuntu + macos x 3.12 + 3.13 (4 cells) | same as ordinary main push |
-| `install-smoke-uv` | ubuntu (1 cell) | ubuntu (1 cell) | ubuntu + macos (2 cells) | same as ordinary main push |
+| `install-smoke-pipx` | ubuntu / 3.13 (1 cell) | ubuntu / 3.13 (1 cell) | ubuntu x 3.12 + 3.13 (2 cells) | same as ordinary main push |
+| `install-smoke-uv` | ubuntu (1 cell) | ubuntu (1 cell) | ubuntu (1 cell) | same as ordinary main push |
 
 Rationale: the sharded `test` suite takes longer than the observed interval
 between main pushes, so branch-scoped cancellation prevented most per-merge

@@ -138,7 +138,7 @@ def test_test_macos_name_may_be_templated(ci_doc: dict[str, object]) -> None:
     job = jobs.get("test-macos")
     assert isinstance(job, dict), "ci.yml must keep a `test-macos` job."
     name = job.get("name")
-    assert isinstance(name, str) and name.startswith("Test (macos-latest, Python 3.13"), (
+    assert isinstance(name, str) and name.startswith("Test (macos") and "Python 3.13" in name, (
         f"`test-macos.name` is {name!r}; expected it to still identify the macOS Python-3.13 test leg."
     )
 
