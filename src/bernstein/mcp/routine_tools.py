@@ -356,15 +356,21 @@ def register_scenario_tools(mcp: MCPServer[None], server_url: str) -> None:
         if err is not None:
             return _validation_error_response(err)
         try:
+            from bernstein.mcp.input_validation import validate_url_path_segment
+
             if action == "list":
                 return json.dumps(list_scenarios(), indent=2)
             if action == "status":
-                assert orchestration_id is not None  # enforced by the schema
-                result = await fetch_scenario_status(orchestration_id, server_url=server_url)
+                if orchestration_id is None:
+                    raise ValueError("orchestration_id is required when action='status'")
+                safe_orch_id = validate_url_path_segment(orchestration_id, field_name="orchestration_id")
+                result = await fetch_scenario_status(safe_orch_id, server_url=server_url)
                 return json.dumps(result, indent=2)
-            assert scenario_id is not None  # enforced by the schema
+            if scenario_id is None:
+                raise ValueError("scenario_id is required when action='run'")
+            safe_scenario_id = validate_url_path_segment(scenario_id, field_name="scenario_id")
             result = await invoke_scenario_via_server(
-                scenario_id,
+                safe_scenario_id,
                 server_url=server_url,
                 context=context,
                 pr_number=pr_number,
