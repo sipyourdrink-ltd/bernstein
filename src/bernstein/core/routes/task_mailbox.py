@@ -81,7 +81,7 @@ def _message_to_response(message: MailboxMessage) -> TaskMessageResponse:
     )
 
 
-def _record_message_effects(request: Request, message: MailboxMessage) -> None:
+def _record_message_effects(request: Request, message: MailboxMessage, *, tenant_id: str) -> None:
     """Mirror and publish an already-appended mailbox entry."""
     chain = _get_audit_chain(request)
     if chain is not None:
@@ -99,7 +99,11 @@ def _record_message_effects(request: Request, message: MailboxMessage) -> None:
             )
         except Exception as exc:  # intentional-broad-except: audit mirror is best-effort, never blocks the post
             logger.warning("task_mailbox: audit chain mirror failed: %s", type(exc).__name__)
-    _get_sse_bus(request).publish("task_message", json.dumps({"task_id": message.task_id, "seq": message.seq}))
+    _get_sse_bus(request).publish(
+        "task_message",
+        json.dumps({"task_id": message.task_id, "seq": message.seq}),
+        tenant_id=tenant_id,
+    )
 
 
 def _worker_mailbox_context(request: Request, task_id: str) -> tuple[str, list[str] | None]:
@@ -167,7 +171,7 @@ async def post_task_message(task_id: str, body: TaskMessagePost, request: Reques
     except MailboxError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
 
-    _record_message_effects(request, message)
+    _record_message_effects(request, message, tenant_id=task.tenant_id)
     logger.info(
         "task.message posted: task_id=%s seq=%d kind=%s sender=%s redactions=%d",
         for_log(task_id),
@@ -205,7 +209,7 @@ async def ask_task(task_id: str, body: TaskAskRequest, request: Request) -> Task
             sender=sender,
             authorized_task_ids=authorized_task_ids or [],
             timeout_s=body.timeout_s,
-            on_post=lambda message: _record_message_effects(request, message),
+            on_post=lambda message: _record_message_effects(request, message, tenant_id=waiter.tenant_id),
         )
     except TimeoutError as exc:
         raise HTTPException(status_code=408, detail=str(exc)) from None
@@ -245,8 +249,8 @@ async def reply_to_rendezvous(
         raise HTTPException(status_code=403, detail=str(exc)) from None
     except (MailboxError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
-    _record_message_effects(request, reply)
-    _record_message_effects(request, close)
+    _record_message_effects(request, reply, tenant_id=task.tenant_id)
+    _record_message_effects(request, close, tenant_id=task.tenant_id)
     return TaskRendezvousReplyResponse(reply=_message_to_response(reply), close=_message_to_response(close))
 
 

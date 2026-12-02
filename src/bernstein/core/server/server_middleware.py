@@ -7,6 +7,7 @@ The parent ``server`` module re-exports every name for backward compatibility.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import ipaddress
 import os
 from contextlib import suppress
@@ -296,7 +297,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
                 content={"detail": "Missing or invalid Authorization header"},
             )
         token = auth_header[7:]  # Strip "Bearer "
-        if token != self._token:
+        if not hmac.compare_digest(token, self._token):
             return JSONResponse(
                 status_code=403,
                 content={"detail": "Invalid auth token"},

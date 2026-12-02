@@ -36,6 +36,11 @@ from bernstein.core.models import (
     Task,
 )
 from bernstein.core.protocols.a2a.server_receipts import build_receipt_issuer
+from bernstein.core.security.tenanting import (
+    DEFAULT_TENANT_ID,
+    normalize_tenant_id,
+    try_normalize_tenant_id,
+)
 from bernstein.core.server.access_log import StructuredAccessLogMiddleware
 from bernstein.core.server.json_logging import setup_json_logging
 from bernstein.core.server.server_middleware import (
@@ -61,6 +66,8 @@ from bernstein.core.tasks.task_store import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
+    from starlette.requests import HTTPConnection
 
     from bernstein.core.fleet import FleetAggregator
 
@@ -374,6 +381,7 @@ class SSEBus:
         self._subscriber_last_read: dict[int, float] = {}
         # map queue id -> owning IP so per-IP accounting works
         self._subscriber_ip: dict[int, str] = {}
+        self._subscriber_tenant: dict[int, str] = {}
         self._task_subscriptions: dict[int, tuple[str, str, frozenset[str]]] = {}
         self._max_buffer = max_buffer
         self._stale_timeout_s = stale_timeout_s
@@ -439,33 +447,67 @@ class SSEBus:
     def subscribe(
         self,
         *,
+        tenant_id: str,
         client_ip: str | None = None,
         task_role: str | None = None,
-        tenant_id: str = "default",
         task_ids: frozenset[str] = frozenset(),
     ) -> asyncio.Queue[str]:
-        """Create a new subscriber queue.
+        """Create a new tenant-scoped subscriber queue.
 
         Args:
+            tenant_id: Required tenant identifier for this subscriber. No
+                default is permitted; transports must resolve the caller's
+                tenant via :meth:`subscribe_for_connection`.
             client_ip: Optional remote IP string. When provided, the
                 connection is subject to the reconnect-frequency
                 limiter and the per-IP buffer budget. ``None`` opts out
                 (used by synthetic callers - heartbeat loop, unit tests).
+            task_role: Optional role filter for ``/events/tasks`` streams.
+            task_ids: Optional allowed task-id filter for role streams.
 
         Raises:
-            PermissionError: If *client_ip* has exceeded the reconnect
-                limit and is currently in cooldown.
+            ValueError: If *tenant_id* is missing, blank, or invalid.
+            SSEReconnectRateLimitError: If *client_ip* has exceeded the
+                reconnect limit and is currently in cooldown.
         """
+        if not isinstance(tenant_id, str) or not tenant_id.strip():  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueError("SSEBus.subscribe requires a non-empty tenant_id")
+        normalized_tenant = normalize_tenant_id(tenant_id)
         if client_ip is not None and not self._record_connect_attempt(client_ip):
-            raise PermissionError(f"SSE reconnect rate limit exceeded for {client_ip}")
+            raise SSEReconnectRateLimitError(f"SSE reconnect rate limit exceeded for {client_ip}")
         queue: asyncio.Queue[str] = asyncio.Queue(maxsize=self._max_buffer)
         self._subscribers.append(queue)
+        self._subscriber_tenant[id(queue)] = normalized_tenant
         if task_role is not None:
-            self._task_subscriptions[id(queue)] = (task_role, tenant_id, task_ids)
+            self._task_subscriptions[id(queue)] = (task_role, normalized_tenant, task_ids)
         self._subscriber_last_read[id(queue)] = time.time()
         if client_ip is not None:
             self._subscriber_ip[id(queue)] = client_ip
         return queue
+
+    def subscribe_for_connection(
+        self,
+        connection: HTTPConnection,
+        *,
+        client_ip: str | None = None,
+        task_role: str | None = None,
+        task_ids: frozenset[str] = frozenset(),
+    ) -> asyncio.Queue[str]:
+        """Resolve *connection*'s tenant via the shared HTTP gate and subscribe.
+
+        Every stream transport (SSE, WebSocket, cost stream, role task stream)
+        must subscribe through this single gate so no transport can invent its
+        own default tenant.
+        """
+        from bernstein.core.security.tenant_gate import resolve_request_effective_tenant
+
+        effective_tenant = resolve_request_effective_tenant(connection)
+        return self.subscribe(
+            tenant_id=effective_tenant,
+            client_ip=client_ip,
+            task_role=task_role,
+            task_ids=task_ids,
+        )
 
     def unsubscribe(self, queue: asyncio.Queue[str]) -> None:
         """Remove a subscriber queue."""
@@ -473,6 +515,7 @@ class SSEBus:
             self._subscribers.remove(queue)
         self._subscriber_last_read.pop(id(queue), None)
         self._subscriber_ip.pop(id(queue), None)
+        self._subscriber_tenant.pop(id(queue), None)
         self._task_subscriptions.pop(id(queue), None)
 
     def mark_read(self, queue: asyncio.Queue[str]) -> None:
@@ -499,21 +542,62 @@ class SSEBus:
 
     # ---- publish ----------------------------------------------------------
 
+    def publish_heartbeat(self, data: str = "{}") -> None:
+        """Broadcast a system-wide keepalive heartbeat to every active subscriber."""
+        self._deliver(
+            event_type="heartbeat",
+            data=data,
+            event_tenant=None,
+            broadcast=True,
+        )
+
     def publish(
         self,
         event_type: str,
         data: str = "{}",
         *,
+        tenant_id: str,
         task_role: str | None = None,
-        tenant_id: str | None = None,
         task_id: str | None = None,
     ) -> None:
-        """Push an event to all subscribers (non-blocking).
+        """Push a tenant-scoped event to matching subscribers (non-blocking).
+
+        Every published event must carry a valid non-empty ``tenant_id``.
+        In tests (``PYTEST_CURRENT_TEST`` set), a missing/blank/invalid
+        ``tenant_id`` raises ``ValueError``; in production it fails closed and
+        delivers to no subscriber.
 
         If a subscriber's queue is full, or pushing would exceed the
         per-IP buffer budget, the event is dropped for that
         subscriber. A warning is logged when drops are observed.
         """
+        raw_tenant = tenant_id if isinstance(tenant_id, str) else ""  # pyright: ignore[reportUnnecessaryIsInstance]
+        event_tenant = try_normalize_tenant_id(raw_tenant) if raw_tenant.strip() else None
+        if event_tenant is None:
+            if "PYTEST_CURRENT_TEST" in os.environ:
+                raise ValueError(f"SSEBus.publish({event_type!r}) requires a valid non-empty tenant_id")
+            logger.warning("SSE bus: dropping %s event with missing or invalid tenant_id", event_type)
+            return
+        self._deliver(
+            event_type=event_type,
+            data=data,
+            event_tenant=event_tenant,
+            task_role=task_role,
+            task_id=task_id,
+            broadcast=False,
+        )
+
+    def _deliver(
+        self,
+        *,
+        event_type: str,
+        data: str,
+        event_tenant: str | None,
+        task_role: str | None = None,
+        task_id: str | None = None,
+        broadcast: bool = False,
+    ) -> None:
+        """Deliver one formatted SSE frame to eligible subscriber queues."""
         message = f"event: {event_type}\ndata: {data}\n\n"
         dropped = 0
         # Compute the per-IP buffered totals once per publish so we do not
@@ -526,16 +610,23 @@ class SSEBus:
         # Snapshot the subscriber list so mutations during publish (tests
         # exercise this) do not raise.
         for queue in self._subscribers.copy():
-            subscription = self._task_subscriptions.get(id(queue))
-            if event_type == "task.created":
-                # Titles only enter an explicitly authorized task subscription.
-                if subscription is None:
+            if not broadcast:
+                if event_tenant is None:
                     continue
-                role, tenant, allowed_ids = subscription
-                if role != task_role or tenant != tenant_id or (allowed_ids and task_id not in allowed_ids):
+                subscription = self._task_subscriptions.get(id(queue))
+                if event_type == "task.created":
+                    # Titles only enter an explicitly authorized task subscription.
+                    if subscription is None:
+                        continue
+                    role, sub_tenant, allowed_ids = subscription
+                    if role != task_role or sub_tenant != event_tenant or (allowed_ids and task_id not in allowed_ids):
+                        continue
+                elif subscription is not None:
                     continue
-            elif subscription is not None and event_type != "heartbeat":
-                continue
+                else:
+                    sub_tenant = self._subscriber_tenant.get(id(queue))
+                    if sub_tenant is None or sub_tenant != event_tenant:
+                        continue
             owner = self._subscriber_ip.get(id(queue))
             if owner is not None and per_ip_used[owner] >= self._max_buffer_per_ip:
                 dropped += 1
@@ -575,6 +666,10 @@ class SSEBus:
         for queue in stale:
             self.unsubscribe(queue)
         return len(stale)
+
+
+class SSEReconnectRateLimitError(PermissionError):
+    """Raised by :meth:`SSEBus.subscribe` when a client IP trips reconnect cooldown."""
 
 
 # ---------------------------------------------------------------------------
@@ -678,7 +773,7 @@ async def _sse_heartbeat_loop(bus: SSEBus, interval_s: float = 15.0) -> None:
     cleanup_counter = 0
     while True:
         await asyncio.sleep(interval_s)
-        bus.publish("heartbeat", json.dumps({"ts": time.time()}))
+        bus.publish_heartbeat(json.dumps({"ts": time.time()}))
         # Run stale subscriber cleanup every 4th heartbeat (~60s)
         cleanup_counter += 1
         if cleanup_counter % 4 == 0:
@@ -722,7 +817,7 @@ async def _start_fleet_aggregator(app: FastAPI) -> FleetAggregator | None:
     return aggregator
 
 
-def _install_artifact_event_publisher(bus: SSEBus | None) -> None:
+def _install_artifact_event_publisher(bus: SSEBus | None, store: TaskStore | None = None) -> None:
     """Point the lineage write boundary's event sink at ``bus`` (issue #2559).
 
     Passing ``None`` clears the sink, which the lifespan does on shutdown so a
@@ -740,6 +835,27 @@ def _install_artifact_event_publisher(bus: SSEBus | None) -> None:
         set_artifact_event_publisher(None)
         return
 
+    def _resolve_artifact_tenant(event: Any) -> str:
+        explicit = getattr(event, "tenant_id", None)
+        if isinstance(explicit, str) and explicit.strip():
+            return normalize_tenant_id(explicit)
+        if store is not None:
+            step_id = getattr(event, "step_id", None)
+            if isinstance(step_id, str) and step_id:
+                task = store.get_task(step_id)
+                if task is not None:
+                    return normalize_tenant_id(task.tenant_id)
+            actor = getattr(event, "actor", None)
+            if isinstance(actor, str) and actor:
+                owners = {
+                    normalize_tenant_id(t.tenant_id)
+                    for tid in store.session_task_ids(actor)
+                    if (t := store.get_task(tid)) is not None
+                }
+                if len(owners) == 1:
+                    return next(iter(owners))
+        return DEFAULT_TENANT_ID
+
     def _publish(event: Any) -> None:
         payload = event.to_payload()
         sse = SSEEvent.artifact_produced(
@@ -747,7 +863,11 @@ def _install_artifact_event_publisher(bus: SSEBus | None) -> None:
             entry_hash=payload.pop("entry_hash"),
             **payload,
         )
-        bus.publish(sse.event.value, json.dumps(sse.data, sort_keys=True))
+        bus.publish(
+            sse.event.value,
+            json.dumps(sse.data, sort_keys=True),
+            tenant_id=_resolve_artifact_tenant(event),
+        )
 
     set_artifact_event_publisher(_publish)
 
@@ -1121,6 +1241,7 @@ def create_app(
         sse_bus.publish(
             "task_update",
             json.dumps({"id": task_obj.id, "status": task_obj.status.value}),
+            tenant_id=task_obj.tenant_id,
         )
 
     def _publish_task_created(task_obj: Any) -> None:
@@ -1203,7 +1324,7 @@ def create_app(
         # live delivery while a server is up, and the sink is cleared on
         # shutdown so a stopped server never holds a stale bus reference.
         store.add_task_created_listener(_publish_task_created)
-        _install_artifact_event_publisher(sse_bus)
+        _install_artifact_event_publisher(sse_bus, store=store)
         # Launch the node-stale reaper whenever the /cluster/nodes routes are
         # mounted (always) rather than only when cluster auth is enabled. Node
         # liveness reaping is not part of the auth layer, and a worker can only

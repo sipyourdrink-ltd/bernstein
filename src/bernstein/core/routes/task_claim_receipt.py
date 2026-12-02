@@ -135,6 +135,9 @@ async def claim_receipt(body: ClaimReceiptRequest, request: Request) -> dict[str
     agent_role = _caller_agent_role(request)
     if agent_role is not None and body.role is not None and body.role != agent_role:
         raise HTTPException(status_code=403, detail="role mismatch: claim role differs from token role")
+    from bernstein.core.security.tenant_gate import enforce_session_binding_for_request
+
+    enforce_session_binding_for_request(request, claimer_id)
     backlog_path = _get_claim_backlog_path(request)
     # The server picks the row, so there is no id for the path gate to check:
     # a task-scoped agent token is limited to its own ids in the claim filter
@@ -218,6 +221,7 @@ async def claim_receipt(body: ClaimReceiptRequest, request: Request) -> dict[str
         _get_sse_bus(request).publish(
             "task_claimed",
             json.dumps({"task_id": entry.id, "claimer": body.claimer_id, "receipt_hash": receipt.receipt_hash}),
+            tenant_id=tenant_id,
         )
         logger.info(
             "task.claim_receipt granted: task_id=%s claimer=%s",
