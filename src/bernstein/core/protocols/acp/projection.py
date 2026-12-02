@@ -14,10 +14,9 @@ hash-anchored ACP v1 ``session/update`` notifications:
 
 from __future__ import annotations
 
+import io
 import json
 import math
-import os
-import stat
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -457,41 +456,47 @@ class JournalACPProjector:
 
 
 class _UnsafeSessionJournalError(OSError):
-    """Raised when an opened ACP journal descriptor is non-regular or hardlinked."""
+    """Raised when an opened ACP journal descriptor fails regular-file, link, or inode checks."""
 
 
-def _open_verified_journal_fd(journal_path: Path) -> int | None:
-    """Open *journal_path* without following leaf symlinks and verify its fd with ``fstat``.
-
-    Returns ``None`` when *journal_path* does not exist. Raises
-    :class:`_UnsafeSessionJournalError` when the leaf cannot be safely opened
-    (e.g. symlink under ``O_NOFOLLOW``), is not a regular file (directory, FIFO,
-    device), or has ``st_nlink != 1`` (hardlink).
-    """
-    flags = (
-        os.O_RDONLY
-        | int(getattr(os, "O_BINARY", 0))
-        | int(getattr(os, "O_NOFOLLOW", 0))
-        | int(getattr(os, "O_NONBLOCK", 0))
-        | int(getattr(os, "O_CLOEXEC", 0))
+def _open_verified_journal_fd(
+    journal_path: Path,
+    *,
+    expected_inode: tuple[int, int] | None = None,
+    max_file_bytes: int | None = None,
+    sdd_dir: Path | None = None,
+    run_id: str | None = None,
+) -> int | None:
+    """Open *journal_path* via :func:`bernstein.core.replay.journal._open_verified_read_fd`."""
+    from bernstein.core.replay.journal import (
+        MAX_JOURNAL_READ_BYTES,
+        JournalPathError,
+        UnsafeJournalError,
+        _open_verified_read_fd,
     )
+
+    resolved_sdd = sdd_dir
+    resolved_run = run_id
+    if (
+        resolved_sdd is None
+        and resolved_run is None
+        and journal_path.name == "journal.jsonl"
+        and journal_path.parent.parent.name == "runs"
+    ):
+        resolved_run = journal_path.parent.name
+        resolved_sdd = journal_path.parent.parent.parent
+
     try:
-        fd = os.open(journal_path, flags)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise _UnsafeSessionJournalError(f"cannot safely open session journal {journal_path}: {exc}") from exc
-    try:
-        st = os.fstat(fd)
-    except OSError as exc:
-        os.close(fd)
-        raise _UnsafeSessionJournalError(f"cannot fstat session journal {journal_path}: {exc}") from exc
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-        os.close(fd)
-        raise _UnsafeSessionJournalError(
-            f"refused unsafe session journal {journal_path} (mode={oct(st.st_mode)}, nlink={st.st_nlink})"
+        opened = _open_verified_read_fd(
+            journal_path,
+            expected_inode=expected_inode,
+            max_bytes=max_file_bytes if max_file_bytes is not None else MAX_JOURNAL_READ_BYTES,
+            sdd_dir=resolved_sdd,
+            run_id=resolved_run,
         )
-    return fd
+    except (UnsafeJournalError, JournalPathError) as exc:
+        raise _UnsafeSessionJournalError(str(exc)) from exc
+    return opened[0] if opened is not None else None
 
 
 def project_journal_to_acp_updates(
@@ -501,22 +506,39 @@ def project_journal_to_acp_updates(
     after_index: int | None = None,
     max_updates: int | None = None,
     max_bytes: int | None = None,
+    max_file_bytes: int | None = None,
+    expected_inode: tuple[int, int] | None = None,
+    sdd_dir: Path | None = None,
+    run_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministically project a ``journal.jsonl`` file into ACP ``session/update`` dicts.
 
-    Opens *journal_path* with ``O_NOFOLLOW`` where available and re-checks the
-    opened descriptor via ``os.fstat`` for ``S_ISREG`` and ``st_nlink == 1``
-    before projecting through :func:`project_journal_from_file`, raising
-    :class:`OSError` on refusal.
-
-    When *max_updates* or *max_bytes* is supplied (e.g. during ``session/load``),
-    returns at most the newest updates fitting within both caps in chronological order.
+    Opens *journal_path* with ``O_NOFOLLOW | O_NONBLOCK`` where available,
+    verifies the opened descriptor via ``os.fstat``, and streams at most
+    *max_file_bytes* (default 64 MiB) before projecting through
+    :func:`project_journal_from_file`, raising :class:`OSError` on refusal.
     """
-    fd = _open_verified_journal_fd(journal_path)
+    from bernstein.core.replay.journal import (
+        MAX_JOURNAL_READ_BYTES,
+        UnsafeJournalError,
+        _read_bounded_fd_bytes,
+    )
+
+    effective_file_cap = max_file_bytes if max_file_bytes is not None else MAX_JOURNAL_READ_BYTES
+    fd = _open_verified_journal_fd(
+        journal_path,
+        expected_inode=expected_inode,
+        max_file_bytes=effective_file_cap,
+        sdd_dir=sdd_dir,
+        run_id=run_id,
+    )
     if fd is None:
         return []
-    with os.fdopen(fd, "rb") as raw_file:
-        steps = project_journal_from_file(raw_file, after_index=after_index)
+    try:
+        raw_bytes = _read_bounded_fd_bytes(fd, effective_file_cap, journal_path)
+    except UnsafeJournalError as exc:
+        raise _UnsafeSessionJournalError(str(exc)) from exc
+    steps = project_journal_from_file(io.BytesIO(raw_bytes), after_index=after_index)
     projector = JournalACPProjector()
     out: list[dict[str, Any]] = []
     for step in steps:
