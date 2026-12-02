@@ -18,9 +18,20 @@ import click
 from bernstein.core.security.role_adapter_policy import (
     DEFAULT_POLICY_PATH,
     RolePolicy,
+    RolePolicyConfigError,
     load_policy_file,
+    resolve_cli_policy_path,
     save_policy_file,
 )
+
+
+def _load_cli_policy(policy_file: Path) -> tuple[RolePolicy, Path]:
+    """Resolve and load *policy_file* strictly, surfacing config errors as ClickException."""
+    resolved_file = resolve_cli_policy_path(policy_file)
+    try:
+        return load_policy_file(resolved_file, strict=True), resolved_file
+    except RolePolicyConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @click.group("security")
@@ -54,16 +65,17 @@ def show_policy(policy_file: Path, as_json: bool) -> None:
     back-compat default). The optional ``*`` entry is the default for unlisted
     roles; an empty default means no adapters allowed.
     """
-    payload = load_policy_file(policy_file).to_dict()
+    policy_obj, resolved_file = _load_cli_policy(policy_file)
+    payload = policy_obj.to_dict()
     if as_json:
         click.echo(json.dumps(payload, indent=2, sort_keys=True))
         return
 
     if not payload:
-        click.echo(f"role-adapter-policy: empty (no restrictions). file={policy_file}")
+        click.echo(f"role-adapter-policy: empty (no restrictions). file={resolved_file}")
         return
 
-    click.echo(f"role-adapter-policy from {policy_file}:")
+    click.echo(f"role-adapter-policy from {resolved_file}:")
     for role, allowed in payload.items():
         if allowed:
             click.echo(f"  {role}: {', '.join(allowed)}")
@@ -109,11 +121,18 @@ def set_policy(role: str, allow: tuple[str, ...], policy_file: Path) -> None:
         bernstein security role-adapter-policy set --role '*'
         # ^ denies every adapter for roles with no named entry
     """
-    policy = load_policy_file(policy_file)
+    if not role.strip():
+        raise click.ClickException("role must be a non-empty string")
+    if role != role.strip():
+        raise click.ClickException("role must not contain leading or trailing whitespace")
+    policy, resolved_file = _load_cli_policy(policy_file)
     new_map = dict(policy.per_role_allowlists)
     new_map[role] = tuple(sorted({a.strip() for a in allow if a.strip()}))
     new_policy = RolePolicy(per_role_allowlists=new_map)
-    written = save_policy_file(new_policy, policy_file)
+    try:
+        written = save_policy_file(new_policy, resolved_file)
+    except RolePolicyConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
     if new_map[role]:
         click.echo(f"role={role!r} allow-list set to {sorted(new_map[role])}; saved to {written}")
     elif role == "*":
@@ -145,7 +164,7 @@ def test_policy(role: str, adapter: str, policy_file: Path) -> None:
 
     Exit code is 0 when allowed, 1 when denied - useful for shell guards.
     """
-    policy = load_policy_file(policy_file)
+    policy, _resolved_file = _load_cli_policy(policy_file)
     if policy.is_allowed(role, adapter):
         click.echo(f"ALLOW: role={role!r} adapter={adapter!r}")
         return
