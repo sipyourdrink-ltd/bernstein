@@ -650,3 +650,208 @@ class TestCLICorruptPolicyHandling:
             os.mkfifo(fifo_path)
             with pytest.raises(RolePolicyConfigError):
                 load_persisted_policy(ws_fifo)
+
+    def test_symlinked_sdd_directory_parity_between_cli_and_runtime(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """I1 + I2 + N4 regression: live symlinked .sdd allows when absent, enforces when present, refuses symlinks below .sdd."""
+        from bernstein.core.security.role_adapter_policy import discover_workspace_root
+
+        if sys.platform == "win32":
+            pytest.skip("POSIX directory symlink fixture")
+
+        runner = CliRunner()
+
+        # 1) Relative .sdd -> .sdd-blue and external .sdd -> ../external_sdd with NO policy file: unrestricted.
+        for name, target_dir in (
+            ("ws_rel", Path(".sdd-blue")),
+            ("ws_ext", tmp_path / "external_sdd_state"),
+        ):
+            ws = tmp_path / name
+            ws.mkdir()
+            real_sdd = (ws / target_dir) if not target_dir.is_absolute() else target_dir
+            real_sdd.mkdir(parents=True, exist_ok=True)
+            (ws / ".sdd").symlink_to(target_dir, target_is_directory=True)
+
+            assert load_persisted_policy(ws).per_role_allowlists == {}
+            enforce_for_workdir("docs", "qwen", workdir=ws)
+
+            monkeypatch.chdir(ws)
+            show_empty = runner.invoke(security_group, ["role-adapter-policy", "show"])
+            assert show_empty.exit_code == 0, show_empty.output
+            assert "empty (no restrictions)" in show_empty.output
+
+            test_allow = runner.invoke(
+                security_group,
+                ["role-adapter-policy", "test", "--role", "docs", "--adapter", "qwen"],
+            )
+            assert test_allow.exit_code == 0, test_allow.output
+            assert "ALLOW:" in test_allow.output
+
+            # 2) Writing a policy via CLI behind symlinked .sdd keeps .sdd as a symlink and enforces identically.
+            subdir = ws / "src" / "pkg"
+            subdir.mkdir(parents=True)
+            monkeypatch.chdir(subdir)
+            set_res = runner.invoke(
+                security_group,
+                ["role-adapter-policy", "set", "--role", "docs", "--allow", "codex"],
+            )
+            assert set_res.exit_code == 0, set_res.output
+            assert (ws / ".sdd").is_symlink()
+            assert (real_sdd / "security" / "role_adapter_policy.json").is_file()
+
+            # N4: discover_workspace_root from inside <ws>/.sdd/security resolves <ws>, not nested .sdd.
+            assert discover_workspace_root(ws / ".sdd" / "security") == ws.resolve()
+
+            test_ok = runner.invoke(
+                security_group,
+                ["role-adapter-policy", "test", "--role", "docs", "--adapter", "codex"],
+            )
+            assert test_ok.exit_code == 0, test_ok.output
+            enforce_for_workdir("docs", "codex", workdir=ws)
+
+            test_deny = runner.invoke(
+                security_group,
+                ["role-adapter-policy", "test", "--role", "docs", "--adapter", "qwen"],
+            )
+            assert test_deny.exit_code == 1
+            assert "DENY:" in test_deny.output
+            with pytest.raises(RoleAdapterDenied):
+                enforce_for_workdir("docs", "qwen", workdir=ws)
+
+        # 3) Symlink BELOW symlinked .sdd (<real_sdd>/security -> elsewhere) fails closed in BOTH CLI and runtime.
+        ws_sub_sym = tmp_path / "ws_sub_sym"
+        ws_sub_sym.mkdir()
+        sdd_backing = tmp_path / "sdd_backing"
+        sdd_backing.mkdir()
+        elsewhere_sec = tmp_path / "elsewhere_sec"
+        elsewhere_sec.mkdir()
+        (elsewhere_sec / "role_adapter_policy.json").write_text('{"docs": ["qwen"]}', encoding="utf-8")
+        (sdd_backing / "security").symlink_to(elsewhere_sec, target_is_directory=True)
+        (ws_sub_sym / ".sdd").symlink_to(sdd_backing, target_is_directory=True)
+
+        with pytest.raises(RolePolicyConfigError):
+            load_persisted_policy(ws_sub_sym)
+        with pytest.raises(RolePolicyConfigError):
+            enforce_for_workdir("docs", "qwen", workdir=ws_sub_sym)
+
+        monkeypatch.chdir(ws_sub_sym)
+        for cli_args in (
+            ["role-adapter-policy", "show"],
+            ["role-adapter-policy", "test", "--role", "docs", "--adapter", "qwen"],
+            [
+                "role-adapter-policy",
+                "test",
+                "--role",
+                "docs",
+                "--adapter",
+                "qwen",
+                "--policy-file",
+                str(ws_sub_sym / DEFAULT_POLICY_PATH),
+            ],
+            ["role-adapter-policy", "set", "--role", "docs", "--allow", "codex"],
+        ):
+            cli_res = runner.invoke(security_group, cli_args)
+            assert cli_res.exit_code != 0, f"expected non-zero for {cli_args}: {cli_res.output}"
+            assert "ALLOW" not in cli_res.output
+
+        # 4) .sdd symlink pointing to a regular file fails closed.
+        ws_file_sdd = tmp_path / "ws_file_sdd"
+        ws_file_sdd.mkdir()
+        not_a_dir = tmp_path / "plain_file"
+        not_a_dir.write_text("x", encoding="utf-8")
+        (ws_file_sdd / ".sdd").symlink_to(not_a_dir)
+        with pytest.raises(RolePolicyConfigError):
+            load_persisted_policy(ws_file_sdd)
+
+    def test_deeply_nested_json_duplicate_keys_and_cli_alias_in_memory_parity(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """N1 + N2 + N4 + I2 regression: nested JSON, duplicate role keys, .sdd/security discovery, CLI aliases + in-memory."""
+        from bernstein.core.security.role_adapter_policy import discover_workspace_root, set_policy
+
+        runner = CliRunner()
+
+        # N1: Deeply nested JSON (< 1 MiB) raises RolePolicyConfigError (not RecursionError), audits, and CLI exits cleanly.
+        ws_nested = tmp_path / "ws_nested"
+        nested_file = ws_nested / DEFAULT_POLICY_PATH
+        nested_file.parent.mkdir(parents=True, exist_ok=True)
+        nested_file.write_text("[" * 200_000 + "]" * 200_000, encoding="utf-8")
+
+        with pytest.raises(RolePolicyConfigError, match="not valid JSON"):
+            load_persisted_policy(ws_nested)
+
+        audit_dir = ws_nested / ".sdd" / "audit"
+        audit_dir.mkdir(parents=True, exist_ok=True)
+        log = AuditLog(audit_dir, key=b"k" * 32)
+        with pytest.raises(RolePolicyConfigError):
+            enforce_for_workdir("docs", "qwen", workdir=ws_nested, audit_log=log)
+        audit_files = list(audit_dir.glob("*.jsonl"))
+        assert len(audit_files) == 1
+        assert ADAPTER_DENY_EVENT_TYPE in audit_files[0].read_text(encoding="utf-8")
+
+        monkeypatch.chdir(ws_nested)
+        nested_cli = runner.invoke(
+            security_group,
+            ["role-adapter-policy", "test", "--role", "docs", "--adapter", "qwen"],
+        )
+        assert nested_cli.exit_code != 0
+        assert "ALLOW" not in nested_cli.output
+        assert "invalid role-adapter policy" in nested_cli.output
+        assert not isinstance(nested_cli.exception, RecursionError)
+
+        # N2: Duplicate role keys fail closed instead of silently taking last-wins ([] = unrestricted).
+        ws_dup = tmp_path / "ws_dup"
+        dup_file = ws_dup / DEFAULT_POLICY_PATH
+        dup_file.parent.mkdir(parents=True, exist_ok=True)
+        dup_file.write_text('{"backend": ["codex"], "backend": []}', encoding="utf-8")
+        with pytest.raises(RolePolicyConfigError, match="duplicate role key"):
+            load_persisted_policy(ws_dup)
+
+        monkeypatch.chdir(ws_dup)
+        dup_cli = runner.invoke(
+            security_group,
+            ["role-adapter-policy", "test", "--role", "backend", "--adapter", "qwen"],
+        )
+        assert dup_cli.exit_code != 0
+        assert "ALLOW" not in dup_cli.output
+        assert "duplicate role key" in dup_cli.output
+
+        # N4: Running CLI from inside <root>/.sdd/security targets <root>/.sdd/security/role_adapter_policy.json.
+        ws_real = tmp_path / "ws_real"
+        (ws_real / ".sdd" / "security").mkdir(parents=True)
+        assert discover_workspace_root(ws_real / ".sdd" / "security") == ws_real.resolve()
+        monkeypatch.chdir(ws_real / ".sdd" / "security")
+        set_from_sec = runner.invoke(
+            security_group,
+            ["role-adapter-policy", "set", "--role", "docs", "--allow", "agy", "--allow", "claude"],
+        )
+        assert set_from_sec.exit_code == 0, set_from_sec.output
+        assert (ws_real / DEFAULT_POLICY_PATH).is_file()
+        assert not (ws_real / ".sdd" / "security" / ".sdd").exists()
+
+        # I2: CLI test honors registry/display aliases ("agy" <-> "antigravity" / "Antigravity"; "claude" <-> "Claude Code").
+        monkeypatch.chdir(ws_real)
+        for alias_name in ("antigravity", "Antigravity", "Claude Code"):
+            alias_res = runner.invoke(
+                security_group,
+                ["role-adapter-policy", "test", "--role", "docs", "--adapter", alias_name],
+            )
+            assert alias_res.exit_code == 0, f"{alias_name} failed: {alias_res.output}"
+            assert "ALLOW:" in alias_res.output
+            enforce_for_workdir("docs", alias_name, workdir=ws_real)
+
+        # I2: CLI test on workspace policy also intersects active in-process set_policy(), matching runtime.
+        set_policy(RolePolicy(per_role_allowlists={"docs": ("agy",)}))
+        in_mem_deny = runner.invoke(
+            security_group,
+            ["role-adapter-policy", "test", "--role", "docs", "--adapter", "claude"],
+        )
+        assert in_mem_deny.exit_code == 1
+        assert "DENY:" in in_mem_deny.output
+        with pytest.raises(RoleAdapterDenied):
+            enforce_for_workdir("docs", "claude", workdir=ws_real)

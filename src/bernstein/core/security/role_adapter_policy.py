@@ -33,9 +33,11 @@ arguments.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 import os
+import stat
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -43,7 +45,11 @@ from pathlib import Path, PurePath
 from typing import TYPE_CHECKING
 
 from bernstein.core.persistence.anchored_read import ANCHORED_OPEN_SUPPORTED, open_anchored
-from bernstein.core.security.path_containment import PathContainmentError, contained_subpath
+from bernstein.core.security.path_containment import (
+    PathContainmentError,
+    contained_subpath,
+    validate_relative_path,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -240,19 +246,31 @@ def discover_workspace_root(start: Path | None = None) -> Path:
     hidden dot-directory boundary so uninitialised subdirectories inside home or
     temporary directories do not escape to ``~/.sdd``.
     """
-    current = (start if start is not None else Path.cwd()).resolve()
+    raw_start = Path(os.path.abspath(start)) if start is not None else Path.cwd()
+    home_dir: Path | None = None
     with contextlib.suppress(RuntimeError, OSError):
-        home_dir: Path | None = Path.home().resolve()
-    if "home_dir" not in locals():
-        home_dir = None
+        home_dir = Path.home().resolve()
+    tmp_root: Path | None = None
     with contextlib.suppress(OSError):
-        tmp_root: Path | None = Path(tempfile.gettempdir()).resolve()
-    if "tmp_root" not in locals():
-        tmp_root = None
+        tmp_root = Path(tempfile.gettempdir()).resolve()
 
+    current = raw_start.resolve()
     candidate = current
+    for ancestor in (raw_start, *raw_start.parents):
+        if ancestor.name == ".sdd" and ancestor.parent != ancestor:
+            outer = ancestor.parent.resolve()
+            if (home_dir is None or outer != home_dir) and (tmp_root is None or outer != tmp_root):
+                candidate = outer
+            break
+
     while True:
-        if (candidate / ".sdd").is_dir() or (candidate / ".git").exists() or (candidate / "bernstein.yaml").is_file():
+        sdd_entry = candidate / ".sdd"
+        if (
+            sdd_entry.is_dir()
+            or sdd_entry.is_symlink()
+            or (candidate / ".git").exists()
+            or (candidate / "bernstein.yaml").is_file()
+        ):
             return candidate
         parent = candidate.parent
         if parent == candidate:
@@ -265,20 +283,70 @@ def discover_workspace_root(start: Path | None = None) -> Path:
     return current
 
 
-def resolve_cli_policy_path(policy_file: Path = DEFAULT_POLICY_PATH, *, cwd: Path | None = None) -> Path:
-    """Resolve the CLI ``--policy-file`` argument to an absolute path.
+def resolve_cli_policy_location(
+    policy_file: Path = DEFAULT_POLICY_PATH,
+    *,
+    cwd: Path | None = None,
+) -> tuple[Path | None, Path, Path]:
+    """Resolve ``--policy-file`` into ``(workdir, loader_path, display_path)``.
 
-    When the default relative ``.sdd/security/role_adapter_policy.json`` path is
-    used from a project subdirectory, resolves it against
-    :func:`discover_workspace_root` so CLI commands (`show`, `set`, `test`) and
-    runtime `AgentSpawner` dispatch agree on the same policy file.
+    Routes workspace-relative and ``.sdd``-scoped policy lookups through the
+    exact same ``(workdir, relative_path)`` anchored loader used by runtime
+    :class:`~bernstein.core.agents.spawner_core.AgentSpawner` dispatch so CLI
+    ``show``/``set``/``test`` and runtime enforcement apply identical symlink
+    and containment rules (including allowing ``<workdir>/.sdd`` itself to be an
+    operator-configured directory symlink while refusing symlinks beneath it).
     """
-    if policy_file.is_absolute():
-        return policy_file
-    base_cwd = (cwd if cwd is not None else Path.cwd()).resolve()
-    if policy_file == DEFAULT_POLICY_PATH:
-        return discover_workspace_root(base_cwd) / policy_file
-    return base_cwd / policy_file
+    base_cwd = (Path(os.path.abspath(cwd)) if cwd is not None else Path.cwd()).resolve()
+    ws_root = discover_workspace_root(cwd if cwd is not None else base_cwd)
+    if not policy_file.is_absolute():
+        effective_root = ws_root if policy_file == DEFAULT_POLICY_PATH else base_cwd
+        return effective_root, policy_file, effective_root / policy_file
+
+    abs_policy = Path(os.path.abspath(policy_file))
+    for ancestor in abs_policy.parents:
+        if ancestor.name == ".sdd" and ancestor.parent != ancestor:
+            ws_anchor = ancestor.parent
+            return ws_anchor, abs_policy.relative_to(ws_anchor), abs_policy
+    if abs_policy != ws_root and abs_policy.is_relative_to(ws_root):
+        return ws_root, abs_policy.relative_to(ws_root), abs_policy
+    return None, policy_file, policy_file
+
+
+def _resolve_sdd_anchor(base: Path, report_path: Path, *, create: bool = False) -> Path | None:
+    """Validate ``<base>/.sdd`` as an operator-trusted directory or directory symlink.
+
+    Returns ``None`` only when ``<base>/.sdd`` is genuinely absent and
+    ``create=False``. Raises :exc:`RolePolicyConfigError` on broken symlinks or
+    non-directory entries.
+    """
+    if base.is_symlink() and not base.exists():
+        raise RolePolicyConfigError(report_path, "workspace root is a broken symlink")
+    sdd_anchor = base / ".sdd"
+    try:
+        lstat_res = os.lstat(sdd_anchor)
+    except FileNotFoundError:
+        if not create:
+            return None
+        sdd_anchor.mkdir(parents=True, exist_ok=True)
+        return sdd_anchor
+    except OSError as exc:
+        raise RolePolicyConfigError(report_path, f"cannot stat .sdd directory: {exc}") from exc
+
+    if stat.S_ISLNK(lstat_res.st_mode):
+        try:
+            target_stat = os.stat(sdd_anchor)
+        except FileNotFoundError as exc:
+            raise RolePolicyConfigError(report_path, ".sdd is a broken symlink") from exc
+        except OSError as exc:
+            raise RolePolicyConfigError(report_path, f"cannot resolve .sdd symlink: {exc}") from exc
+        if not stat.S_ISDIR(target_stat.st_mode):
+            raise RolePolicyConfigError(report_path, ".sdd symlink target must be a directory")
+        return sdd_anchor
+
+    if not stat.S_ISDIR(lstat_res.st_mode):
+        raise RolePolicyConfigError(report_path, ".sdd must be a directory")
+    return sdd_anchor
 
 
 def load_policy_file(
@@ -305,7 +373,7 @@ def load_policy_file(
         return RolePolicy()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, json.JSONDecodeError, RecursionError, ValueError) as exc:
         logger.warning("role_adapter_policy: failed to load %s - %s", path, exc)
         return RolePolicy()
     if not isinstance(data, dict):
@@ -314,26 +382,84 @@ def load_policy_file(
     return RolePolicy.from_dict(data)
 
 
-def save_policy_file(policy: RolePolicy, path: Path = DEFAULT_POLICY_PATH) -> Path:
+def save_policy_file(
+    policy: RolePolicy,
+    path: Path = DEFAULT_POLICY_PATH,
+    *,
+    workdir: Path | None = None,
+) -> Path:
     """Atomically persist *policy* to *path* as canonical sorted JSON."""
-    if path.is_symlink():
-        raise RolePolicyConfigError(path, "refusing to write policy through a symlink")
-    if path.exists() and not path.is_file():
-        raise RolePolicyConfigError(path, "refusing to overwrite non-regular policy path")
-    parent = path.parent
-    if parent.is_symlink():
-        raise RolePolicyConfigError(path, "refusing to write policy inside a symlinked parent directory")
+    base: Path | None = None
+    parts: tuple[str, ...] = ()
+    report_path = path
+
     if not path.is_absolute():
-        cursor = Path.cwd()
-        for part in PurePath(parent).parts:
-            if part in ("", "."):
-                continue
-            cursor = cursor / part
-            if cursor.is_symlink():
-                raise RolePolicyConfigError(path, f"refusing symlinked policy directory component {part!r}")
+        base = workdir if workdir is not None else Path.cwd()
+        try:
+            validate_relative_path(str(path), label="role-adapter policy")
+        except PathContainmentError as exc:
+            raise RolePolicyConfigError(report_path, str(exc)) from exc
+        parts = tuple(p for p in PurePath(path).parts if p not in ("", "."))
+        if not parts:
+            raise RolePolicyConfigError(report_path, "policy path must name a file")
+        target_path = base.joinpath(*parts)
+    else:
+        abs_path = Path(os.path.abspath(path))
+        target_path = abs_path
+        if workdir is not None:
+            abs_workdir = Path(os.path.abspath(workdir))
+            if abs_path == abs_workdir or not abs_path.is_relative_to(abs_workdir):
+                raise RolePolicyConfigError(report_path, "policy path resolves outside workspace root")
+            base = abs_workdir
+            parts = tuple(abs_path.relative_to(abs_workdir).parts)
+        else:
+            for ancestor in abs_path.parents:
+                if ancestor.name == ".sdd" and ancestor.parent != ancestor:
+                    base = ancestor.parent
+                    parts = tuple(abs_path.relative_to(base).parts)
+                    break
+
+    if base is not None and parts:
+        if parts[0] == ".sdd" and len(parts) >= 2:
+            sdd_anchor = _resolve_sdd_anchor(base, report_path, create=True)
+            if sdd_anchor is None:
+                raise RolePolicyConfigError(report_path, ".sdd directory could not be initialized")
+            sub_parts = parts[1:]
+            cursor = sdd_anchor
+            for part in sub_parts[:-1]:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    raise RolePolicyConfigError(report_path, f"refusing symlinked policy directory component {part!r}")
+                if cursor.exists() and not cursor.is_dir():
+                    raise RolePolicyConfigError(report_path, f"policy directory component {part!r} is not a directory")
+            try:
+                contained_subpath(sdd_anchor, "/".join(sub_parts), label="role-adapter policy")
+            except PathContainmentError as exc:
+                raise RolePolicyConfigError(report_path, str(exc)) from exc
+        else:
+            cursor = base
+            for part in parts[:-1]:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    raise RolePolicyConfigError(report_path, f"refusing symlinked policy directory component {part!r}")
+                if cursor.exists() and not cursor.is_dir():
+                    raise RolePolicyConfigError(report_path, f"policy directory component {part!r} is not a directory")
+            try:
+                contained_subpath(base, "/".join(parts), label="role-adapter policy")
+            except PathContainmentError as exc:
+                raise RolePolicyConfigError(report_path, str(exc)) from exc
+    elif target_path.parent.is_symlink():
+        raise RolePolicyConfigError(report_path, "refusing to write policy inside a symlinked parent directory")
+
+    if target_path.is_symlink():
+        raise RolePolicyConfigError(report_path, "refusing to write policy through a symlink")
+    if target_path.exists() and not target_path.is_file():
+        raise RolePolicyConfigError(report_path, "refusing to overwrite non-regular policy path")
+
+    parent = target_path.parent
     parent.mkdir(parents=True, exist_ok=True)
     payload = (json.dumps(policy.to_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target_path.name}.", suffix=".tmp", dir=str(parent))
     tmp_path = Path(tmp_name)
     try:
         try:
@@ -344,14 +470,14 @@ def save_policy_file(policy: RolePolicy, path: Path = DEFAULT_POLICY_PATH) -> Pa
             os.fsync(fd)
         finally:
             os.close(fd)
-        if path.is_symlink():
-            raise RolePolicyConfigError(path, "refusing to replace a symlink at policy path")
-        os.replace(tmp_path, path)
+        if target_path.is_symlink():
+            raise RolePolicyConfigError(report_path, "refusing to replace a symlink at policy path")
+        os.replace(tmp_path, target_path)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
         raise
-    return path
+    return target_path
 
 
 def _open_persisted_policy_fd(
@@ -363,37 +489,64 @@ def _open_persisted_policy_fd(
 
     if not target.is_absolute():
         base = workdir if workdir is not None else Path.cwd()
-        display_path = base / target
+        report_path = target
         if base.is_symlink() and not base.exists():
-            raise RolePolicyConfigError(display_path, "workspace root is a broken symlink")
+            raise RolePolicyConfigError(report_path, "workspace root is a broken symlink")
         try:
-            contained_subpath(base, str(target), label="role-adapter policy")
+            validate_relative_path(str(target), label="role-adapter policy")
         except PathContainmentError as exc:
-            raise RolePolicyConfigError(display_path, str(exc)) from exc
+            raise RolePolicyConfigError(report_path, str(exc)) from exc
         parts = tuple(p for p in PurePath(target).parts if p not in ("", "."))
         if not parts:
-            raise RolePolicyConfigError(display_path, "policy path must name a file")
+            raise RolePolicyConfigError(report_path, "policy path must name a file")
+
+        if parts[0] == ".sdd" and len(parts) >= 2:
+            sdd_anchor = _resolve_sdd_anchor(base, report_path, create=False)
+            if sdd_anchor is None:
+                return None, report_path
+            anchor_root = sdd_anchor
+            anchor_parts = parts[1:]
+        else:
+            anchor_root = base
+            anchor_parts = parts
+
+        try:
+            contained_subpath(anchor_root, "/".join(anchor_parts), label="role-adapter policy")
+        except PathContainmentError as exc:
+            raise RolePolicyConfigError(report_path, str(exc)) from exc
+
         if not ANCHORED_OPEN_SUPPORTED:
-            cursor = base
-            for part in parts:
+            cursor = anchor_root
+            for part in anchor_parts:
                 cursor = cursor / part
                 if cursor.is_symlink():
-                    raise RolePolicyConfigError(display_path, f"refusing symlink component {part!r}")
+                    raise RolePolicyConfigError(report_path, f"refusing symlink component {part!r}")
         try:
-            fd = open_anchored(base, *parts, flags=os.O_RDONLY, require_regular_file=True)
+            fd = open_anchored(anchor_root, *anchor_parts, flags=os.O_RDONLY, require_regular_file=True)
         except FileNotFoundError:
-            return None, display_path
+            if anchor_root.is_symlink() and not anchor_root.exists():
+                raise RolePolicyConfigError(report_path, ".sdd is a broken symlink") from None
+            return None, report_path
         except (OSError, ValueError) as exc:
-            raise RolePolicyConfigError(display_path, f"cannot open policy file: {exc}") from exc
-        return fd, display_path
+            raise RolePolicyConfigError(report_path, f"cannot open policy file: {exc}") from exc
+        return fd, report_path
 
-    display_path = target
+    abs_target = Path(os.path.abspath(target))
     if workdir is not None:
+        abs_workdir = Path(os.path.abspath(workdir))
+        if abs_target != abs_workdir and abs_target.is_relative_to(abs_workdir):
+            return _open_persisted_policy_fd(abs_workdir, abs_target.relative_to(abs_workdir))
         base_real = os.path.realpath(workdir)
         base_prefix = os.path.join(base_real, "")
         resolved = os.path.realpath(target)
         if not resolved.startswith(base_prefix):
-            raise RolePolicyConfigError(display_path, "policy path resolves outside workspace root")
+            raise RolePolicyConfigError(target, "policy path resolves outside workspace root")
+    else:
+        for ancestor in abs_target.parents:
+            if ancestor.name == ".sdd" and ancestor.parent != ancestor:
+                return _open_persisted_policy_fd(ancestor.parent, abs_target.relative_to(ancestor.parent))
+
+    display_path = target
     if target.is_symlink():
         raise RolePolicyConfigError(display_path, "policy path must not be a symlink")
     if target.parent.is_symlink():
@@ -418,8 +571,9 @@ def load_persisted_policy(
 
     Genuine absence (``ENOENT`` on a non-symlink path) returns an empty
     :class:`RolePolicy` so unconfigured workspaces stay backwards-compatible.
-    Any symlink escape, non-regular file, read error, invalid UTF-8, invalid
-    JSON, or schema mismatch raises :exc:`RolePolicyConfigError`.
+    Any symlink escape, non-regular file, read error, invalid UTF-8, invalid or
+    deeply nested JSON, duplicate role key, or schema mismatch raises
+    :exc:`RolePolicyConfigError`.
     """
     fd, display_path = _open_persisted_policy_fd(workdir, path)
     if fd is None:
@@ -454,12 +608,118 @@ def load_persisted_policy(
     except UnicodeDecodeError as exc:
         raise RolePolicyConfigError(display_path, f"policy file is not valid UTF-8: {exc}") from exc
 
+    def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj: dict[str, object] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise RolePolicyConfigError(
+                    display_path,
+                    f"duplicate role key {key!r} in policy JSON",
+                )
+            obj[key] = value
+        return obj
+
     try:
-        decoded = json.loads(text)
-    except json.JSONDecodeError as exc:
+        decoded = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+    except RolePolicyConfigError:
+        raise
+    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise RolePolicyConfigError(display_path, f"policy file is not valid JSON: {exc}") from exc
 
     return RolePolicy.from_persisted_dict(decoded, source=display_path)
+
+
+_display_name_cache: dict[int, str | None] = {}
+_display_name_lock = threading.Lock()
+
+
+def _spec_display_name(spec: object) -> str | None:
+    """Return the display ``.name()`` for a registry adapter class/instance, cached per spec."""
+    key = id(spec)
+    with _display_name_lock:
+        if key in _display_name_cache:
+            return _display_name_cache[key]
+    resolved: str | None = None
+    with contextlib.suppress(Exception):
+        inst = spec() if inspect.isclass(spec) else spec
+        name_fn = getattr(inst, "name", None)
+        if callable(name_fn):
+            raw = name_fn()
+            if isinstance(raw, str) and raw:
+                resolved = raw
+    with _display_name_lock:
+        _display_name_cache[key] = resolved
+    return resolved
+
+
+def resolve_adapter_aliases(adapter: str, adapter_instance: object | None = None) -> tuple[str, ...]:
+    """Return registry keys and display-name aliases equivalent to *adapter*.
+
+    Shared by runtime :func:`enforce_for_workdir` and CLI ``test`` so co-keyed
+    adapters (such as ``agy`` and ``antigravity``) and display names (such as
+    ``Claude Code``) evaluate identically on both surfaces.
+    """
+    aliases: list[str] = []
+    with contextlib.suppress(Exception):
+        from bernstein.adapters.registry import iter_adapter_specs
+
+        specs = list(iter_adapter_specs())
+        target_spec: object | None = None
+        if adapter_instance is not None:
+            inst_cls = type(adapter_instance)
+            for _reg_name, spec in specs:
+                if spec is adapter_instance or (inspect.isclass(spec) and spec is inst_cls):
+                    target_spec = spec
+                    break
+        if target_spec is None:
+            for reg_name, spec in specs:
+                if reg_name == adapter:
+                    target_spec = spec
+                    break
+        if target_spec is None and adapter_instance is None:
+            for _reg_name, spec in specs:
+                if _spec_display_name(spec) == adapter:
+                    target_spec = spec
+                    break
+
+        if target_spec is not None:
+            target_cls = target_spec if inspect.isclass(target_spec) else type(target_spec)
+            for reg_name, spec in specs:
+                spec_cls = spec if inspect.isclass(spec) else type(spec)
+                if spec is target_spec or spec_cls is target_cls:
+                    aliases.append(reg_name)
+            disp = _spec_display_name(target_spec)
+            if disp:
+                aliases.append(disp)
+    return tuple(a for a in dict.fromkeys(aliases) if a and a != adapter)
+
+
+def evaluate_effective_policy(
+    role: str,
+    adapter: str,
+    *,
+    persisted: RolePolicy,
+    adapter_aliases: tuple[str, ...] = (),
+    include_in_memory: bool = True,
+) -> tuple[bool, RolePolicy | None]:
+    """Evaluate *persisted* (and optionally in-process) policy across *adapter* and its aliases.
+
+    Returns ``(True, None)`` when allowed, or ``(False, denying_policy)`` naming
+    the first policy layer that denied *role* spawning *adapter*.
+    """
+    registry_aliases = resolve_adapter_aliases(adapter)
+    candidates = tuple(dict.fromkeys(c for c in (adapter, *adapter_aliases, *registry_aliases) if c)) or (adapter,)
+    policies_to_check: list[RolePolicy] = [persisted]
+    if include_in_memory:
+        in_memory = get_policy()
+        if in_memory.per_role_allowlists:
+            policies_to_check.append(in_memory)
+
+    for active_policy in policies_to_check:
+        if any(active_policy.is_allowed(role, candidate) for candidate in candidates):
+            continue
+        return False, active_policy
+    return True, None
 
 
 # ---------------------------------------------------------------------------
@@ -568,21 +828,20 @@ def enforce_for_workdir(
                 logger.warning("role_adapter_policy: audit emit failed for %s/%s - %s", role, adapter, audit_exc)
         raise
 
-    candidates = tuple(dict.fromkeys((adapter, *(alias for alias in adapter_aliases if alias)))) or (adapter,)
-    policies_to_check: list[RolePolicy] = [persisted]
-    in_memory = get_policy()
-    if in_memory.per_role_allowlists:
-        policies_to_check.append(in_memory)
-
-    for active_policy in policies_to_check:
-        if any(active_policy.is_allowed(role, candidate) for candidate in candidates):
-            continue
+    allowed_ok, denying_policy = evaluate_effective_policy(
+        role,
+        adapter,
+        persisted=persisted,
+        adapter_aliases=adapter_aliases,
+        include_in_memory=True,
+    )
+    if not allowed_ok and denying_policy is not None:
         enforce(
             role,
             adapter,
             audit_log=_resolve_audit_log(),
             actor=actor,
-            policy=active_policy,
+            policy=denying_policy,
         )
 
 

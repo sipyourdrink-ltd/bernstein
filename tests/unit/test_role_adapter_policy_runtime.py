@@ -659,3 +659,95 @@ def test_spawn_analyzer_classifies_role_adapter_denied_as_non_transient(make_tas
     assert analysis.is_transient is False
     assert analysis.recommended_action == "abort"
     assert analyzer.should_retry([analysis]) == (False, 0.0)
+
+
+def test_blue_green_symlinked_sdd_spawns_without_policy_and_enforces_with_policy(
+    tmp_path: Path,
+    make_task: Any,
+    mock_adapter_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """I1 + I2 end-to-end regression: BlueGreenDeployment symlinked .sdd allows default spawn and enforces persisted policy."""
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("BlueGreenDeployment uses POSIX directory symlinks")
+
+    from bernstein.core.orchestration.blue_green import BlueGreenConfig, BlueGreenDeployment
+
+    bg = BlueGreenDeployment(BlueGreenConfig(), tmp_path)
+    bg.prepare_green("4.0.3")
+    assert (tmp_path / ".sdd").is_symlink()
+
+    qwen_adapter = mock_adapter_factory(pid=901)
+    qwen_adapter.name.return_value = "qwen"
+    claude_adapter = mock_adapter_factory(pid=902)
+    claude_adapter.name.return_value = "claude"
+    spawner = _make_spawner(tmp_path, qwen_adapter)
+    spawner._adapter_cache["claude"] = claude_adapter
+
+    # 1) No policy file behind symlinked .sdd -> spawn succeeds (matches v4.0.2 default).
+    s_default = spawner.spawn_for_tasks([make_task(id="T-bg-default", role="docs")])
+    assert s_default.pid == 901
+
+    # 2) Policy written via CLI behind symlinked .sdd -> runtime denies qwen, allows claude, and CLI agrees.
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    set_res = runner.invoke(
+        security_group,
+        ["role-adapter-policy", "set", "--role", "docs", "--allow", "claude"],
+    )
+    assert set_res.exit_code == 0, set_res.output
+
+    with pytest.raises(RoleAdapterDenied):
+        spawner.spawn_for_tasks([make_task(id="T-bg-deny", role="docs")])
+    assert qwen_adapter.spawn.call_count == 1
+
+    cli_deny = runner.invoke(
+        security_group,
+        ["role-adapter-policy", "test", "--role", "docs", "--adapter", "qwen"],
+    )
+    assert cli_deny.exit_code == 1
+
+    t_ok = make_task(id="T-bg-allow", role="docs")
+    t_ok.cli = "claude"
+    s_allowed = spawner.spawn_for_tasks([t_ok])
+    assert s_allowed.pid == 902
+
+
+def test_bare_object_new_spawner_still_enforces_persisted_policy_and_nested_json_aborts(
+    tmp_path: Path,
+    make_task: Any,
+) -> None:
+    """N7 + N1 regression: bare object.__new__(AgentSpawner) fixture is still denied before rate-limiter/launch."""
+    _write_persisted_policy(tmp_path, {"backend": ["codex"]})
+
+    bare: Any = object.__new__(AgentSpawner)
+    bare._workdir = tmp_path
+    bare._policy_hook_registry = None
+    bare._templates_dir = tmp_path / "templates"
+    bare._default_model = "sonnet"
+    bare._role_model_policy = {}
+    bare._shutdown_event = None
+    bare._agent_failure_timestamps = {}
+    bare._adapter = SimpleNamespace(name=lambda: "claude", is_rate_limited=lambda: False)
+    bare._adapter_health = SimpleNamespace(is_healthy=lambda _name: True)
+    bare._preflight_posture_drift = lambda: None
+    bare._apply_provider_availability = lambda _role, _task, policy: policy
+    bare._resolve_routing = lambda _tasks, model, _policy, _provider: (model, None, "fixture routing")
+    bare._spawn_rate_limiter = MagicMock()
+
+    with pytest.raises(RoleAdapterDenied) as excinfo:
+        bare.spawn_for_tasks([make_task(id="T-bare-deny", role="backend")])
+    assert excinfo.value.role == "backend"
+    assert excinfo.value.adapter == "claude"
+    bare._spawn_rate_limiter.acquire.assert_not_called()
+
+    # Deeply nested JSON at persisted policy path raises RolePolicyConfigError and classifies as abort in SpawnAnalyzer.
+    (tmp_path / DEFAULT_POLICY_PATH).write_text("[" * 200_000 + "]" * 200_000, encoding="utf-8")
+    with pytest.raises(RolePolicyConfigError) as nested_exc:
+        bare.spawn_for_tasks([make_task(id="T-bare-nested", role="backend")])
+    analysis = SpawnAnalyzer().analyze(nested_exc.value, make_task(role="backend"))
+    assert analysis.error_type == "role_adapter_denied"
+    assert analysis.is_transient is False
+    assert analysis.recommended_action == "abort"
