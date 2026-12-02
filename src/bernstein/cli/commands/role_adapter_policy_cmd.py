@@ -19,17 +19,19 @@ from bernstein.core.security.role_adapter_policy import (
     DEFAULT_POLICY_PATH,
     RolePolicy,
     RolePolicyConfigError,
+    evaluate_effective_policy,
     load_policy_file,
-    resolve_cli_policy_path,
+    resolve_adapter_aliases,
+    resolve_cli_policy_location,
     save_policy_file,
 )
 
 
-def _load_cli_policy(policy_file: Path) -> tuple[RolePolicy, Path]:
-    """Resolve and load *policy_file* strictly, surfacing config errors as ClickException."""
-    resolved_file = resolve_cli_policy_path(policy_file)
+def _load_cli_policy(policy_file: Path) -> tuple[RolePolicy, Path, Path | None, Path]:
+    """Resolve and load *policy_file* strictly via the runtime loader, surfacing errors as ClickException."""
+    workdir, loader_path, display_path = resolve_cli_policy_location(policy_file)
     try:
-        return load_policy_file(resolved_file, strict=True), resolved_file
+        return load_policy_file(loader_path, workdir=workdir, strict=True), display_path, workdir, loader_path
     except RolePolicyConfigError as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -65,7 +67,7 @@ def show_policy(policy_file: Path, as_json: bool) -> None:
     back-compat default). The optional ``*`` entry is the default for unlisted
     roles; an empty default means no adapters allowed.
     """
-    policy_obj, resolved_file = _load_cli_policy(policy_file)
+    policy_obj, resolved_file, _workdir, _loader_path = _load_cli_policy(policy_file)
     payload = policy_obj.to_dict()
     if as_json:
         click.echo(json.dumps(payload, indent=2, sort_keys=True))
@@ -125,12 +127,12 @@ def set_policy(role: str, allow: tuple[str, ...], policy_file: Path) -> None:
         raise click.ClickException("role must be a non-empty string")
     if role != role.strip():
         raise click.ClickException("role must not contain leading or trailing whitespace")
-    policy, resolved_file = _load_cli_policy(policy_file)
+    policy, _resolved_file, workdir, loader_path = _load_cli_policy(policy_file)
     new_map = dict(policy.per_role_allowlists)
     new_map[role] = tuple(sorted({a.strip() for a in allow if a.strip()}))
     new_policy = RolePolicy(per_role_allowlists=new_map)
     try:
-        written = save_policy_file(new_policy, resolved_file)
+        written = save_policy_file(new_policy, loader_path, workdir=workdir)
     except RolePolicyConfigError as exc:
         raise click.ClickException(str(exc)) from exc
     if new_map[role]:
@@ -164,10 +166,18 @@ def test_policy(role: str, adapter: str, policy_file: Path) -> None:
 
     Exit code is 0 when allowed, 1 when denied - useful for shell guards.
     """
-    policy, _resolved_file = _load_cli_policy(policy_file)
-    if policy.is_allowed(role, adapter):
+    policy, _resolved_file, _workdir, loader_path = _load_cli_policy(policy_file)
+    allowed_ok, denying_policy = evaluate_effective_policy(
+        role,
+        adapter,
+        persisted=policy,
+        adapter_aliases=resolve_adapter_aliases(adapter),
+        include_in_memory=(loader_path == DEFAULT_POLICY_PATH),
+    )
+    if allowed_ok:
         click.echo(f"ALLOW: role={role!r} adapter={adapter!r}")
         return
-    allowed = policy.allowed_for(role)
+    effective_denier = denying_policy if denying_policy is not None else policy
+    allowed = effective_denier.allowed_for(role)
     click.echo(f"DENY:  role={role!r} adapter={adapter!r}; allowed={sorted(allowed)}")
     raise click.exceptions.Exit(code=1)
