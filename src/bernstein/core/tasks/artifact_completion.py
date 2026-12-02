@@ -58,13 +58,22 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from bernstein.core.security.path_containment import (
-    PathContainmentError,
-    contained_subpath,
+from bernstein.core.persistence.anchored_read import (
+    CONTAINED_READ_SUPPORTED,
+    DEFAULT_MAX_CONTAINED_READ_BYTES,
+    ContainedDirectoryError,
+    ContainedEscapeError,
+    ContainedIrregularFileError,
+    ContainedMissingError,
+    ContainedOversizeError,
+    ContainedReadUnsupportedError,
+    ContainedUnstableError,
+    read_contained_regular_file,
 )
 from bernstein.core.tasks.artifacts import (
     ArtifactKind,
@@ -74,7 +83,7 @@ from bernstein.core.tasks.artifacts import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from bernstein.core.lineage.artifact_record import ArtifactReceipt
     from bernstein.core.lineage.identity import AgentCard
@@ -88,6 +97,9 @@ logger = logging.getLogger(__name__)
 #: from the lineage sink (``.sdd/artifacts``) so the agent-produced bytes and
 #: the recorded canonical bytes never occupy the same path.
 DEFAULT_OUTBOX_RELPATH = ".sdd/outbox"
+
+#: Maximum raw artifact size accepted during ingestion (64 MiB).
+MAX_ARTIFACT_BYTES = DEFAULT_MAX_CONTAINED_READ_BYTES
 
 #: Stable signing identity for artifact receipts. Both values are *constants*
 #: on purpose: they are inside the hashed entry body, so pinning them is what
@@ -210,24 +222,12 @@ def artifact_output_path(task: Task) -> str:
         raise ArtifactCompletionError(f"artifact output_path {exc.reason}") from exc
 
 
-def _resolve_contained_artifact_path(workdir: Path, relpath: str) -> Path:
-    """Resolve ``relpath`` under ``workdir`` and refuse any escape.
-
-    :func:`validate_artifact_output_path` rejects lexical escapes (absolute
-    paths, ``..``) at declaration time, but a symlink planted inside the
-    workdir can still point outside it, and the produced artifact's bytes are
-    about to become the subject of a signed receipt. Containment is therefore
-    enforced on the *resolved* path, after every symlink is followed. The
-    resolved path, not the declared one, is what gets opened afterwards: a
-    component swapped between this check and the read changes which contained
-    bytes are read, never whether the read stays inside the workdir.
-    """
-    try:
-        return contained_subpath(workdir, relpath, label="artifact output path")
-    except PathContainmentError as exc:
-        raise ArtifactCompletionError(
-            f"artifact output path {relpath!r} resolves outside the task workdir; refusing to read it"
-        ) from exc
+def _strict_artifact_containment_enabled(explicit: bool | None) -> bool:
+    """Resolve strict descriptor-containment mode from argument or environment."""
+    if explicit is not None:
+        return explicit
+    raw = os.environ.get("BERNSTEIN_STRICT_ARTIFACT_CONTAINMENT", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 
 
 # ---------------------------------------------------------------------------
@@ -252,8 +252,29 @@ def _rows_from_jsonl(raw: bytes, kind: ArtifactKind) -> list[Any]:
     return rows
 
 
-def load_artifact(task: Task, workdir: Path) -> Any:
+def load_artifact(
+    task: Task,
+    workdir: Path,
+    *,
+    max_bytes: int = MAX_ARTIFACT_BYTES,
+    strict_containment: bool | None = None,
+    _before_step: Callable[[int, str], None] | None = None,
+    _during_read: Callable[[], None] | None = None,
+) -> Any:
     """Read and shape ``task``'s produced artifact from ``workdir``.
+
+    On POSIX platforms (:data:`CONTAINED_READ_SUPPORTED` is ``True``), the read
+    walks directory descriptors anchored at ``workdir`` with ``O_NOFOLLOW``,
+    resolves within-workdir symbolic links under a bounded hop budget without
+    handing an unanchored path back to ``open``, rejects hardlinks and
+    non-regular files (FIFOs, devices, sockets) on the opened descriptor
+    without stalling, caps read volume at *max_bytes*, and verifies via
+    ``fstat`` before and after reading that the opened file was not mutated
+    concurrently during ingestion.
+
+    On platforms without ``dir_fd`` / ``O_NOFOLLOW`` (Windows), setting
+    *strict_containment* (or ``BERNSTEIN_STRICT_ARTIFACT_CONTAINMENT=1``)
+    refuses ingestion rather than silently advertising race-free containment.
 
     The returned value is the *raw* artifact in the shape the kind's
     canonicaliser and criterion evaluators expect - not canonical bytes. A
@@ -263,22 +284,45 @@ def load_artifact(task: Task, workdir: Path) -> Any:
     one unit.
 
     Raises:
-        ArtifactCompletionError: No output was written, or the bytes do not fit
-            the declared kind.
+        ArtifactCompletionError: No output was written, containment or regular
+            file verification failed, the file exceeded *max_bytes* or mutated
+            during ingestion, or the bytes do not fit the declared kind.
     """
     relpath = artifact_output_path(task)
-    path = _resolve_contained_artifact_path(Path(workdir), relpath)
     no_output = f"task declares artifact kind {task.artifact_spec.kind.value!r} but wrote no output at {relpath}"
     try:
-        raw = path.read_bytes()
-    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        raw = read_contained_regular_file(
+            Path(workdir),
+            relpath,
+            max_bytes=max_bytes,
+            allow_within_root_symlinks=True,
+            allow_symlink_root=False,
+            allow_hardlinks=False,
+            strict_containment=_strict_artifact_containment_enabled(strict_containment),
+            label="artifact output path",
+            _before_step=_before_step,
+            _during_read=_during_read,
+        )
+    except (ContainedMissingError, ContainedDirectoryError):
         raise ArtifactCompletionError(no_output) from None
-    except PermissionError:
-        # Windows reports reading a directory as EACCES, not EISDIR. A real
-        # permission failure on a file still propagates.
-        if not path.is_dir():
-            raise
-        raise ArtifactCompletionError(no_output) from None
+    except ContainedEscapeError:
+        raise ArtifactCompletionError(
+            f"artifact output path {relpath!r} resolves outside the task workdir; refusing to read it"
+        ) from None
+    except ContainedIrregularFileError as exc:
+        raise ArtifactCompletionError(
+            f"artifact output path {relpath!r} is not a regular file; refusing to read it ({exc})"
+        ) from None
+    except ContainedOversizeError:
+        raise ArtifactCompletionError(f"artifact output at {relpath!r} exceeds the {max_bytes}-byte limit") from None
+    except ContainedUnstableError:
+        raise ArtifactCompletionError(
+            f"artifact output at {relpath!r} changed while being read; refusing unstable output"
+        ) from None
+    except ContainedReadUnsupportedError as exc:
+        raise ArtifactCompletionError(str(exc)) from None
+    except OSError as exc:
+        raise ArtifactCompletionError(f"artifact output at {relpath!r} could not be read: {exc}") from exc
     kind = task.artifact_spec.kind
 
     if kind is ArtifactKind.CODE_DIFF:  # pragma: no cover - guarded by is_artifact_mode
@@ -554,7 +598,9 @@ __all__ = [
     "ARTIFACT_AGENT_ID",
     "ARTIFACT_KID",
     "ARTIFACT_TS_NS",
+    "CONTAINED_READ_SUPPORTED",
     "DEFAULT_OUTBOX_RELPATH",
+    "MAX_ARTIFACT_BYTES",
     "ArtifactCompletion",
     "ArtifactCompletionError",
     "artifact_identity_dir",
