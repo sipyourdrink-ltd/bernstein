@@ -175,7 +175,15 @@ def _validated_run_id(run_id: str) -> str:
     """
     if run_id in {".", ".."} or not _RUN_ID_RE.match(run_id):
         raise JournalPathError(f"unsafe run_id for journal path: {run_id!r}")
-    return run_id
+    anchor = os.path.normpath(os.path.join(os.sep, "bernstein_journal_anchor"))
+    anchor_prefix = os.path.join(anchor, "")
+    normalized = os.path.normpath(os.path.join(anchor, run_id))
+    if not normalized.startswith(anchor_prefix):
+        raise JournalPathError(f"unsafe run_id for journal path: {run_id!r}")
+    leaf = os.path.basename(normalized)
+    if not leaf or leaf != run_id:
+        raise JournalPathError(f"unsafe run_id for journal path: {run_id!r}")
+    return leaf
 
 
 def run_journal_path(sdd_dir: Path, run_id: str) -> Path:
@@ -203,13 +211,20 @@ def run_journal_path(sdd_dir: Path, run_id: str) -> Path:
     """
     safe_run_id = _validated_run_id(run_id)
     if is_symlink_or_reparse_point(sdd_dir):
-        raise JournalPathError(f"sdd_dir is a symlink or reparse point for run_id: {run_id!r}")
+        raise JournalPathError(f"sdd_dir is a symlink or reparse point and escapes journal root for run_id: {run_id!r}")
     runs_root = sdd_dir / "runs"
     if is_symlink_or_reparse_point(runs_root):
-        raise JournalPathError(f"runs root is a symlink or reparse point for run_id: {run_id!r}")
-    candidate_run_dir = runs_root / safe_run_id
+        raise JournalPathError(f"runs root is a symlink or reparse point and escapes sdd_dir for run_id: {run_id!r}")
+    runs_abs = os.path.abspath(runs_root)
+    runs_abs_prefix = os.path.join(runs_abs, "")
+    candidate_run_str = os.path.normpath(os.path.join(runs_abs, safe_run_id))
+    if not candidate_run_str.startswith(runs_abs_prefix):
+        raise JournalPathError(f"run_id escapes the journal runs root: {run_id!r}")
+    candidate_run_dir = runs_root / os.path.basename(candidate_run_str)
     if is_symlink_or_reparse_point(candidate_run_dir):
-        raise JournalPathError(f"run_id names a symlinked or reparse-point run directory: {run_id!r}")
+        raise JournalPathError(
+            f"run_id names a symlinked or reparse-point directory and escapes the journal runs root: {run_id!r}"
+        )
     try:
         canonical_sdd = sdd_dir.resolve()
         canonical_runs = runs_root.resolve() if runs_root.exists() else canonical_sdd / "runs"
@@ -217,7 +232,7 @@ def run_journal_path(sdd_dir: Path, run_id: str) -> Path:
             raise JournalPathError(f"runs root escapes canonical sdd_dir for run_id: {run_id!r}")
         run_dir = contained_path(runs_root, safe_run_id, label="run id")
         if run_dir != canonical_runs / safe_run_id or candidate_run_dir.resolve() != canonical_runs / safe_run_id:
-            raise JournalPathError(f"run_id resolves away from its own run directory: {run_id!r}")
+            raise JournalPathError(f"run_id resolves away and escapes its run directory: {run_id!r}")
         jpath = contained_path(run_dir, JOURNAL_FILENAME, label="run id")
     except PathContainmentError as exc:
         raise JournalPathError(f"run_id escapes the journal runs root: {run_id!r}") from exc
@@ -716,7 +731,7 @@ def _open_verified_append_fd(
     elif expected_inode is None:
         flags |= os.O_CREAT
 
-    mode = 0o600 if strict_errors else 0o644
+    mode = 0o600
     try:
         fd = (
             os.open(JOURNAL_FILENAME, flags, mode, dir_fd=run_dir_fd)
