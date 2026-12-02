@@ -934,6 +934,7 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
             # against.  ``cross_tenant`` stays False so a mismatched
             # ``?tenant=`` selector is still refused, matching how the same
             # request behaves once auth is switched back on.
+            request.state.auth_disabled = True  # type: ignore[attr-defined]
             bind_request_tenant(request, requested_tenant_override(request))
             return await self._dispatch_with_tenant_gate(request, call_next, path)
 
