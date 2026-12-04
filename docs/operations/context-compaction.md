@@ -22,7 +22,17 @@ Source:
 ## Enabling it
 
 The proactive lane is **off by default**, so existing runs keep their
-current behaviour. Enable it in the `compaction` block of `bernstein.yaml`:
+current behaviour.
+
+!!! warning "Planned surface"
+    No code reads a `compaction` block from `bernstein.yaml` today. The seed
+    parser skips the key with `Ignoring unknown top-level key 'compaction'`,
+    and nothing sets `OrchestratorConfig.compaction`, so
+    `resolve_compaction_settings(None)` keeps the lane off for every run. The
+    block below shows the settings `resolve_compaction_settings` accepts once
+    the key is wired (#7067).
+
+The planned `compaction` block of `bernstein.yaml`:
 
 ```yaml
 compaction:

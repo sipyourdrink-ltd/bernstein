@@ -716,7 +716,16 @@ bernstein ships in-process exporters for splunk HEC, elasticsearch,
 cloudwatch logs, syslog (RFC 5424), generic webhook, and a local file
 sink. they live in
 `src/bernstein/core/security/audit_export.py` and consume the same
-`AuditEntry` records the chain emits. configure via `bernstein.yaml`:
+`AuditEntry` records the chain emits.
+
+!!! warning "Planned surface"
+    No code reads an `audit_export` block from `bernstein.yaml` today. The seed
+    parser skips the key with `Ignoring unknown top-level key 'audit_export'`,
+    and nothing outside `audit_export.py` builds a `SIEMExportConfig`, so the
+    exporters run only when you construct them in code. The block below is the
+    planned configuration surface (#7067).
+
+The planned `bernstein.yaml` configuration:
 
 ```yaml
 audit_export:
