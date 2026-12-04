@@ -75,7 +75,9 @@ dependencies = [
     "pluggy>=1.5",
     "mcp>=2.3.0,<2.4",
     "watchdog>=4.0",
-    "opentelemetry-api>=1.45.1",
+    # FastAPI native telemetry still passes logger arguments positionally.
+    # OpenTelemetry 1.46 makes them keyword-only. Keep a compatible stack.
+    "opentelemetry-api>=1.45.1,<1.46",
     "opentelemetry-sdk>=1.41.1",
     "opentelemetry-exporter-otlp>=1.41.1",
     "pillow>=13.0.0",
