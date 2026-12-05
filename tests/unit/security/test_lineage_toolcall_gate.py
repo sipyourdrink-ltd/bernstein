@@ -11,6 +11,7 @@ import pytest
 from bernstein.core.models import Task
 
 from bernstein.core.identity.agent_card import AgentIdentityCard
+from bernstein.core.lineage.gate import check as lineage_gate_check
 from bernstein.core.lineage.identity import AgentCard
 from bernstein.core.lineage.signed_write import SignedLineageLog
 from bernstein.core.lineage.store import LineageStore
@@ -191,6 +192,20 @@ def test_envelope_signed_over_another_journal_head_does_not_authorize(tmp_path: 
     tampered[dispatch_index]["details"]["attestation_ref"] = forged["attestation_ref"]
 
     assert "tc-1" not in verified_tool_call_ids(tampered)
+
+    # The LineageGate itself: the honest projection admits the tc-1 write and
+    # the forged one refuses it.
+    sdd = tmp_path / ".sdd"
+    log_path, cards_dir = sdd / "lineage" / "log.jsonl", sdd / "agents"
+    honest_gate = lineage_gate_check(
+        log_path, cards_dir, operator_secret=_LINEAGE_KEY, verified_tool_call_ids=verified_tool_call_ids(events)
+    )
+    assert honest_gate.ok is True, honest_gate.failures
+    forged_gate = lineage_gate_check(
+        log_path, cards_dir, operator_secret=_LINEAGE_KEY, verified_tool_call_ids=verified_tool_call_ids(tampered)
+    )
+    assert forged_gate.ok is False
+    assert any("tc-1" in failure and "no matching verified" in failure for failure in forged_gate.failures)
 
 
 def test_duplicate_request_id_is_ambiguous_and_blocks(tmp_path: Path) -> None:
