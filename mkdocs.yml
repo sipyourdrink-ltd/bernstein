@@ -587,6 +587,7 @@ nav:
       - Release notes:
           - Changelog: CHANGELOG.md
           - Unreleased: release-notes/unreleased.md
+          - v4.0.4: release-notes/v4.0.4.md
           - v4.0.3: release-notes/v4.0.3.md
           - v4.0.2: release-notes/v4.0.2.md
           - v4.0.1: release-notes/v4.0.1.md

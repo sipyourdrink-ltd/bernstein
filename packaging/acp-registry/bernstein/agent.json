@@ -1,7 +1,7 @@
 {
   "id": "bernstein",
   "name": "Bernstein",
-  "version": "4.0.3",
+  "version": "4.0.4",
   "description": "Open-source governance layer for AI coding agents with per-task git worktrees, deterministic replay, and signed lineage.",
   "repository": "https://github.com/sipyourdrink-ltd/bernstein",
   "website": "https://bernstein.run",
@@ -12,7 +12,7 @@
   "license_url": "https://github.com/sipyourdrink-ltd/bernstein/blob/main/LICENSE",
   "distribution": {
     "uvx": {
-      "package": "bernstein==4.0.3",
+      "package": "bernstein==4.0.4",
       "args": [
         "acp",
         "serve",
