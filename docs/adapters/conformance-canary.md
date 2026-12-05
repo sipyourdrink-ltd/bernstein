@@ -39,9 +39,22 @@ chain (`adapter.canary_receipt` events) by the nightly entrypoint
 offline rather than living only in a CI log. The chain segment is
 written under the run's `receipts/audit-chain/` directory and uploaded
 with the receipts artifact, so the receipt-to-chain binding survives the
-ephemeral runner: recompute a receipt file's SHA-256 and match it
-against the `receipt_sha256` of the persisted `adapter.canary_receipt`
-entry.
+ephemeral runner. Hash the canonical UTF-8 JSON of the nested `receipt`
+object. Compare the digest with the file's `receipt_sha256` and with
+`details.receipt_sha256` on the persisted `adapter.canary_receipt` entry.
+
+```bash
+python - path/to/receipt.json <<'PYTHON'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+receipt = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["receipt"]
+canonical = json.dumps(receipt, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+print(hashlib.sha256(canonical.encode("utf-8")).hexdigest())
+PYTHON
+```
 
 ## The projection is re-derived, not trusted
 
@@ -215,15 +228,15 @@ covered under *Chronic-skip handling*.
 | Adapter | Binary | Last-green version | Verified | Receipt |
 |---|---|---|---|---|
 | agy | `agy` | 1.0.0 | 2026-07-11T05:57:23Z (not probed) | `006fb946868d` |
-| aider | `aider` | 0.86.2 | 2026-11-29T14:13:55Z | `bd386fb9ff44` |
-| claude | `claude` | 2.1.328 | 2026-11-29T14:13:55Z | `cc404a8b8df0` |
-| codex | `codex` | 0.171.0 | 2026-11-29T14:13:55Z | `7ab000d54ed8` |
-| copilot | `copilot` | 1.0.117 | 2026-11-29T14:13:55Z | `fcb693a89059` |
-| gemini | `gemini` | 0.70.0 | 2026-11-29T14:13:55Z | `1ac5f6133bab` |
-| kimi | `kimi` | 1.51.0 | 2026-11-29T14:13:55Z | `d925515566a8` |
-| opencode | `opencode` | 1.19.6 | 2026-11-29T14:13:55Z | `8cf3d147021f` |
-| pydantic_ai | `clai` | 2.77.0 | 2026-11-29T14:13:55Z | `e608da581f6c` |
-| qwen | `qwen` | 0.28.0 | 2026-11-29T14:13:55Z | `7936e5a1a1e7` |
+| aider | `aider` | 0.86.2 | 2026-12-04T05:37:41Z | `ff154cac4565` |
+| claude | `claude` | 2.1.328 | 2026-12-04T05:37:41Z | `9ecbb21c5d16` |
+| codex | `codex` | 0.171.0 | 2026-12-04T05:37:41Z | `2a4cdb0e17d5` |
+| copilot | `copilot` | 1.0.120 | 2026-12-04T05:37:41Z | `d4e25cc1e5f4` |
+| gemini | `gemini` | 0.70.0 | 2026-12-04T05:37:41Z | `4100f00674b4` |
+| kimi | `kimi` | 1.51.0 | 2026-12-04T05:37:41Z | `7de97977d6ad` |
+| opencode | `opencode` | 1.19.6 | 2026-12-04T05:37:41Z | `c8d56ade7eac` |
+| pydantic_ai | `clai` | 2.78.0 | 2026-12-04T05:37:41Z | `864e56f496c1` |
+| qwen | `qwen` | 0.28.0 | 2026-12-04T05:37:41Z | `38e886f18af4` |
 <!-- last-green:end -->
 
 ## Operator knobs
