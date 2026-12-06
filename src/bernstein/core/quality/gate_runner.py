@@ -570,8 +570,7 @@ class GateRunner:
         if detail.startswith(_TIMED_OUT_PREFIX):
             status = "timeout"
             blocked = step.required
-        elif exit_code == 127:
-            # Exit code 127 indicates command not found
+        elif _command_is_missing(exit_code, detail):
             status = "command_not_found"
             blocked = step.required
             normalized_detail = f"Command not found: {detail}"
@@ -871,7 +870,7 @@ class GateRunner:
                     details="no import cycles detected",
                     metadata={"command": command},
                 )
-            if exit_code == 127:
+            if _command_is_missing(exit_code, detail):
                 return GateResult(
                     name=step.name,
                     status="command_not_found",
@@ -924,7 +923,7 @@ class GateRunner:
                     details=detail,
                     metadata={"command": command},
                 )
-            if exit_code == 127:
+            if _command_is_missing(exit_code, detail):
                 return GateResult(
                     name=step.name,
                     status="command_not_found",
