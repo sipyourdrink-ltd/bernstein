@@ -24,9 +24,9 @@ pipx==1.18.19 \
     --hash=sha256:2ee63572a0ba01ebb977781db3ece8df61c66b750b9ee9ced3effdbca34da861 \
     --hash=sha256:f93b4c137a9424a311aa98090ef220f560e470092d30b43eb824722479a4e589
     # via -r .github/requirements/pipx-requirements.in
-platformdirs==4.14.7 \
-    --hash=sha256:391513b74707c42335fff3ea17eaac657a7ee9ffcadd809634d34ea594d0122c \
-    --hash=sha256:5472257c1cf97a14658af52997011c7e59e4aebf3a24950b973c11b579e1b074
+platformdirs==4.14.9 \
+    --hash=sha256:c6b188e03ffd4dfe1bf8c4bcb47cd94711af244a9852dbff60297bd753684d5d \
+    --hash=sha256:d0d3a23e7ff282cfa94b77f5a22b81030dcb68ba0430f90c74f4bd8d090782ea
     # via pipx
 userpath==1.9.2 \
     --hash=sha256:2cbf01a23d655a1ff8fc166dfb78da1b641d1ceabf0fe5f970767d380b14e89d \
