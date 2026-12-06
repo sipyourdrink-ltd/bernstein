@@ -21,8 +21,8 @@ exists to report. One shape is what makes the signal safe to consume.
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 import sys
+from pathlib import Path
 
 from bernstein.core.quality.quality_gates import NO_EXIT_CODE, _run_command
 
