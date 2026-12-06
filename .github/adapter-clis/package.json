@@ -4,7 +4,7 @@
   "description": "Pinned upstream CLIs installed by adapter-contract-drift.yml with npm ci.",
   "dependencies": {
     "@ampcode/cli": "0.0.1795089646-g8be92a",
-    "@anthropic-ai/claude-code": "2.1.328",
+    "@anthropic-ai/claude-code": "2.1.332",
     "@charmland/crush": "0.101.0",
     "@continuedev/cli": "1.5.47",
     "@google/gemini-cli": "0.70.0",
