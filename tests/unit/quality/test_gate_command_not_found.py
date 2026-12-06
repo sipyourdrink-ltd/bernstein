@@ -41,17 +41,13 @@ def test_missing_command_returns_its_exit_code(tmp_path: Path) -> None:
 
 def test_an_ordinary_failure_reports_its_own_exit_code(tmp_path: Path) -> None:
     """A non-zero exit that is not 127 must be distinguishable from one that is."""
-    ok, _detail, exit_code = _run_command(
-        f'{sys.executable} -c "import sys; sys.exit(3)"', tmp_path, 30
-    )
+    ok, _detail, exit_code = _run_command(f'{sys.executable} -c "import sys; sys.exit(3)"', tmp_path, 30)
     assert ok is False
     assert exit_code == 3, "an ordinary failure must carry its own code, not 127 and not a placeholder"
 
 
 def test_a_command_that_succeeds_reports_zero(tmp_path: Path) -> None:
-    ok, _detail, exit_code = _run_command(
-        f'{sys.executable} -c "import sys; sys.exit(0)"', tmp_path, 30
-    )
+    ok, _detail, exit_code = _run_command(f'{sys.executable} -c "import sys; sys.exit(0)"', tmp_path, 30)
     assert ok is True
     assert exit_code == 0
 
@@ -64,9 +60,7 @@ def test_every_return_path_carries_an_exit_code(tmp_path: Path) -> None:
     got is a caller that will one day forget to ask - which is exactly how the
     dead-code gate ended up unpacking two.
     """
-    ok, detail, exit_code = _run_command(
-        f'{sys.executable} -c "import time; time.sleep(5)"', tmp_path, 1
-    )
+    ok, detail, exit_code = _run_command(f'{sys.executable} -c "import time; time.sleep(5)"', tmp_path, 1)
     assert ok is False
     assert detail.startswith("Timed out")
     assert exit_code == NO_EXIT_CODE
