@@ -26,11 +26,12 @@ import hashlib
 import json
 import re
 import zipfile
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
-from bernstein.compliance import iso42001
+from bernstein.compliance import evidence_pack, iso42001
 from bernstein.compliance.evidence_pack import (
     SUPPORTED_STANDARDS,
     build_evidence_pack,
@@ -83,6 +84,92 @@ def test_standard_is_registered() -> None:
     mapping = get_standard_map("iso-42001")
     assert mapping["regulation"]
     assert mapping["controls"]
+
+
+def test_iso42005_documentation_contract() -> None:
+    docs = Path(__file__).resolve().parents[3] / "docs" / "compliance"
+    page = docs / "iso42005-mapping.md"
+    assert page.is_file(), "ISO/IEC 42005 mapping page is missing"
+    text = page.read_text(encoding="utf-8")
+    first_paragraph = " ".join(text.split("\n\n")[1].split())
+    for phrase in (
+        "ISO/IEC 42005:2025 provides guidance for performing an impact assessment",
+        "evidence for the operator's own assessment",
+        "no compliance or certification claim",
+    ):
+        assert phrase in first_paragraph
+
+    coverage = text.split("## Coverage\n", 1)[1].split("\n## ", 1)[0]
+    rows = [
+        [cell.strip().strip("`") for cell in line.strip("|").split("|")]
+        for line in coverage.splitlines()
+        if line.startswith("|")
+    ][2:]
+    expected = {
+        "impact.intended-use": ("Intended use", "compliance preset", "purpose"),
+        "impact.affected-parties": ("Affected parties", "lineage receipts", "stakeholder"),
+        "impact.foreseeable-misuse": ("Foreseeable misuse", "incident pack", "scenarios"),
+        "impact.mitigations": ("Mitigations", "guardrail inventory", "effectiveness"),
+        "impact.review-cadence": ("Review cadence", "incident pack", "schedule"),
+    }
+    assert len(rows) == len(expected)
+    assert {row[1] for row in rows} == set(expected)  # Exact IDs, each once.
+    for element, control_id, mechanism, verdict, gaps in rows:
+        label, mechanism_hint, gap_hint = expected[control_id]
+        assert element == label
+        assert mechanism_hint in mechanism
+        assert verdict in {"Covered", "Partial", "Not-covered"}
+        assert gap_hint in gaps
+
+    contract = " ".join(text.split())
+    for phrase in (
+        "Bernstein identifiers, not ISO clause numbers",
+        "Covered → `mapped`",
+        "Partial → `partial`",
+        "Not-covered → `organisational` for explicitly operator-owned content/processes, otherwise `todo`",
+        'both `artefact` and `selector` are `"n/a"`',
+        "State gaps in `requirement`",
+        "unclassified known element defaults to Not-covered/`todo`",
+        "no element defaults to Covered",
+        "Missing, duplicate or unknown IDs",
+        "invalid verdicts/statuses raise `ValueError`",
+        "do not preapprove any individual Covered verdict",
+        "contract for the subsequent exporter implementation",
+        "not behaviour delivered by this documentation change",
+        "For `iso-42005` only",
+        "`evidence_refs: list[str]`, default `[]`",
+        "sorted, deduplicated `<member>:<positive-1-based-line>` strings",
+        "final serialized `audit-chain/events.jsonl` or `lineage/log.jsonl` members",
+        "Catalogue verdicts describe capability ceilings",
+        "copied controls",
+        "private, element-specific predicates over the existing filtered records",
+        "`mapped` or `partial` status only when its predicate matches and references resolve",
+        "otherwise emit `todo`",
+        "Retain `organisational`",
+        "recompute summary counters from exported statuses",
+        "Unknown matching rules",
+        "invalid, dangling or nonmatching references raise `ValueError` before writing",
+        "Unrelated records, generic policy files, inventories and provenance hashes alone",
+        "cannot establish assessment content, including intended use or affected parties",
+        "empty window remains valid",
+        "empty references and zero mapped/partial controls",
+        "Resolving references establishes evidence presence",
+        "chain authentication remains a separate verification procedure",
+        "Existing standards, API signatures, filters, source collection, shared evidence-member bytes",
+        "schema version `1.0.0` remain unchanged",
+        "No migration or additional authority",
+    ):
+        assert phrase in contract, phrase
+
+    iso42001 = " ".join((docs / "iso42001-mapping.md").read_text(encoding="utf-8").split())
+    assert "## Role of ISO/IEC 42006:2025" in iso42001
+    for phrase in (
+        "requirements for bodies auditing and certifying ISO/IEC 42001 management systems",
+        "affects the evidence they require",
+        "does not certify Bernstein",
+        "ISO/IEC 42005:2025",
+    ):
+        assert phrase in iso42001
 
 
 def test_every_control_has_required_keys_and_valid_status() -> None:
@@ -240,3 +327,65 @@ def test_build_evidence_pack_is_deterministic(tmp_path: Path) -> None:
     b = build_evidence_pack(sdd_dir=sdd, standard="iso-42001", output_path=tmp_path / "b.zip")
     assert a.sha256 == b.sha256
     assert (tmp_path / "a.zip").read_bytes() == (tmp_path / "b.zip").read_bytes()
+
+
+def test_iso42005_export_references_only_matching_records(tmp_path: Path) -> None:
+    sdd = _seed_sdd(tmp_path)
+    audit_log = sdd / "audit" / "log.jsonl"
+    unrelated = json.loads(audit_log.read_text(encoding="utf-8"))
+    refusal = {
+        **unrelated,
+        "timestamp": "2026-01-06T10:00:00+00:00",
+        "event_type": "capability_matrix_refusal",
+        "details": {"mode": "enforce", "reason": "fixture", "offending_tools": ["example"], "chain": ["parent"]},
+    }
+    later = {**refusal, "timestamp": "2026-01-07T10:00:00+00:00", "details": {**refusal["details"], "mode": "audit"}}
+    audit_log.write_text("".join(json.dumps(event) + "\n" for event in (later, refusal, unrelated)), encoding="utf-8")
+    first, second = tmp_path / "first.zip", tmp_path / "second.zip"
+    a = build_evidence_pack(sdd_dir=sdd, standard="iso-42005", output_path=first)
+    b = build_evidence_pack(sdd_dir=sdd, standard="iso-42005", output_path=second)
+    assert a.sha256 == b.sha256
+    assert first.read_bytes() == second.read_bytes()
+    assert a.controls_mapped == 0
+    assert a.controls_partial == 2
+
+    with zipfile.ZipFile(first) as archive:
+        rows = json.loads(archive.read("controls.json"))["controls"]
+        refs = {row["control_id"]: row["evidence_refs"] for row in rows if row["evidence_refs"]}
+        assert refs == {
+            "impact.foreseeable-misuse": ["audit-chain/events.jsonl:2"],
+            "impact.mitigations": ["audit-chain/events.jsonl:2"],
+        }
+        for member, line in (ref.rsplit(":", 1) for refs_for_row in refs.values() for ref in refs_for_row):
+            assert json.loads(archive.read(member).splitlines()[int(line) - 1]) == refusal
+
+    for name, since in (("audit-only", later["timestamp"]), ("empty", "2026-02-01T00:00:00+00:00")):
+        output = tmp_path / f"{name}.zip"
+        pack = build_evidence_pack(sdd_dir=sdd, standard="iso-42005", since=since, output_path=output)
+        assert pack.event_count == (1 if name == "audit-only" else 0)
+        assert (pack.controls_mapped, pack.controls_partial, pack.controls_organisational, pack.controls_todo) == (
+            0,
+            0,
+            3,
+            2,
+        )
+        with zipfile.ZipFile(output) as archive:
+            assert all(not row["evidence_refs"] for row in json.loads(archive.read("controls.json"))["controls"])
+
+
+@pytest.mark.parametrize("field", ["verdict", "status"])
+def test_iso42005_export_rejects_non_string_catalogue_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    original = get_standard_map("iso-42005")
+    catalogue = deepcopy(original)
+    catalogue["controls"][0][field] = []
+    output = tmp_path / "invalid.zip"
+    sdd = _seed_sdd(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setitem(evidence_pack._STANDARD_MAPS, "iso-42005", catalogue)
+        with pytest.raises(ValueError, match="invalid ISO 42005 verdict/status"):
+            build_evidence_pack(sdd_dir=sdd, standard="iso-42005", output_path=output)
+    assert not output.exists()
+    assert get_standard_map("iso-42005") is original
+    assert build_evidence_pack(sdd_dir=sdd, standard="iso-42005", output_path=output).event_count == 1

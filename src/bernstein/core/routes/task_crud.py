@@ -7,15 +7,15 @@ import json
 import logging
 import os
 import subprocess
-import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from starlette.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
+from bernstein.core.administrative_runs import AdministrativeRunStatus
 from bernstein.core.bulletin import BulletinBoard, BulletinMessage, DirectChannel, SignalActionFailure
 from bernstein.core.difficulty_estimator import estimate_difficulty, minutes_for_level
 from bernstein.core.eu_ai_act import (
@@ -31,7 +31,6 @@ from bernstein.core.log_safe import for_log
 from bernstein.core.persistence.store import RoleMismatchError
 from bernstein.core.role_classifier import classify_role
 from bernstein.core.routes._rate_limit_headers import rate_limit_exception
-from bernstein.core.routes._sse import SSE_RESPONSES
 from bernstein.core.security.auth_middleware import agent_task_scope, enforce_agent_task_scope_for_ids
 from bernstein.core.security.path_containment import (
     PathContainmentError,
@@ -44,8 +43,6 @@ from bernstein.core.security.sanitize import sanitize_log
 # __getattr__ defers the `app` creation, so the module body (class defs)
 # loads without triggering create_app().
 from bernstein.core.server import (
-    AgentKillResponse,
-    AgentLogsResponse,
     BatchClaimRequest,
     BatchClaimResponse,
     BatchCreateRequest,
@@ -76,7 +73,6 @@ from bernstein.core.server import (
     TaskSelfCreate,
     TaskStore,
     TaskWaitForSubtasksRequest,
-    read_log_tail,
     task_to_response,
 )
 from bernstein.core.task_store import ArchiveRecord, EmptyCompletionError, SnapshotEntry
@@ -99,17 +95,17 @@ from bernstein.core.tenanting import (
     requested_tenant_override,
     resolve_tenant_scope,
 )
-from bernstein.plugins.manager import HookBlockingError, get_plugin_manager
+from bernstein.plugins.manager import HookBlockingError, PluginQuarantineUnavailable, get_plugin_manager
 
 logger = logging.getLogger(__name__)
 
 _DRAINING_DETAIL = "Server is draining -- no new claims accepted"
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterable, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
 
-    from bernstein.core.models import Task
+    from bernstein.core.models import NodeInfo, Task
     from bernstein.core.tenanting import TenantRegistry
 
 router = APIRouter()
@@ -172,6 +168,14 @@ def _get_workdir(request: Request) -> Path:
     return request.app.state.workdir  # type: ignore[no-any-return]
 
 
+@contextmanager
+def _task_plugin_notification() -> Iterator[None]:
+    try:
+        yield
+    except PluginQuarantineUnavailable:
+        logger.warning("Task plugin notification skipped because declaration quarantine is unavailable")
+
+
 def _checked_claim_session(claimed_by_session: str | None) -> str | None:
     """Return *claimed_by_session* once it is a usable opaque identifier.
 
@@ -204,6 +208,71 @@ def _checked_claim_session(claimed_by_session: str | None) -> str | None:
             sanitize_log(str(exc)),
         )
         raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+def _checked_node_id(node_id: str | None) -> str | None:
+    """Return *node_id* once it is a usable opaque identifier.
+
+    Same boundary rule as :func:`_checked_claim_session`: the value only
+    keys a registry lookup, but a malformed one is refused with the
+    request's own 422 rather than silently matching nothing.
+
+    Args:
+        node_id: The raw query value, if any.
+
+    Returns:
+        The value, unchanged.
+
+    Raises:
+        HTTPException: 422 if the value is not a single safe identifier.
+    """
+    if not node_id:
+        return node_id
+    try:
+        return validate_path_segment(node_id, label="node_id")
+    except PathContainmentError as exc:
+        logger.warning(
+            "claim rejected: node_id=%s reason=%s",
+            for_log(str(node_id)),
+            sanitize_log(str(exc)),
+        )
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+def _resolve_claiming_node(
+    request: Request,
+    *,
+    claimed_by_session: str | None,
+    node_id: str | None,
+) -> NodeInfo | None:
+    """Find the registered cluster node behind a claim, if this server knows it.
+
+    The cluster registry assigns each node an ID at registration, and that
+    ID is not the parent orchestrator session a claim records as its owner.
+    A claiming client therefore names its registered node explicitly via
+    the ``node_id`` parameter; older clients that only send
+    ``claimed_by_session`` are matched on that value (the ``bernstein
+    worker`` loop passes its node ID there). The lookup keys on the
+    presented identifiers, never on the URL the request arrived on, so a
+    deployment serving the registry and the task server under separate
+    URLs resolves the same node (#7853).
+
+    A claimant this server's registry does not know - an older client, a
+    single-host run with no registration, or a node registered with a
+    separate registry deployment - resolves to ``None`` and the claim
+    proceeds unchecked: the health gate can only judge a node the server
+    can see.
+    """
+    registry = getattr(request.app.state, "node_registry", None)
+    if registry is None:
+        return None
+    if node_id:
+        node = registry.get(node_id)
+        if node is not None:
+            return node
+    if claimed_by_session:
+        return registry.get(claimed_by_session)
+    return None
 
 
 def _get_gate_report_path(request: Request, task_id: str) -> Path:
@@ -480,6 +549,113 @@ def _is_salvage_branch(branch_name: str | None) -> bool:
     return "bernstein-salvage" in branch_name
 
 
+def _fetch_remote_agent_branch(
+    request: Request,
+    agent_branch: str,
+    agent_sha: str,
+) -> None:
+    """Fetch a remote worker's agent branch so the local merge pipeline sees it.
+
+    A remote worker node pushes ``agent/{session_id}`` to the shared remote
+    after a clean exit and includes the branch name and HEAD SHA in the
+    ``/complete`` body (#6538).  This function fetches that ref into the
+    local checkout so ``_run_auto_commit_pre_complete`` and the downstream
+    merge (``spawner_merge``) can operate on it as if the agent ran locally.
+
+    Failures are swallowed (fail-open, logged at WARNING): the auto-commit
+    hook will find no worktree and skip, and the janitor will catch the
+    0-diff task on its pass.
+    """
+    import subprocess
+
+    workdir = _get_workdir(request)
+    if not agent_branch.startswith("agent/"):
+        logger.warning(
+            "fetch_remote_agent_branch: refusing non-agent branch %s",
+            for_log(agent_branch),
+        )
+        return
+    try:
+        result = subprocess.run(
+            ["git", "fetch", "origin", f"{agent_branch}:{agent_branch}"],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            logger.warning(
+                "fetch_remote_agent_branch: fetch failed for %s: exit %d",
+                for_log(agent_branch),
+                result.returncode,
+            )
+            return
+        local_sha = subprocess.run(
+            ["git", "rev-parse", agent_branch],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        local = local_sha.stdout.strip() if local_sha.returncode == 0 else "?"
+        if local != agent_sha:
+            logger.warning(
+                "fetch_remote_agent_branch: SHA mismatch for %s: expected %s, got %s",
+                for_log(agent_branch),
+                for_log(agent_sha[:12]),
+                for_log(local[:12]),
+            )
+        else:
+            logger.info(
+                "fetch_remote_agent_branch: fetched %s (%s)",
+                for_log(agent_branch),
+                for_log(agent_sha[:12]),
+            )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("fetch_remote_agent_branch: %s: %s", for_log(agent_branch), type(exc).__name__)
+
+
+def _compute_repo_root_commit(workdir: Path) -> str | None:
+    """Compute a workspace's true git root commit off the event loop.
+
+    Shallow clones report their shallow boundary rather than the true root,
+    so return ``None`` when the checkout is shallow rather than advertising
+    an unstable boundary SHA.
+    """
+    from bernstein.core.git.git_basic import run_git
+
+    with suppress(Exception):
+        shallow = run_git(["rev-parse", "--is-shallow-repository"], workdir)
+        if shallow.ok and shallow.stdout.strip().lower() == "true":
+            return None
+        result = run_git(["rev-list", "--max-parents=0", "HEAD"], workdir)
+        if result.ok:
+            roots = sorted(line.strip() for line in result.stdout.splitlines() if line.strip())
+            return roots[0] if roots else None
+    return None
+
+
+async def _repo_root_commit(request: Request) -> str | None:
+    """Return the central workspace's repository identity (its root commit).
+
+    Stamped on claim responses (``GET /tasks/next/{role}``) so a worker node
+    can refuse a claim addressed to a repository its workspace does not hold
+    (#6538). Computed once in a worker thread and cached on ``app.state`` so
+    git traversal never blocks the async event loop. A repository with
+    several roots (merged unrelated histories) yields the sorted-first, the
+    same rule the worker applies, so both sides agree.
+
+    Returns ``None`` when the central workspace has no resolvable full git
+    history (or is a shallow clone); the worker treats a missing identity as
+    "not advertised" and skips the check.
+    """
+    state = request.app.state
+    if not hasattr(state, "repo_root_commit"):
+        workdir = _get_workdir(request)
+        state.repo_root_commit = await asyncio.to_thread(_compute_repo_root_commit, workdir)
+    return state.repo_root_commit  # type: ignore[no-any-return]
+
+
 def _run_auto_commit_pre_complete(
     request: Request,
     task: Task,
@@ -523,12 +699,11 @@ def _run_auto_commit_pre_complete(
             session_id,
             label="session id",
         )
-    except PathContainmentError as exc:
-        logger.info(
-            "auto_commit_pre_complete: task=%s session=%s reason=unsafe_session_path error=%s",
+    except PathContainmentError:
+        logger.warning(
+            "auto_commit_pre_complete: task=%s session=%s reason=unsafe_session_path",
             sanitize_log(str(task.id)),
             sanitize_log(str(session_id)),
-            sanitize_log(str(exc)),
         )
         return
 
@@ -965,6 +1140,18 @@ async def create_task(body: TaskCreate, request: Request) -> TaskResponse:
     effective_body = body.model_copy(update={"tenant_id": effective_tenant})
     if effective_body.metadata is None:
         effective_body.metadata = {}
+    if "administrative_run_id" in effective_body.metadata:
+        raise HTTPException(status_code=422, detail="Use run_id for administrative membership")
+    if body.run_id is not None:
+        if agent_task_scope(request) is not None:
+            raise HTTPException(status_code=403, detail="Task-scoped tokens cannot add run members")
+        try:
+            request.app.state.administrative_runs.require_open(body.run_id, effective_tenant)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        effective_body.metadata["administrative_run_id"] = body.run_id
     traceparent = request.headers.get("traceparent")
     tracestate = request.headers.get("tracestate")
     baggage = request.headers.get("baggage")
@@ -1022,13 +1209,15 @@ async def create_task(body: TaskCreate, request: Request) -> TaskResponse:
 
         # Pre-create hook: may block via HookBlockingError (T719)
         try:
-            pm = get_plugin_manager(_get_workdir(request))
+            pm = get_plugin_manager(_get_workdir(request), record_declaration_failures=True)
             pm.fire_pre_task_create(
                 task_id="",  # ID not yet assigned - use empty string
                 role=effective_body.role,
                 title=effective_body.title,
                 description=effective_body.description,
             )
+        except PluginQuarantineUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except HookBlockingError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1110,12 +1299,39 @@ async def create_task(body: TaskCreate, request: Request) -> TaskResponse:
                 )
 
         task = await store.create(effective_body)
+        # The server owns an install-local HMAC chain even when no orchestrator
+        # has wired the optional process-global lifecycle audit listener.
+        chain = getattr(request.app.state, "audit_chain", None)
+        if chain is not None:
+            chain.log_with_prev_digest(
+                event_type="task.created",
+                actor="task_server",
+                resource_type="task",
+                resource_id=task.id,
+                details={
+                    "task_id": task.id,
+                    "title": task.title,
+                    "description": task.description,
+                    "role": task.role,
+                    "priority": task.priority,
+                    "scope": task.scope.value,
+                    "depends_on": list(task.depends_on),
+                    "tenant_id": task.tenant_id,
+                },
+            )
         append_assessment_log(
             request.app.state.sdd_dir,
             build_log_record(task.id, task, assessment),
         )
-        sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
-        get_plugin_manager(_get_workdir(request)).fire_task_created(task_id=task.id, role=task.role, title=task.title)
+        sse_bus.publish(
+            "task_update",
+            json.dumps({"id": task.id, "status": task.status.value}),
+            tenant_id=task.tenant_id,
+        )
+        with _task_plugin_notification():
+            get_plugin_manager(_get_workdir(request), record_declaration_failures=True).fire_task_created(
+                task_id=task.id, role=task.role, title=task.title
+            )
         return task_to_response(task)
 
 
@@ -1140,6 +1356,8 @@ async def create_tasks_batch(body: BatchCreateRequest, request: Request) -> Batc
     assessments: list[TaskRiskAssessment] = []
     batch_tenant = _resolve_request_tenant_scope(request)
     for task_body in body.tasks:
+        if task_body.run_id is not None or "administrative_run_id" in task_body.metadata:
+            raise HTTPException(status_code=422, detail="Add administrative members individually via POST /tasks")
         effective = task_body.model_copy(update={"tenant_id": batch_tenant})
 
         # Auto-classify role if not specified
@@ -1162,13 +1380,15 @@ async def create_tasks_batch(body: BatchCreateRequest, request: Request) -> Batc
 
         # Pre-create hook: skip individual task if blocked (don't fail entire batch)
         try:
-            pm = get_plugin_manager(_get_workdir(request))
+            pm = get_plugin_manager(_get_workdir(request), record_declaration_failures=True)
             pm.fire_pre_task_create(
                 task_id="",
                 role=effective.role,
                 title=effective.title,
                 description=effective.description,
             )
+        except PluginQuarantineUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except HookBlockingError:
             logger.warning("Pre-create hook blocked task '%s' - skipping", sanitize_log(str(effective.title)))
             continue
@@ -1187,8 +1407,15 @@ async def create_tasks_batch(body: BatchCreateRequest, request: Request) -> Batc
                 request.app.state.sdd_dir,
                 build_log_record(task.id, task, task_assessment),
             )
-        sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
-        get_plugin_manager(_get_workdir(request)).fire_task_created(task_id=task.id, role=task.role, title=task.title)
+        sse_bus.publish(
+            "task_update",
+            json.dumps({"id": task.id, "status": task.status.value}),
+            tenant_id=task.tenant_id,
+        )
+        with _task_plugin_notification():
+            get_plugin_manager(_get_workdir(request), record_declaration_failures=True).fire_task_created(
+                task_id=task.id, role=task.role, title=task.title
+            )
 
     return BatchCreateResponse(
         created=[task_to_response(t) for t in created_tasks],
@@ -1251,7 +1478,11 @@ async def self_create_subtask(body: TaskSelfCreate, request: Request) -> TaskRes
 
     with start_span("task.self_create", {"parent_task_id": body.parent_task_id}):
         task = await store.create(full_body)
-        sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+        sse_bus.publish(
+            "task_update",
+            json.dumps({"id": task.id, "status": task.status.value}),
+            tenant_id=task.tenant_id,
+        )
 
         # Auto-transition parent to waiting if not already
         if parent.status.value not in ("waiting_for_subtasks", "done", "failed", "closed"):
@@ -1261,9 +1492,13 @@ async def self_create_subtask(body: TaskSelfCreate, request: Request) -> TaskRes
                 sse_bus.publish(
                     "task_update",
                     json.dumps({"id": parent.id, "status": "waiting_for_subtasks"}),
+                    tenant_id=parent.tenant_id,
                 )
 
-        get_plugin_manager(_get_workdir(request)).fire_task_created(task_id=task.id, role=task.role, title=task.title)
+        with _task_plugin_notification():
+            get_plugin_manager(_get_workdir(request), record_declaration_failures=True).fire_task_created(
+                task_id=task.id, role=task.role, title=task.title
+            )
         return task_to_response(task)
 
 
@@ -1276,6 +1511,7 @@ async def next_task(
     request: Request,
     claimed_by_session: str | None = None,
     parent_session_id: str | None = None,
+    node_id: str | None = None,
 ) -> TaskResponse:
     """Claim the next available task for *role*.
 
@@ -1286,6 +1522,10 @@ async def next_task(
     created under that coordinator session.  Workers belonging to a
     coordinator should always pass their coordinator's session ID here
     to avoid stealing tasks from other namespaces.
+
+    Pass ``node_id`` to name the cluster node the claim is made for, so
+    the health gate judges the registered node even when the recorded
+    owner is a parent session ID (see :func:`_resolve_claiming_node`).
     """
     if request.app.state.draining:  # type: ignore[attr-defined]
         raise HTTPException(
@@ -1293,22 +1533,32 @@ async def next_task(
             detail=_DRAINING_DETAIL,
         )
     claimed_by_session = _checked_claim_session(claimed_by_session)
+    node_id = _checked_node_id(node_id)
     agent_role = _caller_agent_role(request)
     if agent_role is not None and role != agent_role:
         raise HTTPException(
             status_code=403,
             detail=f"role mismatch: token is issued for role '{agent_role}', not '{role}'",
         )
+    from bernstein.core.security.tenant_gate import enforce_session_binding_for_request
+
+    enforce_session_binding_for_request(request, claimed_by_session)
     store = _get_store(request)
     # The caller names no task, so the path gate has nothing to check; a
     # task-scoped agent token is instead limited to its own tasks in the
     # candidate query, so a task outside its scope is never chosen.
+    tenant_scope = _resolve_request_tenant_scope(request)
+    allowed_tasks = agent_task_scope(request)
+    # A pull reports a slot that may have opened since the last heartbeat.
+    worker = _resolve_claiming_node(request, claimed_by_session=claimed_by_session, node_id=node_id)
+    if worker is not None and not worker.can_accept_work:
+        raise HTTPException(status_code=404, detail=f"No open tasks for role '{role}'")
     task = await store.claim_next(
         role,
-        tenant_id=_resolve_request_tenant_scope(request),
+        tenant_id=tenant_scope,
         claimed_by_session=claimed_by_session,
         parent_session_id=parent_session_id,
-        task_ids=agent_task_scope(request),
+        task_ids=allowed_tasks,
     )
     if task is None:
         logger.info(
@@ -1319,7 +1569,12 @@ async def next_task(
         )
         raise HTTPException(status_code=404, detail=f"No open tasks for role '{role}'")
     _record_claim_receipt(request, task, "next")
-    return task_to_response(task)
+    response = task_to_response(task)
+    # Remote execution (#6538): stamp the run's repository identity so the
+    # claiming worker can refuse the task when its own workspace is a
+    # checkout of a different repository.
+    response.repo_root_commit = await _repo_root_commit(request)
+    return response
 
 
 @router.post("/tasks/claim-batch", responses={503: {"description": "Server is draining"}})
@@ -1337,6 +1592,10 @@ async def claim_batch(body: BatchClaimRequest, request: Request) -> BatchClaimRe
         # ``POST /tasks/B/claim``.
         enforce_agent_task_scope_for_ids(request, body.task_ids)
         claim_session = _checked_claim_session(body.claimed_by_session)
+        from bernstein.core.security.tenant_gate import enforce_session_binding_for_request
+
+        enforce_session_binding_for_request(request, body.agent_id)
+        enforce_session_binding_for_request(request, claim_session)
         store = _get_store(request)
         tenant_id = _resolve_request_tenant_scope(request)
         # Tenant authorization is enforced inside store.claim_batch under
@@ -1368,7 +1627,7 @@ async def claim_batch(body: BatchClaimRequest, request: Request) -> BatchClaimRe
     "/tasks/{task_id}/claim",
     responses={
         404: {"description": "Task not found"},
-        409: {"description": "Version conflict or invalid state"},
+        409: {"description": "Version conflict, invalid state, or claiming node not accepting work"},
         503: {"description": "Server is draining"},
     },
 )
@@ -1377,6 +1636,7 @@ async def claim_task(
     request: Request,
     expected_version: int | None = None,
     claimed_by_session: str | None = None,
+    node_id: str | None = None,
 ) -> TaskResponse:
     """Claim a specific task by ID.
 
@@ -1385,6 +1645,12 @@ async def claim_task(
 
     Pass ``claimed_by_session`` to record which parent orchestrator
     session owns this claim.
+
+    Pass ``node_id`` to name the registered cluster node the claim is
+    made for. A node the registry knows but that cannot accept work
+    (unhealthy telemetry, cordoned, draining, offline) is refused with
+    409 until it recovers; the parent session stays the recorded claim
+    owner either way (#7853).
     """
     if request.app.state.draining:  # type: ignore[attr-defined]
         raise HTTPException(
@@ -1392,6 +1658,34 @@ async def claim_task(
             detail=_DRAINING_DETAIL,
         )
     claimed_by_session = _checked_claim_session(claimed_by_session)
+    from bernstein.core.security.tenant_gate import enforce_session_binding_for_request
+
+    enforce_session_binding_for_request(request, claimed_by_session)
+    node_id = _checked_node_id(node_id)
+    # The by-ID path must not be a way around the pull path's health
+    # gate: a claimant the registry knows is refused while it cannot
+    # accept work, and claims again once it reports recovery. An unknown
+    # claimant (older client, single-host run) is not gated - see
+    # _resolve_claiming_node. 409 is the endpoint's "invalid state"
+    # answer and the one refusal the orchestrator's claim retry loop
+    # already treats as "leave the task open and retry later".
+    claiming_node = _resolve_claiming_node(request, claimed_by_session=claimed_by_session, node_id=node_id)
+    if claiming_node is not None and not claiming_node.can_accept_work:
+        logger.info(
+            "task.claim 409: node not accepting work: node=%s status=%s health=%s claimed_by_session=%s",
+            for_log(claiming_node.id),
+            claiming_node.status.value,
+            for_log(claiming_node.health),
+            for_log(str(claimed_by_session)),
+        )
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Node '{claiming_node.id}' is not accepting work "
+                f"(status={claiming_node.status.value}, health={claiming_node.health}); "
+                "claim refused until the node recovers"
+            ),
+        )
     with start_span("task.claim", {"task.id": task_id}):
         store = _get_store(request)
         sse_bus = _get_sse_bus(request)
@@ -1440,7 +1734,11 @@ async def claim_task(
                 sanitize_log(str(exc)),
             )
             raise HTTPException(status_code=409, detail=str(exc)) from None
-        sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "claimed"}))
+        sse_bus.publish(
+            "task_update",
+            json.dumps({"id": task.id, "status": "claimed"}),
+            tenant_id=task.tenant_id,
+        )
         logger.info(
             "task.claim ok: task_id=%s new_version=%s claimed_by_session=%s",
             sanitize_log(task.id),
@@ -1492,12 +1790,17 @@ async def _handle_contract_violation(
         for_log(task_id),
         sanitize_log(violation.path),
     )
-    sse_bus.publish("task_update", json.dumps({"id": failed_task.id, "status": failed_task.status.value}))
-    get_plugin_manager(_get_workdir(request)).fire_task_failed(
-        task_id=failed_task.id,
-        role=failed_task.role,
-        error=f"contract_violation: {violation.path}",
+    sse_bus.publish(
+        "task_update",
+        json.dumps({"id": failed_task.id, "status": failed_task.status.value}),
+        tenant_id=failed_task.tenant_id,
     )
+    with _task_plugin_notification():
+        get_plugin_manager(_get_workdir(request), record_declaration_failures=True).fire_task_failed(
+            task_id=failed_task.id,
+            role=failed_task.role,
+            error=f"contract_violation: {violation.path}",
+        )
     _update_file_health(request, failed_task.id, list(failed_task.owned_files), "failure")
     return HTTPException(
         status_code=422,
@@ -1553,11 +1856,19 @@ async def _finalize_refusal(
     cannot duplicate the split) and ``awaiting_operator`` surfaces as an
     operator approval item.
     """
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+    sse_bus.publish(
+        "task_update",
+        json.dumps({"id": task.id, "status": task.status.value}),
+        tenant_id=task.tenant_id,
+    )
     if refusal.kind is RefusalKind.SCOPE_EXCEEDED:
         created = await store.create_refusal_follow_ups(task, refusal)
         for follow_up in created:
-            sse_bus.publish("task_update", json.dumps({"id": follow_up.id, "status": "open"}))
+            sse_bus.publish(
+                "task_update",
+                json.dumps({"id": follow_up.id, "status": "open"}),
+                tenant_id=follow_up.tenant_id,
+            )
     elif refusal.kind is RefusalKind.AWAITING_OPERATOR:
         _write_refusal_approval_item(request, task, refusal)
     # Evict session from the real-time monitor to free memory
@@ -1613,6 +1924,11 @@ async def complete_task(task_id: str, body: TaskCompleteRequest, request: Reques
             else:
                 if structured is not None:
                     result_summary = structured.summary
+                # Remote delivery (#6538): when a worker node pushed its
+                # agent branch to the shared remote, fetch it so the local
+                # merge pipeline can operate on it.
+                if body.agent_branch and body.agent_sha:
+                    _fetch_remote_agent_branch(request, body.agent_branch, body.agent_sha)
                 # Defect 33: auto-commit the worker's uncommitted work BEFORE
                 # the store transitions the task to done, so the commit message
                 # is visible to the janitor (which reads ``git log`` after
@@ -1646,12 +1962,14 @@ async def complete_task(task_id: str, body: TaskCompleteRequest, request: Reques
                 sse_bus.publish(
                     "task_update",
                     json.dumps({"id": failed_task.id, "status": failed_task.status.value}),
+                    tenant_id=failed_task.tenant_id,
                 )
-                get_plugin_manager(_get_workdir(request)).fire_task_failed(
-                    task_id=failed_task.id,
-                    role=failed_task.role,
-                    error="completion missing summary",
-                )
+                with _task_plugin_notification():
+                    get_plugin_manager(_get_workdir(request), record_declaration_failures=True).fire_task_failed(
+                        task_id=failed_task.id,
+                        role=failed_task.role,
+                        error="completion missing summary",
+                    )
                 _update_file_health(
                     request,
                     failed_task.id,
@@ -1664,10 +1982,11 @@ async def complete_task(task_id: str, body: TaskCompleteRequest, request: Reques
             raise HTTPException(status_code=409, detail=str(exc)) from None
         if refusal is not None:
             return await _finalize_refusal(request, task, refusal, store, sse_bus)
-        sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "done"}))
-        get_plugin_manager(_get_workdir(request)).fire_task_completed(
-            task_id=task.id, role=task.role, result_summary=result_summary
-        )
+        sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "done"}), tenant_id=task.tenant_id)
+        with _task_plugin_notification():
+            get_plugin_manager(_get_workdir(request), record_declaration_failures=True).fire_task_completed(
+                task_id=task.id, role=task.role, result_summary=result_summary
+            )
 
         # Sigstore/Ed25519 attestation for the task completion (fire-and-forget)
         _try_attest_task_completion(request, task.id, task.role, result_summary)
@@ -1709,7 +2028,11 @@ async def wait_for_subtasks(task_id: str, body: TaskWaitForSubtasksRequest, requ
             sanitize_log(str(exc)),
         )
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+    sse_bus.publish(
+        "task_update",
+        json.dumps({"id": task.id, "status": task.status.value}),
+        tenant_id=task.tenant_id,
+    )
     return task_to_response(task)
 
 
@@ -1747,8 +2070,11 @@ async def fail_task(task_id: str, body: TaskFailRequest, request: Request) -> Ta
             sanitize_log(str(exc)),
         )
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "failed"}))
-    get_plugin_manager(_get_workdir(request)).fire_task_failed(task_id=task.id, role=task.role, error=body.reason)
+    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "failed"}), tenant_id=task.tenant_id)
+    with _task_plugin_notification():
+        get_plugin_manager(_get_workdir(request), record_declaration_failures=True).fire_task_failed(
+            task_id=task.id, role=task.role, error=body.reason
+        )
 
     # Update per-file health scores with failure outcome (fire-and-forget)
     _update_file_health(request, task.id, list(task.owned_files), "failure")
@@ -1789,7 +2115,11 @@ async def release_task(task_id: str, body: TaskReleaseRequest, request: Request)
             sanitize_log(str(exc)),
         )
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+    sse_bus.publish(
+        "task_update",
+        json.dumps({"id": task.id, "status": task.status.value}),
+        tenant_id=task.tenant_id,
+    )
     return task_to_response(task)
 
 
@@ -1811,7 +2141,10 @@ async def reopen_task(task_id: str, body: TaskReopenRequest, request: Request) -
         if existing_task is None:
             raise KeyError
         _require_task_access(existing_task, request)
-        task = await store.reopen(task_id, body.reason)
+        if body.dispatch_tier is None:
+            task = await store.reopen(task_id, body.reason)
+        else:
+            task = await store.reopen(task_id, body.reason, dispatch_tier=body.dispatch_tier)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found") from None
     except IllegalTransitionError as exc:
@@ -1828,7 +2161,7 @@ async def reopen_task(task_id: str, body: TaskReopenRequest, request: Request) -
         task.metadata.get("janitor_reopen_count"),
         for_log(str(body.reason)),
     )
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "open"}))
+    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "open"}), tenant_id=task.tenant_id)
     return task_to_response(task)
 
 
@@ -1856,7 +2189,7 @@ async def close_task(task_id: str, request: Request) -> TaskResponse:
             sanitize_log(str(exc)),
         )
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "closed"}))
+    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "closed"}), tenant_id=task.tenant_id)
     return task_to_response(task)
 
 
@@ -1864,7 +2197,13 @@ async def close_task(task_id: str, request: Request) -> TaskResponse:
     "/tasks/{task_id}/cancel",
     responses={404: {"description": "Task not found"}, 409: {"description": "Invalid state transition"}},
 )
-async def cancel_task(task_id: str, body: TaskCancelRequest, request: Request) -> TaskResponse:
+async def cancel_task(
+    task_id: str,
+    body: TaskCancelRequest,
+    request: Request,
+    *,
+    stop_mode: Literal["immediate", "request", "confirm"] = "immediate",
+) -> TaskResponse:
     """Cancel a task and cascade to all of its descendant subtasks.
 
     Walks the subtask tree (``parent_task_id`` references) via
@@ -1878,6 +2217,18 @@ async def cancel_task(task_id: str, body: TaskCancelRequest, request: Request) -
         if existing_task is None:
             raise KeyError
         _require_task_access(existing_task, request)
+        if stop_mode == "confirm":
+            if existing_task.status.value != "stop_req":
+                raise ValueError(
+                    f"Task '{task_id}' cannot confirm stop from status '{existing_task.status.value}'",
+                )
+            confirmed_task = await store.confirm_stop(task_id, body.reason)
+            sse_bus.publish(
+                "task_update",
+                json.dumps({"id": confirmed_task.id, "status": confirmed_task.status.value}),
+                tenant_id=confirmed_task.tenant_id,
+            )
+            return task_to_response(confirmed_task)
         # Preserve the legacy 409 for a root task that is already terminal -
         # ``cancel_cascade`` silently skips terminal tasks, so we check here.
         cancellable = {
@@ -1893,7 +2244,10 @@ async def cancel_task(task_id: str, body: TaskCancelRequest, request: Request) -
             raise ValueError(
                 f"Task '{task_id}' cannot be cancelled from status '{existing_task.status.value}'",
             )
-        cancelled_tasks = await store.cancel_cascade(task_id, body.reason)
+        if stop_mode == "request":
+            cancelled_tasks = await store.cancel_cascade(task_id, body.reason, cooperative=True)
+        else:
+            cancelled_tasks = await store.cancel_cascade(task_id, body.reason)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found") from None
     except ValueError as exc:
@@ -1912,6 +2266,7 @@ async def cancel_task(task_id: str, body: TaskCancelRequest, request: Request) -
         sse_bus.publish(
             "task_update",
             json.dumps({"id": cancelled.id, "status": cancelled.status.value}),
+            tenant_id=cancelled.tenant_id,
         )
     return task_to_response(root_task)
 
@@ -1940,7 +2295,7 @@ async def block_task(task_id: str, body: TaskBlockRequest, request: Request) -> 
             sanitize_log(str(exc)),
         )
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "blocked"}))
+    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "blocked"}), tenant_id=task.tenant_id)
     return task_to_response(task)
 
 
@@ -2002,6 +2357,7 @@ async def progress_task(task_id: str, body: TaskProgressRequest, request: Reques
     sse_bus.publish(
         "task_progress",
         json.dumps({"id": task.id, "message": body.message, "percent": body.percent}),
+        tenant_id=task.tenant_id,
     )
     return task_to_response(task)
 
@@ -2077,6 +2433,7 @@ async def partial_merge_task(
                     "commit_sha": result.commit_sha,
                 }
             ),
+            tenant_id=task.tenant_id,
         )
 
     return PartialMergeResponse(
@@ -2271,6 +2628,7 @@ def task_counts(
         blocked_by_abandon=counts.get("blocked_by_abandon", 0),
         refused=counts.get("refused", 0),
         suspended=counts.get("suspended", 0),
+        stop_req=counts.get("stop_req", 0),
         total=counts.get("total", 0),
     )
 
@@ -2422,7 +2780,9 @@ async def patch_task(task_id: str, body: TaskPatchRequest, request: Request) -> 
     An agent token may not move a task between roles: a ``role`` in the
     body must equal the token's role *and* the task's current role, so a
     worker cannot re-label a task into its own role and then claim it.
-    Role reassignment stays with operator credentials.
+    Role reassignment stays with operator credentials. Task-scoped agents
+    cannot set ``cli`` or the ladder-position fields; those changes require
+    operator credentials or an unscoped run-root identity.
     """
     store = _get_store(request)
     sse_bus = _get_sse_bus(request)
@@ -2443,10 +2803,32 @@ async def patch_task(task_id: str, body: TaskPatchRequest, request: Request) -> 
                     f"role mismatch: token is issued for role '{agent_role}'; agent tokens cannot reassign task roles"
                 ),
             )
-        task = await store.update(task_id, role=body.role, priority=body.priority, model=body.model)
+        ladder_fields = body.model_fields_set & {"cli", "escalation_ladder_step", "escalation_ladder_attempts"}
+        if ladder_fields and agent_task_scope(request) is not None:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"task-scoped agent tokens cannot update {', '.join(sorted(ladder_fields))}; "
+                    "escalation ladder changes require operator or run-root credentials"
+                ),
+            )
+        task = await store.update(
+            task_id,
+            role=body.role,
+            priority=body.priority,
+            model=body.model,
+            cli=body.cli,
+            meta_messages=body.meta_messages,
+            escalation_ladder_step=body.escalation_ladder_step,
+            escalation_ladder_attempts=body.escalation_ladder_attempts,
+        )
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found") from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+    sse_bus.publish(
+        "task_update",
+        json.dumps({"id": task.id, "status": task.status.value}),
+        tenant_id=task.tenant_id,
+    )
     return task_to_response(task)
 
 
@@ -2466,7 +2848,11 @@ async def prioritize_task(task_id: str, request: Request) -> TaskResponse:
         task = await store.prioritize(task_id)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found") from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+    sse_bus.publish(
+        "task_update",
+        json.dumps({"id": task.id, "status": task.status.value}),
+        tenant_id=task.tenant_id,
+    )
     return task_to_response(task)
 
 
@@ -2493,7 +2879,7 @@ async def force_claim_task(task_id: str, request: Request) -> TaskResponse:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found") from None
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "open"}))
+    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "open"}), tenant_id=task.tenant_id)
     return task_to_response(task)
 
 
@@ -2505,104 +2891,31 @@ async def force_claim_task(task_id: str, request: Request) -> TaskResponse:
 @router.post("/agents/{agent_id}/heartbeat")
 def agent_heartbeat(agent_id: str, body: HeartbeatRequest, request: Request) -> HeartbeatResponse:
     """Register an agent heartbeat."""
+    from bernstein.core.security.tenant_gate import session_accessible_in_tenant
+
+    effective_tenant = _resolve_request_tenant_scope(request)
+    agent_identity = getattr(getattr(request, "state", None), "agent_identity", None)
+    if agent_identity is not None and agent_id not in {
+        getattr(agent_identity, "id", None),
+        getattr(agent_identity, "session_id", None),
+    }:
+        raise HTTPException(status_code=404, detail=f"Session '{agent_id}' not found")
+    if not session_accessible_in_tenant(
+        request.scope.get("app") or getattr(request, "app", None),
+        agent_id,
+        effective_tenant,
+        request=request,
+    ):
+        raise HTTPException(status_code=404, detail=f"Session '{agent_id}' not found")
     store = _get_store(request)
     sse_bus = _get_sse_bus(request)
-    ts = store.heartbeat(agent_id, body.role, body.status)
-    sse_bus.publish("agent_update", json.dumps({"agent_id": agent_id, "status": body.status}))
-    return HeartbeatResponse(agent_id=agent_id, acknowledged=True, server_ts=ts)
-
-
-@router.get(
-    "/agents/{session_id}/logs",
-    responses={404: {"description": "No log file for session"}},
-)
-def agent_logs(session_id: str, request: Request, tail_bytes: int = 0) -> AgentLogsResponse:
-    """Return log file content for a session.
-
-    Args:
-        session_id: Agent session ID.
-        tail_bytes: If > 0, return only the last N bytes of the log.
-    """
-    runtime_dir = _get_runtime_dir(request)
-    log_path = runtime_dir / f"{session_id}.log"
-    if not log_path.exists():
-        raise HTTPException(status_code=404, detail=f"No log file for session '{session_id}'")
-    size = log_path.stat().st_size
-    offset = max(0, size - tail_bytes) if tail_bytes > 0 else 0
-    content = read_log_tail(log_path, offset)
-    return AgentLogsResponse(session_id=session_id, content=content, size=size)
-
-
-@router.post("/agents/{session_id}/kill")
-def agent_kill(session_id: str, request: Request) -> AgentKillResponse:
-    """Request that an agent session be killed.
-
-    Writes a ``.kill`` signal file that the orchestrator picks up on
-    its next tick.
-    """
-    runtime_dir = _get_runtime_dir(request)
-    sse_bus = _get_sse_bus(request)
-    runtime_dir.mkdir(parents=True, exist_ok=True)
-    (runtime_dir / f"{session_id}.kill").write_text(str(time.time()))
+    ts = store.heartbeat(agent_id, body.role, body.status, tenant_id=effective_tenant)
     sse_bus.publish(
-        "session_kill",
-        json.dumps({"session_id": session_id}),
+        "agent_update",
+        json.dumps({"agent_id": agent_id, "status": body.status}),
+        tenant_id=effective_tenant,
     )
-    return AgentKillResponse(session_id=session_id, kill_requested=True)
-
-
-@router.get("/agents/{session_id}/stream", response_class=StreamingResponse, responses=SSE_RESPONSES)
-def agent_stream(session_id: str, request: Request) -> StreamingResponse:
-    """SSE stream of live log output for a session."""
-    runtime_dir = _get_runtime_dir(request)
-    log_path = runtime_dir / f"{session_id}.log"
-
-    async def _generate() -> AsyncGenerator[str, None]:
-        yield f"data: {json.dumps({'connected': True, 'session_id': session_id})}\n\n"
-
-        offset = 0
-        idle_ticks = 0
-        max_idle = 60
-
-        while True:
-            if await request.is_disconnected():
-                return
-
-            if not log_path.exists():
-                idle_ticks += 1
-                if idle_ticks >= max_idle:
-                    yield f"data: {json.dumps({'done': True, 'reason': 'no_log_file'})}\n\n"
-                    return
-                await asyncio.sleep(0.5)
-                continue
-
-            size = log_path.stat().st_size
-            if size <= offset:
-                idle_ticks += 1
-                if idle_ticks >= max_idle:
-                    yield f"data: {json.dumps({'done': True, 'reason': 'idle'})}\n\n"
-                    return
-                await asyncio.sleep(0.5)
-                continue
-
-            chunk = read_log_tail(log_path, offset)
-            offset = size
-            idle_ticks = 0
-            for line in chunk.splitlines():
-                if line.strip():
-                    yield f"data: {json.dumps({'line': line})}\n\n"
-
-            await asyncio.sleep(0.5)
-
-    return StreamingResponse(
-        _generate(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return HeartbeatResponse(agent_id=agent_id, acknowledged=True, server_ts=ts)
 
 
 # ---------------------------------------------------------------------------
@@ -2622,6 +2935,7 @@ def post_bulletin(body: BulletinPostRequest, request: Request, response: Respons
     "stored and acted on" from "stored, action pending retry" (#2648).
     """
     bulletin = _get_bulletin(request)
+    tenant_id = _resolve_request_tenant_scope(request)
     msg = BulletinMessage(
         agent_id=body.agent_id,
         type=body.type,
@@ -2651,6 +2965,7 @@ def post_bulletin(body: BulletinPostRequest, request: Request, response: Respons
                 "cell_id": stored.cell_id,
             }
         ),
+        tenant_id=tenant_id,
     )
 
     return BulletinMessageResponse(
@@ -2686,6 +3001,7 @@ def get_bulletin(request: Request, since: float = 0.0) -> list[BulletinMessageRe
 @router.post("/channel/query", status_code=201)
 def post_channel_query(body: ChannelQueryRequest, request: Request) -> ChannelQueryResponse:
     """Post a coordination query targeted at an agent or role."""
+    tenant_id = _resolve_request_tenant_scope(request)
     q = _get_direct_channel(request).post_query(
         sender_agent=body.sender_agent,
         topic=body.topic,
@@ -2693,6 +3009,7 @@ def post_channel_query(body: ChannelQueryRequest, request: Request) -> ChannelQu
         target_agent=body.target_agent,
         target_role=body.target_role,
         ttl_seconds=body.ttl_seconds,
+        tenant_id=tenant_id,
     )
     return ChannelQueryResponse(
         id=q.id,
@@ -2714,10 +3031,12 @@ def post_channel_query(body: ChannelQueryRequest, request: Request) -> ChannelQu
 )
 def post_channel_response(query_id: str, body: ChannelResponseRequest, request: Request) -> ChannelResponseResponse:
     """Respond to a channel query."""
+    tenant_id = _resolve_request_tenant_scope(request)
     r = _get_direct_channel(request).post_response(
         query_id=query_id,
         responder_agent=body.responder_agent,
         content=body.content,
+        tenant_id=tenant_id,
     )
     if r is None:
         raise HTTPException(status_code=404, detail=f"Query '{query_id}' not found")
@@ -2735,7 +3054,8 @@ def get_channel_queries(
     request: Request, agent_id: str | None = None, role: str | None = None
 ) -> list[ChannelQueryResponse]:
     """Get pending queries, optionally filtered by agent_id or role."""
-    queries = _get_direct_channel(request).get_pending_queries(agent_id=agent_id, role=role)
+    tenant_id = _resolve_request_tenant_scope(request)
+    queries = _get_direct_channel(request).get_pending_queries(agent_id=agent_id, role=role, tenant_id=tenant_id)
     return [
         ChannelQueryResponse(
             id=q.id,
@@ -2757,7 +3077,8 @@ def get_channel_queries(
 )
 def get_channel_responses(query_id: str, request: Request) -> list[ChannelResponseResponse]:
     """Get all responses for a channel query."""
-    responses = _get_direct_channel(request).get_responses(query_id)
+    tenant_id = _resolve_request_tenant_scope(request)
+    responses = _get_direct_channel(request).get_responses(query_id, tenant_id=tenant_id)
     return [
         ChannelResponseResponse(
             id=r.id,
@@ -2768,3 +3089,28 @@ def get_channel_responses(query_id: str, request: Request) -> list[ChannelRespon
         )
         for r in responses
     ]
+
+
+class AdministrativeRunCreate(BaseModel):
+    """Create a manual container without planning or spawning agents."""
+
+    goal: str = Field(min_length=1, max_length=8192)
+
+
+@router.post("/administrative-runs", status_code=201, response_model=AdministrativeRunStatus)
+def create_administrative_run(body: AdministrativeRunCreate, request: Request) -> dict[str, Any]:
+    if agent_task_scope(request) is not None:
+        raise HTTPException(status_code=403, detail="Task-scoped tokens cannot create run containers")
+    return request.app.state.administrative_runs.create(body.goal, _resolve_request_tenant_scope(request))
+
+
+@router.get("/administrative-runs/{run_id}", response_model=AdministrativeRunStatus)
+def administrative_run_status(run_id: str, request: Request) -> dict[str, Any]:
+    try:
+        result = request.app.state.administrative_runs.status(run_id, _resolve_request_tenant_scope(request))
+        enforce_agent_task_scope_for_ids(request, [task["id"] for task in result["tasks"]])
+        return result
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc

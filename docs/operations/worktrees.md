@@ -7,7 +7,9 @@ crashes, or aborted experiments.
 ## Overview
 
 `bernstein worktrees` inspects and reaps worktrees the orchestrator
-left behind. The classifier in
+left behind. The **project workspace** is the project root the command
+inspects; a **task worktree** is an individual checkout managed beneath
+that workspace. The classifier in
 `src/bernstein/core/worktrees/classifier.py` is the single source of
 truth for state. The CLI module
 (`src/bernstein/cli/commands/worktrees_cmd.py`) handles I/O:
@@ -18,7 +20,34 @@ lifecycle event for plugins.
 
 The tool honours both the spec layout (`.sdd/runtime/worktrees/`) and
 the legacy layout (`.sdd/worktrees/`) the `WorktreeManager` currently
-produces.
+produces. `list` reads **one layout only**: it uses
+`.sdd/runtime/worktrees/` when that path is a directory, otherwise it
+falls back to `.sdd/worktrees/`. The existence of the preferred directory
+is decisive even when it is empty; entries in the legacy directory are
+not merged in. If the preferred path is absent or is a regular file, the
+legacy path is selected instead. If the selected path is not a directory,
+`list` reports no worktrees there.
+
+Within the selected directory, entries are considered in ascending
+lexicographic name order. Only immediate child directories are listed;
+hidden entries (including `.locks`), ordinary files, and the `locks`
+bookkeeping directory are omitted.
+
+`list` is read-only. For example, inspect a project and request JSON
+without changing its worktrees:
+
+```sh
+bernstein worktrees list --workdir /path/to/project --json
+```
+
+## Inspecting a parallel run graph
+
+`bernstein worktrees graph FANOUT_ID` displays a sealed parallel run
+receipt. Each branch is paired with its own run record using the supplied
+session-to-run mapping. A branch without a matching run ID remains
+`unresolved`; it is not reported as a failing branch.
+See the [command reference](../reference/cli-reference.md#bernstein-worktrees-graph)
+for receipt selection, `--run-id SESSION=RUN`, and output options.
 
 ## State machine
 
@@ -70,9 +99,9 @@ bernstein worktrees unlock [--workdir DIR] [--force] [--json]
 - `list` - tabular dump with path, task id, state, age, size, PID. Use
   `--json` for scripting. The JSON `reapable` field already reflects the
   unsaved-work veto.
-- `gc` - reap non-`active` worktrees that carry no unsaved work. `--yes`
-  skips the confirmation prompt; `--dry` prints what would be reaped
-  without touching disk.
+- `gc` previews eligible worktrees by default. Use `--apply` to remove them
+  after confirmation, or `--yes` to apply without prompting. `--dry`
+  (alias `--dry-run`) forces a preview even with either apply flag.
 - `--force-unsaved` - also reap worktrees that hold unsaved work
   (uncommitted changes or unmerged commits). **Dangerous:** this
   destroys the only copy of that work. It requires a second explicit
@@ -99,26 +128,29 @@ clear a lock by hand, use `bernstein worktrees unlock`.
 
 ## Lifecycle event
 
-The CLI emits `worktree.gc` after each reap (or, with `--dry`,
-once per would-be reap), and once per worktree preserved for safety.
-Plugins can hook this event; the env keys exposed to handlers are
-`BERNSTEIN_WORKTREE_GC_*`, including `BERNSTEIN_WORKTREE_GC_REAPED`
-(`0` for a safety-skip, `1` for a reap) and
-`BERNSTEIN_WORKTREE_GC_UNSAVED` (`1` when the worktree held unsaved
-work). This notification is best-effort and ephemeral - it requires a
-plugin `HookRegistry` and leaves no durable record. For the durable,
-tamper-evident record see the audit trail below.
+During apply, `gc` sends a best-effort `worktree.gc` notification to
+`post_archive` handlers when a plugin `HookRegistry` is installed. It
+sends one after the remover returns for each target and one after
+recording each unsaved-work skip. The handler environment includes:
+
+| Key | Value |
+|-----|-------|
+| `BERNSTEIN_WORKTREE_GC_EVENT` | `worktree.gc` |
+| `BERNSTEIN_WORKTREE_GC_REAPED` | `1` when the remover reports successful directory removal during apply. `0` for a safety skip, an already absent path, or a removal error. |
+| `BERNSTEIN_WORKTREE_GC_UNSAVED` | `1` when the row indicates unsaved work, otherwise `0`. |
+| `BERNSTEIN_WORKTREE_GC_DRY_RUN` | `0` for CLI apply. |
+
+A removal error can leave a partially removed directory. Git metadata
+pruning is best-effort. CLI previews return before locking, audit writes,
+removal and hook dispatch. See the audit trail for the durable record of
+the pre-action decision.
 
 ## Audit trail
 
-Reaping a worktree is the orchestrator's only routine destructive
-action, so each reap is anchored to the HMAC-chained audit log under
-`.sdd/audit/` alongside the best-effort lifecycle event. The audit
-write does **not** depend on a plugin `HookRegistry`: it is written
-even when the CLI runs standalone.
-
-For every reaped worktree - and for every worktree *skipped* for safety -
-`gc` appends one event:
+During apply, `gc` appends one event to the HMAC-chained audit log
+under `.sdd/audit/` for each selected target before attempting removal.
+It also appends one per worktree skipped for safety. These writes take
+place even when the CLI runs standalone.
 
 | Field | Value |
 |-------|-------|
@@ -127,37 +159,20 @@ For every reaped worktree - and for every worktree *skipped* for safety -
 | `resource_type` | `worktree` |
 | `resource_id` | session id (worktree directory basename) |
 
-The `details` payload captures, before deletion: `state`, `task_id`,
-`path`, `size_bytes`, `age_seconds`, `last_trace_mtime`, the
-pre-deletion git `head_sha`, a `dirty` flag (uncommitted/unmerged
-changes present), `has_unsaved_work` (the classifier's reap veto),
-`reaped` (`false` for a safety-skip, `true` for an actual deletion),
-`forced` (`true` when `--force-unsaved` overrode the veto), and
-`dry_run`.
+The `details` payload records `state`, `task_id`, `path`, `size_bytes`,
+`age_seconds`, `last_trace_mtime`, `head_sha`, `dirty`, and
+`has_unsaved_work` (the classifier's veto). `reaped=true` records
+selection for removal before the attempt. `reaped=false` records an
+unsaved-work skip. `forced` records the force option for a selected
+target. CLI apply records `dry_run=false`.
 
-**Safety-skips are recorded, not silent.** When `gc` preserves a
-worktree because it holds unsaved work, it still appends a
-`worktree.reap` event flagged `reaped=false` with the unsaved-work
-reason, so the decision to preserve is anchored in the same
-tamper-evident chain as a real reap.
+**Pre-action fingerprint.** `head_sha` records the available Git HEAD
+before a removal attempt, and `dirty` reflects `git status --porcelain`
+at that point. Either field may be `null` when Git cannot determine it.
 
-**Pre-deletion fingerprint.** `head_sha` and `dirty` are read from the
-worktree *before* `rmtree`, so the entry proves exactly which commit
-and working-tree state were destroyed - enough to decide whether to
-restore from reflog after an accidental GC. A `corrupt` worktree may
-have no readable `.git`; its fingerprint degrades to `head_sha=null`
-and `dirty=null` rather than crashing GC or attributing the enclosing
-repository's HEAD.
-
-**Fail-closed contract.** The audit event is appended *before* the
-directory is removed. If the append fails (e.g. audit key permission
-error, full disk) the reap is aborted and the error propagates - a
-worktree is never destroyed without a record. Operators whose audit
-key is misconfigured will see `gc` fail rather than silently delete;
-fix the key (see `docs/security/audit-log.md`) and retry.
-
-**`--dry` mode** records the event flagged `dry_run=true` and performs
-no `rmtree`, so a dry run is itself auditable.
+**Fail-closed contract.** If an audit append fails, `gc` propagates the
+error, skips removal and notification for that row, and stops before
+processing any later rows.
 
 Verify and inspect the reap events:
 
@@ -215,8 +230,7 @@ Inspect what's on disk:
 bernstein worktrees list
 ```
 
-Preview reap plan without touching disk — this is the default, so no flag is
-needed:
+Preview the removal plan with the default invocation:
 
 ```bash
 bernstein worktrees gc
@@ -268,3 +282,90 @@ integration branch. Open the directory and commit/push or salvage the
 work. Once it is clean and merged, `gc` reaps it normally. To delete it
 regardless - destroying the unsaved work - rerun with `--force-unsaved`
 (an extra confirmation is required).
+
+## Task-terminal lane sweep
+
+`bernstein worktrees sweep` (also `bernstein sandbox sweep`) lists worktrees
+and audited sandbox sessions whose owning tasks are recorded finished in the
+task store. All owners of a batch sandbox must be finished. A missing task
+record is unknown, never proof of completion. A live PID does not hide a leak;
+`worktrees list` retains its existing PID/trace display rules.
+
+Only worktree lanes can be removed. Sandbox lanes are marked **report only
+(removal: #6571)** in the preview and remain untouched by apply, regardless of
+approval. Sweep never stops or removes a container. Sandbox contents and
+process liveness are not probed; their unsaved-work value is `null` (`?`), not
+`false`. Sandbox removal is a separate workflow tracked by #6571.
+
+```bash
+bernstein worktrees sweep --workdir .
+bernstein sandbox sweep --json
+bernstein sandbox sweep --measure-disk
+bernstein worktrees sweep --apply --removal-approval removal.json
+```
+
+The default and `--dry-run` are read-only, including no audit writes, signing
+keys or GC lock creation. `--dry-run` outranks `--apply`.
+
+Rows include task ids, age and disk bytes. Worktree bytes are measured locally.
+Text output also prints each lane's full resource id and removal status on a
+plain line after the table, so narrow terminals do not split or truncate ids.
+Sandbox disk usage is `null` (`?` in the table) unless `--measure-disk` is passed
+and the backend implements `leaked_session_size_bytes(session_id)`. Docker
+reports writable-layer bytes, excluding shared images and external volumes.
+Measurement never creates or resumes a session. Other backends report unknown.
+
+Removal uses the existing destructive-operation approval model in a separate
+`removal` class. The preview prints `lane.remove:<digest>` as the exact request
+`operation`; JSON rows carry it as `removal_operation`. The digest binds the
+worktree resources, paths, task owners and recorded lifetimes. Sandbox rows
+are excluded from the digest and the removal set; changes to report-only
+sandboxes do not change the approved worktree operation. `removal.json` contains
+`request` (the serialized `ApprovalRequest`) and `responses` (serialized
+`ApprovalResponse` objects) from the approval workflow. At least two distinct
+approvers must approve that request before its expiry; any denial vetoes it.
+This is separate from ordinary execution approval. A file from a different
+preview does not authorize this plan. For example, its shape is:
+
+```json
+{
+  "request": {
+    "request_id": "removal-request-id",
+    "operation": "lane.remove:<digest from preview>",
+    "reason": "remove reviewed leaked lanes",
+    "requester": "operator",
+    "channels": ["cli"],
+    "created_at": "2026-11-07T12:00:00+00:00",
+    "expires_at": "2026-11-07T12:05:00+00:00",
+    "required_approvals": 2
+  },
+  "responses": [
+    {"request_id": "removal-request-id", "channel": "cli", "approver": "owner", "approved": true, "timestamp": "2026-11-07T12:01:00+00:00"},
+    {"request_id": "removal-request-id", "channel": "cli", "approver": "reviewer", "approved": true, "timestamp": "2026-11-07T12:02:00+00:00"}
+  ]
+}
+```
+
+Under the shared GC lock, removal verifies the source audit chain and
+recomputes the full worktree removal digest before the first deletion. A
+changed plan aborts without deleting any worktrees. It also rereads task
+status and ownership before each deletion. Unsaved work and live worker PIDs
+veto worktree removal, including for corrupt directories. Both checks run
+again immediately before removal, on a best-effort basis: workers do not take
+the GC lock, so a write or spawn after the final check can race with deletion.
+Vetoed worktrees remain listed and their skipped outcomes are journaled.
+Sweep does not accept `--force-unsaved`; that flag belongs only to the separate
+legacy `gc` workflow. Every worktree intent, skip and result is recorded as
+`lane.remove`, naming `task_ids`, `approval_class` and `removal_approval_id`.
+An audit append failure before deletion prevents it. Report-only sandboxes
+produce no removal intent or `sandbox.session_destroy` event.
+
+Apply reports worktrees as `removed`, `skipped`, `failed`, or `not_attempted`;
+sandboxes remain `report_only`, with reason `report only (removal: #6571)`.
+JSON keeps the listing shape and adds `removal_status`, plus `removal_reason`
+for a skip or report-only row, or `removal_error` for a failure. If a worktree
+fails, the sweep stops, reports earlier removals and all remaining lanes, and
+exits 1; it does not claim an atomic rollback. If deletion succeeds but the
+following audit append fails, the outcome remains `removed` with its audit
+error, and the command still exits 1. A fully vetoed plan exits 0 with `0
+removed`; automation must inspect `removal_status` to distinguish that outcome.

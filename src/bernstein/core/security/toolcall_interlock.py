@@ -26,6 +26,7 @@ import hashlib
 import inspect
 import json
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -36,6 +37,16 @@ from bernstein.core.security.sanitize import sanitize_log
 from bernstein.core.security.toolcall_identity import ToolCallIdentityError, verify_identity_envelope
 
 logger = logging.getLogger(__name__)
+_SHA256_PREFIXED_RE = re.compile(r"^sha256:([0-9a-f]{64})\Z")
+
+
+def _validate_retry_of(retry_of: object) -> str | None:
+    """Validate optional ``retry_of`` at runtime without triggering unnecessary-isinstance errors."""
+    if retry_of is None:
+        return None
+    if not isinstance(retry_of, str) or _SHA256_PREFIXED_RE.match(retry_of) is None:
+        raise ValueError("retry_of must match ^sha256:[0-9a-f]{64}\\Z when provided")
+    return retry_of
 
 
 class AttestationMode(StrEnum):
@@ -68,6 +79,7 @@ class ToolCallIntent:
     request_id: str
     span_id: str
     args_digest: str
+    retry_of: str | None = None
 
     @classmethod
     def from_request(
@@ -80,8 +92,10 @@ class ToolCallIntent:
         request_id: Any,
         span_id: str,
         arguments: Any,
+        retry_of: str | None = None,
     ) -> ToolCallIntent:
         """Build an intent without retaining raw connector arguments."""
+        validated_retry_of = _validate_retry_of(retry_of)
         canonical = json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         return cls(
             scope_id=scope_id,
@@ -91,11 +105,12 @@ class ToolCallIntent:
             request_id=str(request_id),
             span_id=span_id,
             args_digest="sha256:" + hashlib.sha256(canonical).hexdigest(),
+            retry_of=validated_retry_of,
         )
 
     def digest(self) -> str:
         """Return the canonical digest a provider's evidence must bind."""
-        payload = {
+        payload: dict[str, str] = {
             "args_digest": self.args_digest,
             "method": self.method,
             "request_id": self.request_id,
@@ -104,44 +119,84 @@ class ToolCallIntent:
             "span_id": self.span_id,
             "tool_name": self.tool_name,
         }
+        if self.retry_of is not None:
+            payload["retry_of"] = self.retry_of
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def _canonical_effect_preimage(payload: Any) -> bytes:
+    """Return the exact bytes hashed by :func:`canonical_effect_digest`."""
+    if isinstance(payload, bytes):
+        return payload
+    if isinstance(payload, str):
+        return payload.encode("utf-8")
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
 def canonical_effect_digest(payload: Any) -> str:
     """Return the ``sha256:`` digest of one observed tool-call effect.
 
-    Raw connector form (#6270 slice 1): mappings dump with compact separators
-    and ``ensure_ascii=False``, without ``sort_keys`` and without stripping
-    timestamps or echoed ids. A connector that echoes a timestamp therefore
-    produces a different digest. Text and bytes use SHA-256 of the UTF-8 /
-    raw bytes -- the same preimage as ``ResultBundle.patch_sha256``.
+    Bytes hash as-is and text hashes its UTF-8 bytes -- the same preimage as
+    ``ResultBundle.patch_sha256``. Any other value (``None`` on timeout, or
+    a mapping the host did not read off the wire) dumps with compact
+    separators and ``ensure_ascii=False``, without ``sort_keys``. That
+    compact-JSON branch is not the primary form: a live connector return is
+    digested from its received bytes.
     """
-    if isinstance(payload, bytes):
-        digest = hashlib.sha256(payload).hexdigest()
-    elif isinstance(payload, str):
-        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    else:
-        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        digest = hashlib.sha256(raw).hexdigest()
-    return "sha256:" + digest
+    return "sha256:" + hashlib.sha256(_canonical_effect_preimage(payload)).hexdigest()
 
 
-def effect_digest_for_connector_response(response: Mapping[str, Any] | None) -> str:
+def _effect_preimage_for_connector_response(
+    response: Mapping[str, Any] | None,
+    received: bytes | None = None,
+    *,
+    patch: str | None = None,
+) -> bytes:
+    """Return the exact preimage bytes hashed into ``toolcall.effect.effect_digest``."""
+    if patch is not None:
+        return _canonical_effect_preimage(patch)
+    if response is None:
+        return _canonical_effect_preimage(None)
+    result = response.get("result")
+    error = response.get("error")
+    if error is None and isinstance(result, str):
+        return _canonical_effect_preimage(result)
+    if received is not None:
+        return _canonical_effect_preimage(received)
+    return _canonical_effect_preimage(response)
+
+
+def effect_digest_for_connector_response(
+    response: Mapping[str, Any] | None,
+    received: bytes | None = None,
+) -> str:
     """Digest the connector return that a ``toolcall.effect`` event binds.
 
     ``None`` (timeout / no body) hashes JSON ``null``.  A string-only
     ``result`` with no JSON-RPC error is hashed as text so a file-changing
     tool's diff matches :attr:`ResultBundle.patch_sha256`.  Every other body
-    is the raw JSON-RPC object, timestamps included.
+    hashes ``received``: the stripped JSON-RPC line exactly as the connector
+    sent it, so key order, whitespace, escapes and echoed timestamps all
+    count.  A response with no received bytes falls back to compact JSON.
     """
-    if response is None:
-        return canonical_effect_digest(None)
-    result = response.get("result")
-    error = response.get("error")
-    if error is None and isinstance(result, str):
-        return canonical_effect_digest(result)
-    return canonical_effect_digest(response)
+    return "sha256:" + hashlib.sha256(_effect_preimage_for_connector_response(response, received)).hexdigest()
+
+
+def _accepts_keyword(func: Any, name: str) -> bool:
+    """Whether *func* takes keyword *name*; a slice-1 ``record_effect`` does not."""
+    try:
+        params = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            param.name == name
+            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for param in params
+    )
 
 
 def toolcall_effect_outcome(response: Mapping[str, Any] | None) -> str:
@@ -270,6 +325,7 @@ class ToolCallAttestationInterlock:
         duration_ms: float,
         outcome: str,
         patch: str | None = None,
+        received: bytes | None = None,
     ) -> None:
         """Record the connector effect against the admitted intent.
 
@@ -286,6 +342,9 @@ class ToolCallAttestationInterlock:
         try:
             if evidence.intent_digest != intent.digest():
                 raise ToolCallInterlockError("effect evidence is bound to a different tool-call intent")
+            extra: dict[str, Any] = {}
+            if _accepts_keyword(recorder, "received"):
+                extra["received"] = received
             recorded = recorder(
                 intent,
                 evidence,
@@ -293,6 +352,7 @@ class ToolCallAttestationInterlock:
                 duration_ms=duration_ms,
                 outcome=outcome,
                 patch=patch,
+                **extra,
             )
             if inspect.isawaitable(recorded):
                 await recorded

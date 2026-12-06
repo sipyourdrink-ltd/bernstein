@@ -2,25 +2,17 @@
 
 ## How to Join
 
-### One-Liner CLI Command
+### Available CLI commands
 
-> **Not available yet.** `bernstein volunteer run` is the intended entry point
-> and lands with the one-command onboarding work (#3889). Today the shipped
-> subcommands are `bernstein volunteer verify`, `browse` and `hub`; the rest of
-> this guide describes the shape the runner is being built to, so a donor can
-> tell in advance what it will and will not be allowed to do on their machine.
->
-> Bare `bernstein volunteer` explains the flow and exits non-zero without
-> recording consent. A consent receipt binds your key to one project's manifest
-> digest and sandbox profile digest, so it is written once a task source exists
-> to pick a project - not before.
+Use `bernstein volunteer browse --index URL` to list opt-in projects and `budget`
+to set donor limits. `verify` checks a project's volunteer manifest and returns
+its digest. After a task completes, use `verify-bundle` to rerun the bundle's
+declared checks against its attested base in a fresh worktree; see the
+[runner reference](reference/volunteer-runner.md). The CLI also provides `hub`.
 
-```bash
-bernstein volunteer run https://github.com/owner/project/issues/123
-```
-
-This is the command a donor will run to start a volunteer task. It takes a
-GitHub issue URL and begins the execution process.
+The `autopilot` command loads a donor profile. Running the loop requires
+a Python `TaskSource` implementation. The CLI cannot run an individual
+task from an issue URL.
 
 ### Complete Join Process
 
@@ -35,26 +27,82 @@ GitHub issue URL and begins the execution process.
    ```
    Run this on the project you want to donate to (or current directory) to validate its volunteer manifest and get the digest.
 
-3. **Browse Available Issues**
+3. **Browse Participating Projects**
    ```bash
-   bernstein volunteer browse
+   bernstein volunteer browse --index https://registry.example/index.json
    ```
-   List all issues labeled for volunteers across all indexes (donor needs to configure indexes first).
+   Replace the example URL with your volunteer index. Repeat `--index` to
+   browse multiple indexes.
 
-4. **Run a Task**
+4. **Set Donor Limits**
    ```bash
-   bernstein volunteer run <issue-url>
+   bernstein volunteer budget --budget-tasks 10 --budget-hours 6 --max-size m
    ```
-   Replace `<issue-url>` with the exact GitHub issue URL you want to work on.
+
+## Federated index discovery (Python API)
+
+Federation is an explicit opt-in for Python callers. The CLI project browser
+and unconfigured `browse_indexes()` keep their flat-index behavior. CLI
+donor-configuration support is not included.
+
+```python
+from bernstein.core.volunteer.registry import FederationPolicy, browse_indexes
+
+policy = FederationPolicy(
+    pinned_keys={"https://registry.example/index.json": maintainer_public_key},
+    denied_indexes=frozenset({"https://excluded.example/index.json"}),
+    allow_unsigned=False,
+    max_depth=3,
+    max_indexes=100,
+)
+projects, dropped = browse_indexes(
+    ["https://registry.example/index.json"],
+    federation=policy,
+)
+```
+
+`maintainer_public_key` is an Ed25519 public key acquired independently and
+pinned by the donor. Pins and denials match exact index URLs. A pinned index
+requires a valid signature even if `allow_unsigned=True`; malformed signatures,
+wrong keys and signed documents without a pin are refused. Unpinned unsigned
+indexes are accepted only with an explicit `allow_unsigned=True`. Denial takes
+precedence and prevents fetching that index.
+
+A v2 index retains the v1 `projects` rows and adds `"indexes": ["https://..."]`.
+Project rows may include `added_by`, an optional maintainer identifier retained
+on `IndexEntry`. To sign an index, use the existing
+`bernstein.core.protocols.volunteer.documents.sign_document` with
+`document_kind="registry-index"`; put the serialized DSSE envelope in a
+`signature` field. The signed document is the entire index **without** that
+field, including child URLs, project rows and unknown extensions. Verification
+checks both the pinned signature and equality with the delivered index.
+
+Traversal is breadth-first. Root depth is zero; a depth limit of zero reads
+only the configured roots. The index-count budget bounds scheduled URLs and
+actual fetches, including failed fetches. Exact URLs identify nodes: mirrors
+with identical content are distinct and consume the budget separately. Cycles
+terminate and name their members; shared children in a diamond are not cycles.
+
+`resolve_indexes(urls, policy=policy, transport=...)` returns a frozen
+`FederationResolution` with entries, fetched URLs, skipped indexes/reasons,
+cycle members and conflicting project URLs. `passed` means no refusal or
+budget truncation; `as_record()` provides structured diagnostics. A caller can
+inject the existing `HTTPTransport` for offline operation or testing.
+
+Indexes remain pointers. Conflicting row hints, including cached manifest
+digests, are reported without deciding project policy. Entries merge through
+the existing first-pointer deduplication. `browse_indexes()` then loads the
+project's actual `.bernstein/volunteer.json`; its license, status, budget and
+local-execution policy determine acceptance and its own digest is returned.
+The resolver does not fetch project manifests or distribute keys.
 
 ## Budget Controls
 
 ### Wall-Clock Budget
 - Each task has a configured maximum runtime (default: 24 hours = 1440 minutes)
 - Projects can set stricter limits in their `volunteer.json`
-- `bernstein volunteer browse --budget <minutes>` already filters the offered
-  projects to what fits the wall clock you are willing to give; the same figure
-  becomes the runner's own limit once it lands
+- Add `--budget <minutes>` to the `bernstein volunteer browse --index URL`
+  command to filter projects by their declared runtime limits.
 - Exceeding the budget results in automatic task termination
 
 ### Memory Limits
@@ -120,10 +168,8 @@ GitHub issue URL and begins the execution process.
 
 **Task Release**
 
-Interrupting the worker process abandons the task and the lease it holds
-expires on its own. `bernstein volunteer release <task-id> "<reason>"`, which
-records the reason against the lease instead of waiting for the timeout, lands
-with the runner (#3889) and is not available yet.
+The CLI has no manual task-release command. A hub lease that stops receiving
+heartbeats expires after its configured timeout.
 
 ### Cleanup
 

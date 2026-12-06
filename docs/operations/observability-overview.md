@@ -192,25 +192,26 @@ tracer, meter, span context manager, and named presets for common
 backends (`telemetry.py:1-22`).
 
 ```python
-from bernstein.core.observability.telemetry import init_telemetry_from_preset, init_telemetry, start_span
+from bernstein.core.observability.telemetry import init_telemetry, start_span
 
-# Built-in presets (telemetry.py:86-100): "jaeger", "grafana", "datadog",
-# "zipkin", "console", and more. Each preset hardcodes endpoint, protocol,
-# and TLS expectations.
-init_telemetry_from_preset("jaeger")
-
-# Or supply a custom OTLP endpoint
-init_telemetry("http://my-collector:4317", protocol="grpc")
+init_telemetry("http://my-collector:4317")
 
 # Spans are produced from anywhere in the runtime
 with start_span("task.run", {"task.id": task_id}):
     ...
 ```
 
-The default protocol is OTLP/gRPC (`telemetry.py:50,
-DEFAULT_PROTOCOL`); switch to HTTP/protobuf via the `protocol` argument
-or via the preset's `_HTTP_PROTOBUF` (`telemetry.py:53`). The default
-service name is `bernstein` (`telemetry.py:58`).
+Alternatively, choose a named preset when you initialise the process.
+For OTLP over HTTP/protobuf, use `otlp-http`. Pass `endpoint_override`
+to set a different collector base URL.
+
+```python
+from bernstein.core.observability.telemetry import init_telemetry_from_preset
+
+init_telemetry_from_preset("otlp-http", endpoint_override="http://my-collector:4318")
+```
+
+The default service name is `bernstein`.
 
 Service maps work out of the box because every span carries
 `service.name` as a resource attribute; no extra config required for
@@ -400,9 +401,9 @@ state machine with per-provider rate-limit awareness; they feed into
 
 | Concern                                | File                                                                    |
 | -------------------------------------- | ----------------------------------------------------------------------- |
-| Prometheus counters/gauges             | `src/bernstein/core/prometheus.py`, `core/observability/prometheus.py`  |
+| Prometheus counters/gauges             | `src/bernstein/core/observability/prometheus.py`                        |
 | `/metrics` route                       | `src/bernstein/core/routes/status_lifecycle.py:251-265`                 |
-| Grafana dashboard generator            | `src/bernstein/core/grafana_dashboard.py`, `core/routes/grafana.py`     |
+| Grafana dashboard generator            | `src/bernstein/core/observability/grafana_dashboard.py`, `core/routes/grafana.py` |
 | OpenTelemetry tracer + presets         | `src/bernstein/core/observability/telemetry.py`                         |
 | Datadog / New Relic APM                | `src/bernstein/core/observability/apm_integration.py`                   |
 | OTLP exporters                         | `src/bernstein/core/observability/apm_export.py`, `metric_export.py`    |
@@ -413,7 +414,7 @@ state machine with per-provider rate-limit awareness; they feed into
 | Cascading-failure circuit breaker      | `src/bernstein/core/observability/cascading_failure_circuit_breaker.py` |
 | Provider circuit breaker               | `src/bernstein/core/observability/provider_circuit_breaker.py`          |
 | Provider latency tracker               | `src/bernstein/core/observability/provider_latency.py`, `routes/provider_latency.py` |
-| Custom metrics evaluator               | `src/bernstein/core/custom_metrics.py`, `routes/custom_metrics.py`      |
+| Custom metrics evaluator               | `src/bernstein/core/observability/custom_metrics.py`, `routes/custom_metrics.py` |
 | Predictive alerts                      | `src/bernstein/core/observability/predictive_alerts.py`, `routes/predictive.py` |
 | Observability detail routes            | `src/bernstein/core/routes/observability.py`                            |
 | Cost routes (12 endpoints)             | `src/bernstein/core/routes/costs.py`                                    |

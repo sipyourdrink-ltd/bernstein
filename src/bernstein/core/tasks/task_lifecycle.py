@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import httpx
 
+from bernstein.adapters.base import AdapterCooldownError
 from bernstein.core import defaults as _defaults
 from bernstein.core.agent_log_aggregator import AgentLogAggregator
 from bernstein.core.agents.spawn_errors import ModelNotConfiguredError
@@ -62,6 +63,8 @@ from bernstein.core.tasks.auto_spawn_guard import AutoSpawnGuard, meta_task_kind
 from bernstein.core.tasks.lifecycle import transition_agent
 from bernstein.core.tasks.models import (
     AgentSession,
+    Complexity,
+    ModelConfig,
     Task,
     TaskStatus,
 )
@@ -72,6 +75,7 @@ from bernstein.core.tick_pipeline import (
     close_task,
     complete_task,
     fail_task,
+    release_task,
 )
 
 if TYPE_CHECKING:
@@ -444,13 +448,44 @@ def _operator_pinned_model(
     return None
 
 
+def _retry_adapter_is_claude_compatible(
+    role: str,
+    role_model_policy: dict[str, dict[str, Any]] | None,
+    default_adapter_name: str | None,
+) -> bool:
+    """Return whether the adapter that will run the retry routes Claude tier names.
+
+    The escalation ladder's rungs ("haiku"/"sonnet"/"opus") are Claude
+    routing labels. They mean something only when the adapter running the
+    retry is Claude-compatible; on any other adapter (an OpenAI-compatible
+    gateway, a provider-pinned role) a bare tier name has no route and must
+    never be stamped onto the retry (#6605).
+
+    The adapter is resolved the way spawn resolves it: the role's
+    ``role_model_policy.<role>.provider`` pin wins over the run-level
+    default adapter name. Callers that supply neither (legacy tests, ad-hoc
+    scripts) get ``True`` - the historical Claude-tier-always behaviour,
+    which is correct for Claude-only runs.
+    """
+    entry = role_model_policy.get(role) if isinstance(role_model_policy, dict) else None
+    adapter_for_role = (entry.get("provider") if isinstance(entry, dict) else None) or default_adapter_name
+    if isinstance(adapter_for_role, str) and adapter_for_role:
+        from bernstein.adapters.registry import adapter_name_for_provider
+        from bernstein.core.bandit_router import BanditRouter
+
+        resolved = adapter_name_for_provider(adapter_for_role, "") or adapter_for_role
+        return BanditRouter.router_applicable(resolved)
+    return True
+
+
 def _choose_retry_escalation(
     task: Task,
     next_retry: int,
-    current_model: str,
+    current_model: str | None,
     current_effort: str,
     pinned_model: str | None = None,
-) -> tuple[str, str]:
+    adapter_is_claude_compatible: bool = True,
+) -> tuple[str | None, str]:
     """Decide model and effort for the retry based on terminal reason and context.
 
     ``pinned_model`` is the model the operator explicitly chose for this task
@@ -459,14 +494,50 @@ def _choose_retry_escalation(
     instruction, not a default, and substituting a tier name for it hands the
     configured provider a model it does not serve (#4274).
 
+    A supplied provider-prefixed model is retained instead of a bare Claude
+    tier. With no model context, leave resolution to the adapter as on the
+    first attempt. Effort follows the existing branch policy independently.
+
+    ``adapter_is_claude_compatible`` (see
+    :func:`_retry_adapter_is_claude_compatible`) gates the ladder itself: on a
+    non-Claude adapter the tier rungs have no route, so an unpinned tier label
+    is dropped (the spawn re-resolves the adapter's configured default, the
+    same source the first attempt used) and any other unprefixed name is
+    retained rather than escalated into a tier (#6605). Callers that omit it
+    get the historical Claude-tier ladder, correct for Claude-only runs.
+
     Returns (new_model, new_effort).
     """
     from bernstein.core.tasks.models import Scope as _Scope
 
     terminal_reason = task.terminal_reason
 
-    def _model(escalated: str) -> str:
-        return pinned_model or escalated
+    def _model(escalated: str | None) -> str | None:
+        # A pinned model is an instruction; never substitute a bare tier name for it.
+        if pinned_model:
+            return pinned_model
+        # No resolved identity means there is no evidence for a Claude tier.
+        # Keeping it unset reuses the first attempt's adapter/default route.
+        if not current_model:
+            return None
+        # Retain the supplied provider/model identity; the local Claude ladder
+        # cannot establish a replacement in that provider's model catalog.
+        if "/" in current_model and escalated in _MODEL_LADDER:
+            return current_model
+        if not adapter_is_claude_compatible:
+            # The ladder's rungs are Claude routing labels with no route on
+            # this adapter (#6605). An unpinned tier label is an escalation
+            # artifact, not an operator pin - the first attempt's spawn
+            # coerced it to the adapter's configured default, so leaving the
+            # retry unset re-resolves that same default. A metadata
+            # ``pinned_model`` marker (e.g. an A/B comparison) makes the tier
+            # name a genuine pin; any other unprefixed name is a real model
+            # identity and is retained, never escalated into a tier.
+            task_metadata = task.metadata if isinstance(task.metadata, dict) else {}
+            if current_model in _MODEL_LADDER and not task_metadata.get("pinned_model"):
+                return None
+            return current_model
+        return escalated
 
     match terminal_reason:
         case "error_max_turns":
@@ -489,7 +560,7 @@ def _choose_retry_escalation(
         return _model(current_model), _bump_effort(current_effort)
 
     # Second+ retry: escalate model, reset effort to high
-    return _model(_escalate_model(current_model)), "high"
+    return _model(_escalate_model(current_model) if current_model else None), "high"
 
 
 def _stamp_checkpoint_retry_metadata_safe(
@@ -687,6 +758,7 @@ def maybe_retry_task(
     session_id: str | None = None,
     role_model_policy: dict[str, dict[str, Any]] | None = None,
     run_pinned_model: str | None = None,
+    default_adapter_name: str | None = None,
 ) -> bool:
     """Queue a retry for a failed task with model/effort escalation.
 
@@ -696,7 +768,12 @@ def maybe_retry_task(
     Model escalation applies only when the operator did not name a model. A
     per-role ``role_model_policy.<role>.model`` or a run-level ``--model``
     (threaded in as ``run_pinned_model``) is carried through every retry
-    verbatim - see :func:`_operator_pinned_model` and #4274.
+    verbatim - see :func:`_operator_pinned_model` and #4274. When the retrying
+    role's adapter is not Claude-compatible (see
+    :func:`_retry_adapter_is_claude_compatible`), the tier ladder is skipped
+    entirely: an unpinned tier label is left unset so the spawn re-resolves
+    the adapter's configured default, and no other unprefixed name is
+    escalated into a tier the adapter cannot route (#6605).
 
     Args:
         task: The failed task to potentially retry.
@@ -709,9 +786,13 @@ def maybe_retry_task(
         workdir: Optional repo root used to inspect the failed agent log.
         session_id: Optional failed session ID for failure-context extraction.
         role_model_policy: Optional ``AgentSpawner.role_model_policy`` snapshot,
-            read for its per-role ``model`` pin.
+            read for its per-role ``model`` pin and ``provider`` adapter pin.
         run_pinned_model: Optional run-level ``--model`` pin
             (``AgentSpawner.default_model``).
+        default_adapter_name: Optional ``AgentSpawner.default_adapter_name``,
+            the run-level adapter the compatibility check falls back to when
+            the role has no ``provider`` pin. Callers that omit it (legacy
+            tests, ad-hoc scripts) get the historical Claude-tier ladder.
 
     Returns:
         True if a retry task was created, False otherwise.
@@ -761,17 +842,34 @@ def maybe_retry_task(
     base_delay = task.retry_delay_s if task.retry_delay_s > 0 else 30.0
     backoff_delay = min(base_delay * (2**retry_count), 300.0)
 
-    current_model = task.model or "sonnet"
+    current_model = task.model
     current_effort = task.effort or "high"
 
     pinned_model = _operator_pinned_model(task.role, role_model_policy, run_pinned_model)
-    new_model, new_effort = _choose_retry_escalation(
+    adapter_is_claude_compatible = _retry_adapter_is_claude_compatible(
+        task.role, role_model_policy, default_adapter_name
+    )
+    logger.info(
+        "Retry escalation adapter check for task %s (role=%s): "
+        "role_model_policy_provider=%r default_adapter_name=%r claude_compatible=%s",
+        task.id,
+        task.role,
+        (role_model_policy.get(task.role, {}) if isinstance(role_model_policy, dict) else {}).get("provider"),
+        default_adapter_name,
+        adapter_is_claude_compatible,
+    )
+    new_model, escalated_effort = _choose_retry_escalation(
         task,
         next_retry,
         current_model,
         current_effort,
         pinned_model=pinned_model,
+        adapter_is_claude_compatible=adapter_is_claude_compatible,
     )
+    # An effort-only override skips role-template resolution at spawn. When
+    # the model was never resolved here, replay both original inputs instead
+    # of manufacturing an override the first attempt did not carry.
+    new_effort = task.effort if new_model is None else escalated_effort
     if pinned_model:
         logger.info(
             "maybe_retry_task: task %s retries on the operator-pinned model %r "
@@ -825,6 +923,7 @@ def maybe_retry_task(
         "role": task.role,
         "priority": task.priority,
         "scope": task.scope.value,
+        "dispatch_tier": task.dispatch_tier.value,
         "complexity": task.complexity.value,
         "estimated_minutes": progressive_minutes,
         "model": new_model,
@@ -1441,8 +1540,7 @@ def retry_or_fail_task(
         # value that has to be coerced/papered over downstream in
         # spawner_core.py. Callers that don't pass role_model_policy /
         # default_adapter_name (legacy tests, ad-hoc scripts) get
-        # ``adapter_for_role is None`` -> treated as Claude-compatible,
-        # i.e. today's historical behavior, unchanged.
+        # Claude-compatible -> today's historical behavior, unchanged.
         role_policy_entry = role_model_policy.get(task.role, {}) if isinstance(role_model_policy, dict) else {}
         pinned_model = role_policy_entry.get("model") if isinstance(role_policy_entry, dict) else None
         # The two pin routes converge here (#4274). The adapter check below
@@ -1453,29 +1551,24 @@ def retry_or_fail_task(
         # with "opus" anyway. The pin is now honoured on its own merit,
         # whatever the adapter turns out to be.
         operator_pinned_model = _operator_pinned_model(task.role, role_model_policy, run_pinned_model)
-        adapter_for_role = (
-            role_policy_entry.get("provider") if isinstance(role_policy_entry, dict) else None
-        ) or default_adapter_name
-        adapter_is_claude_compatible = True
-        if isinstance(adapter_for_role, str) and adapter_for_role:
-            from bernstein.core.bandit_router import BanditRouter
-
-            adapter_is_claude_compatible = BanditRouter.router_applicable(adapter_for_role)
+        adapter_is_claude_compatible = _retry_adapter_is_claude_compatible(
+            task.role, role_model_policy, default_adapter_name
+        )
         logger.info(
             "Retry escalation adapter check for task %s (role=%s): "
             "role_policy_provider=%r role_policy_model=%r default_adapter_name=%r "
-            "-> adapter_for_role=%r claude_compatible=%s",
+            "claude_compatible=%s",
             task_id,
             task.role,
             role_policy_entry.get("provider"),
             pinned_model,
             default_adapter_name,
-            adapter_for_role,
             adapter_is_claude_compatible,
         )
 
         # Effort escalates on its own schedule; only the model is subject to
         # the pin. ``tier_model`` is what the Claude tier ladder would pick.
+        retry_effort: str | None
         if task.scope == _Scope.LARGE or task.role in _high_stakes_roles:
             tier_model, retry_effort = "opus", "max"
         elif retry_count >= 1:
@@ -1485,10 +1578,32 @@ def retry_or_fail_task(
 
         if operator_pinned_model:
             retry_model = operator_pinned_model
+        elif not task.model:
+            # A configured endpoint alone cannot identify a model. Preserve
+            # the unset override so the adapter resolves its own default.
+            retry_model = None
+            retry_effort = task.effort
+        elif task.model and "/" in task.model:
+            # This independent retry creator must preserve the same supplied
+            # provider/model identity as _choose_retry_escalation (#6605).
+            retry_model = task.model
         elif adapter_is_claude_compatible:
             retry_model = tier_model
         else:
-            retry_model = pinned_model or task.model  # type: ignore[assignment]  # dynamic status
+            # Non-Claude adapter, no operator pin: the tier ladder's rungs
+            # have no route on the configured endpoint (#6605). An unpinned
+            # tier label is an escalation artifact, not a pin - leave the
+            # model unset so the spawn re-resolves the adapter's configured
+            # default, the same source the first attempt used (mirrors
+            # _choose_retry_escalation). A metadata ``pinned_model`` marker
+            # makes the tier name a genuine pin; any other unprefixed name
+            # is a real model identity and is retained.
+            task_metadata = task.metadata if isinstance(task.metadata, dict) else {}
+            if task.model in _MODEL_LADDER and not task_metadata.get("pinned_model"):
+                retry_model = None
+                retry_effort = task.effort
+            else:
+                retry_model = pinned_model or task.model  # type: ignore[assignment]  # dynamic status
 
         logger.info(
             "Retry model decision for task %s (role=%s, retry_count=%s, scope=%s): "
@@ -1584,6 +1699,7 @@ def retry_or_fail_task(
             "role": task.role,
             "priority": task.priority,
             "scope": task.scope.value,
+            "dispatch_tier": task.dispatch_tier.value,
             "complexity": task.complexity.value,
             "estimated_minutes": progressive_minutes,
             "depends_on": task.depends_on,
@@ -1734,7 +1850,7 @@ def should_auto_decompose(
     Args:
         task: The task to check.
         decomposed_task_ids: Set of already-decomposed task IDs.
-        _workdir: Repository root for coupling analysis (part of interface).
+        workdir: Reserved for coupling analysis.
         force_parallel: If True, enable decomposition logic.
 
     Returns:
@@ -2023,6 +2139,10 @@ def _pre_spawn_checks_pass(orch: Any, alive_count: int) -> bool:
         logger.debug("Skipping claim/spawn: orchestrator is shutting down")
         return False
 
+    if getattr(orch, "_stop_spawning", False):
+        logger.warning("Cost anomaly detector halted spawning; skipping all spawns this tick")
+        return False
+
     _adapter = getattr(getattr(orch, "_spawner", None), "_adapter", None)
     if _adapter is not None and _adapter.is_rate_limited():
         logger.warning("Provider rate-limited - skipping all spawns this tick")
@@ -2162,6 +2282,7 @@ def _claim_task_with_conflict_retry(
     task: Task,
     base: str,
     session_id: str | None,
+    node_id: str | None = None,
 ) -> tuple[httpx.Response | None, str | None]:
     """POST ``/tasks/{id}/claim``, recovering from stale-version 409s instead of looping forever.
 
@@ -2192,10 +2313,15 @@ def _claim_task_with_conflict_retry(
          bounded retries rather than an infinite tight loop.
     Retries within one call are capped at ``_CLAIM_CONFLICT_MAX_ATTEMPTS``.
 
-    Every attempt is logged at INFO with task_id, version sent, response
-    code, the current version/status discovered on re-fetch, and the
-    decision taken -- so a repeat of this bug shows up as readable log
-    lines instead of a silent multi-hundred-line loop.
+    ``node_id`` is the cluster-registry ID this orchestrator registered
+    under (from its heartbeat client), sent alongside the parent
+    ``session_id`` so the server's health gate can judge the registered
+    node while the parent session stays the recorded claim owner (#7853).
+    ``None`` on a single-host run with no registration; the param is then
+    omitted and the claim behaves as before.
+
+    Per-attempt status and retry preparation are logged at DEBUG. Conflict
+    outcomes are logged at INFO or WARNING.
 
     Returns:
         ``(response, None)`` on a successful (non-409) response -- caller
@@ -2210,8 +2336,10 @@ def _claim_task_with_conflict_retry(
         params: dict[str, Any] = {"expected_version": current_task.version}
         if session_id is not None:
             params["claimed_by_session"] = session_id
+        if node_id is not None:
+            params["node_id"] = node_id
         resp = orch._client.post(f"{base}/tasks/{current_task.id}/claim", params=params)
-        logger.info(
+        logger.debug(
             "claim attempt %d/%d task=%s sent_version=%s -> HTTP %d",
             attempts,
             _CLAIM_CONFLICT_MAX_ATTEMPTS,
@@ -2276,7 +2404,7 @@ def _claim_task_with_conflict_retry(
 
         # Still OPEN. Whether or not the version actually moved, retry with
         # the freshest known version rather than resubmitting stale data.
-        logger.info(
+        logger.debug(
             "claim conflict for task %s: re-fetch shows status=OPEN, version %s -> %s -- retrying (attempt %d/%d)",
             current_task.id,
             current_task.version,
@@ -2398,6 +2526,26 @@ def _spawn_respawn_budget(orch: Any) -> Any:
     )
 
 
+def _cost_anomaly_complexity(task: Task) -> str:
+    """Translate the task's three ordered levels into the detector's size tiers."""
+    return {Complexity.LOW: "small", Complexity.MEDIUM: "medium", Complexity.HIGH: "large"}.get(
+        task.complexity, "medium"
+    )
+
+
+def _check_spawn_cost_anomalies(orch: Any, batch: list[Task], model_config: ModelConfig) -> None:
+    """Dispatch current log-only checks using the spawner's resolved model."""
+    detector = getattr(orch, "_anomaly_detector", None)
+    if detector is None or len(batch) != 1:
+        return
+    task = batch[0]
+    try:
+        for signal in detector.check_spawn(task.id, _cost_anomaly_complexity(task), model_config.model):
+            orch._handle_anomaly_signal(signal)
+    except (AttributeError, OSError, TypeError, ValueError) as exc:
+        logger.warning("Cost anomaly spawn check failed for task %s (%s)", task.id, type(exc).__name__)
+
+
 def claim_and_spawn_batches(
     orch: Any,  # Orchestrator instance (avoids circular import)
     batches: list[list[Task]],
@@ -2417,7 +2565,7 @@ def claim_and_spawn_batches(
         batches: Role-grouped task batches from group_by_role.
         alive_count: Current number of alive agents (used to enforce max_agents cap).
         assigned_task_ids: Task IDs already owned by active agents (mutated in-place).
-        _done_ids: IDs of already-completed tasks (part of interface).
+        done_ids: IDs of already-completed tasks (part of interface).
         result: TickResult accumulator for spawned/error lists.
     """
     _ = done_ids  # Part of interface; used for overlap detection by callers
@@ -2750,6 +2898,11 @@ def claim_and_spawn_batches(
         claim_failed = False
         claimed_tasks: list[Task] = []
         _orch_session_id: str | None = getattr(orch, "session_id", None)
+        # The registry-assigned node ID, distinct from the parent session
+        # recorded as claim owner: the server's by-ID health gate keys on
+        # it (#7853). None until the heartbeat client has registered (and
+        # on single-host runs, where no gate applies).
+        _orch_node_id: str | None = getattr(getattr(orch, "_heartbeat_client", None), "node_id", None)
         for task in batch:
             if _claim_conflict_backoff_active(orch, task.id):
                 logger.debug(
@@ -2760,7 +2913,9 @@ def claim_and_spawn_batches(
                 claim_failed = True
                 break
             try:
-                resp, conflict_reason = _claim_task_with_conflict_retry(orch, task, base, _orch_session_id)
+                resp, conflict_reason = _claim_task_with_conflict_retry(
+                    orch, task, base, _orch_session_id, _orch_node_id
+                )
                 if conflict_reason is not None:
                     _record_claim_conflict_episode(orch, task.id)
                     result.errors.append(f"claim:{task.id}: {conflict_reason}")
@@ -2973,6 +3128,12 @@ def claim_and_spawn_batches(
                 [task.id for task in batch],
             )
 
+        # The spawner observes its authoritative model after role/default and
+        # provider resolution, including later failover and resume attempts.
+        orch._spawner._cost_anomaly_spawn_observer = lambda tasks, config: _check_spawn_cost_anomalies(
+            orch, tasks, config
+        )
+
         try:
             # Check if any task in this batch has a preserved worktree for resume
             resume_worktree = next(
@@ -3177,6 +3338,18 @@ def claim_and_spawn_batches(
                 session.id,
                 session.agent_source,
             )
+        except AdapterCooldownError as exc:
+            # The adapter is backing off, the tasks did not fail. Failing them
+            # here spent their retry budget on every tick of the backoff until
+            # the lineage failed for good and its dependents were blocked.
+            # Hand the claims back untouched instead; the next tick after the
+            # backoff claims them again.
+            logger.info("Spawn deferred for batch %s: %s", [t.id for t in batch], exc)
+            for task in batch:
+                try:
+                    release_task(orch._client, base, task.id, f"spawn deferred: {exc}")
+                except Exception as rel_exc:
+                    logger.warning("Could not release task %s after adapter cooldown: %s", task.id, rel_exc)
         except (OSError, RuntimeError, ValueError, RouterError) as exc:
             logger.error("Spawn failed for batch %s: %s", [t.id for t in batch], exc)
             result.errors.append(f"spawn: {exc}")
@@ -4852,7 +5025,7 @@ def _verify_against_merge_preview(
             )
             return cast("tuple[bool, list[str]]", verify_fn(task, merged_tree, *extra_args))
     except MergePreviewConflict as exc:
-        files = ", ".join(exc.conflicting_files) or "<unknown>"
+        files = exc.display_paths
         logger.warning(
             "merge_preview: task=%s session=%s branch=%s verdict=conflict files=%s -- "
             "held on a merge conflict with the run branch, not on a failing check",
@@ -4905,6 +5078,45 @@ class _JanitorFutureLike(Protocol):
     def result(self, timeout: float | None = None) -> tuple[bool, list[str]]: ...
 
     def done(self) -> bool: ...
+
+
+def _ingest_remote_completion(orch: Any, task: Task) -> str | None:
+    """Return the branch holding a remote completion's posted artifact, or None.
+
+    A ``code_diff`` task yields its posted ``diff`` applied onto HEAD; an
+    artifact-mode task yields its posted ``artifact`` written at the declared
+    output path. No verified artifact, or an artifact that does not apply,
+    yields None with an explicit log line, and verification proceeds on the run
+    checkout so the verdict stays an honest FAIL rather than a silent skip.
+    """
+    from bernstein.core.git.remote_diff_ingest import (
+        RemoteDiffApplyError,
+        ingest_remote_artifact,
+        ingest_remote_diff,
+    )
+    from bernstein.core.security.audit import load_or_create_audit_key
+
+    workdir = Path(getattr(orch, "_workdir", "") or "")
+    if not str(workdir):
+        return None
+    sdd_dir = workdir / ".sdd"
+    try:
+        hmac_key = load_or_create_audit_key()
+        if is_artifact_mode(task):
+            branch = ingest_remote_artifact(workdir, sdd_dir, task, hmac_key=hmac_key)
+        else:
+            branch = ingest_remote_diff(workdir, sdd_dir, task.id, hmac_key=hmac_key)
+    except RemoteDiffApplyError as exc:
+        logger.warning("janitor: remote artifact did not apply task=%s detail=%s", task.id, exc.detail[-300:])
+        return None
+    except Exception as exc:  # pragma: no cover - defensive: never lose a task on ingest
+        logger.warning("janitor: remote artifact ingest raised task=%s exc=%s", task.id, exc)
+        return None
+    if branch is None:
+        logger.info("janitor: remote completion without a posted artifact task=%s", task.id)
+        return None
+    logger.info("janitor: remote artifact ingested task=%s branch=%s", task.id, branch)
+    return branch
 
 
 def _enqueue_alive_exit_janitor_pass(
@@ -4983,6 +5195,14 @@ def _enqueue_alive_exit_janitor_pass(
     judge_provider: str | None = getattr(_orch_config, "judge_provider", None)
     executor = getattr(orch, "_executor", None)
     preview_branch = _agent_preview_branch(orch, session_id)
+    if session_id is None and preview_branch is None:
+        # Issue #6611: a worker outside the host completed over HTTP and handed
+        # its output back as a posted artifact. Nothing in the run checkout
+        # carries it, so grading that tree fails every remote completion.
+        # Materialise the receipted bytes as a branch and grade the merged tree.
+        preview_branch = _ingest_remote_completion(orch, task)
+        if preview_branch is not None:
+            session_id = f"remote-{task.id}"
     preview_setup = _preview_setup(orch) if preview_branch is not None else None
     if executor is None:
         # Defensive: if the orchestrator has no executor we still want a
@@ -5080,6 +5300,12 @@ def process_completed_tasks(
         if task.id in orch._processed_done_tasks:
             continue
         orch._processed_done_tasks[task.id] = None
+        # A failed task (the quiescence pass hands those in too) is registered for
+        # the drain tracker only: it has no completion to verify or merge, and the
+        # retry machinery already decided it. Running the chain on it let a janitor
+        # FAIL reopen retried and permanently failed tasks.
+        if task.status != TaskStatus.DONE:
+            continue
         new_tasks.append(task)
 
     if not new_tasks:
@@ -5240,6 +5466,30 @@ def _process_single_completed_task(
             logger.warning("append_decision failed for task %s: %s", task.id, exc)
 
     _record_evolution_completion(orch, task, session, task_m, cost_usd, janitor_passed)
+
+    # Per-task anomaly checks: ceiling, token-ratio, retry-spiral, baseline update.
+    _anomaly_det = getattr(orch, "_anomaly_detector", None)
+    if _anomaly_det is not None:
+        _task_m = task_m
+        _cost = cost_usd
+        _tokens_in = _task_m.tokens_prompt if _task_m else 0
+        _tokens_out = _task_m.tokens_completion if _task_m else 0
+        _complexity = _cost_anomaly_complexity(task)
+        _orig_id = _lineage_id(task)
+        _is_retry = _orig_id != task.id or task.retry_count > 0 or task.title.startswith("[RETRY")
+        try:
+            for _sig in _anomaly_det.check_task_completion(
+                task.id,
+                _complexity,
+                _cost,
+                _tokens_in,
+                _tokens_out,
+                is_retry=_is_retry,
+                original_task_id=_orig_id if _is_retry else None,
+            ):
+                orch._handle_anomaly_signal(_sig)
+        except (AttributeError, OSError, TypeError, ValueError) as exc:
+            logger.warning("Cost anomaly completion check failed for task %s (%s)", task.id, type(exc).__name__)
 
     # issue #4463: a scheduled gate repair already reopened this unit of work
     # under a new task id on the preserved branch -- fail this task with a
@@ -5755,7 +6005,7 @@ def handle_permission_denied_error(error_message: str, task_id: str, role: str, 
     hint = get_permission_hint(error_message)
 
     if hint:
-        logger.warning(f"Permission denied for task {task_id} ({role}): {error_message}\nHint: {hint}")
+        logger.warning("Permission denied for task %s (%s): %s\nHint: %s", task_id, role, error_message, hint)
 
         # Determine if we should retry
         should_retry = retry_count < 2  # Max 2 retries for permission issues
@@ -5769,7 +6019,7 @@ def handle_permission_denied_error(error_message: str, task_id: str, role: str, 
             "max_retries": 2,
         }
     else:
-        logger.warning(f"Permission denied for task {task_id} ({role}): {error_message}")
+        logger.warning("Permission denied for task %s (%s): %s", task_id, role, error_message)
 
         return {
             "permission_denied": True,

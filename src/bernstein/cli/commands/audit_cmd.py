@@ -361,6 +361,13 @@ def verify_cmd(
     if not _verify_checkpoints():
         failed_pillars.append("Checkpoints")
 
+    # The hash tiles `audit seal` publishes beside the segments are part of the
+    # read layout an offline verifier is handed, so a damaged one must fail
+    # verify naming the file (#3160). Runs regardless of --hmac-only /
+    # --merkle-only for the same reason the checkpoint pillar does.
+    if not _verify_hash_tiles():
+        failed_pillars.append("Hash Tiles")
+
     # External anchors are the pillar the operator cannot satisfy from inside:
     # a checkpoint proves the history did not shrink relative to material we
     # hold, and an actor who holds all of it can roll all of it back together.
@@ -1276,6 +1283,68 @@ def _verify_checkpoints() -> bool:
     return False
 
 
+def _verify_hash_tiles() -> bool:
+    """Check every published hash tile against the segment bytes it describes.
+
+    A tile is never trusted, only checked: once a segment's bytes are
+    authenticated (through the signed checkpoint and the HMAC chain), its tile
+    must be byte-for-byte the tile the seal would publish for them. A tile
+    beside a segment that fails is not judged, since the segment is already
+    the finding; those failures belong to the HMAC Chain and Checkpoints
+    pillars, and this one reports only tile faults.
+
+    A layout with no tiles passes: the orchestrator's shutdown seal publishes
+    none, and nothing trusts a tile, so a missing one weakens nothing.
+    Read-only, like every pillar: the tile-read counter is not recorded.
+    """
+    from bernstein.core.persistence.tiles import TILES_SUBDIR
+    from bernstein.core.security.audit import AuditKeyMissingError, AuditLog, load_audit_key
+
+    console.print()
+    published = sum(1 for _ in (AUDIT_DIR / TILES_SUBDIR).glob("*.tile"))
+    if not published:
+        console.print("[dim]No hash tiles published. Run 'bernstein audit seal' to publish them.[/dim]")
+        return True
+    try:
+        key = load_audit_key()
+    except AuditKeyMissingError:
+        # Judging a tile needs authenticated segment bytes, and the chain is
+        # authenticated with the audit key - the same named degradation the
+        # checkpoint pillar takes.
+        console.print(
+            "[yellow]Hash tile verification skipped: no audit HMAC key available "
+            "(tiles are checked against authenticated segment bytes).[/yellow]"
+        )
+        return True
+
+    report = AuditLog(AUDIT_DIR, key=key).verify_incremental(record_tile_reads=False)
+    if report.tile_faults:
+        console.print(Panel("[bold red]Hash Tile Verification FAILED[/bold red]", border_style="red", expand=False))
+        for fault in report.tile_faults:
+            console.print(f"  [red]![/red] {fault}")
+        return False
+    # Say exactly what was checked from the verifier's single snapshot: a tile
+    # beside a failing segment, or one that names no segment in the walk, was
+    # not judged and is not counted as checked.
+    beside_failing = report.tiles_read - report.tiles_judged
+    unmatched = report.tiles_unmatched
+    if report.tiles_judged:
+        console.print(
+            Panel("[bold green]Hash Tile Verification Passed[/bold green]", border_style="green", expand=False)
+        )
+        console.print(f"  [dim]{report.tiles_judged} tile(s) checked against authenticated segment bytes.[/dim]")
+    else:
+        console.print(Panel("[bold yellow]Hash Tiles Not Judged[/bold yellow]", border_style="yellow", expand=False))
+    if beside_failing:
+        console.print(
+            f"  [dim]{beside_failing} tile(s) beside a segment that failed verification were not judged "
+            "(the segment is the finding).[/dim]"
+        )
+    if unmatched:
+        console.print(f"  [dim]{unmatched} tile(s) name no segment in the audit log and were not judged.[/dim]")
+    return True
+
+
 def _known_checkpoint_roots() -> set[str] | None:
     """Return the roots of the checkpoints on record, or ``None`` when unreadable.
 
@@ -1564,7 +1633,7 @@ def anchor_cmd(print_request: bool, rfc3161_token: str | None, rfc3161_tsa_url: 
     if not AUDIT_DIR.is_dir():
         raise click.ClickException(f"audit directory not found: {AUDIT_DIR}")
     if print_request == bool(rfc3161_token):
-        raise click.ClickException("pass exactly one of --print-request or --rfc3161-token")
+        raise click.ClickException("Pass exactly one of --print-request or --rfc3161-token.")
 
     try:
         key = load_audit_key()
@@ -1575,7 +1644,7 @@ def anchor_cmd(print_request: bool, rfc3161_token: str | None, rfc3161_tsa_url: 
     except CheckpointFileError as exc:
         raise click.ClickException(str(exc)) from None
     if checkpoint is None:
-        raise click.ClickException("no checkpoint recorded yet; run 'bernstein audit seal' first")
+        raise click.ClickException("No checkpoint has been recorded. Run 'bernstein audit seal' first.")
 
     digest = checkpoint_digest(checkpoint).hex()
     if print_request:
@@ -1675,7 +1744,7 @@ def _newest_checkpoint() -> dict[str, object]:
     except CheckpointFileError as exc:
         raise click.ClickException(str(exc)) from None
     if checkpoint is None:
-        raise click.ClickException("no checkpoint recorded yet; run 'bernstein audit seal' first")
+        raise click.ClickException("No checkpoint has been recorded. Run 'bernstein audit seal' first.")
     return checkpoint
 
 
@@ -1771,7 +1840,7 @@ def witness_cosign_cmd(
     except (OSError, ValueError) as exc:
         raise click.ClickException(f"cannot read checkpoint payload: {exc}") from None
     if not isinstance(checkpoint, dict):
-        raise click.ClickException("checkpoint payload is not a JSON object")
+        raise click.ClickException("The checkpoint payload is not a JSON object.")
     checkpoint = cast("dict[str, Any]", checkpoint)
 
     try:
@@ -1839,7 +1908,7 @@ def witness_record_cmd(cosignature_path: str, witness_key_path: str) -> None:
     except (OSError, ValueError) as exc:
         raise click.ClickException(f"cannot read co-signature: {exc}") from None
     if not isinstance(doc, dict):
-        raise click.ClickException("co-signature is not a JSON object")
+        raise click.ClickException("The co-signature is not a JSON object.")
     try:
         cosignature = parse_cosignature(cast("dict[str, Any]", doc))
     except ValueError as exc:
@@ -2474,7 +2543,7 @@ def verify_hmac_cmd() -> None:
     "--standard",
     "standard",
     default=None,
-    type=click.Choice(["ai-act", "owasp-asi", "owasp-skills", "iso-42001", "cosai"]),
+    type=click.Choice(["ai-act", "owasp-asi", "owasp-skills", "iso-42001", "iso-42005", "cosai"]),
     help=(
         "Emit a one-command compliance evidence pack mapped to the chosen "
         "control catalogue, anchored on the operator's own HMAC-chained "
@@ -2482,7 +2551,8 @@ def verify_hmac_cmd() -> None:
         "'owasp-asi' maps the OWASP Top 10 for Agentic Applications "
         "(ASI01-ASI10); 'owasp-skills' maps the Agentic Skills Top 10 "
         "(AST01-AST10); 'iso-42001' maps the records-derivable subset of "
-        "ISO/IEC 42001 Annex A controls; 'cosai' maps the CoSAI Secure-by-Design "
+        "ISO/IEC 42001 Annex A controls; 'iso-42005' supplies impact-assessment "
+        "evidence, not certification; 'cosai' maps the CoSAI Secure-by-Design "
         "principles and Risk Map controls. DORA and FINOS AIGF are tracked "
         "under #1316 and will be added once their clause maps are validated."
     ),
@@ -4017,22 +4087,25 @@ def _find_receipt_verifier() -> Path | None:
 
     The verify wrapper deliberately shells out to the standalone tool to prove
     it is self-contained. Resolution order: ``$BERNSTEIN_AUDIT_RECEIPT_VERIFIER``
-    override, then a ``tools/verify_audit_receipt.py`` walking up from the CWD
-    and from this module's location.
+    override, then a ``tools/verify_audit_receipt.py`` walking up from the CWD,
+    then the copy the installed package runs (the source checkout's tools/
+    script, or the one bundled into the wheel).
     """
     import os
+
+    from bernstein.core.verifier.audit_receipt_verifier import VERIFIER_SCRIPT
 
     override = os.environ.get("BERNSTEIN_AUDIT_RECEIPT_VERIFIER")
     if override:
         candidate = Path(override).expanduser()
         return candidate if candidate.is_file() else None
 
-    for base in (Path.cwd(), Path(__file__).resolve()):
-        for parent in (base, *base.parents):
-            candidate = parent / "tools" / "verify_audit_receipt.py"
-            if candidate.is_file():
-                return candidate
-    return None
+    cwd = Path.cwd()
+    for parent in (cwd, *cwd.parents):
+        candidate = parent / "tools" / "verify_audit_receipt.py"
+        if candidate.is_file():
+            return candidate
+    return VERIFIER_SCRIPT if VERIFIER_SCRIPT.is_file() else None
 
 
 @receipt_group.command("export")
@@ -4238,12 +4311,20 @@ def receipt_export_cmd(
         "Without --jwk/--public-key this proves integrity, not who signed it."
     ),
 )
+@click.option(
+    "--effects-dir",
+    "effects_dir",
+    default=None,
+    type=click.Path(file_okay=False, exists=True, resolve_path=True),
+    help="Optional directory of recorded tool-call effect payloads (<intent_sha256>.effect).",
+)
 def receipt_verify_cmd(
     receipt_path: str,
     jwk_path: str | None,
     public_key_path: str | None,
     fmt: str,
     allow_unpinned_key: bool,
+    effects_dir: str | None,
 ) -> None:
     """Verify an audit receipt by shelling to the standalone verifier.
 
@@ -4273,6 +4354,8 @@ def receipt_verify_cmd(
         cmd.extend(["--public-key", public_key_path])
     if allow_unpinned_key:
         cmd.append("--allow-unpinned-key")
+    if effects_dir:
+        cmd.extend(["--effects-dir", effects_dir])
 
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.stdout:

@@ -2,8 +2,8 @@ name: Adapter contract drift
 
 # Capability-only drift detection for adapter CLIs (refs #1291).
 #
-# For every contract under tests/contract/contracts/<name>.yaml we:
-#   1. Install the upstream CLI per contract.install.spec.
+# For each adapter in the matrix, read tests/contract/contracts/<name>.yaml:
+#   1. Install npm CLIs from the committed lockfile or pipx CLIs from the contract spec.
 #   2. Invoke ``bernstein adapters contract-check <name> --json``, which
 #      verifies the CLI's ``--help`` still advertises every required
 #      flag / subcommand. When a contract names a secret_env and that
@@ -17,13 +17,11 @@ name: Adapter contract drift
 # there is no batched auto-PR.
 #
 # Triggers:
-#   * Once daily on schedule so upstream releases surface within 24h.
+#   * Once daily on schedule to check the configured CLI versions.
 #   * Manual dispatch for operator-driven re-runs.
 #   * NOT on merge_group. Only `CI gate` is required there, so this lane
 #     never gated a queue merge; it competed with ci.yml for runners on
-#     every queue entry and reshuffle. Upstream drift is a function of
-#     upstream releases, not of what a queue entry changes - the daily
-#     schedule is the right cadence for it.
+#     every queue entry and reshuffle.
 
 on:
   schedule:
@@ -57,9 +55,9 @@ jobs:
           - aider
           - opencode
           - aichat
-          - crush
+          - charm
           - amp
-          - continue_dev
+          - continue
           - plandex
           - goose
           - q_dev
@@ -70,7 +68,7 @@ jobs:
       contents: read
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
 
@@ -78,14 +76,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           # aider-chat does not yet support Python 3.14; pin the aider
           # matrix row to 3.13 until upstream lands 3.14 compatibility.
           python-version: ${{ matrix.adapter == 'aider' && '3.12' || '3.14' }}
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
+          # Pin Node 24 on the self-hosted VPS runner: Node 26 fails with exit
+          # 127 during setup-node verification on the VPS container image.
           node-version: "24"
 
       - uses: ./.github/actions/bootstrap
@@ -115,11 +115,8 @@ jobs:
           PY
 
       - name: Install upstream CLI
-        # Scorecard pinned-dependencies (NPM/PIP/PIPX): the install SPEC
-        # is sourced from tests/contract/contracts/*.yaml and is the
-        # adapter's *upstream-recommended* version pin. Hash-pinning at
-        # this layer is impossible without forking every upstream CLI's
-        # release pipeline; the contract YAML *is* the pinning surface.
+        # npm verifies registry tarballs against the committed lockfile.
+        # The pipx branch installs the CLI named by the contract spec.
         env:
           METHOD: ${{ steps.contract.outputs.method }}
           SPEC: ${{ steps.contract.outputs.spec }}
@@ -129,10 +126,23 @@ jobs:
           echo "Installing $BINARY via $METHOD: $SPEC"
           case "$METHOD" in
             npm)
-              npm install -g "$SPEC"
+              # Only the selected CLI and its dependencies ran hooks in the per-CLI install.
+              selector=":root > [name=\"${SPEC%@*}\"]"
+              ADAPTER_LIFECYCLE_PATHS=$(npm query --prefix .github/adapter-clis --package-lock-only \
+                "$selector, $selector *" | jq -er '.[].path')
+              export ADAPTER_LIFECYCLE_PATHS
+              npm ci --prefix .github/adapter-clis --no-audit --no-fund \
+                --script-shell="$GITHUB_WORKSPACE/.github/adapter-clis/lifecycle-shell.sh"
+              bin_dir="$GITHUB_WORKSPACE/.github/adapter-clis/node_modules/.bin"
+              if [[ ! -f "$bin_dir/$BINARY" || ! -x "$bin_dir/$BINARY" ]]; then
+                echo "::error::Missing executable $bin_dir/$BINARY"
+                exit 1
+              fi
+              echo "$bin_dir" >> "$GITHUB_PATH"
               ;;
             pipx)
-              python -m pip install --user pipx
+              # pipx itself is hash-pinned; the adapter SPEC stays the contract pin.
+              python -m pip install --user --require-hashes -r .github/requirements/pipx-requirements.txt
               python -m pipx install "$SPEC"
               # pipx default user bin
               echo "$HOME/.local/bin" >> "$GITHUB_PATH"
@@ -204,7 +214,7 @@ jobs:
 
       - name: Upload result
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: drift-${{ matrix.adapter }}
           path: drift-out/${{ matrix.adapter }}.json
@@ -222,7 +232,7 @@ jobs:
       issues: write
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
 
@@ -236,11 +246,11 @@ jobs:
       # aggregate job is otherwise the one step in this workflow that never
       # sets one up, and it exited 127 the first night the workflow ran off
       # a hosted runner.
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: drift-out
           pattern: drift-*

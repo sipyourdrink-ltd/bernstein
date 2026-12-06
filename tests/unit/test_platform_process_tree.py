@@ -27,6 +27,7 @@ from bernstein.core.platform_compat import (
     kill_process_group_graceful,
     process_group_alive,
     process_group_popen_kwargs,
+    reap_owned_process_tree,
     reap_process_group,
 )
 
@@ -452,3 +453,256 @@ class TestAdapterKillReceipt:
         assert isinstance(receipt, ProcessReapReceipt)
         assert receipt.pgid == 31337
         assert receipt.delivered is False
+
+
+# ---------------------------------------------------------------------------
+# reap_owned_process_tree
+# ---------------------------------------------------------------------------
+
+
+class TestReapOwnedProcessTree:
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX session-leader zombie reap")
+    def test_posix_graceful_exit_reaps_zombie_leader_without_sigkill(self) -> None:
+        """Polling proc.poll() clears the zombie leader so SIGTERM confirms exit without SIGKILL."""
+        import sys
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **process_group_popen_kwargs(),  # type: ignore[arg-type]
+        )
+        receipt = reap_owned_process_tree(proc, grace_seconds=0.8, confirm_seconds=0.3, poll_interval=0.02)
+        assert receipt.delivered is True
+        assert receipt.escalated is False
+        assert receipt.confirmed_dead is True
+        assert proc.returncode is not None
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX caller-pgid safety guard")
+    def test_posix_refuses_caller_own_pgid(self) -> None:
+        """Never signals pgid <= 1 or the caller's own process group."""
+        import os
+
+        fake_proc = MagicMock()
+        fake_proc.pid = os.getpgrp()
+        fake_proc.returncode = None
+        with patch(f"{_PC}.kill_process_group") as mock_kpg:
+            receipt = reap_owned_process_tree(fake_proc)
+        mock_kpg.assert_not_called()
+        assert receipt.delivered is False
+        assert receipt.confirmed_dead is False
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX already-reaped leader pgid reuse guard")
+    def test_posix_refuses_already_reaped_leader_to_prevent_pgid_reuse(self) -> None:
+        """B1: once proc.returncode is set, pgid is unpinned and must never be signalled."""
+        fake_proc = MagicMock()
+        fake_proc.pid = 54321
+        fake_proc.returncode = 0
+        with patch(f"{_PC}.kill_process_group") as mock_kpg:
+            receipt = reap_owned_process_tree(fake_proc)
+        mock_kpg.assert_not_called()
+        assert receipt.delivered is False
+        assert receipt.escalated is False
+        assert receipt.already_gone is False
+        assert receipt.confirmed_dead is False
+
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX SIGTERM-before-poll ordering")
+    def test_posix_sends_sigterm_before_polling_leader(self) -> None:
+        """B1: SIGTERM must be delivered while the unreaped leader still pins pgid."""
+        events: list[str] = []
+        fake_proc = MagicMock()
+        fake_proc.pid = 54321
+        fake_proc.returncode = None
+
+        def _poll() -> int:
+            events.append("poll")
+            fake_proc.returncode = -15
+            return -15
+
+        fake_proc.poll.side_effect = _poll
+
+        def _kpg(_pgid: int, sig: int) -> bool:
+            events.append(f"killpg:{int(sig)}")
+            return True
+
+        with (
+            patch(f"{_PC}.kill_process_group", side_effect=_kpg),
+            patch(f"{_PC}._group_observed_gone", return_value=True),
+        ):
+            receipt = reap_owned_process_tree(fake_proc, grace_seconds=0.2, poll_interval=0.01)
+
+        assert events[0] == f"killpg:{int(signal.SIGTERM)}"
+        assert "poll" in events[1:]
+        assert receipt.delivered is True
+        assert receipt.escalated is False
+        assert receipt.confirmed_dead is True
+
+    @patch(f"{_PC}.IS_WINDOWS", True)
+    def test_windows_terminates_assigned_job_and_polls_active_processes_to_zero(self) -> None:
+        """B4: assigned Job Object terminates surviving grandchildren and confirms ActiveProcesses == 0."""
+        fake_proc = MagicMock()
+        fake_proc.pid = 7788
+        fake_proc.returncode = 0
+        fake_proc.poll.return_value = 0
+
+        lead_receipt = ProcessReapReceipt(
+            pgid=7788,
+            os_name="windows",
+            method="windows_process_tree",
+            delivered=False,
+            escalated=False,
+            grace_seconds=0.5,
+            already_gone=True,
+            confirmed_dead=True,
+        )
+        active_counts = iter([2, 1, 0])
+
+        def _query_job(_handle: int, _cls: int, info_ptr: object, _size: int, _ret: object) -> int:
+            import ctypes
+
+            # ActiveProcesses is at byte offset 40 in JOBOBJECT_BASIC_ACCOUNTING_INFORMATION:
+            # 4 * int64 (32 bytes) + 2 * uint32 (8 bytes) = 40.
+            addr = ctypes.addressof(info_ptr._obj)  # type: ignore[attr-defined]
+            ctypes.c_uint32.from_address(addr + 40).value = next(active_counts, 0)
+            return 1
+
+        kernel32 = MagicMock()
+        kernel32.CreateJobObjectW.return_value = 9001
+        kernel32.SetInformationJobObject.return_value = 1
+        kernel32.OpenProcess.return_value = 4444
+        kernel32.AssignProcessToJobObject.return_value = 1
+        kernel32.TerminateJobObject.return_value = 1
+        kernel32.QueryInformationJobObject.side_effect = _query_job
+        with (
+            patch(f"{_PC}._win_kernel32", return_value=kernel32),
+            patch(f"{_PC}.reap_process_group", return_value=lead_receipt),
+        ):
+            with WindowsJobObject() as job:
+                assert job.create() is True
+                assert job.assign(7788) is True
+                receipt = reap_owned_process_tree(
+                    fake_proc, job=job, grace_seconds=0.1, confirm_seconds=0.2, poll_interval=0.01
+                )
+        kernel32.TerminateJobObject.assert_called_once_with(9001, 1)
+        assert receipt.delivered is True
+        assert receipt.escalated is True
+        assert receipt.confirmed_dead is True
+
+        # Conversely, if ActiveProcesses remains > 0 after confirm_seconds, confirmed_dead stays False.
+        stuck_counts = iter([2, 2, 2, 2, 2, 2])
+
+        def _stuck_query(_handle: int, _cls: int, info_ptr: object, _size: int, _ret: object) -> int:
+            info_ptr._obj.ActiveProcesses = next(stuck_counts, 2)  # type: ignore[attr-defined]
+            return 1
+
+        kernel32.QueryInformationJobObject.side_effect = _stuck_query
+        with (
+            patch(f"{_PC}._win_kernel32", return_value=kernel32),
+            patch(f"{_PC}.reap_process_group", return_value=lead_receipt),
+        ):
+            with WindowsJobObject() as job2:
+                assert job2.create() is True
+                assert job2.assign(7788) is True
+                stuck_receipt = reap_owned_process_tree(
+                    fake_proc, job=job2, grace_seconds=0.02, confirm_seconds=0.03, poll_interval=0.01
+                )
+        assert stuck_receipt.escalated is True
+        assert stuck_receipt.confirmed_dead is False
+
+    @patch(f"{_PC}.IS_WINDOWS", True)
+    def test_windows_unassigned_or_missing_job_fails_closed_after_leader_exit(self) -> None:
+        """B4 Probe 4: failed job.assign() or missing job must never certify confirmed_dead after leader exit."""
+        fake_proc = MagicMock()
+        fake_proc.pid = 7788
+        fake_proc.returncode = 0
+        fake_proc.poll.return_value = 0
+
+        lead_receipt = ProcessReapReceipt(
+            pgid=7788,
+            os_name="windows",
+            method="windows_process_tree",
+            delivered=False,
+            escalated=False,
+            grace_seconds=0.5,
+            already_gone=True,
+            confirmed_dead=True,
+        )
+        kernel32 = MagicMock()
+        kernel32.CreateJobObjectW.return_value = 9001
+        kernel32.SetInformationJobObject.return_value = 1
+        kernel32.OpenProcess.return_value = 0  # job.assign() fails
+        kernel32.TerminateJobObject.return_value = 1
+        with (
+            patch(f"{_PC}._win_kernel32", return_value=kernel32),
+            patch(f"{_PC}.reap_process_group", return_value=lead_receipt),
+        ):
+            with WindowsJobObject() as job:
+                assert job.create() is True
+                assert job.assign(7788) is False
+                r_unassigned = reap_owned_process_tree(fake_proc, job=job, grace_seconds=0.05, confirm_seconds=0.05)
+            r_no_job = reap_owned_process_tree(fake_proc, job=None, grace_seconds=0.05, confirm_seconds=0.05)
+
+        kernel32.TerminateJobObject.assert_not_called()
+        assert r_unassigned.confirmed_dead is False
+        assert r_unassigned.delivered is False
+        assert r_unassigned.escalated is False
+        assert r_no_job.confirmed_dead is False
+
+    @patch(f"{_PC}.IS_WINDOWS", True)
+    def test_windows_graceful_stop_with_zero_active_processes_keeps_escalated_false(self) -> None:
+        """N5: when graceful stop leaves ActiveProcesses == 0, do not call TerminateJobObject or set escalated=True."""
+        fake_proc = MagicMock()
+        fake_proc.pid = 7788
+        fake_proc.returncode = None
+
+        def _poll_set() -> int | None:
+            fake_proc.returncode = 0
+            return 0
+
+        fake_proc.poll.side_effect = _poll_set
+
+        graceful_receipt = ProcessReapReceipt(
+            pgid=7788,
+            os_name="windows",
+            method="windows_process_tree",
+            delivered=True,
+            escalated=False,
+            grace_seconds=0.5,
+            already_gone=False,
+            confirmed_dead=True,
+        )
+        kernel32 = MagicMock()
+        kernel32.CreateJobObjectW.return_value = 9001
+        kernel32.SetInformationJobObject.return_value = 1
+        kernel32.OpenProcess.return_value = 4444
+        kernel32.AssignProcessToJobObject.return_value = 1
+        kernel32.QueryInformationJobObject.return_value = 1  # ActiveProcesses stays 0
+        with (
+            patch(f"{_PC}._win_kernel32", return_value=kernel32),
+            patch(f"{_PC}.reap_process_group", return_value=graceful_receipt),
+        ):
+            with WindowsJobObject() as job:
+                assert job.create() is True
+                assert job.assign(7788) is True
+                receipt = reap_owned_process_tree(fake_proc, job=job, grace_seconds=0.1, confirm_seconds=0.1)
+        kernel32.TerminateJobObject.assert_not_called()
+        assert receipt.delivered is True
+        assert receipt.escalated is False
+        assert receipt.confirmed_dead is True
+
+    @patch(f"{_PC}.IS_WINDOWS", True)
+    def test_windows_job_create_twice_closes_prior_handle_and_close_is_exception_safe(self) -> None:
+        """N1: repeated create() closes prior handle; close() clears handle even if CloseHandle raises."""
+        kernel32 = MagicMock()
+        kernel32.CreateJobObjectW.side_effect = [1111, 2222]
+        kernel32.SetInformationJobObject.return_value = 1
+        with patch(f"{_PC}._win_kernel32", return_value=kernel32):
+            job = WindowsJobObject()
+            assert job.create() is True
+            assert job.create() is True
+            kernel32.CloseHandle.assert_called_once_with(1111)
+            kernel32.CloseHandle.side_effect = OSError("boom")
+            job.close()
+            assert job.active is False
+            job.close()  # must not call CloseHandle again
+            assert kernel32.CloseHandle.call_count == 2

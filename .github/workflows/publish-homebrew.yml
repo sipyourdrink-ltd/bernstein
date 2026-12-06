@@ -40,7 +40,7 @@ jobs:
       RELEASE_ENVIRONMENT: release-channels
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -195,8 +195,8 @@ jobs:
           cp /tmp/bernstein.rb /tmp/homebrew-tap/Formula/bernstein.rb
 
           cd /tmp/homebrew-tap
-          git config user.name "bernstein[bot]"
-          git config user.email "bernstein-bot@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Formula/bernstein.rb
           if git diff --cached --quiet; then
             echo "No changes to publish - formula already at ${META_VERSION}."

@@ -51,7 +51,7 @@ def _advertised_schemas() -> dict[str, dict[str, Any]]:
     """Return ``{tool_name: inputSchema}`` exactly as a client would see it."""
     mcp = create_mcp_server(tier="all", lineage_enabled=True)
     tools = asyncio.run(mcp.list_tools())
-    return {tool.name: copy.deepcopy(tool.inputSchema) for tool in tools}
+    return {tool.name: copy.deepcopy(tool.input_schema) for tool in tools}
 
 
 def _enforced_schemas() -> dict[str, dict[str, Any]]:
@@ -100,6 +100,7 @@ def schema_disagreements(
 _SEEDS: dict[str, list[dict[str, Any]]] = {
     "bernstein_health": [{}],
     "bernstein_status": [{}],
+    "bernstein_subscribe": [{"role": "backend"}, {"role": "backend", "timeout_seconds": 1}],
     "bernstein_cost": [{}],
     "bernstein_scenarios": [{}],
     "bernstein_run": [
@@ -119,6 +120,7 @@ _SEEDS: dict[str, list[dict[str, Any]]] = {
     "bernstein_create_subtask": [
         {"parent_task_id": "t-1", "goal": "sub", "role": "backend", "scope": "small", "complexity": "low"},
     ],
+    "bernstein_create_task": [{"title": "test task", "description": "a task for testing"}],
     "bernstein_claim": [{"claimer_id": "worker-1", "completed_ids": []}],
     "bernstein_update": [{"task_id": "t-1", "body": "progress", "sender": "worker-1", "kind": "finding"}],
     "bernstein_post_message": [{"task_id": "t-1", "body": "progress", "sender": "worker-1", "kind": "finding"}],
@@ -267,7 +269,7 @@ async def test_a_call_matching_the_advertised_shape_reaches_the_task_server(seed
     with patch("bernstein.mcp.server.httpx.AsyncClient", return_value=mock_client):
         result = await mcp.call_tool("bernstein_post_artifact", dict(seed))
 
-    text = result[0][0].text  # type: ignore[index]
+    text = result.content[0].text  # type: ignore[index]
     assert "jsonrpc_error" not in text, text
     mock_client.post.assert_awaited_once()
     posted = mock_client.post.call_args.kwargs["json"]

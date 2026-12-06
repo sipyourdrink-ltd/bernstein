@@ -55,7 +55,7 @@ jobs:
       issues: write          # open threshold-crossing regression issues
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
 
@@ -71,8 +71,10 @@ jobs:
         with:
           token: ${{ secrets.BERNSTEIN_AUTOSYNC_TOKEN || secrets.GITHUB_TOKEN }}
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
+          # Pin Node 24 on the self-hosted VPS runner: Node 26 fails with exit
+          # 127 during setup-node verification on the VPS container image.
           node-version: "24"
 
       - name: Set up uv
@@ -171,7 +173,7 @@ jobs:
 
       - name: Upload receipts
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: adapter-canary-receipts
           path: .sdd/runtime/adapter-canary/receipts/
@@ -232,14 +234,16 @@ jobs:
           # secret-less environments working; see docs/operations/ci.md.
           GH_TOKEN: ${{ secrets.BERNSTEIN_AUTOSYNC_TOKEN || secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: |
           set -euo pipefail
           if git diff --quiet -- src/bernstein/adapters/last_green.json docs/adapters/conformance-canary.md; then
             echo "last-green projection unchanged; nothing to propose"
             exit 0
           fi
-          git config user.email "canary@users.noreply.github.com"
-          git config user.name "Bernstein Canary"
           BRANCH=bot/adapter-canary-last-green
           # Rebuild the branch on origin/main as fetched *now*, not on the
           # workflow checkout: the checkout predates the matrix run, and a

@@ -5,17 +5,19 @@
 #
 # Stage 1: build the bernstein wheel
 # python:3.13-slim
-FROM python:3.13-slim@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285 AS build
+FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS build
 
 WORKDIR /app
 COPY . /app
 
-RUN pip install --no-cache-dir hatchling==1.29.0 && \
+# Build backend pinned by hash: docker/requirements-build.in lists the pin,
+# docker/requirements-build.txt is its compiled, hashed resolution.
+RUN pip install --no-cache-dir --require-hashes -r docker/requirements-build.txt && \
     python -m hatchling build
 
 # Stage 2: runtime with Node.js for Claude Code
 # python:3.13-slim
-FROM python:3.13-slim@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285
+FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
 
 # Node.js + Claude Code + git + curl
 RUN apt-get update && apt-get install -y --no-install-recommends \

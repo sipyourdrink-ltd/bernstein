@@ -6,47 +6,21 @@ name: CI (macOS nightly)
 # workflow runs the full macOS matrix daily at 06:00 UTC so any drift
 # that slipped past the PR gate is caught within 24 hours.
 #
-# Also runs on push to main and on workflow_dispatch so the
-# release-train can demand an on-demand macOS check before cutting a
-# tag. The job mirrors the `test` matrix in ci.yml so the signal is
-# directly comparable.
-#
-# Every leg of this workflow runs on the hosted macOS pool, so a
-# scheduled run, a push to main and an on-demand dispatch all produce
-# the same signal on the same image.
+# Also runs on workflow_dispatch so the release-train can demand an
+# on-demand macOS check before cutting a tag. It carries no `push`
+# trigger: `ci.yml`'s `test-macos` and `adapter-integration-macos`
+# already cover macOS-sensitive pushes to `main`, and firing a second
+# 4-shard workflow on the same push doubled peak `macos-latest` (arm64)
+# runner demand past GitHub's hosted broker capacity.
 
 on:
   schedule:
     - cron: "0 6 * * *"
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      # Trigger on the same set of macOS-sensitive paths the per-PR
-      # gate uses (kept in sync with the planner classifier in ci.yml
-      # determine-changes). Push-event filters do not benefit from the
-      # ci.yml planner job, so we list the paths inline here.
-      - "src/bernstein/core/tunnels/**"
-      - "src/bernstein/core/daemon/**"
-      - "src/bernstein/core/config/platform_compat.py"
-      - "src/bernstein/core/security/vault/**"
-      - "src/bernstein/core/security/resource_limits.py"
-      - "src/bernstein/core/persistence/runtime_state.py"
-      - "src/bernstein/core/communication/notifications.py"
-      - "src/bernstein/core/preview/**"
-      - "src/bernstein/tui/clipboard.py"
-      - "src/bernstein/cli/display/splash_screen.py"
-      - "src/bernstein/bridges/openclaw_gateway.py"
-      - "tests/integration/test_adapter_e2e.py"
-      - "scripts/run_tests.py"
-      - ".github/workflows/ci.yml"
-      - ".github/workflows/ci-macos-nightly.yml"
 
 # Concurrency: one run at a time per trigger kind. Cancel earlier runs if
-# two of the same kind overlap (the latest wins), but keep the event name
-# in the group so a push-to-main run and the scheduled nightly never share
-# a cancellation slot -- a merge touching ci.yml must not kill the
-# in-flight nightly, nor the other way round.
+# two of the same kind overlap (the latest wins), keeping schedule and
+# manual dispatch in distinct slots.
 concurrency:
   group: ci-macos-nightly-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -57,7 +31,9 @@ permissions:
 jobs:
   test-macos-nightly:
     name: Test (macOS, Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
-    runs-on: macos-latest
+    # Target standard hosted Intel macOS (`macos-15-intel`, 4 cores / 14 GB RAM)
+    # rather than `macos-latest` (`arm64`) to avoid >15m arm64 broker abandonment.
+    runs-on: macos-15-intel
     timeout-minutes: 90
     permissions:
       contents: read
@@ -69,6 +45,10 @@ jobs:
       MACOS_SHARD_COUNT: "4"
     strategy:
       fail-fast: false
+      # Cap concurrent hosted `macos-latest` (arm64) shards at 2 so shards 3-4
+      # do not sit queued past GitHub's 15-minute broker acquisition timeout
+      # while shards 1-2 (~25m/shard) occupy the available VMs.
+      max-parallel: 2
       matrix:
         # Mirrors the (post-exclude) macOS cell from the ci.yml `test`
         # matrix: Python 3.13 only. Add 3.12 here if/when the per-PR
@@ -80,7 +60,7 @@ jobs:
         shard: [1, 2, 3, 4]
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -109,15 +89,75 @@ jobs:
       - name: Run fake-CLI adapter integration tests
         if: matrix.shard == 1
         run: uv run pytest tests/integration/test_adapter_e2e.py -x -q --timeout=60
+      - name: Smoke built wheel with pipx and uv tool
+        # Exercises the built wheel (`pipx install` and `uv tool install`)
+        # on macOS inside shard 1 so `ci.yml` does not have to acquire three
+        # extra macOS VMs on every trunk push and cadence dispatch.
+        if: matrix.shard == 1
+        shell: bash
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          uv build --wheel --out-dir "$SMOKE_DIR/dist"
+          shopt -s nullglob
+          wheels=("$SMOKE_DIR"/dist/*.whl)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "::error::expected one built wheel under $SMOKE_DIR/dist, found ${#wheels[@]}"
+            exit 1
+          fi
+          WHEEL="${wheels[0]}"
+
+          export PIPX_HOME="$SMOKE_DIR/pipx-home"
+          export PIPX_BIN_DIR="$SMOKE_DIR/pipx-bin"
+          uv tool run pipx install --python "$(uv python find "${PYTHON_VERSION}")" "$WHEEL"
+          "$PIPX_BIN_DIR/bernstein" --version
+          "$PIPX_BIN_DIR/bernstein" --help >/dev/null
+          "$PIPX_BIN_DIR/verify-audit-receipt" --help >/dev/null
+          "$PIPX_HOME/venvs/bernstein/bin/python" - <<'PY'
+          import importlib
+          import importlib.resources as ir
+
+          cli_mod = importlib.import_module("bernstein.cli.main")
+          assert callable(getattr(cli_mod, "cli")), "bernstein.cli.main:cli missing"
+          schema_pkg = ir.files("bernstein.mcp.tool_schemas")
+          schemas = [p.name for p in schema_pkg.iterdir() if p.name.endswith(".json")]
+          assert schemas, "no MCP tool schemas shipped in wheel"
+          tpl_pkg = ir.files("bernstein._default_templates")
+          assert any(tpl_pkg.iterdir()), "no default templates shipped in wheel"
+          demo_test = ir.files("bernstein._demo_template") / "tests" / "test_app.py"
+          assert demo_test.is_file(), "demo template tests/test_app.py missing from wheel"
+          PY
+
+          UV_SMOKE_TOOLS="$SMOKE_DIR/uv-tools"
+          UV_SMOKE_BIN="$SMOKE_DIR/uv-bin"
+          UV_TOOL_DIR="$UV_SMOKE_TOOLS" UV_TOOL_BIN_DIR="$UV_SMOKE_BIN" \
+            uv tool install --python "${PYTHON_VERSION}" "$WHEEL"
+          "$UV_SMOKE_BIN/bernstein" --version
+          "$UV_SMOKE_BIN/bernstein" --help >/dev/null
+          "$UV_SMOKE_BIN/verify-audit-receipt" --help >/dev/null
+          "$UV_SMOKE_TOOLS/bernstein/bin/python" - <<'PY'
+          import importlib
+          import importlib.resources as ir
+
+          cli_mod = importlib.import_module("bernstein.cli.main")
+          assert callable(getattr(cli_mod, "cli")), "bernstein.cli.main:cli missing"
+          schema_pkg = ir.files("bernstein.mcp.tool_schemas")
+          schemas = [p.name for p in schema_pkg.iterdir() if p.name.endswith(".json")]
+          assert schemas, "no MCP tool schemas shipped in wheel"
+          tpl_pkg = ir.files("bernstein._default_templates")
+          assert any(tpl_pkg.iterdir()), "no default templates shipped in wheel"
+          demo_test = ir.files("bernstein._demo_template") / "tests" / "test_app.py"
+          assert demo_test.is_file(), "demo template tests/test_app.py missing from wheel"
+          PY
 
   open-failure-issue:
-    # If the nightly fails on a scheduled OR push-to-main run, open a
-    # single tracking issue (or comment on the existing one) so macOS
-    # drift never sits silent. Push-to-main failures are real regressions
-    # that previously failed silently (no issue was opened), so they are
-    # now included. Labelled `ci-macos-nightly` for easy filtering. Only
-    # workflow_dispatch is skipped, to avoid noise during operator-driven
-    # ad-hoc runs.
+    # If the scheduled nightly fails, open a single tracking issue (or
+    # comment on the existing one) so macOS drift never sits silent.
+    # Labelled `ci-macos-nightly` for easy filtering. `workflow_dispatch`
+    # is skipped to avoid noise during operator-driven ad-hoc runs.
     name: Open / update macOS nightly failure issue
     needs: [test-macos-nightly]
     if: failure() && github.event_name != 'workflow_dispatch'
@@ -128,7 +168,7 @@ jobs:
       issues: write
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
       - name: Open or update issue

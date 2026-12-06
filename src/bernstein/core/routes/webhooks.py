@@ -13,6 +13,15 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from bernstein.core.difficulty_estimator import estimate_difficulty, minutes_for_level
+from bernstein.core.routes._trigger_gate import (
+    DirectTriggerGate,
+    gate_direct_trigger,
+    record_direct_trigger_fire,
+    release_direct_trigger_reservation,
+)
+from bernstein.core.routes._trigger_gate import (
+    get_trigger_manager as _get_trigger_manager,
+)
 from bernstein.core.routes._unconfigured import UNCONFIGURED_STATUS
 from bernstein.core.server import (
     TaskCreate,
@@ -25,9 +34,11 @@ from bernstein.core.tenanting import request_tenant_id
 from bernstein.core.webhook_signatures import verify_hmac_sha256
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from bernstein.core.orchestration.trigger_manager import TriggerGateResult, TriggerManager
+    from bernstein.core.tasks.models import TriggerEvent
     from bernstein.core.trigger_sources.receipt import TriggerAdmission
 
 logger = logging.getLogger(__name__)
@@ -198,6 +209,7 @@ def _mint_trigger_receipt(
     authenticated: bool,
     refusal_reason: str = "",
     task_ids: tuple[str, ...] = (),
+    policy_refusal: Callable[[], str] | None = None,
 ) -> TriggerAdmission | None:
     """Admit or refuse the inbound trigger and mint its signed receipt.
 
@@ -251,6 +263,7 @@ def _mint_trigger_receipt(
             budget=RefusalBudget(root),
             intent=intent,
             task_ids=task_ids,
+            policy_refusal=policy_refusal,
         )
     except (OSError, RuntimeError, ValueError):
         logger.exception("automation bridge: could not mint a trigger receipt for %s", request.url.path)
@@ -290,10 +303,10 @@ def get_alerts(request: Request) -> JSONResponse:
 
 @router.post("/webhook", response_model=WebhookTaskResponse, status_code=201)
 async def generic_webhook(body: WebhookTaskCreate, request: Request) -> WebhookTaskResponse | JSONResponse:
-    """Create a task directly from a generic inbound webhook payload.
+    """Create a task from a generic inbound webhook payload.
 
-    The endpoint is intentionally small and separate from the trigger-manager
-    flow: callers POST a task-shaped payload and Bernstein creates one task.
+    After authentication, matching trigger rules can suppress task creation.
+    Policy suppressions are recorded in trigger history and return HTTP 409.
     ``BERNSTEIN_WEBHOOK_SECRET`` must be configured (fail-closed; )
     and each request must carry a fresh ``X-Bernstein-Timestamp`` header
     plus a matching ``X-Bernstein-Webhook-Signature-256`` HMAC over
@@ -317,7 +330,67 @@ async def generic_webhook(body: WebhookTaskCreate, request: Request) -> WebhookT
         refusal = _mint_trigger_receipt(request, raw_body, authenticated=False, refusal_reason=refusal_reason)
         return _with_receipt(response, refusal)
 
-    admission = _mint_trigger_receipt(request, raw_body, authenticated=True)
+    tenant_id = request_tenant_id(request)
+    manager = _get_trigger_manager(request)
+    gate: TriggerGateResult | None = None
+    policy_status = 409
+    policy_detail = ""
+
+    def check_policy() -> str:
+        nonlocal gate, policy_status, policy_detail
+        assert manager is not None
+        from bernstein.core.orchestration.trigger_manager import compute_dedup_key
+        from bernstein.core.trigger_sources.webhook import normalize_webhook
+
+        event = normalize_webhook(request.url.path, request.method, {}, body.model_dump())
+        event.metadata["webhook_headers_unverified"] = True
+        event.metadata["cooldown_scope"] = tenant_id
+        event.sha = hashlib.sha256(tenant_id.encode() + b"\0" + raw_body).hexdigest()
+        try:
+            gate = manager.gate_direct_task(event)
+        except (OSError, OverflowError, TypeError, ValueError):
+            logger.warning("Could not evaluate generic webhook trigger policy", exc_info=True)
+            policy_status = 503
+            policy_detail = "Generic webhook trigger policy is unavailable"
+            return "trigger_policy_unavailable"
+        if not gate.suppressed:
+            return ""
+        if gate.reason == "trigger policy unavailable":
+            policy_status = 503
+            policy_detail = "Generic webhook trigger policy is unavailable"
+            return "trigger_policy_unavailable"
+        policy_detail = f"Trigger suppressed: {gate.reason}"
+        if gate.reason == "deduplicated" and gate.trigger_name is not None:
+            policy_status = 503
+            policy_detail = "Generic webhook delivery outcome is unconfirmed"
+            key = compute_dedup_key(gate.trigger_name, event)
+            try:
+                confirmed = gate.dedup_expires_at is not None and any(
+                    isinstance(row, dict)
+                    and row.get("dedup_key") == key
+                    and row.get("dedup_expires_at") == gate.dedup_expires_at
+                    and row.get("task_id")
+                    and row.get("produced", True)
+                    for row in manager.get_fire_history(limit=None)
+                )
+            except (OSError, ValueError):
+                logger.warning("Could not read generic webhook trigger history", exc_info=True)
+                confirmed = False
+            if not confirmed:
+                return "trigger_delivery_unconfirmed"
+            policy_status = 409
+            policy_detail = f"Trigger suppressed: {gate.reason}"
+        _record_generic_trigger_outcome(manager, gate, tenant_id)
+        return "trigger_policy_suppressed"
+
+    admission = _mint_trigger_receipt(
+        request, raw_body, authenticated=True, policy_refusal=check_policy if manager is not None else None
+    )
+    if admission is None and manager is not None and gate is None and not policy_detail:
+        check_policy()
+    if policy_detail:
+        return _with_receipt(JSONResponse(status_code=policy_status, content={"detail": policy_detail}), admission)
+
     if admission is not None and not admission.admitted:
         return _with_receipt(
             JSONResponse(
@@ -328,13 +401,35 @@ async def generic_webhook(body: WebhookTaskCreate, request: Request) -> WebhookT
         )
 
     store = _get_store(request)
-    effective_body = body.model_copy(update={"tenant_id": request_tenant_id(request)})
+    effective_body = body.model_copy(update={"tenant_id": tenant_id})
     if effective_body.estimated_minutes is None:
         score = estimate_difficulty(effective_body.description)
         effective_body.estimated_minutes = minutes_for_level(score.level)
     task = await store.create(effective_body)
+    if manager is not None and gate is not None:
+        _record_generic_trigger_outcome(manager, gate, tenant_id, task_id=task.id)
     receipt = admission.receipt.to_dict() if admission is not None and admission.receipt is not None else None
     return WebhookTaskResponse(task=task_to_response(task), receipt=receipt)
+
+
+def _record_generic_trigger_outcome(
+    manager: TriggerManager, gate: TriggerGateResult, tenant_id: str, *, task_id: str = ""
+) -> None:
+    if gate.trigger_name is None:
+        return
+    try:
+        manager.record_fire(
+            trigger_name=gate.trigger_name,
+            source="webhook",
+            task_id=task_id,
+            dedup_key=gate.dedup_key or "",
+            summary=f"Generic webhook suppressed: {gate.reason}" if gate.suppressed else "Generic webhook delivery",
+            produced=bool(task_id),
+            cooldown_scope=tenant_id,
+            dedup_expires_at=gate.dedup_expires_at,
+        )
+    except OSError:
+        logger.warning("Could not append generic webhook trigger history", exc_info=True)
 
 
 def _with_receipt(response: JSONResponse, admission: TriggerAdmission | None) -> JSONResponse:
@@ -413,21 +508,118 @@ def _handle_comment(event: Any) -> list[dict[str, Any]]:
     return [review_task] if review_task is not None else []
 
 
-def _handle_workflow_run(event: Any, store: TaskStore, tenant_id: str) -> list[dict[str, Any]] | JSONResponse:
-    """Map a GitHub ``workflow_run/completed`` event to task payloads.
+def _suppressed_github_response(event: Any, gate: TriggerGateResult) -> JSONResponse:
+    """Return the standard GitHub webhook suppression response for a denied trigger gate."""
+    return JSONResponse(
+        status_code=200,
+        content={
+            "event_type": event.event_type,
+            "action": event.action,
+            "tasks_created": 0,
+            "task_ids": [],
+            "skipped_reason": f"trigger_suppressed ({gate.trigger_name}: {gate.reason})",
+        },
+    )
 
-    Returns a JSONResponse early when the retry cap is reached.
+
+def _scalar_id_text(value: object) -> str:
+    """Return a non-empty string for int/str identifiers, rejecting bools and containers."""
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return value
+    return ""
+
+
+def _workflow_run_trigger_event(event: Any, *, tenant_id: str = "") -> TriggerEvent:
+    """Normalize a parsed GitHub ``workflow_run`` webhook event into a ``TriggerEvent``.
+
+    Populates the fields ``_matches_github_workflow_run`` and ``compute_dedup_key``
+    read: ``source="github_workflow_run"``, ``repo``, ``branch``, ``sha``, ``sender``,
+    and ``metadata`` (``conclusion``, ``workflow_name``, ``run_url``,
+    ``workflow_run_id``, ``run_attempt``, and tenant-scoped ``cooldown_scope``).
+    """
+    from bernstein.core.tasks.models import TriggerEvent
+
+    payload: dict[str, Any] = event.payload
+    raw_run = payload.get("workflow_run")
+    run: dict[str, Any] = raw_run if isinstance(raw_run, dict) else {}
+    workflow_name = _first_text(run.get("name"))
+    conclusion = _first_text(run.get("conclusion"))
+    run_url = _first_text(run.get("html_url"))
+    metadata: dict[str, Any] = {
+        "conclusion": conclusion,
+        "workflow_name": workflow_name,
+        "run_url": run_url,
+        "workflow_run_id": _scalar_id_text(run.get("id")),
+        "run_attempt": _scalar_id_text(run.get("run_attempt")),
+    }
+    if tenant_id:
+        metadata["cooldown_scope"] = hashlib.sha256(tenant_id.encode()).hexdigest()
+    return TriggerEvent(
+        source="github_workflow_run",
+        raw_payload=payload,
+        repo=event.repo_full_name,
+        branch=_first_text(run.get("head_branch")),
+        sha=_first_text(run.get("head_sha")),
+        sender=event.sender,
+        message=f"Workflow '{workflow_name}' {conclusion}".strip() if workflow_name else conclusion,
+        metadata=metadata,
+    )
+
+
+def _handle_workflow_run(
+    event: Any, store: TaskStore, tenant_id: str, request: Request
+) -> tuple[list[dict[str, Any]], DirectTriggerGate | None] | JSONResponse:
+    """Map a GitHub ``workflow_run/completed`` event to task payloads, governed by ``triggers.yaml``.
+
+    Evaluates ``triggers.yaml`` governance before invoking ``workflow_run_to_task``
+    so suppressed, deduplicated, cooled-down, or policy-unavailable deliveries
+    do not spawn ``gh run view --log-failed`` or git blame/diff subprocesses.
     """
     from bernstein.github_app.ci_router import MAX_CI_RETRIES
     from bernstein.github_app.mapper import workflow_run_to_task
 
-    run: dict[str, Any] = event.payload.get("workflow_run", {})
+    raw_run = event.payload.get("workflow_run")
+    run: dict[str, Any] = raw_run if isinstance(raw_run, dict) else {}
     if run.get("conclusion") != "failure":
-        return []
+        return [], None
 
-    head_branch: str = run.get("head_branch", "")
+    head_branch = _first_text(run.get("head_branch"))
+    workflow_name = _first_text(run.get("name")) or "CI"
+    pending = gate_direct_trigger(
+        request,
+        _workflow_run_trigger_event(event, tenant_id=tenant_id),
+        summary=f"workflow_run {workflow_name} on {head_branch} by {event.sender}",
+        reconcile_dedup=True,
+    )
+    if pending is not None and pending.gate.suppressed:
+        # GitHub does not automatically retry failed (5xx) webhook deliveries.
+        # Returning 503 marks the delivery as failed in GitHub's webhook log
+        # instead of recording a false 200 OK; operators recover by fixing
+        # triggers.yaml and manually redelivering from the GitHub webhook's
+        # Recent Deliveries log (or via the GitHub REST API).
+        if pending.policy_unavailable:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": f"GitHub trigger policy unavailable ({pending.gate.reason})",
+                },
+            )
+        if pending.unconfirmed_dedup:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "GitHub workflow_run delivery outcome is unconfirmed"},
+            )
+        record_direct_trigger_fire(pending)
+        return _suppressed_github_response(event, pending.gate)
+
     retry_count = _count_ci_fix_attempts(store, head_branch, tenant_id)
     if retry_count >= MAX_CI_RETRIES:
+        if pending is not None:
+            release_direct_trigger_reservation(pending)
         safe_branch = head_branch.replace("\n", "").replace("\r", "")[:200]
         logger.warning(
             "CI fix retry cap reached for branch %r (%d/%d) - skipping",
@@ -445,25 +637,13 @@ def _handle_workflow_run(event: Any, store: TaskStore, tenant_id: str) -> list[d
                 "skipped_reason": f"max_retries_reached ({retry_count}/{MAX_CI_RETRIES})",
             },
         )
-    return list(workflow_run_to_task(event, retry_count=retry_count))
 
-
-def _get_trigger_manager(request: Request) -> TriggerManager | None:
-    """Return a ``TriggerManager`` scoped to this install's ``.sdd`` dir.
-
-    Returns ``None`` when there is nowhere to load ``triggers.yaml`` from (no
-    ``.sdd`` layout on ``request.app.state``, mirroring ``_bridge_paths``
-    above) or when no ``triggers.yaml`` is configured - the transparent
-    pass-through case must not create ``TriggerManager``'s runtime state
-    directory for installs that never opted into trigger rules, the same way
-    ``bernstein triggers list`` skips construction when the file is absent.
-    """
-    from bernstein.core.orchestration.trigger_manager import TriggerManager
-
-    sdd_dir = getattr(request.app.state, "sdd_dir", None)
-    if sdd_dir is None or not (sdd_dir / "config" / "triggers.yaml").exists():
-        return None
-    return TriggerManager(sdd_dir)
+    task_payloads = list(workflow_run_to_task(event, retry_count=retry_count))
+    if not task_payloads:
+        if pending is not None:
+            release_direct_trigger_reservation(pending)
+        return task_payloads, None
+    return task_payloads, pending
 
 
 def _push_trigger_event(event: Any) -> Any:
@@ -497,7 +677,7 @@ def _push_trigger_event(event: Any) -> Any:
     )
 
 
-def _handle_push(event: Any, request: Request) -> tuple[list[dict[str, Any]], TriggerGateResult | None] | JSONResponse:
+def _handle_push(event: Any, request: Request) -> tuple[list[dict[str, Any]], DirectTriggerGate | None] | JSONResponse:
     """Map a GitHub ``push`` event to task payloads, governed by ``triggers.yaml``.
 
     ``triggers.yaml`` cooldown/dedup/filter rules for ``source: github_push``
@@ -507,8 +687,8 @@ def _handle_push(event: Any, request: Request) -> tuple[list[dict[str, Any]], Tr
     all - this is a transparent pass-through: a task is created for every
     push, exactly as before this gate existed.
 
-    Returns ``(task_payloads, gate)`` where ``gate`` is the
-    :class:`TriggerGateResult` to record a fire against once the task is
+    Returns ``(task_payloads, pending_gate)`` where ``pending_gate`` is the
+    :class:`DirectTriggerGate` to record a fire against once the task is
     created, or ``None`` when no trigger governs this event. Returns a
     ``JSONResponse`` directly when a matching trigger suppresses the push.
     """
@@ -518,30 +698,29 @@ def _handle_push(event: Any, request: Request) -> tuple[list[dict[str, Any]], Tr
     if not task_payloads:
         return task_payloads, None
 
-    mgr = _get_trigger_manager(request)
-    if mgr is None:
+    pending = gate_direct_trigger(
+        request,
+        _push_trigger_event(event),
+        summary=f"push to {event.payload.get('ref', '')} by {event.sender}",
+    )
+    if pending is None:
         return task_payloads, None
-
-    gate = mgr.gate_direct_task(_push_trigger_event(event))
-    if gate.trigger_name is None:
-        return task_payloads, None
-    if gate.suppressed:
-        return JSONResponse(
-            status_code=200,
-            content={
-                "event_type": event.event_type,
-                "action": event.action,
-                "tasks_created": 0,
-                "task_ids": [],
-                "skipped_reason": f"trigger_suppressed ({gate.trigger_name}: {gate.reason})",
-            },
-        )
-    return task_payloads, gate
+    if pending.gate.suppressed:
+        if pending.policy_unavailable:
+            # Fail closed with 503 (never a silent 200 drop) when triggers.yaml
+            # is unreadable, malformed, or quarantined; operators redeliver from
+            # GitHub's webhook delivery log after repairing the policy file.
+            return JSONResponse(
+                status_code=503,
+                content={"detail": f"GitHub trigger policy unavailable ({pending.gate.reason})"},
+            )
+        return _suppressed_github_response(event, pending.gate)
+    return task_payloads, pending
 
 
 def _dispatch_github_event(
     event: Any, store: TaskStore, tenant_id: str, request: Request
-) -> tuple[list[dict[str, Any]], TriggerGateResult | None] | JSONResponse:
+) -> tuple[list[dict[str, Any]], DirectTriggerGate | None] | JSONResponse:
     """Route a parsed GitHub webhook event to the appropriate handler."""
     match (event.event_type, event.action):
         case ("issues", "opened"):
@@ -553,10 +732,7 @@ def _dispatch_github_event(
         case ("push", _):
             return _handle_push(event, request)
         case ("workflow_run", "completed"):
-            result = _handle_workflow_run(event, store, tenant_id)
-            if isinstance(result, JSONResponse):
-                return result
-            return result, None
+            return _handle_workflow_run(event, store, tenant_id, request)
     return [], None
 
 
@@ -642,30 +818,27 @@ async def github_webhook(request: Request) -> JSONResponse:
     result = _dispatch_github_event(event, store, tenant_id, request)
     if isinstance(result, JSONResponse):
         return result
-    task_payloads, gate = result
+    task_payloads, pending_gate = result
 
     # Create tasks in the store
     created_ids: list[str] = []
     tenant_id = request_tenant_id(request)
-    for payload in task_payloads:
-        task = await store.create(TaskCreate(**payload, tenant_id=tenant_id))
-        created_ids.append(task.id)
+    try:
+        for payload in task_payloads:
+            task = await store.create(TaskCreate(**payload, tenant_id=tenant_id))
+            created_ids.append(task.id)
+    # intentional-broad-except: release trigger reservation on any TaskCreate or
+    # store.create failure when zero tasks persisted, then re-raise unchanged.
+    except Exception:
+        if pending_gate is not None and not created_ids:
+            release_direct_trigger_reservation(pending_gate)
+        raise
 
-    if gate is not None and created_ids:
-        # A triggers.yaml rule matched and passed conditions for this push
-        # (see _handle_push) - record the fire so the next push's cooldown
-        # and dedup checks see it via gate_direct_task.
-        assert gate.trigger_name is not None
-        assert gate.dedup_key is not None
-        mgr = _get_trigger_manager(request)
-        if mgr is not None:
-            mgr.record_fire(
-                trigger_name=gate.trigger_name,
-                source="github_push",
-                task_id=created_ids[0],
-                dedup_key=gate.dedup_key,
-                summary=f"push to {event.payload.get('ref', '')} by {event.sender}",
-            )
+    if pending_gate is not None and created_ids:
+        # A triggers.yaml rule matched and passed conditions for this delivery
+        # - record the fire under the matched trigger source so subsequent
+        # cooldown and dedup checks see it via gate_direct_task.
+        record_direct_trigger_fire(pending_gate, task_id=created_ids[0])
 
     return JSONResponse(
         status_code=200,
@@ -885,6 +1058,60 @@ def _handle_gitlab_note(
     return [task] if task is not None else []
 
 
+def _first_text(*values: object) -> str:
+    return next((value for value in values if isinstance(value, str) and value), "")
+
+
+def _gitlab_trigger_event(data: dict[str, Any], event_type: str, tenant_id: str) -> TriggerEvent:
+    """Project the authenticated delivery into workspace trigger inputs."""
+    import json
+
+    from bernstein.core.models import TriggerEvent
+
+    attrs = data.get("object_attributes")
+    attrs = attrs if isinstance(attrs, dict) else {}
+    project = data.get("project")
+    project = project if isinstance(project, dict) else {}
+    user = data.get("user")
+    user = user if isinstance(user, dict) else {}
+    delivery_identity = hashlib.sha256(
+        json.dumps([tenant_id, data], sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return TriggerEvent(
+        source="gitlab_webhook",
+        repo=_first_text(project.get("path_with_namespace"), project.get("name")),
+        branch=_first_text(attrs.get("ref"), data.get("ref"), attrs.get("source_branch")),
+        sha=_first_text(attrs.get("sha"), data.get("sha")),
+        sender=_first_text(user.get("username"), user.get("name")),
+        metadata={
+            "event_type": event_type,
+            "delivery_identity": delivery_identity,
+            "cooldown_scope": hashlib.sha256(tenant_id.encode()).hexdigest(),
+        },
+    )
+
+
+def _record_gitlab_trigger_outcome(
+    manager: TriggerManager, event: TriggerEvent, gate: TriggerGateResult, *, task_id: str = ""
+) -> None:
+    if gate.trigger_name is None:
+        return
+    event_type = event.metadata["event_type"]
+    summary = f"GitLab {event_type} suppressed: {gate.reason}" if gate.suppressed else f"GitLab {event_type} delivery"
+    try:
+        manager.record_fire(
+            trigger_name=gate.trigger_name,
+            source=event.source,
+            task_id=task_id,
+            dedup_key=gate.dedup_key or "",
+            summary=summary,
+            produced=bool(task_id),
+            cooldown_scope=event.metadata["cooldown_scope"],
+        )
+    except OSError:
+        logger.warning("Could not append GitLab trigger history", exc_info=True)
+
+
 @router.post("/webhooks/gitlab", status_code=200)
 async def gitlab_webhook(request: Request) -> JSONResponse:
     """Receive a GitLab CI webhook, verify token, and create ci-fix tasks.
@@ -898,6 +1125,8 @@ async def gitlab_webhook(request: Request) -> JSONResponse:
     plaintext token in the ``x-gitlab-token`` header.
     Returns 200 on success, 401 on bad/missing token.
     """
+    from bernstein.core.orchestration.trigger_manager import compute_dedup_key
+
     store = _get_store(request)
     tenant_id = request_tenant_id(request)
     body_bytes = await request.body()
@@ -939,10 +1168,40 @@ async def gitlab_webhook(request: Request) -> JSONResponse:
             content={"event_type": event_type, "tasks_created": 0, "task_ids": []},
         )
 
+    # Validate the mapped tasks before a matching rule reserves delivery.
+    task_requests = [TaskCreate(**payload, tenant_id=tenant_id) for payload in task_payloads]
+    manager = _get_trigger_manager(request)
+    gate = None
+    event = None
+    if manager is not None:
+        event = _gitlab_trigger_event(data, event_type, tenant_id)
+        gate = manager.gate_direct_task(event)
+        if gate.suppressed and gate.trigger_name is not None:
+            if gate.reason == "deduplicated":
+                key = compute_dedup_key(gate.trigger_name, event)
+                if not any(
+                    row.get("dedup_key") == key and row.get("task_id") and row.get("produced", True)
+                    for row in manager.get_fire_history(limit=None)
+                ):
+                    return JSONResponse(status_code=503, content={"detail": "GitLab delivery outcome is unconfirmed"})
+            _record_gitlab_trigger_outcome(manager, event, gate)
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "event_type": event_type,
+                    "tasks_created": 0,
+                    "task_ids": [],
+                    "skipped_reason": f"trigger_suppressed ({gate.trigger_name}: {gate.reason})",
+                },
+            )
+
     created_ids: list[str] = []
-    for payload_dict in task_payloads:
-        task = await store.create(TaskCreate(**payload_dict, tenant_id=tenant_id))
+    for task_request in task_requests:
+        task = await store.create(task_request)
         created_ids.append(task.id)
+
+    if manager is not None and event is not None and gate is not None:
+        _record_gitlab_trigger_outcome(manager, event, gate, task_id=created_ids[0])
 
     return JSONResponse(
         status_code=200,

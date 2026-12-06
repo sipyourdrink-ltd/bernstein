@@ -4,14 +4,13 @@
 
 **What:** Outbound, fire-and-forget notification drivers - Slack, Telegram,
 Discord, Email, generic webhook, PagerDuty (via webhook), Jira (via webhook),
-and shell command. Lifecycle events (`pre_task`, `post_task`, `pre_merge`,
-`post_merge`, `pre_spawn`) are fanned out to every configured sink whose
-filters match.
+and shell command. When a caller attaches the lifecycle bridge, it fans out
+events to the configured sinks whose filters match.
 
 **Why:** Bernstein's chat-control bridges (Telegram/Slack/Discord drivers
 under `core/chat/`) are *inbound* - a human attaches and drives a run
 interactively. Long-running unattended runs need a *symmetric outbound* path
-to push "task failed", "merge landed", "budget exceeded" back to humans
+to push task or merge updates back to humans
 without hijacking the same chat. The notifications subsystem is that path.
 See `core/notifications/protocol.py:1-22`.
 
@@ -31,7 +30,7 @@ Code anchors:
 - Schema: `core/notifications/config.py:118-156`
 - Bridge wiring: `core/lifecycle/notify_bridge.py:75-202`
 - Retry/dedup/dead-letter: `core/notifications/bridge.py:46-67, 232-396`
-- Driver registry: `core/notifications/registry.py:42-282`
+- Driver registry: `core/notifications/registry.py:42-293`
 - CLI: `cli/commands/notify_cmd.py:63-160`
 
 State directory layout:
@@ -50,7 +49,28 @@ Six first-party kinds ship in the wheel; third-party drivers register via
 the `bernstein.notification_sinks` entry-point group
 (`core/notifications/registry.py:37-49`).
 
+### Sink implementation contract
+
+Every driver implements `NotificationSink` in
+`src/bernstein/core/notifications/protocol.py`. Its `sink_id: str` must
+match the configured sink `id`, so audit records can be cross-referenced.
+Its `kind: str` identifies the driver and stays stable across versions.
+
+- `async def deliver(self, event: NotificationEvent) -> None` delivers an
+  event. Delivery must be idempotent: the dispatcher may retry the same
+  event after a transient failure. Raise `NotificationDeliveryError` for
+  a transient failure that should be retried, or
+  `NotificationPermanentError` when retrying cannot succeed, so the
+  dispatcher can send the event to the dead-letter file.
+- `async def close(self) -> None` releases transport resources and must
+  be idempotent.
+
 ### Common config shape (every sink)
+
+`bernstein notify list` and `bernstein notify test` read this section directly
+from the supplied YAML file. The run seed uses [`notify` and `smtp`](CONFIG.md#notifications)
+for its built-in notifications. Configure a lifecycle bridge explicitly when
+using the driver API for run events.
 
 ```yaml
 notifications:
@@ -279,9 +299,9 @@ The dispatcher keeps an LRU + on-disk window keyed by `event_id`
 - `dedup_lru_size`: 2048 entries (in-memory)
 - `dedup_window_seconds`: 21600 (6 hours)
 
-Both knobs live under `notifications:` at top level in `bernstein.yaml`. A
-restart re-seeds the LRU from `.sdd/runtime/notifications/dedup.jsonl` so a
-crash loop is throttled too.
+Set both knobs under `notifications:` in the YAML supplied to the driver
+command with `--config`, or load that section when constructing the bridge.
+A restart re-seeds the LRU from `.sdd/runtime/notifications/dedup.jsonl`.
 
 ### Retry policy
 
@@ -321,6 +341,16 @@ via `build_bridge_from_config`
 
 ---
 
+## Registration diagnostics
+
+The notification registry has separate namespaces for driver kinds and live
+sink IDs. Duplicate registrations raise `ValueError` without replacing the
+first value. This slice brings its duplicate diagnostics onto the shared
+`DuplicateGuard`, naming the modules responsible for both registrations.
+Unregistering a live sink permits a later registration of the same ID.
+Built-in and entry-point loading keep their existing first-registration
+precedence.
+
 ## Code pointers
 
 - `src/bernstein/core/notifications/protocol.py:1-22` - design rationale
@@ -329,7 +359,7 @@ via `build_bridge_from_config`
 - `src/bernstein/core/notifications/config.py:46-156` - pydantic schema, validators
 - `src/bernstein/core/notifications/bridge.py:94-229` - `DedupCache`, `DeadLetter`
 - `src/bernstein/core/notifications/bridge.py:232-396` - `NotificationDispatcher`
-- `src/bernstein/core/notifications/registry.py:42-282` - first-party kinds + entry-point loader
+- `src/bernstein/core/notifications/registry.py:42-293` - first-party kinds + entry-point loader
 - `src/bernstein/core/notifications/sinks/slack.py` - Slack
 - `src/bernstein/core/notifications/sinks/telegram.py` - Telegram
 - `src/bernstein/core/notifications/sinks/discord.py` - Discord
@@ -342,3 +372,43 @@ via `build_bridge_from_config`
   (`format_slack`, `format_discord`, `format_telegram`, `format_webhook`,
   `format_pagerduty`) re-exported via `bernstein.core.notifications` for
   backwards compatibility
+
+
+## Role task subscriptions (SSE)
+
+`GET /events/tasks?role=backend` subscribes to **future creations** in that role
+and the authenticated principal's tenant. Supply the usual task-server bearer
+token. `tasks:read` is required; agent identities may select only their own role,
+and task-scoped identities receive only IDs on their allowlist. Tenant overrides
+use the existing operator scope checks. Operators may select any role inside
+their authorized tenant.
+
+The initial `heartbeat` with `{"connected": true}` acknowledges registration.
+After persistence, the stream pushes `event: task.created` and
+`data: {"task_id": "...", "title": "..."}`. Single creates, batch survivors,
+self-created subtasks, planner/integration writes through the same TaskStore,
+clearance gates and refusal follow-ups use a central post-persistence listener.
+Updates and startup replay do not produce creation notifications. If a batch
+later fails during persistence, already committed rows still notify; the failed
+row does not. The existing store does not roll back earlier durable rows. The new
+metadata is never broadcast to unscoped dashboard/WebSocket subscribers.
+
+The standard MCP tier exposes `bernstein_subscribe(role, timeout_seconds=30)`.
+It consumes this stream without status polling, returns the first matching
+notification as `{"notifications": [{"task_id": "...", "title": "..."}],
+"timed_out": false}`, then closes. A deadline returns
+`{"notifications": [], "timed_out": true}`. The 1-60 second deadline covers
+connection setup and reading together; schema execution budget is 65 seconds.
+HTTP/auth failures return the usual tool error. It forwards the task-server
+credential from `BERNSTEIN_AUTH_TOKEN`, exactly as other MCP tools do. On the
+remote facade this is the configured backend credential, not the remote
+client's transport bearer credential.
+
+Disconnect, cancellation, deadline and server shutdown end the subscription.
+Call again to listen further; there is no background listener and no automatic
+wake-up of a dormant chat. Events between calls are not replayed. Delivery on a
+healthy connected stream is immediate (the live HTTP regression checks <5s),
+but this is a best-effort in-process bus, not a durable queue: restart, disconnect
+or buffer overflow can lose events. Existing queue/per-IP budgets, reconnect
+cooldown and heartbeat cleanup apply. Use the task list to reconcile after a
+missed event; continuous status polling is unnecessary.

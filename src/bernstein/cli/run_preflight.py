@@ -104,18 +104,14 @@ def _abort_if_default_branch_merge_target(workdir: Path) -> None:
         SystemExit: When the checked-out branch is a protected default branch
             and ``BERNSTEIN_ALLOW_MERGE_TO_DEFAULT_BRANCH`` is not set.
     """
+    from bernstein.cli.first_run_readiness import merge_target
     from bernstein.core.agents.spawner_merge import (
         ENV_ALLOW_MERGE_TO_DEFAULT_BRANCH,
         _allow_merge_to_default_branch,
     )
-    from bernstein.core.git_ops import current_branch, protected_default_branches
 
-    branch = current_branch(workdir)
-    if branch is None:
-        # Detached HEAD or not a git repo: mirror the merge guard, which only
-        # refuses when a named protected branch is checked out.
-        return
-    if branch not in protected_default_branches(workdir):
+    branch, protected = merge_target(workdir)
+    if not protected:
         return
     if _allow_merge_to_default_branch():
         return
@@ -131,14 +127,71 @@ def _abort_if_default_branch_merge_target(workdir: Path) -> None:
     raise SystemExit(1)
 
 
+def _iter_pinned_step_clis(seed: SeedConfig | None, plan_file: Path | None) -> list[str]:
+    from bernstein.adapters.registry import adapter_name_for_provider
+
+    pins: list[str] = []
+    policies = getattr(seed, "role_model_policy", None)
+    if isinstance(policies, dict):
+        for policy in policies.values():
+            if not isinstance(policy, dict):
+                continue
+            raw_cli = policy.get("cli")
+            if isinstance(raw_cli, str) and raw_cli.strip() not in ("", "auto"):
+                pins.append(raw_cli.strip())
+                continue
+            raw_provider = policy.get("provider")
+            if isinstance(raw_provider, str) and raw_provider.strip() not in ("", "auto"):
+                mapped = adapter_name_for_provider(raw_provider.strip(), "")
+                if mapped is not None:
+                    pins.append(mapped)
+    if plan_file is not None and plan_file.is_file():
+        from bernstein.core.planning.plan_loader import load_plan_from_yaml
+
+        try:
+            tasks = load_plan_from_yaml(plan_file)
+        except Exception:
+            tasks = []
+        for task in tasks:
+            raw_cli = getattr(task, "cli", None)
+            if isinstance(raw_cli, str) and raw_cli.strip() not in ("", "auto"):
+                pins.append(raw_cli.strip())
+    return pins
+
+
+def _abort_if_no_cli_adapter(
+    *,
+    cli: str | None,
+    seed: SeedConfig | None = None,
+    plan_file: Path | None = None,
+) -> None:
+    """Fail fast before cost preview, planning, or auto-approval when no local CLI adapter exists."""
+    from bernstein.adapters.registry import adapter_name_for_provider
+    from bernstein.core.orchestration.preflight import ensure_cli_adapter_available, resolve_effective_cli
+
+    effective_cli = resolve_effective_cli(cli, seed.cli if seed is not None else None)
+    checked: set[str] = set()
+    for target in [effective_cli, *_iter_pinned_step_clis(seed, plan_file)]:
+        resolved = target if target in ("auto", "mock") else (adapter_name_for_provider(target, "") or target)
+        if resolved not in checked:
+            checked.add(resolved)
+            ensure_cli_adapter_available(resolved)
+
+
 def _surface_merge_refusals(workdir: Path, *, since_ts: float, console: Console) -> None:
     """Print a loud warning for agent merges the merge guard refused this run.
 
     The spawner merge guard refuses to land agent work on the repository's
-    protected default branch and records each refusal to
-    ``.sdd/runtime/refused_merges.jsonl``. Without this warning the refusal
-    is only visible in the spawner log, so the run ends looking clean while
-    the work was discarded (gh-2756).
+    protected default branch, and the merge gates (quality gates, file
+    scope, blast radius) refuse work that fails them; each refusal is
+    recorded to ``.sdd/runtime/refused_merges.jsonl``. Without this warning
+    the refusal is only visible in the spawner log, so the run ends looking
+    clean while the work was discarded (gh-2756).
+
+    The two kinds get separate warnings because they have different fixes:
+    only a default-branch refusal is lifted by checking out a working branch
+    or by the override env var, so that remedy must not be offered for a
+    failed gate.
 
     Args:
         workdir: Repository root of the run.
@@ -146,22 +199,44 @@ def _surface_merge_refusals(workdir: Path, *, since_ts: float, console: Console)
             shown, filtering out journal entries from previous runs.
         console: Console to print the warning to.
     """
-    from bernstein.core.agents.spawner_merge import ENV_ALLOW_MERGE_TO_DEFAULT_BRANCH
+    from bernstein.core.agents.spawner_merge import (
+        ENV_ALLOW_MERGE_TO_DEFAULT_BRANCH,
+        REFUSAL_TARGET_IS_DEFAULT_BRANCH,
+    )
     from bernstein.core.quality.retrospective import read_merge_refusals
 
     refusals = read_merge_refusals(workdir / ".sdd" / "runtime", since_ts=since_ts)
     if not refusals:
         return
-    branches = sorted({r.branch for r in refusals if r.branch})
-    branch_note = f" onto default branch {', '.join(repr(b) for b in branches)}" if branches else ""
-    console.print(
-        f"[bold red]Merge refused:[/bold red] agent work from {len(refusals)} session(s) was NOT "
-        f"merged{branch_note} and was discarded (details: .sdd/runtime/refused_merges.jsonl)."
-    )
-    console.print(
-        "Check out a working branch first (git checkout -b <branch>), or set "
-        f"{ENV_ALLOW_MERGE_TO_DEFAULT_BRANCH}=1 and re-run."
-    )
+    # Journal lines without a reason predate the gate codes; the guard only
+    # ever wrote default-branch refusals then.
+    trunk = [r for r in refusals if r.reason in ("", REFUSAL_TARGET_IS_DEFAULT_BRANCH)]
+    gated = [r for r in refusals if r.reason not in ("", REFUSAL_TARGET_IS_DEFAULT_BRANCH)]
+    if trunk:
+        branches = sorted({r.branch for r in trunk if r.branch})
+        branch_note = f" onto default branch {', '.join(repr(b) for b in branches)}" if branches else ""
+        console.print(
+            f"[bold red]Merge refused:[/bold red] agent work from {len(trunk)} session(s) was NOT "
+            f"merged{branch_note} and was discarded (details: .sdd/runtime/refused_merges.jsonl)."
+        )
+        console.print(
+            "Check out a working branch first (git checkout -b <branch>), or set "
+            f"{ENV_ALLOW_MERGE_TO_DEFAULT_BRANCH}=1 and re-run."
+        )
+    if gated:
+        console.print(
+            f"[bold red]Merge refused:[/bold red] merge gates kept agent work from {len(gated)} "
+            "session(s) off the target branch (details: .sdd/runtime/refused_merges.jsonl):"
+        )
+        for refusal in gated:
+            line = f"  {refusal.branch or refusal.session_id}: {refusal.reason}"
+            if refusal.detail:
+                line += f" - {refusal.detail}"
+            console.print(line, markup=False, highlight=False)
+        console.print(
+            "Fix what the gate reports and re-run the task; "
+            f"{ENV_ALLOW_MERGE_TO_DEFAULT_BRANCH} does not lift a gate refusal."
+        )
 
 
 def _show_run_summary() -> None:
@@ -215,6 +290,13 @@ def _exit_nonzero_on_unhealthy_run(status_payload: object) -> None:
         run_health_exit_code,
         run_healthy_from_status_counts,
     )
+
+    if status_payload.get("journal_finalized") is False:
+        console.print(
+            "[red]Run journal did not finalize[/red] -- the orchestrator exited or timed out "
+            "before completing journal finalization."
+        )
+        raise SystemExit(run_health_exit_code(healthy=False))
 
     counts: dict[str, object] = status_payload
     for key in ("task_counts", "summary"):

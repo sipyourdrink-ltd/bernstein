@@ -36,6 +36,7 @@ from bernstein.cli.helpers import (
 from bernstein.cli.run_preflight import (
     _CLI_RUN_EPOCH,
     _abort_if_default_branch_merge_target,
+    _abort_if_no_cli_adapter,
     _configure_quality_gate_bypass,
     _emit_preflight_runtime_warnings,
     _estimate_run_preview,
@@ -193,17 +194,18 @@ def _stage_yaml_from_plan(plan_path: Path) -> PlanConfig:
     """
     try:
         config, _tasks = load_plan(plan_path)
-    except PlanLoadError as exc:
-        console.print(f"[red]Failed to load plan file:[/red] {exc}")
+    except (PlanLoadError, OSError, TypeError, ValueError, OverflowError) as exc:
+        click.echo(f"Failed to load plan file: {exc}", err=True)
         raise SystemExit(1) from exc
 
     unapplied = [name for name in _UNAPPLIED_PLAN_SETTINGS if getattr(config, name)]
     if unapplied:
-        console.print(
-            f"[red]Cannot run {plan_path} with --from-plan:[/red] it sets "
+        click.echo(
+            f"Cannot run {plan_path} with --from-plan: it sets "
             f"{', '.join(unapplied)}, which `bernstein run` does not apply, so the run "
             "would not match the plan. Remove the setting(s) (configure agent count in "
-            "bernstein.yaml) and run again."
+            "bernstein.yaml) and run again.",
+            err=True,
         )
         raise SystemExit(1)
     return config
@@ -232,7 +234,7 @@ def _load_plan_goal(plan_path: Path) -> str:
     if plan_path.suffix == ".json":
         with suppress(json.JSONDecodeError):
             data = json.loads(content)
-            if "goal" in data:
+            if isinstance(data, dict) and "goal" in data:
                 return str(data["goal"])
 
     if plan_path.suffix.lower() in _YAML_PLAN_SUFFIXES:
@@ -287,8 +289,8 @@ def _load_dry_run_tasks(plan_file: Path | None) -> list[Any]:
         try:
             _plan_config, tasks = load_plan(plan_file)
             return tasks
-        except PlanLoadError as exc:
-            console.print(f"[red]Plan load error:[/red] {exc}")
+        except (PlanLoadError, OSError, TypeError, ValueError, OverflowError) as exc:
+            click.echo(f"Plan load error: {exc}", err=True)
             raise SystemExit(1) from exc
 
     _headers: dict[str, str] = {}
@@ -303,15 +305,19 @@ def _load_dry_run_tasks(plan_file: Path | None) -> list[Any]:
         )
         resp.raise_for_status()
         tasks_data = resp.json()
+        if not isinstance(tasks_data, list) or not all(isinstance(task, dict) for task in tasks_data):
+            raise ValueError("Expected a JSON list of task objects.")
+        return [Task.from_dict(task) for task in tasks_data]
     except httpx.ConnectError as err:
-        console.print("[red]Task server not running. Start with `bernstein run` first,[/red]")
-        console.print("[red]or pass a plan file: `bernstein run --dry-run plan.yaml`[/red]")
+        click.echo(
+            "Task server not running. Start with `bernstein run` first,\n"
+            "or pass a plan file: `bernstein run --dry-run plan.yaml`",
+            err=True,
+        )
         raise SystemExit(1) from err
     except Exception as exc:
-        console.print(f"[red]Failed to fetch tasks:[/red] {exc}")
+        click.echo(f"Failed to fetch tasks: {exc}", err=True)
         raise SystemExit(1) from exc
-
-    return [Task.from_dict(td) for td in tasks_data]
 
 
 def _confirm_run(
@@ -393,7 +399,7 @@ def _parse_budget_spec(raw: str | float | None) -> float | None:
     """
     if raw is None:
         return None
-    if isinstance(raw, (int, float)):
+    if isinstance(raw, int | float):
         return max(0.0, float(raw))
     s = str(raw).strip().lower()
     if not s:
@@ -770,17 +776,17 @@ def _show_dry_run_plan(
 ) -> None:
     """Show scheduling plan without executing.
 
-    When a plan file is provided, loads tasks directly from it so no running
-    server is required.  Otherwise falls back to fetching open tasks from a
-    running task server.
+    Load a saved plan when supplied. Otherwise synthesize one from an explicit
+    goal or an explicit or discovered seed file. With none of these inputs,
+    preview the open tasks on the running task server.
 
     Args:
-        _workdir: Project root directory.
+        workdir: Project root directory.
         plan_file: Optional plan file path.
-        _goal: Optional goal string.
-        _seed_file: Optional seed file path.
-        model_override: Optional model override.
-        _cli: Optional CLI override.
+        goal: Optional goal string.
+        seed_file: Optional seed file path.
+        model_override: Model used for the cost estimate when supplied.
+        cli: Compatibility parameter. Validated by the CLI before this call.
     """
     _ = cli  # Part of interface: --cli is validated by its click.Choice
     from rich.table import Table
@@ -970,7 +976,8 @@ def plan_init_writes(root: Path) -> tuple[PlannedWrite, ...]:
     from bernstein import _BUNDLED_TEMPLATES_DIR  # type: ignore[reportPrivateUsage]
 
     planned = [PlannedWrite(rel, PLAN_EXISTS if (root / rel).is_dir() else PLAN_CREATE) for rel in SDD_DIRS]
-    for rel in (INIT_WORKSPACE_CONFIG, INIT_RUNTIME_GITIGNORE, INIT_PROJECT_CONFIG):
+    selected = find_seed_file(root) or (root / INIT_PROJECT_CONFIG)
+    for rel in (INIT_WORKSPACE_CONFIG, INIT_RUNTIME_GITIGNORE, selected.relative_to(root).as_posix()):
         planned.append(PlannedWrite(rel, PLAN_EXISTS if (root / rel).exists() else PLAN_CREATE))
     if (root / INIT_TEMPLATES_DIR).exists():
         planned.append(PlannedWrite(INIT_TEMPLATES_DIR, PLAN_EXISTS))
@@ -1059,12 +1066,7 @@ def init(
     wizard: bool = False,
     non_interactive: bool = False,
 ) -> None:
-    """Init workspace -- create .sdd/ structure.
-
-    Raises:
-        click.UsageError: When --wizard is combined with a flag the wizard
-            path does not implement.
-    """
+    """Init workspace -- create .sdd/ structure and bernstein.yaml."""
     if wizard:
         # The wizard is a separate implementation, not a mode of _init_impl:
         # it writes its own bernstein.yaml and never reaches the badge or
@@ -1106,6 +1108,30 @@ def _is_verbose() -> bool:
         return False
     obj: dict[str, object] = raw_obj  # type: ignore[assignment]
     return bool(obj.get("VERBOSE", False))
+
+
+def ensure_workspace_templates_and_gitignore(root: Path) -> None:
+    """Copy bundled templates and add ``.sdd/runtime/`` to root ``.gitignore`` if needed."""
+    templates_dst = root / INIT_TEMPLATES_DIR
+    if not templates_dst.exists():
+        import shutil
+
+        from bernstein import _BUNDLED_TEMPLATES_DIR  # type: ignore[reportPrivateUsage]
+
+        if _BUNDLED_TEMPLATES_DIR.is_dir():
+            shutil.copytree(_BUNDLED_TEMPLATES_DIR, templates_dst)
+            console.print("[green]Created[/green] templates/ (default roles & prompts)")
+
+    root_gi_path = root / INIT_ROOT_GITIGNORE
+    gitignore_entry = INIT_GITIGNORE_ENTRY
+    if root_gi_path.exists():
+        existing = root_gi_path.read_text()
+        if gitignore_entry not in existing:
+            root_gi_path.write_text(existing.rstrip("\n") + f"\n{gitignore_entry}\n")
+            console.print(f"[green]Updated[/green] .gitignore (added {gitignore_entry})")
+    else:
+        root_gi_path.write_text(f"{gitignore_entry}\n")
+        console.print(f"[green]Created[/green] .gitignore (added {gitignore_entry})")
 
 
 def _init_impl(
@@ -1161,33 +1187,12 @@ def _init_impl(
         gi_path.write_text("*.pid\n*.log\n")
 
     # Create bernstein.yaml in project root if not present
-    yaml_path = root / INIT_PROJECT_CONFIG
+    yaml_path = find_seed_file(root) or (root / INIT_PROJECT_CONFIG)
     if not yaml_path.exists():
         yaml_path.write_text(_generate_default_yaml(project_type))
         console.print(f"[green]Created[/green] {yaml_path.relative_to(root)}")
 
-    # Copy bundled default templates if the project doesn't have its own
-    templates_dst = root / INIT_TEMPLATES_DIR
-    if not templates_dst.exists():
-        import shutil
-
-        from bernstein import _BUNDLED_TEMPLATES_DIR  # type: ignore[reportPrivateUsage]
-
-        if _BUNDLED_TEMPLATES_DIR.is_dir():
-            shutil.copytree(_BUNDLED_TEMPLATES_DIR, templates_dst)
-            console.print("[green]Created[/green] templates/ (default roles & prompts)")
-
-    # Append .sdd/runtime/ to root .gitignore if not already present
-    root_gi_path = root / INIT_ROOT_GITIGNORE
-    gitignore_entry = INIT_GITIGNORE_ENTRY
-    if root_gi_path.exists():
-        existing = root_gi_path.read_text()
-        if gitignore_entry not in existing:
-            root_gi_path.write_text(existing.rstrip("\n") + f"\n{gitignore_entry}\n")
-            console.print(f"[green]Updated[/green] .gitignore (added {gitignore_entry})")
-    else:
-        root_gi_path.write_text(f"{gitignore_entry}\n")
-        console.print(f"[green]Created[/green] .gitignore (added {gitignore_entry})")
+    ensure_workspace_templates_and_gitignore(root)
 
     # Optional: inject a "powered by bernstein" badge into README.md
     if add_badge:
@@ -1211,8 +1216,9 @@ def _init_impl(
     # Print clear next steps
     console.print("")
     console.print("[green]Done.[/green] Next steps:")
-    console.print("  1. Edit [bold]bernstein.yaml[/bold]: set a goal")
-    console.print("  2. Run [bold]bernstein[/bold] to start the orchestra")
+    from bernstein.cli.first_run_readiness import project_handoff
+
+    project_handoff(root, remote=remote).render(console)
     console.print("")
     # ``examples/`` is a repo directory and is not part of the wheel, so an
     # operator who installed from PyPI has no such path to look at. The
@@ -1629,6 +1635,140 @@ def _poll_no_plan_after_spawn() -> dict[str, Any] | None:
 
 #: Ceiling for the terminal-state wait when the caller names no other.
 _RUN_WAIT_DEFAULT_S = 3600.0
+#: Bounded post-quiescence grace window for ``run_completed`` / ``.finalized``
+#: before ``--wait`` gives up on a hung or unfinalized orchestrator.
+_JOURNAL_FINALIZATION_GRACE_S = 30.0
+
+
+def _read_positive_pid(pidfile: Path) -> int | None:
+    """Read a positive integer PID from *pidfile*, or ``None`` if absent/invalid."""
+    try:
+        value = int(pidfile.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _classify_run_owner(
+    sdd_dir: Path,
+    *,
+    not_before: float | None = None,
+) -> tuple[str, Any]:
+    """Classify ``spawner-run-owner.json`` as ``absent``, ``stale``, ``corrupt``, or ``active``."""
+    from bernstein.core.orchestration.run_closure_owner import owner_path, read_spawner_run_owner
+    from bernstein.core.platform_compat import process_alive
+
+    path = owner_path(sdd_dir)
+    try:
+        owner_mtime = path.stat().st_mtime
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "corrupt", None
+
+    owner = read_spawner_run_owner(sdd_dir)
+    if owner is None:
+        if not_before is not None and owner_mtime < not_before:
+            return "stale", None
+        return "corrupt", None
+
+    spawner_pid = _read_positive_pid(sdd_dir / "runtime" / "spawner.pid")
+    if spawner_pid is not None and spawner_pid != owner.pid:
+        return "stale", None
+
+    if not_before is not None and owner_mtime < not_before and not process_alive(owner.pid):
+        return "stale", None
+
+    return "active", owner
+
+
+def _is_finalizing_sentinel_satisfied(runtime_dir: Path, run_id: str) -> bool:
+    """Return True unless an active ``.finalizing`` sentinel lacks a matching ``.finalized``."""
+    import json
+
+    finalizing = runtime_dir / ".finalizing"
+    try:
+        finalizing_stat = finalizing.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+    finalized = runtime_dir / ".finalized"
+    try:
+        finalized_stat = finalized.stat()
+        raw_text = finalized.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError:
+        parsed = None
+
+    if isinstance(parsed, dict) and "run_id" in parsed:
+        return parsed.get("run_id") == run_id
+
+    return finalized_stat.st_mtime_ns >= finalizing_stat.st_mtime_ns
+
+
+def _is_run_journal_finalized(
+    workdir: Path | None = None,
+    *,
+    not_before: float | None = None,
+) -> bool:
+    """Whether the active foreground run has journaled ``run_completed`` and finished ``.finalizing``.
+
+    When ``.sdd/runtime/spawner-run-owner.json`` binds this workdir to a
+    foreground run, wait-mode callers must confirm that the orchestrator
+    actually flushed ``run_completed`` (and finished any in-progress
+    ``.finalizing`` section) before declaring completion (issue #6089).
+
+    When no foreground owner record exists on disk (for example, mocked or
+    remote servers without a local ``.sdd`` tree), no local journal can lag
+    behind HTTP ``/status``, so the check does not block completion.
+    """
+    from bernstein.core.replay.journal import contained_run_journal, load_events
+
+    root = Path.cwd() if workdir is None else Path(workdir)
+    sdd_dir = root / ".sdd"
+    owner_state, owner = _classify_run_owner(sdd_dir, not_before=not_before)
+    if owner_state == "absent":
+        return True
+    if owner_state != "active" or owner is None:
+        return False
+    journal_path = contained_run_journal(sdd_dir / "runs", owner.run_id)
+    if journal_path is None:
+        return False
+    try:
+        events = load_events(journal_path).events
+    except OSError as exc:
+        logger.warning("Could not read run journal %s while waiting for finalization: %s", journal_path, exc)
+        return False
+    if not any(
+        event.get("event") == "run_completed" and event.get("run_id") in (None, "", owner.run_id) for event in events
+    ):
+        return False
+    return _is_finalizing_sentinel_satisfied(sdd_dir / "runtime", owner.run_id)
+
+
+def _is_active_owner_positively_dead(
+    sdd_dir: Path,
+    *,
+    not_before: float | None = None,
+    health_payload: Any = None,
+) -> bool:
+    """Return True when this run's attributed owner PID is positively dead and unvetoed."""
+    from bernstein.core.platform_compat import process_alive
+
+    owner_state, owner = _classify_run_owner(sdd_dir, not_before=not_before)
+    if owner_state != "active" or owner is None:
+        return False
+    if _spawner_liveness_from_health(health_payload) == LIVENESS_ALIVE:
+        return False
+    return not process_alive(owner.pid)
 
 
 def _wait_for_run_completion(
@@ -1723,6 +1863,69 @@ def _wait_for_run_completion(
     gone_polls = 0
     gone_pid: int | None = None
     quiescent_since: float | None = None
+    finalization_wait_since: float | None = None
+    finalization_wait_logged = False
+    owner_seen_alive = False
+    shutdown_signaled = False
+    pending_quiescent_payload: dict[str, Any] | None = None
+
+    def _send_shutdown_once(reason: str) -> None:
+        nonlocal shutdown_signaled
+        if not shutdown_signaled:
+            _signal_orchestrator_shutdown(reason=reason)
+            shutdown_signaled = True
+
+    def _resolve_quiescent_finalization(mono_now: float, health_obj: Any = None) -> dict[str, Any] | None:
+        nonlocal finalization_wait_logged, owner_seen_alive
+        assert pending_quiescent_payload is not None
+        sdd_dir = Path.cwd() / ".sdd"
+        owner_not_before = None if owner_seen_alive else _CLI_RUN_EPOCH
+        owner_state, owner = _classify_run_owner(sdd_dir, not_before=owner_not_before)
+        if (
+            owner_state == "active"
+            and owner is not None
+            and not _is_active_owner_positively_dead(sdd_dir, not_before=owner_not_before, health_payload=health_obj)
+        ):
+            owner_seen_alive = True
+            owner_not_before = None
+
+        if _is_run_journal_finalized(not_before=owner_not_before):
+            _send_shutdown_once("cli detected run completion (quiescent and finalized)")
+            return pending_quiescent_payload
+
+        if _is_active_owner_positively_dead(sdd_dir, not_before=owner_not_before, health_payload=health_obj):
+            # Re-check once after observing death in case the orchestrator exited
+            # immediately after writing .finalized.
+            if _is_run_journal_finalized(not_before=owner_not_before):
+                _send_shutdown_once("cli detected run completion (quiescent and finalized)")
+                return pending_quiescent_payload
+            logger.warning(
+                "run_completion_journal_unfinalized_dead_owner: quiescent board observed, "
+                "but orchestrator exited before completing journal finalization",
+            )
+            _send_shutdown_once("cli detected dead orchestrator before journal finalization")
+            return {**pending_quiescent_payload, "journal_finalized": False}
+
+        if (
+            finalization_wait_since is not None
+            and (mono_now - finalization_wait_since) >= _JOURNAL_FINALIZATION_GRACE_S
+        ):
+            logger.warning(
+                "run_completion_journal_finalization_timed_out after %.0fs: quiescent board observed, "
+                "but journal finalization did not complete",
+                mono_now - finalization_wait_since,
+            )
+            _send_shutdown_once("cli journal finalization grace window expired")
+            return {**pending_quiescent_payload, "journal_finalized": False}
+
+        if not finalization_wait_logged:
+            logger.info(
+                "run_completion_waiting_for_journal: quiescent board observed, "
+                "waiting up to %.0fs for run_completed journal finalization",
+                _JOURNAL_FINALIZATION_GRACE_S,
+            )
+            finalization_wait_logged = True
+        return None
 
     def _reset_streak(reason: str, **fields: Any) -> None:
         nonlocal gone_since, gone_last_seen, gone_polls, gone_pid
@@ -1746,6 +1949,13 @@ def _wait_for_run_completion(
         status_payload = server_get("/status")
         health_payload = server_get("/health")
         if not (isinstance(status_payload, dict) and isinstance(health_payload, dict)):
+            # Once quiescence has already been observed, the server may exit
+            # while the orchestrator finishes flushing its terminal journal
+            # event (or after both processes died).
+            if pending_quiescent_payload is not None:
+                resolved = _resolve_quiescent_finalization(mono, health_payload)
+                if resolved is not None:
+                    return resolved
             # Not an observation. The window may only be satisfied by time in
             # which a recovery restart was possible and would have been seen,
             # and a server this CLI cannot reach is exactly the state in which
@@ -1792,17 +2002,24 @@ def _wait_for_run_completion(
             elif not quiescent:
                 quiescent_since = None
 
-            if quiescent:
-                logger.info(
-                    "run_completion_detected: total=%d open=%d claimed=%d agent_count=%d "
-                    "- sending belt-and-braces shutdown signal",
-                    total,
-                    open_count,
-                    claimed_count,
-                    agent_count,
-                )
-                _signal_orchestrator_shutdown(reason="cli detected run completion (quiescent)")
-                return status_payload
+            if not quiescent:
+                pending_quiescent_payload = None
+                finalization_wait_since = None
+                finalization_wait_logged = False
+            else:
+                pending_quiescent_payload = status_payload
+                if finalization_wait_since is None:
+                    finalization_wait_since = mono
+                    logger.info(
+                        "run_completion_detected: total=%d open=%d claimed=%d agent_count=%d",
+                        total,
+                        open_count,
+                        claimed_count,
+                        agent_count,
+                    )
+                resolved = _resolve_quiescent_finalization(mono, health_payload)
+                if resolved is not None:
+                    return resolved
 
             # Second terminal state: the orchestrator is gone while declared
             # tasks are still non-terminal (issue #3010: the agent produced no
@@ -1881,6 +2098,18 @@ def _wait_for_run_completion(
                     _ORCHESTRATOR_GONE_CONFIRM_WINDOW_S,
                 )
         time.sleep(poll_interval_s)
+    if pending_quiescent_payload is not None:
+        owner_not_before = None if owner_seen_alive else _CLI_RUN_EPOCH
+        if _is_run_journal_finalized(not_before=owner_not_before):
+            _send_shutdown_once("cli detected run completion (quiescent and finalized)")
+            return pending_quiescent_payload
+        logger.warning(
+            "run_completion_wait_timed_out_unfinalized after %.0fs: quiescent board observed, "
+            "but journal finalization did not complete before wait deadline",
+            timeout_s,
+        )
+        _send_shutdown_once("cli wait deadline expired before journal finalization")
+        return {**pending_quiescent_payload, "journal_finalized": False}
     logger.info(
         "run_completion_wait_timed_out after %.0fs: no terminal state observed -- the run is "
         "still in flight in the background. Returning no verdict; callers must not treat this "
@@ -2330,7 +2559,7 @@ def exec_restart() -> None:
     is_flag=False,
     flag_value=".sdd/logs/activity.log",
     default=None,
-    help="Write activity to log file (default: .sdd/logs/activity.log).",
+    help="Write activity to a log file (default: .sdd/logs/activity.log).",
 )
 @click.option(
     "--max-cost-usd",
@@ -2457,6 +2686,13 @@ def exec_restart() -> None:
         "cache policy are unaffected."
     ),
 )
+@click.option(
+    "--open-ui",
+    "open_ui",
+    is_flag=True,
+    default=False,
+    help="Open the Web GUI in your browser once the local task server is ready.",
+)
 def run(
     plan_file: Path | None,
     goal: str | None,
@@ -2503,13 +2739,9 @@ def run(
     attach: tuple[Path, ...] = (),
     refresh_cache: bool = False,
     force_fresh: bool = False,
+    open_ui: bool = False,
 ) -> None:
-    """Parse seed, init workspace, start server, launch agents.
-
-    Top-level wrapper: routes any uncaught exception through the
-    first-run categorisation guard so the operator sees a structured
-    hint panel and a sysexits.h exit code instead of a raw traceback.
-    """
+    """Parse bernstein.yaml (or plan file), start the task server, and run agents."""
     try:
         _run_impl(
             plan_file=plan_file,
@@ -2557,6 +2789,7 @@ def run(
             attach=attach,
             refresh_cache=refresh_cache,
             force_fresh=force_fresh,
+            open_ui=open_ui,
         )
     except (click.UsageError, SystemExit):
         raise
@@ -2611,6 +2844,7 @@ def _run_impl(
     attach: tuple[Path, ...] = (),
     refresh_cache: bool = False,
     force_fresh: bool = False,
+    open_ui: bool = False,
 ) -> None:
     """Concrete ``run`` implementation; wrapped by :func:`run` for hinting.
 
@@ -2854,6 +3088,11 @@ def _run_impl(
         validated_seed = None
         if goal is None and plan_file is None and from_plan is None:
             validated_seed = validate_seed_or_exit(seed_file)
+        _abort_if_no_cli_adapter(
+            cli=cli,
+            seed=validated_seed,
+            plan_file=plan_file or from_plan,
+        )
         estimate = _estimate_run_preview(
             workdir=workdir,
             plan_file=plan_file,
@@ -2911,7 +3150,7 @@ def _run_impl(
                 except Exception:
                     loaded_goal = str(plan_file)
             except Exception as exc:
-                console.print(f"[red]Failed to load plan file:[/red] {exc}")
+                click.echo(f"Failed to load plan file: {exc}", err=True)
                 raise SystemExit(1) from exc
 
             console.print(f"[dim]Loaded plan from:[/dim] {plan_file}")
@@ -2928,7 +3167,7 @@ def _run_impl(
                     console.print(f"[dim]Loaded plan from:[/dim] {from_plan}")
                     console.print(f"[dim]Goal:[/dim] {goal[:100]}")
                 except (ValueError, OSError) as exc:
-                    console.print(f"[red]Failed to load plan:[/red] {exc}")
+                    click.echo(f"Failed to load plan: {exc}", err=True)
                     raise SystemExit(1) from exc
             effective_goal, team = _resolve_goal_and_team(workdir, goal, seed_file)
             plan_obj, tasks = _build_synthetic_plan(effective_goal, team)
@@ -2980,6 +3219,7 @@ def _run_impl(
                     tasks=tasks,
                     ab_test=ab_test,
                     force_fresh=force_fresh,
+                    open_ui=open_ui,
                 )
                 persist_server_port(port, workdir)
 
@@ -2991,7 +3231,7 @@ def _run_impl(
             # into a generic "failed to load plan file" message.
             raise
         except Exception as exc:
-            console.print(f"[red]Failed to load plan file:[/red] {exc}")
+            click.echo(f"Failed to load plan file: {exc}", err=True)
             raise SystemExit(1) from exc
 
     # --from-plan: load goal from saved plan file, override inline goal
@@ -3001,7 +3241,7 @@ def _run_impl(
             console.print(f"[dim]Loaded plan from:[/dim] {from_plan}")
             console.print(f"[dim]Goal:[/dim] {goal[:100]}")
         except (ValueError, OSError) as exc:
-            console.print(f"[red]Failed to load plan:[/red] {exc}")
+            click.echo(f"Failed to load plan: {exc}", err=True)
             raise SystemExit(1) from exc
 
     # Confirmation prompt before execution (skip with --auto-approve)
@@ -3025,6 +3265,7 @@ def _run_impl(
                     cli=cli or "auto",  # Default to "auto" if not specified
                     model=model,
                     force_fresh=force_fresh,
+                    open_ui=open_ui,
                 )
                 persist_server_port(port, workdir)
         except RuntimeError as exc:
@@ -3064,6 +3305,7 @@ def _run_impl(
                 model=model,
                 worker_role=worker_role,
                 force_fresh=force_fresh,
+                open_ui=open_ui,
             )
             persist_server_port(port, workdir)
     except SeedError as exc:
@@ -3203,11 +3445,14 @@ def serve(bind_host: str | None, port: int, log_level: str) -> None:
     """
     import uvicorn
 
+    from bernstein.core.server.dashboard_tokens import is_loopback_host
+
     host = bind_host or os.environ.get("BERNSTEIN_BIND_HOST", "127.0.0.1")
     # Keep the cluster config's advertised bind host aligned with the socket we
     # actually bind, and pin single-worker mode - the TaskStore is
     # single-process and multi-worker mode corrupts JSONL / double-claims tasks.
     os.environ["BERNSTEIN_BIND_HOST"] = host
+    os.environ["BERNSTEIN_LOOPBACK_HOST_GUARD"] = "1" if is_loopback_host(host) else "0"
     os.environ.setdefault("BERNSTEIN_WORKERS", "1")
 
     console.print(f"[green]Task server (foreground):[/green] http://{host}:{port}/  (Ctrl-C or SIGTERM to stop)")

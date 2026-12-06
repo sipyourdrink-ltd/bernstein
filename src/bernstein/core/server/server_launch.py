@@ -21,6 +21,7 @@ from bernstein.core.process_utils import is_process_alive
 from bernstein.core.router import TierAwareRouter, load_providers_from_yaml
 from bernstein.core.runtime_state import rotate_log_file
 from bernstein.core.seed import SeedConfig, seed_to_initial_task
+from bernstein.core.server.seed_selection import _apply_selected_seed
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -72,6 +73,22 @@ def _clean_stale_runtime(workdir: Path) -> None:
     # A stop marker belongs to the run that wrote it. Left behind, it would make
     # this run's watchdog decline to restart an orchestrator that really crashed.
     (runtime_dir / "spawner-deliberate-stop").unlink(missing_ok=True)
+    (runtime_dir / ".finalizing").unlink(missing_ok=True)
+    (runtime_dir / ".finalized").unlink(missing_ok=True)
+
+    # Reconcile and clear any dead singleton owner record from a prior run;
+    # per-run closure-owner.json files under .sdd/runs/<run_id>/ stay intact.
+    with suppress(Exception):
+        from bernstein.core.orchestration.run_closure_owner import (
+            owner_path,
+            read_spawner_run_owner,
+            reconcile_positively_dead_owner,
+        )
+
+        stale_owner = read_spawner_run_owner(workdir / ".sdd")
+        if stale_owner is not None and not _is_alive(stale_owner.pid):
+            reconcile_positively_dead_owner(workdir=workdir, dead_pid=stale_owner.pid)
+            owner_path(workdir / ".sdd").unlink(missing_ok=True)
 
     # Preserve logs across runs, but rotate oversized ones.
     for log_name in ("server.log", "spawner.log"):
@@ -277,6 +294,7 @@ def _start_server(
     auth_token: str | None = None,
     evolve_mode: bool = False,
     cluster_tls: TLSConfig | None = None,
+    seed_path: Path | None = None,
 ) -> int:
     """Launch the task server as a background process.
 
@@ -292,6 +310,8 @@ def _start_server(
             (file writes → restart → dropped HTTP connections → WAL
             replay duplicate claims). The flag no longer affects the
             launched uvicorn argv.
+        seed_path: Explicit selected seed. Validate before launch and pass
+            only to the child; None preserves ordinary discovery.
 
     Returns:
         PID of the server process.
@@ -319,10 +339,14 @@ def _start_server(
     # Build env for the server subprocess - inherit parent env and overlay
     # cluster-specific and storage vars so the server's module-level app
     # factory picks them up.
+    from bernstein.core.server.dashboard_tokens import is_loopback_host
+
     env = os.environ.copy()
+    _apply_selected_seed(env, seed_path)
     if cluster_enabled:
         env["BERNSTEIN_CLUSTER_ENABLED"] = "1"
     env["BERNSTEIN_BIND_HOST"] = bind_host
+    env["BERNSTEIN_LOOPBACK_HOST_GUARD"] = "1" if is_loopback_host(bind_host) else "0"
     if auth_token:
         env["BERNSTEIN_AUTH_TOKEN"] = auth_token
     # pin the child to single-worker even if the parent env had
@@ -637,7 +661,8 @@ def _resolve_auth_token(workdir: Path | None = None) -> str | None:
 
     Precedence:
         1. Explicit ``BERNSTEIN_AUTH_TOKEN`` env var (operator-configured).
-        2. Ephemeral auto-generated token when auth is enabled but no token is
+        2. Auto-generated token (mints a bearer stored under ``.sdd/runtime``
+           when *workdir* is given) when auth is enabled but no token is
            set and no opt-out is active. The generated token is written into
            ``os.environ`` so both the server subprocess (which inherits env in
            ``_start_server``) and the bootstrap client see the same value, and

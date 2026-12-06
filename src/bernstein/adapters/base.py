@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -14,6 +15,7 @@ import sys
 import threading
 import time
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -28,7 +30,7 @@ from bernstein.core.platform_compat import (
 from bernstein.core.resource_limits import ResourceLimits, make_preexec_fn
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator, Iterator
     from pathlib import Path
 
     from bernstein.core.config.platform_compat import ProcessReapReceipt
@@ -84,6 +86,16 @@ class StandingCapError(SpawnError):
     def __init__(self, message: str, reason_code: str = "standing_cap_exceeded") -> None:
         super().__init__(message)
         self.reason_code = reason_code
+
+
+class AdapterCooldownError(SpawnError):
+    """Raised when the adapter is in a spawn backoff, not the task.
+
+    The backoff follows a recent agent failure (or a health-monitor trip) and
+    applies to every task routed to the adapter. The claimed tasks did not
+    fail: they go back to the open pool without consuming their retry budget
+    and are claimed again once the backoff ends.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -342,7 +354,20 @@ def record_rate_limit_hit(
 
 @dataclass
 class SpawnResult:
-    """Result of spawning an agent process."""
+    """Result of spawning an agent process.
+
+    Attributes:
+        pid: ID of the spawned process, or 0 when no child was started.
+        log_path: Path to the process log.
+        proc: Process handle, when supplied by the adapter.
+        timeout_timer: Timer used to enforce the process timeout, if any.
+        post_exit_thread: Optional worker finishing adapter bookkeeping
+            after the process exits.
+        abort_reason: Classified reason for an aborted or refused run, if reported.
+        abort_detail: Human-readable details accompanying an abort.
+        finish_reason: Adapter-reported reason a turn finished, if known.
+        acp_result: ACP turn result when available.
+    """
 
     pid: int
     log_path: Path
@@ -363,6 +388,22 @@ class WaitableProcess(Protocol):
 
     def wait(self, timeout: float | None = None) -> object:
         """Wait for process completion and return its exit status."""
+
+
+_FAST_EXIT_PROBE_OBSERVER: ContextVar[Callable[[WaitableProcess], None] | None] = ContextVar(
+    "bernstein_fast_exit_probe_observer",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def observe_fast_exit_probe(callback: Callable[[WaitableProcess], None]) -> Generator[None]:
+    """Register a per-context observer called at the start of :meth:`CLIAdapter._probe_fast_exit`."""
+    token = _FAST_EXIT_PROBE_OBSERVER.set(callback)
+    try:
+        yield
+    finally:
+        _FAST_EXIT_PROBE_OBSERVER.reset(token)
 
 
 #: Process-environment channel carrying the orchestrator root's heartbeat
@@ -937,30 +978,23 @@ class CLIAdapter(ABC):
 
     @staticmethod
     def _read_last_lines(log_path: Path, n: int = 10) -> list[str]:
-        """Return the last *n* lines from ``log_path`` and its ``.stderr.log`` sibling.
+        """Return the last *n* lines of one log stream."""
+        try:
+            text = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+        return text.splitlines()[-n:]
 
-        The Claude Code adapter pipes the upstream CLI's stdout through a
-        wrapper that decodes stream-json into human-readable lines, but
-        the wrapper drops anything that isn't valid NDJSON.  Rate-limit
-        banners and startup errors from the CLI usually arrive on stderr
-        (or as non-JSON stdout that the wrapper swallows), so they never
-        reach ``log_path`` and the rate-limit probe returns ``False``
-        even when the CLI clearly said "you've hit your limit".
-
-        Reading both ``log_path`` and ``log_path.with_suffix(".stderr.log")``
-        keeps the existing ``_is_rate_limit_error`` heuristic working for
-        every adapter without changing call sites.  Adapters that don't
-        write a separate stderr file are unaffected: the missing path is
-        ignored.
-        """
-        lines: list[str] = []
-        for candidate in (log_path, log_path.with_suffix(".stderr.log")):
-            try:
-                text = candidate.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            lines.extend(text.splitlines())
-        return lines[-n:] if lines else []
+    @staticmethod
+    def _startup_429_body(streams: tuple[list[str], list[str]], fallback: str) -> str:
+        """Extract a response body within one stream, preferring stderr."""
+        for stream in reversed(streams):
+            for index in range(len(stream) - 1, -1, -1):
+                if re.search(r"\bHTTP(?:/[\d.]+)?\s+429\b", stream[index], re.IGNORECASE):
+                    return "\n".join(stream[index:])
+            if stream and CLIAdapter._is_rate_limit_error([stream[-1]]):
+                return stream[-1]
+        return fallback
 
     @staticmethod
     def _is_rate_limit_error(lines: list[str]) -> bool:
@@ -1001,6 +1035,9 @@ class CLIAdapter(ABC):
             StandingCapError: Provider immediately exited due to a standing cap.
             SpawnError: Provider immediately exited for another reason.
         """
+        observer = _FAST_EXIT_PROBE_OBSERVER.get()
+        if observer is not None:
+            observer(proc)
         try:
             exit_code = proc.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
@@ -1016,12 +1053,20 @@ class CLIAdapter(ABC):
         if exit_code == 0:
             return
 
-        tail_lines = self._read_last_lines(log_path, n=10)
+        stdout_lines = self._read_last_lines(log_path, n=10)
+        # Some wrappers drop non-JSON output from the main log and leave
+        # startup errors in the stderr sibling.
+        stderr_lines = self._read_last_lines(log_path.with_suffix(".stderr.log"), n=10)
+        tail_lines = (stdout_lines + stderr_lines)[-10:]
         tail_text = tail_lines[-1] if tail_lines else "(no log output)"
         if self._is_rate_limit_error(tail_lines):
-            # Distinguish a standing cap (won't clear this run) from a
-            # transient request-rate limit before touching the meter.
-            if classify_429(tail_text) is HTTP429Classification.STANDING:
+            # Keep each response with its own continuation lines, excluding
+            # startup diagnostics written before it or in the other stream.
+            body = self._startup_429_body((stdout_lines, stderr_lines), tail_text)
+            if (
+                classify_429(tail_text) is HTTP429Classification.STANDING
+                or classify_429(body, require_explicit_cap=True) is HTTP429Classification.STANDING
+            ):
                 raise StandingCapError(f"{provider_name} hit a standing cap during startup: {tail_text}")
             # Tap the meter once before raising so the panel and the
             # ``rate_limit.hit`` event both see the spawn-time 429.
