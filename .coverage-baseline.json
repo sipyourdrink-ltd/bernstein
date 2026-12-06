@@ -1,8 +1,8 @@
 {
   "diff_coverage_floor_percent": 90,
-  "head_sha": "48c73d2960c1c8fe4808a614793c9daf2c5396ea",
-  "line_rate": 0.8567,
-  "run_id": "44769456893",
-  "total_coverage_percent": 85.67,
-  "updated_at": "2026-11-20T16:28:19+00:00"
+  "head_sha": "9dfe6eaab1a9a28c2db521e206b097b9064ca88f",
+  "line_rate": 0.8591,
+  "run_id": "46956120146",
+  "total_coverage_percent": 85.91,
+  "updated_at": "2026-12-02T20:11:31+00:00"
 }
