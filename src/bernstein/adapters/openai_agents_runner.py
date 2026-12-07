@@ -842,7 +842,7 @@ class RunnerManifest:
         top_p: Optional nucleus-sampling value forwarded to
             ``ModelSettings``.  ``None`` keeps the provider default.
         top_k: Optional top-k sampling value forwarded to ``ModelSettings``
-            via ``extra_args`` (the OpenAI API itself has no ``top_k``, but
+            via ``extra_body`` (the OpenAI API itself has no ``top_k``, but
             OpenAI-compatible endpoints selected via ``base_url`` do).
             ``None`` keeps the provider default.
         base_url: Optional OpenAI-compatible endpoint URL.  When set the

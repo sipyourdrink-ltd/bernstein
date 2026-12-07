@@ -3436,7 +3436,7 @@ class AgentSpawner:
     ) -> dict[str, Any] | None:
         """Fold per-role endpoint/sampling and mode-profile sampling params into config.
 
-        Two opt-in sources feed the per-spawn ``mcp_config`` slots the
+        Two sources feed the per-spawn ``mcp_config`` slots the
         adapter manifest reads (see :data:`SAMPLING_PARAM_KEYS`):
 
         1. ``role_model_policy[role]`` - the per-role
@@ -3451,15 +3451,22 @@ class AgentSpawner:
            still guards whether the target adapter actually honours them.
         2. The resolved :class:`ModeProfile`'s deterministic sampling params
            (``temperature``, ``top_p``, ``top_k``, ``max_tokens``) via
-           :func:`apply_mode_to_spawn`. These are implicit defaults, so they
-           are folded in only when the target adapter declares
+           :func:`apply_mode_to_spawn`. These profile values are folded
+           into ``mcp_config`` only when the target adapter declares
            ``SUPPORTS_SAMPLING_PARAMS`` - otherwise the capability gate
-           would refuse an otherwise valid spawn.
+           would refuse an otherwise valid spawn. Their profile origin is
+           recorded for ``openai_agents``, which omits implicit
+           ``temperature``/``top_p``/``top_k`` from the request manifest but
+           retains a supplied profile ``max_tokens`` as an output cap.
+           This also applies to values set in a mode-profile YAML; explicit
+           sampling overrides belong in role policy or per-spawn config.
 
         Precedence is: an explicit value already present in ``mcp_config``
         (operator-set) wins over a role-policy value, which wins over a
-        mode-profile value. Absent config leaves ``mcp_config`` unchanged,
-        so a run without any of these keys is byte-identical to before.
+        mode-profile value. An explicit sampling value equal to a profile
+        default remains an explicit override. Without explicit sampling
+        overrides or a supplied output cap, ``openai_agents`` leaves those
+        request fields unset for the provider to decide.
         (PR3 note: this is the function the design doc referred to as
         ``_fold_role_and_mode_sampling_params_into_mcp_config`` - it was
         already implemented and named ``_apply_sampling_overrides`` when
@@ -3482,11 +3489,10 @@ class AgentSpawner:
         derived: dict[str, Any] = {}
         profile_sampling: set[str] = set()
 
-        # Mode-profile sampling params (lowest precedence). Wiring these here
-        # is what makes a ModeProfile's sampling params actually reach the
-        # adapter manifest; the profile object defined them but nothing
-        # forwarded them before. Guarded by the target adapter's capability
-        # so a default profile temperature never breaks a spawn on an
+        # Mode-profile values (lowest precedence) enter the intermediate
+        # config here. Track their origin so openai_agents can omit implicit
+        # sampling from its manifest while retaining a supplied output cap.
+        # The capability guard prevents profile defaults from reaching an
         # adapter that cannot honour sampling params. ``provider_name`` is
         # forwarded so the gate probes the adapter that will ACTUALLY spawn
         # this role (e.g. openai_agents pinned via role_model_policy), not
