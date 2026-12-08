@@ -1104,12 +1104,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Hosted runners can inherit a shared /opt/pipx tree whose
+          # permissions pipx rejects when saving metadata.
+          PIPX_HOME="$RUNNER_TEMP/bernstein-pipx"
+          PIPX_BIN_DIR="$RUNNER_TEMP/bernstein-pipx-bin"
+          echo "PIPX_HOME=$PIPX_HOME" >> "$GITHUB_ENV"
+          echo "PIPX_BIN_DIR=$PIPX_BIN_DIR" >> "$GITHUB_ENV"
           uv tool install pipx
           # Expose uv-managed tool shims and pipx's own bin dir on PATH.
           UV_TOOL_BIN_DIR="$(uv tool dir --bin)"
           echo "$UV_TOOL_BIN_DIR" >> "$GITHUB_PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$UV_TOOL_BIN_DIR/pipx" ensurepath
+          echo "$PIPX_BIN_DIR" >> "$GITHUB_PATH"
       - name: pipx install the built wheel
         # Install from the wheel, never editable. Editable installs
         # bypass package-data inclusion and entry-point registration -
