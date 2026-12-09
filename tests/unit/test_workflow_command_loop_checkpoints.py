@@ -2,6 +2,9 @@
 
 import json
 import subprocess
+import sys
+import time
+import traceback
 from collections import Counter
 from types import SimpleNamespace
 
@@ -166,12 +169,23 @@ def test_existing_run_checks_original_manifest_before_effects(tmp_path, monkeypa
 
 
 def _process_entry(path, method, entered, release, results):
-    from unittest.mock import patch
+    def observe(stage, detail=None):
+        # Each spawned caller owns its trace. A parent can read it even if the result queue stays empty.
+        entry = json.dumps([time.monotonic(), stage, detail])
+        try:
+            with (path / f"{method}.jsonl").open("a", encoding="utf-8") as trace:
+                print(entry, file=trace)
+        except OSError as trace_error:
+            print(f"{method} child trace write failed ({trace_error}): {entry}", file=sys.stderr, flush=True)
+
+    observe("target ready")
 
     def command(self, node, **kw):
+        observe("command entry")
         with (path / "effects").open("a") as file:
             file.write("body\n")
         entered.set()
+        observe("entered event set")
         if not release.wait(10):
             raise AssertionError("fixture release timed out")
         return wr.NodeExecution(node.id, wr.NodeStatus.SUCCESS, exit_code=0)
@@ -182,14 +196,25 @@ def _process_entry(path, method, entered, release, results):
         return True
 
     try:
+        from unittest.mock import patch
+
         with (
             patch.object(wr.WorkflowRunner, "_execute_once", command),
             patch.object(wr.WorkflowRunner, "_loop_predicate_passes", predicate),
         ):
-            result = getattr(wr.WorkflowRunner(workdir=path), method)(manifest(when=False), run_id="contended")
+            run = getattr(wr.WorkflowRunner(workdir=path), method)
+            spec = manifest(when=False)
+            observe("workflow call", method)
+            result = run(spec, run_id="contended")
         results.put((method, result.succeeded))
+        observe("result queued", result.succeeded)
     except wr.WorkflowRunError as err:
         results.put((method, str(err)))
+        observe("WorkflowRunError queued", traceback.format_exc())
+    except Exception as err:
+        results.put((method, repr(err)))
+        observe("unexpected exception queued", traceback.format_exc())
+        raise
 
 
 @pytest.mark.parametrize("first,second", [("run", "resume"), ("resume", "run")])
@@ -203,20 +228,49 @@ def test_process_exclusion_before_a_second_caller_can_dispatch(tmp_path, first, 
     entered, release, results = ctx.Event(), ctx.Event(), ctx.Queue()
     a = ctx.Process(target=_process_entry, args=(tmp_path, first, entered, release, results))
     b = ctx.Process(target=_process_entry, args=(tmp_path, second, entered, release, results))
-    a.start()
+
+    def process_state():
+        return (
+            ", ".join(
+                f"{method} pid={child.pid} alive={child.is_alive()} exitcode={child.exitcode}"
+                for method, child in ((first, a), (second, b))
+            )
+            + f", entered={entered.is_set()} effects={(tmp_path / 'effects').exists()}"
+        )
+
+    observations = [f"{time.monotonic():.6f} before first start"]
     try:
-        assert entered.wait(8)
-        b.start()
-        losing = results.get(timeout=8)
-        assert losing[0] == second and "active caller" in losing[1]
-        assert (tmp_path / "effects").read_text() == "body\n"
-    finally:
-        release.set()
-        a.join(8)
-        if b.pid is not None:
-            b.join(8)
-    assert a.exitcode == b.exitcode == 0 and results.get(timeout=2) == (first, True)
-    assert (tmp_path / "effects").read_text() == "body\nuntil\n"
+        try:
+            a.start()
+            observations.append(f"{time.monotonic():.6f} after first start")
+            assert entered.wait(8)
+            b.start()
+            losing = results.get(timeout=8)
+            assert losing[0] == second and "active caller" in losing[1]
+            assert (tmp_path / "effects").read_text() == "body\n"
+        finally:
+            observations.append(f"{time.monotonic():.6f} before release: {process_state()}")
+            release.set()
+            for child in (a, b):
+                if child.pid is not None:
+                    child.join(8)
+                    if child.is_alive():
+                        observations.append(f"{time.monotonic():.6f} killing unjoined child pid={child.pid}")
+                        child.kill()
+                        child.join(2)
+        assert a.exitcode == b.exitcode == 0 and results.get(timeout=2) == (first, True)
+        assert (tmp_path / "effects").read_text() == "body\nuntil\n"
+    except Exception as err:
+        for method in (first, second):
+            trace = tmp_path / f"{method}.jsonl"
+            try:
+                contents = trace.read_text(encoding="utf-8")
+            except OSError as trace_error:
+                contents = f"unavailable ({trace_error})"
+            err.add_note(f"{method} child trace:\n{contents}")
+        observations.append(f"{time.monotonic():.6f} after cleanup: {process_state()}")
+        err.add_note("\n".join(observations))
+        raise
 
 
 def test_completed_command_can_resume_at_its_unstarted_stop_predicate(tmp_path, monkeypatch):
