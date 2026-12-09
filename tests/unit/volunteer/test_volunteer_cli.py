@@ -411,21 +411,25 @@ def test_the_hub_refusal_happens_before_the_port_is_bound(
     The guard is only worth anything if it fires ahead of the server, so the
     test fails the run outright if anything reaches ``uvicorn.run``.
     """
-    monkeypatch.setenv("BERNSTEIN_WORKERS", "4")
     import uvicorn
+
+    from bernstein.cli.main import cli
+
+    monkeypatch.setenv("BERNSTEIN_WORKERS", "4")
 
     def _never(*args: object, **kwargs: object) -> None:
         raise AssertionError("the server was started")
 
     monkeypatch.setattr(uvicorn, "run", _never)
 
-    result = CliRunner().invoke(volunteer_group, ["hub"])
+    result = CliRunner().invoke(cli, ["volunteer", "hub"])
 
     # SystemExit specifically: the sentinel above also fails the command, so
     # a test that only checked for a non-zero exit would pass just as well
     # against a hub that booted and then died.
     assert isinstance(result.exception, SystemExit)
     assert "refusing to boot" in str(result.exception)
+    assert "workers=4" in str(result.exception)
 
 
 # --------------------------------------------------------------------------

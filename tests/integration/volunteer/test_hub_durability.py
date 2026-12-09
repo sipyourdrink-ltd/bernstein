@@ -6,6 +6,7 @@ visible after a restart when both processes share the same lease-store path.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -101,15 +102,21 @@ def _log_tail(path: Path) -> str:
 
 @contextmanager
 def _running_hub(lease_store_path: Path, url: str, phase: str) -> Iterator[None]:
+    # Root-level logging and telemetry opt-ins need the full CLI entry point.
+    if "BERNSTEIN_LOG_JSON" in os.environ or "BERNSTEIN_TELEMETRY_DSN" in os.environ:
+        launcher = ["-m", "bernstein", "volunteer"]
+    else:
+        launcher = [
+            "-c",
+            "from bernstein.cli.commands.volunteer_cmd import volunteer_group\nvolunteer_group()",
+        ]
     stdout_path = lease_store_path.parent / f"{phase}-hub.stdout"
     stderr_path = lease_store_path.parent / f"{phase}-hub.stderr"
     with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
         process = subprocess.Popen(
             [
                 sys.executable,
-                "-m",
-                "bernstein",
-                "volunteer",
+                *launcher,
                 "hub",
                 "--host",
                 "127.0.0.1",
