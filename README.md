@@ -215,6 +215,8 @@ Why the scheduler is plain Python, and what that trades away: [why deterministic
 
 The cost tracker’s `can_spawn()` check returns `False` when corrected cumulative spending reaches or exceeds the configured budget stop threshold, even if no new tokens were reported. After a restart, saved token counts alone cannot reconstruct the exact cumulative cost previously reported for a given agent, task and model.
 
+For an in-process worker that exits naturally, the model-call ledger records whether it succeeded or failed and retains the available log tail. [Inspect a model-call record](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
+
 ### everyday commands
 
 ```bash

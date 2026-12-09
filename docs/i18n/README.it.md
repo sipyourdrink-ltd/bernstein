@@ -202,7 +202,7 @@ Usa `bernstein govern audit --format json` o `--format sarif` per risultati legg
 `self-conformance-bench-v1` misura cinque prove di manomissione del pacchetto dei risultati, con controlli firmati e riproduzione offline; consulta la [guida](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### come funziona
-<!-- l10n: en="how it works" hash="sha256:b734c935f998" -->
+<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
 
 Ogni obiettivo attraversa quattro fasi:
 
@@ -214,6 +214,8 @@ Ogni obiettivo attraversa quattro fasi:
 Perché lo scheduler è in puro Python e quali sono i compromessi adottati: [perché deterministico](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Il controllo `can_spawn()` del modulo di monitoraggio dei costi restituisce `False` quando la spesa cumulativa dopo la rettifica raggiunge o supera la soglia di arresto configurata per il budget, anche se non sono stati segnalati nuovi token. Dopo un riavvio, i soli conteggi dei token salvati non consentono di ricostruire il costo cumulativo esatto comunicato in precedenza per una determinata combinazione di agente, attività e modello.
+
+Quando un worker in esecuzione nello stesso processo termina da solo, il registro delle chiamate al modello ne annota il successo o il fallimento e conserva la parte finale disponibile del log. [Consultare la registrazione di una chiamata al modello](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### comandi quotidiani
 <!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->

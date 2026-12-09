@@ -202,7 +202,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` вимірює п’ять перевірок підміни пакета результатів із підписаними контрольними зразками та офлайн-відтворенням; див. [посібник](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### як це працює
-<!-- l10n: en="how it works" hash="sha256:b734c935f998" -->
+<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
 
 Кожна мета проходить чотири етапи:
 
@@ -214,6 +214,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 Чому планувальник написаний чистою мовою Python і на які компроміси це спирається: [чому детермінізм](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Перевірка `can_spawn()` у модулі обліку витрат повертає `False`, коли сукупні витрати після коригування досягають заданого порога зупинки за бюджетом або перевищують його, навіть якщо про нові токени не повідомляли. Після перезапуску самих лише збережених лічильників токенів недостатньо, щоб відновити точну суму витрат, раніше зазначену для конкретної комбінації агента, завдання й моделі.
+
+Коли виконавець, що працює в тому самому процесі, самостійно завершує роботу, реєстр викликів моделі фіксує успіх чи збій і зберігає доступну кінцеву частину журналу виконавця. [Переглянути запис про виклик моделі](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### повсякденні команди
 <!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->

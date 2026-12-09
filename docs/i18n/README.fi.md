@@ -202,7 +202,7 @@ Käytä `bernstein govern audit --format json`- tai `--format sarif`-valintaa ko
 `self-conformance-bench-v1` mittaa viisi vertailutulospaketin peukalointitestiä allekirjoitetuilla verrokeilla ja offline-toistolla; katso [opas](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### miten se toimii
-<!-- l10n: en="how it works" hash="sha256:b734c935f998" -->
+<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
 
 Jokainen tavoite etenee neljän vaiheen läpi:
 
@@ -214,6 +214,8 @@ Jokainen tavoite etenee neljän vaiheen läpi:
 Miksi aikatauluttaja on toteutettu puhtaalla Pythonilla ja mitä kompromisseja siihen liittyy: [miksi deterministinen](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Kustannusseurannan `can_spawn()`-tarkistus palauttaa arvon `False`, kun korjatut kokonaiskulut saavuttavat budjetille asetetun pysäytysrajan tai ylittävät sen, vaikka uusia tokeneita ei olisi raportoitu. Uudelleenkäynnistyksen jälkeen pelkistä tallennetuista tokenimääristä ei voi päätellä tietylle agentin, tehtävän ja mallin yhdistelmälle aiemmin raportoitua tarkkaa kokonaiskustannusta.
+
+Kun samassa prosessissa toimiva työntekijä päättyy itsestään, mallikutsujen kirjanpito tallentaa, onnistuiko vai epäonnistuiko suoritus, ja säilyttää lokin saatavilla olevan loppuosan. [Tarkastele mallikutsun tietuetta](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### arkipäiväiset komennot
 <!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->

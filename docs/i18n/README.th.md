@@ -202,7 +202,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` วัดการทดสอบการดัดแปลงชุดผลเบนช์มาร์กห้ารูปแบบ โดยใช้ตัวอย่างควบคุมที่ลงนามและการเล่นซ้ำแบบออฟไลน์ ดู[คู่มือ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md)
 
 ### การทำงานของระบบ
-<!-- l10n: en="how it works" hash="sha256:b734c935f998" -->
+<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
 
 แต่ละเป้าหมายจะดำเนินผ่านสี่ขั้นตอน:
 
@@ -214,6 +214,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 เหตุใดตัวจัดตารางงานจึงเป็น Python ล้วน และสิ่งที่ต้องแลกเปลี่ยน: [ทำไมต้องกำหนดผลลัพธ์แน่นอน](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)
 
 ฟังก์ชันตรวจสอบ `can_spawn()` ของตัวติดตามค่าใช้จ่ายจะคืนค่า `False` เมื่อค่าใช้จ่ายสะสมหลังปรับยอดถึงหรือเกินเกณฑ์หยุดที่กำหนดไว้สำหรับงบประมาณ แม้จะไม่มีรายงานการใช้โทเคนเพิ่ม หลังจากเริ่มระบบใหม่ จำนวนโทเคนที่บันทึกไว้เพียงอย่างเดียวไม่เพียงพอที่จะคำนวณย้อนหาค่าใช้จ่ายสะสมที่แน่นอนซึ่งเคยรายงานไว้สำหรับชุดเอเจนต์ งาน และโมเดลนั้น
+
+เมื่อเวิร์กเกอร์ที่ทำงานภายในโพรเซสเดียวกันสิ้นสุดการทำงานเอง บัญชีบันทึกการเรียกโมเดลจะบันทึกว่าเวิร์กเกอร์ทำงานสำเร็จหรือล้มเหลว และเก็บส่วนท้ายของล็อกเท่าที่มีอยู่ [ตรวจดูรายการบันทึกการเรียกโมเดล](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring)
 
 ### คำสั่งที่ใช้ประจำวัน
 <!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->

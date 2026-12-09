@@ -202,7 +202,7 @@ Använd `bernstein govern audit --format json` eller `--format sarif` för maski
 `self-conformance-bench-v1` mäter fem manipulationstester för benchmarkpaket med signerade kontrollprov och återspelning offline; se [guiden](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### hur det fungerar
-<!-- l10n: en="how it works" hash="sha256:b734c935f998" -->
+<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
 
 Varje mål rör sig genom fyra steg:
 
@@ -214,6 +214,8 @@ Varje mål rör sig genom fyra steg:
 Varför schemaläggaren är i ren Python och vilka avvägningar det innebär: [varför deterministisk](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Kontrollen `can_spawn()` i kostnadsuppföljningen returnerar `False` när de korrigerade sammanlagda utgifterna når eller överskrider budgetens inställda stoppgräns, även om inga nya token har rapporterats. Efter en omstart räcker de sparade tokenantalen inte för att återskapa den exakta sammanlagda kostnad som tidigare rapporterats för en viss kombination av agent, uppgift och modell.
+
+När en arbetare som körs i samma process avslutas av sig själv registrerar loggen över modellanrop om körningen lyckades eller misslyckades och sparar den tillgängliga slutdelen av arbetarens logg. [Granska en post för ett modellanrop](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### vardagliga kommandon
 <!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->

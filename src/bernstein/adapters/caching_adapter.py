@@ -31,6 +31,20 @@ logger = logging.getLogger(__name__)
 _CORRELATOR: CacheBreakCorrelator = CacheBreakCorrelator()
 
 
+# These model-call members already exist on CLIAdapter, so __getattr__ cannot
+# delegate them. In particular, the inherited invoke is a spawn-only stub.
+_MODEL_CALL_ATTRIBUTES = frozenset(
+    {
+        "invoke",
+        "model_version",
+        "model_version_for",
+        "parameter_schema",
+        "parameter_schema_version",
+        "validate_parameters",
+    }
+)
+
+
 class CachingAdapter(CLIAdapter):
     """Wraps a CLIAdapter to enable prompt caching and response reuse.
 
@@ -62,6 +76,25 @@ class CachingAdapter(CLIAdapter):
         self._cache_break_path = workdir / ".sdd" / "metrics" / "cache_breaks.jsonl"
         self._response_cache = ResponseCacheManager(workdir, ttl_seconds=float(ttl_seconds))
         self._correlator = correlator if correlator is not None else _CORRELATOR
+
+    @property
+    def __wrapped__(self) -> CLIAdapter:
+        """Expose the adapter whose registered model operation this wrapper carries."""
+        return self._inner
+
+    def __getattribute__(self, name: str) -> Any:
+        # Relay the live declaration as well as the executing methods. A class
+        # variable such as parameter_schema may be replaced after construction.
+        if name in _MODEL_CALL_ATTRIBUTES:
+            inner = object.__getattribute__(self, "_inner")
+            return getattr(inner, name)
+        return super().__getattribute__(name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _MODEL_CALL_ATTRIBUTES and "_inner" in self.__dict__:
+            setattr(self._inner, name, value)
+        else:
+            super().__setattr__(name, value)
 
     def _record_cache_break(self, event: CacheBreakEvent) -> None:
         """Append a cache break event to the JSONL file and correlate across agents.
