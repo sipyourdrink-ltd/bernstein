@@ -35,7 +35,7 @@ provided canonical bytes. Verifiers are similarly pluggable via
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -63,6 +63,9 @@ class LineageVerifier(Protocol):
         ...
 
 
+FileKeyFormat = Literal["auto", "pem", "raw32"]
+
+
 class LineageSignerError(RuntimeError):
     """Raised for unrecoverable signer setup or operation errors."""
 
@@ -84,14 +87,14 @@ class Ed25519FileKeySigner:
         self._private_key = private_key
 
     @classmethod
-    def from_path(cls, key_path: Path) -> Ed25519FileKeySigner:
-        if not key_path.exists():
-            raise LineageSignerError(f"signing key not found: {key_path}")
+    def from_path(cls, key_path: Path, *, key_format: FileKeyFormat = "auto") -> Ed25519FileKeySigner:
         try:
             data = key_path.read_bytes()
+        except FileNotFoundError as exc:
+            raise LineageSignerError(f"signing key not found: {key_path}") from exc
         except OSError as exc:
             raise LineageSignerError(f"cannot read signing key {key_path}: {exc}") from exc
-        return cls(key_path, _load_ed25519_private(data, key_path))
+        return cls(key_path, _load_ed25519_private(data, key_path, key_format=key_format))
 
     def sign(self, payload: bytes) -> bytes:
         return self._private_key.sign(payload)
@@ -219,8 +222,8 @@ class Ed25519PublicKeyVerifier:
         return True
 
 
-def _load_ed25519_private(data: bytes, source: Path) -> Ed25519PrivateKey:
-    if data.lstrip().startswith(b"-----BEGIN"):
+def _load_ed25519_private(data: bytes, source: Path, *, key_format: FileKeyFormat = "auto") -> Ed25519PrivateKey:
+    if key_format == "pem" or (key_format == "auto" and data.lstrip().startswith(b"-----BEGIN")):
         try:
             private_key = serialization.load_pem_private_key(data, password=None)
         except (ValueError, TypeError) as exc:
@@ -228,7 +231,12 @@ def _load_ed25519_private(data: bytes, source: Path) -> Ed25519PrivateKey:
         if not isinstance(private_key, Ed25519PrivateKey):
             raise LineageSignerError(f"private key {source} is not Ed25519")
         return private_key
-    raw = data.strip() if len(data) > 32 else data
+    if key_format == "raw32":
+        raw = data
+    elif key_format == "auto":
+        raw = data.strip() if len(data) > 32 else data
+    else:
+        raise LineageSignerError(f"unknown Ed25519 key format: {key_format}")
     if len(raw) != 32:
         raise LineageSignerError(
             f"raw Ed25519 private key must be 32 bytes (got {len(raw)} from {source})",

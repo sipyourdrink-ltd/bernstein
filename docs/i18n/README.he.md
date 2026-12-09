@@ -169,7 +169,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 אם השרת דורש אימות, יש להגדיר `BERNSTEIN_AUTH_TOKEN` עבור הטרמינל ולהזין אסימון מורשה במסך הכניסה בדפדפן. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### הוכחת ריצה
-<!-- l10n: en="prove a run" hash="sha256:583f6ef77cc5" -->
+<!-- l10n: en="prove a run" hash="sha256:3d244b20720f" -->
 
 דטרמיניזם כאן הוא מאפיין שאתה בודק בעצמך, לא משהו שמקבלים כמובן מאליו. הרץ פעם אחת עם ביקורת מופעלת, ואז אמת את מה שתועד:
 
@@ -190,6 +190,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 קבלת ריצה כורכת את ראש היומן, ראש עמוד שדרה של השושלת (כאשר נכתבו רשומות) ובאופן אופציונלי טווח שרשרת ביקורת, תחת ישות יחידה חתומה ב-Ed25519 עם מפתח ציבורי מוטמע. בודק המחזיק בקובץ זה ובמפתח הציבורי של המפעיל יכול לאשר שהפעולות והשרשראות לא שונו: אין צורך במפתח HMAC, אין צורך בתיקיית `.sdd/` פעילה, וקוד יציאה `2` מציין את השלב הסוטה הראשון במקרה של חבלה. קבלה זו מזהה את מצב היומן המוטמע בה; הוכחה שמצב זה הוא היומן המלא שהסתיים דורשת בנוסף חותם ראש/ספירה עצמאי. עם הקובץ לבדו וללא קיבוע `--public-key`, הבדיקה היא לשלמות פנימית בלבד. פרטים ב[שחזור דטרמיניסטי](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification).
 
 בממשק האינטרנט, פתחו את **Governance** והשתמשו ב-**Verify a receipt** כדי לבדוק קבלת ריצה בשרת. הדפדפן מציג את תוצאת בדיקת השלמות בלבד ואת מקור המפתח. ראו [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
+
+עבור תוצרים שפורסמו, [חבילת הראיות לסעיף 50](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) מרכזת את אישורי מקור התוכן שכבר הונפקו עבור טווח תאריכים לפי UTC ומציינת פערים בכיסוי. מבקר יכול לאמת את קובץ ה־ZIP ואת החתימות שלו ללא חיבור לרשת.
 
 אותה יכולת בדיקה חלה על מספרי הערכה. הפקודה `bernstein bench run <suite> --reliability k` (הנכתבת גם `bernstein eval --reliability k`) מריצה כל משימה `k` פעמים תחת תיאום קבוע, ומדווחת על רצפת `pass^k` (כל `k` הניסיונות חייבים לעבור) לצד תקרת `pass@1`. תוצאה זו נחתמת בקבלה חתומה אותה `bernstein bench reliability-verify` מחשב מחדש באופן לא מקוון, כך שרצפה מפוברקת תיכשל באימות. פרטים: [רצפת מהימנות pass^k](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
 

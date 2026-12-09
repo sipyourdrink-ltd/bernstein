@@ -169,7 +169,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 Якщо сервер вимагає автентифікацію, задайте `BERNSTEIN_AUTH_TOKEN` для термінала й введіть дозволений токен на екрані входу в браузері. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### підтвердження виконання
-<!-- l10n: en="prove a run" hash="sha256:583f6ef77cc5" -->
+<!-- l10n: en="prove a run" hash="sha256:3d244b20720f" -->
 
 Детермінізм тут — це властивість, яку ви перевіряєте, а не те, що приймається на віру. Запустіть один раз з увімкненим аудитом, а потім перевірте збережені записи:
 
@@ -190,6 +190,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 Квитанція виконання об'єднує заголовок журналу, заголовок хребта походження (якщо записувалися події) та, опціонально, діапазон ланцюга аудиту під єдиним суб'єктом, підписаним Ed25519 із вбудованим відкритим ключем. Рецензент із цим файлом та відкритим ключем оператора може переконатися, що вбудовані дії та ланцюги не змінювалися: без ключа HMAC, без активного `.sdd/`, і з кодом виходу `2` із зазначенням першого відмінного кроку в разі підробки. Ця квитанція ідентифікує стан журналу, який вона містить; доведення того, що цей стан є повним завершеним журналом, додатково вимагає незалежної печатки заголовка/кількості. З одним лише файлом без `--public-key` перевірка стосується виключно внутрішньої цілісності. Подробиці у розділі [детерміноване відтворення](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification).
 
 У вебінтерфейсі відкрийте **Governance** і виберіть **Verify a receipt**, щоб перевірити квитанцію виконання на сервері. Браузер показує результат перевірки лише цілісності й джерело ключа. Див. [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
+
+Для опублікованих артефактів [пакет доказів за статтею 50](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) збирає раніше видані посвідчення походження вмісту за вказаний діапазон дат у UTC і показує прогалини в покритті. Аудитор може перевірити ZIP-архів та його підписи без підключення до мережі.
 
 Така ж перевірюваність застосовується до оціночних показників. `bernstein bench run <suite> --reliability k` (також записується як `bernstein eval --reliability k`) запускає кожне завдання `k` разів за фіксованої координації, а потім звітує про нижню межу `pass^k` (усі `k` спроб мають бути успішними) разом із верхньою межею `pass@1`. Цей результат запечатується в підписаній квитанції, яку `bernstein bench reliability-verify` перераховує офлайн, тому сфальсифікована нижня межа не пройде верифікацію. Подробиці: [нижня межа надійності pass^k](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
 

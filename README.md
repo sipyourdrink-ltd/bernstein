@@ -186,6 +186,8 @@ One run receipt binds the journal head, the lineage-spine head when the run wrot
 
 In the web UI, open **Governance** and use **Verify a receipt** to check a run receipt with the server. The browser shows the integrity-only verdict and the key source. See the [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
 
+For published artifacts, the [Article 50 evidence pack](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) collects pre-emitted content credentials for a UTC date range and reports gaps. An auditor can verify the ZIP and its signatures offline.
+
 The same checkability applies to evaluation numbers. `bernstein bench run <suite> --reliability k` (also spelled `bernstein eval --reliability k`) runs every task `k` times under fixed coordination, then reports a `pass^k` floor (all `k` attempts must pass) alongside the `pass@1` ceiling. That result is sealed in a signed receipt which `bernstein bench reliability-verify` recomputes offline, so a fabricated floor fails verification. Details: [pass^k reliability floor](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
 
 `bernstein model admit` can record an operator admission only after a trusted signed evaluation binds the exact model and task classes and passes the operator-qualified suite. Older bundles remain readable; the default routing mode is unchanged. See [evidence-qualified model admission](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/model-admission.md).

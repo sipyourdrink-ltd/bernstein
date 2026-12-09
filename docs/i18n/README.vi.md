@@ -169,7 +169,7 @@ Tiến trình thực thi đang diễn ra có thể được theo dõi từ một
 Nếu máy chủ yêu cầu xác thực, hãy đặt `BERNSTEIN_AUTH_TOKEN` cho terminal và nhập token được cấp quyền trên màn hình đăng nhập của trình duyệt. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### chứng minh một phiên chạy
-<!-- l10n: en="prove a run" hash="sha256:583f6ef77cc5" -->
+<!-- l10n: en="prove a run" hash="sha256:3d244b20720f" -->
 
 Tính tất định ở đây là điều bạn có thể tự kiểm chứng, không phải điều bạn chấp nhận dựa trên niềm tin. Chạy một lần với tính năng kiểm toán được bật, sau đó xác minh những gì đã ghi lại:
 
@@ -190,6 +190,8 @@ Nhật ký được ghi lại ở mọi phiên chạy; trục nguồn gốc luô
 Biên lai phiên chạy liên kết phần đầu nhật ký, phần đầu trục nguồn gốc (khi có mục được ghi) và tùy chọn một khoảng chuỗi kiểm toán, dưới một đối tượng duy nhất ký bằng Ed25519 có nhúng khóa công khai. Người đánh giá có tệp này và khóa công khai của người điều hành có thể xác nhận các hành động và chuỗi nhúng không bị thay đổi: không cần khóa HMAC, không cần thư mục `.sdd/` đang hoạt động, và mã thoát `2` sẽ chỉ ra bước sai lệch đầu tiên nếu có can thiệp. Biên lai này xác thực trạng thái nhật ký được nhúng; để chứng minh trạng thái đó là nhật ký hoàn chỉnh đã kết thúc cần thêm một dấu niêm phong đầu/số lượng độc lập. Chỉ với tệp đơn lẻ mà không chỉ định `--public-key`, việc kiểm tra chỉ xác nhận tính toàn vẹn nội bộ. Chi tiết trong [phát lại tất định](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification).
 
 Trong giao diện web, mở **Governance** và dùng **Verify a receipt** để kiểm tra biên lai phiên chạy trên máy chủ. Trình duyệt hiển thị kết quả chỉ kiểm tra tính toàn vẹn và nguồn của khóa. Xem [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
+
+Đối với các sản phẩm đã công bố, [gói bằng chứng cho Điều 50](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) thu thập các chứng thư nguồn gốc nội dung đã được cấp cho khoảng ngày đã chọn theo UTC và chỉ ra những chỗ còn thiếu bằng chứng. Kiểm toán viên có thể xác minh tệp ZIP và các chữ ký của tệp khi ngoại tuyến.
 
 Khả năng kiểm chứng tương tự cũng áp dụng cho các chỉ số đánh giá. `bernstein bench run <suite> --reliability k` (còn viết là `bernstein eval --reliability k`) chạy mỗi nhiệm vụ `k` lần dưới sự điều phối cố định, sau đó báo cáo mức sàn `pass^k` (tất cả `k` lần thử phải thành công) bên cạnh mức trần `pass@1`. Kết quả đó được niêm phong trong biên lai có chữ ký mà `bernstein bench reliability-verify` tính toán lại ngoại tuyến, khiến mọi mức sàn giả mạo đều không vượt qua kiểm định. Chi tiết: [mức sàn độ tin cậy pass^k](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
 
