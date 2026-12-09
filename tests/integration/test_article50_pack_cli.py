@@ -212,6 +212,52 @@ def test_wrong_install_key_and_changed_asset_are_explicit_gaps(workspace):
     assert not dest.exists()
 
 
+@pytest.mark.parametrize("prefix", [b"-----BEGIN", b"\n"])
+def test_install_seed_is_always_raw_and_public_override_needs_no_seed(workspace, prefix):
+    private = workspace / "credential.key"
+    seed = prefix + os.urandom(31 - len(prefix)) + b"\n"
+    private.write_bytes(seed)
+    record(workspace, "out/note", 1780272000)
+    first, second = workspace / "install.zip", workspace / "public.zip"
+    result = pack(workspace, first)
+    assert result.exit_code == 0, (result.output, result.exception)
+    with zipfile.ZipFile(first) as archive:
+        public = workspace / "credential-public.pem"
+        public.write_bytes(archive.read("credential-public.pem"))
+    private.unlink()
+    unavailable = pack(workspace, second)
+    assert unavailable.exit_code == 1 and "credential_key_unavailable" in unavailable.output
+    assert not private.exists() and not second.exists()
+    result = pack(workspace, second, "--credential-public-key", str(public))
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert not private.exists()
+    assert first.read_bytes() == second.read_bytes()
+
+
+@pytest.mark.parametrize("wrong_format", ["operator_raw", "install_pem", "install_trailing_newline"])
+def test_key_formats_fail_closed_without_replacing_pack(workspace, wrong_format):
+    record(workspace, "out/note", 1780272000)
+    operator = workspace / ".sdd/keys/operator.key"
+    install = workspace / "credential.key"
+    if wrong_format == "operator_raw":
+        operator.write_bytes(install.read_bytes())
+    elif wrong_format == "install_pem":
+        # The same signing identity in another encoding must still be refused.
+        install.write_bytes(
+            Ed25519PrivateKey.from_private_bytes(install.read_bytes()).private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+            )
+        )
+    else:
+        with install.open("ab") as stream:
+            stream.write(b"\n")
+    dest = workspace / "existing.zip"
+    dest.write_bytes(b"previous")
+    result = pack(workspace, dest)
+    assert result.exit_code == 1 and "Error:" in result.output
+    assert dest.read_bytes() == b"previous"
+
+
 @pytest.mark.parametrize("restore", ["empty_log", "prefix_log", "different_tip", "different_prefix", "different_key"])
 def test_incomplete_restore_keeps_existing_pack(workspace, restore):
     root = workspace

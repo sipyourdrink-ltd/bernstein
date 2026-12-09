@@ -40,11 +40,14 @@ from bernstein.core.compliance.regulator_renderers import (
     render_retention_pdf,
 )
 from bernstein.core.lineage.entry import LineageEntry, canonicalise, entry_hash
-from bernstein.core.lineage.identity import sign_detached
+from bernstein.core.lineage.identity import DetachedJwsSigner, sign_detached
+from bernstein.core.security.agent_card_signer import ed25519_pem_from_jwk
+from bernstein.core.security.key_custody import FileBasedKMSAdapter
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from datetime import date
+    from typing import Literal
 
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -199,6 +202,18 @@ def _load_operator_signer(key_path: Path) -> str:
     (see ``bernstein.core.security.lineage_kms``).
     """
     return key_path.read_text(encoding="utf-8")
+
+
+def _article50_file_signer(key_path: Path, *, key_format: Literal["pem", "raw32"]) -> FileBasedKMSAdapter:
+    """Read an existing key through custody using its on-disk format."""
+    from bernstein.core.persistence.lineage_signer import LineageSignerError
+
+    try:
+        return FileBasedKMSAdapter(key_path, key_format=key_format)
+    except LineageSignerError as exc:
+        if isinstance(exc.__cause__, OSError):
+            raise exc.__cause__ from None
+        raise ValueError(str(exc)) from exc
 
 
 def _builder_label() -> str:
@@ -406,21 +421,10 @@ def _seal_pack(
     is Ed25519-signed by the operator key. Build timestamps sit in
     ``manifest_core`` and are excluded from ``input_hashes``.
     """
-    operator_pem = None
+    operator = None
     if kind == PACK_KIND_ARTICLE50:
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-        operator_pem = _load_operator_signer(operator_key_path)
-        operator = serialization.load_pem_private_key(operator_pem.encode("ascii"), password=None)
-        if not isinstance(operator, Ed25519PrivateKey):
-            raise ValueError("an Ed25519 operator key is required")
-        members = {
-            **members,
-            "operator-public.pem": operator.public_key().public_bytes(
-                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
-            ),
-        }
+        operator = _article50_file_signer(operator_key_path, key_format="pem")
+        members = {**members, "operator-public.pem": ed25519_pem_from_jwk(operator.public_key_jwk())}
     input_hashes = {name: _sha256(content) for name, content in sorted(members.items())}
     manifest: dict[str, Any] = {
         "schema": _PACK_SCHEMA,
@@ -435,9 +439,10 @@ def _seal_pack(
     manifest["output_hash"] = _sha256(manifest_bytes_no_output)
     manifest_bytes = _canonical_json(manifest)
 
-    if operator_pem is None:
-        operator_pem = _load_operator_signer(operator_key_path)
-    sig = sign_detached(manifest_bytes, operator_pem, kid=_OPERATOR_KID)
+    if operator is None:
+        sig = sign_detached(manifest_bytes, _load_operator_signer(operator_key_path), kid=_OPERATOR_KID)
+    else:
+        sig = DetachedJwsSigner.from_signer(operator, kid=_OPERATOR_KID).sign(manifest_bytes)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if kind == PACK_KIND_ARTICLE50:
@@ -1038,6 +1043,27 @@ def _article50_sidecar(
     return "verified", raw
 
 
+def _article50_credential_key(workdir: Path, public_key_path: Path | None) -> Ed25519PublicKey | None:
+    """Resolve an explicit public key or the public half of an existing raw install key."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    from bernstein.core.security.install_key import signing_key_path
+
+    if public_key_path is not None:
+        public_pem = public_key_path.read_bytes()
+    else:
+        try:
+            signer = _article50_file_signer(signing_key_path(workdir), key_format="raw32")
+        except FileNotFoundError:
+            return None
+        public_pem = ed25519_pem_from_jwk(signer.public_key_jwk())
+    public_key = serialization.load_pem_public_key(public_pem)
+    if not isinstance(public_key, Ed25519PublicKey):
+        raise ValueError("credential verification requires an Ed25519 public key")
+    return public_key
+
+
 def build_article50_pack(
     *,
     since: date,
@@ -1050,30 +1076,14 @@ def build_article50_pack(
     credential_public_key: Path | None = None,
 ) -> Path:
     """Seal pre-emitted sidecars for the UTC window. Zero verified credentials fails closed."""
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-
     from bernstein.core.security.audit_dsse import export_public_key_pem
-    from bernstein.core.security.install_key import signing_key_path
 
     if since > until:
         raise ValueError("since must be <= until")
     candidates = _article50_candidates(lineage_dir, since, until)
     if not candidates:
         raise ValueError("empty_window: 0 eligible artifact versions")
-    public_key = None
-    if credential_public_key is not None:
-        loaded = serialization.load_pem_public_key(credential_public_key.read_bytes())
-        if not isinstance(loaded, Ed25519PublicKey):
-            raise ValueError("credential verification requires an Ed25519 public key")
-        public_key = loaded
-    else:
-        try:
-            seed = signing_key_path(workdir).read_bytes()
-        except FileNotFoundError:
-            pass
-        else:
-            public_key = Ed25519PrivateKey.from_private_bytes(seed).public_key()
+    public_key = _article50_credential_key(workdir, credential_public_key)
     rows: list[dict[str, str]] = []
     members: dict[str, bytes] = {}
     for index, ((run_id, artifact), (entry, day)) in enumerate(sorted(candidates.items())):
