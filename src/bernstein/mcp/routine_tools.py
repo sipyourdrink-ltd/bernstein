@@ -88,12 +88,14 @@ def get_scenario_detail(scenario_id: str, scenarios_dir: Path | None = None) -> 
         "version": recipe.version,
         "tasks": [
             {
+                **({"id": t.id} if t.id else {}),
                 "title": t.title,
                 "description": t.description,
                 "role": t.role,
                 "priority": t.priority,
                 "scope": t.scope,
                 "complexity": t.complexity,
+                **({"depends_on": list(t.depends_on)} if t.depends_on else {}),
             }
             for t in recipe.tasks
         ],
@@ -144,13 +146,25 @@ async def invoke_scenario_via_server(
 
     orchestration_id = payloads[0].orchestration_id
     task_ids: list[str] = []
+    spawned_by_template_id: dict[str, str] = {}
     headers = _auth_headers()
     async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
         for payload in payloads:
+            resolved_deps: list[str] | None = None
+            if payload.depends_on_template_ids:
+                missing = [dep for dep in payload.depends_on_template_ids if dep not in spawned_by_template_id]
+                if missing:
+                    logger.warning(
+                        "Skipping scenario task %s because upstream template dependencies failed to spawn: %s",
+                        payload.title,
+                        ", ".join(missing),
+                    )
+                    continue
+                resolved_deps = [spawned_by_template_id[dep] for dep in payload.depends_on_template_ids]
             try:
                 resp = await client.post(
                     f"{server_url}/tasks",
-                    json=payload.as_server_payload(),
+                    json=payload.as_server_payload(resolved_depends_on=resolved_deps),
                     headers=headers,
                 )
                 resp.raise_for_status()
@@ -166,6 +180,8 @@ async def invoke_scenario_via_server(
                 tid = ""
             if tid:
                 task_ids.append(tid)
+                if payload.template_id:
+                    spawned_by_template_id[payload.template_id] = tid
 
     return {
         "orchestration_id": orchestration_id,
@@ -340,15 +356,21 @@ def register_scenario_tools(mcp: MCPServer[None], server_url: str) -> None:
         if err is not None:
             return _validation_error_response(err)
         try:
+            from bernstein.mcp.input_validation import validate_url_path_segment
+
             if action == "list":
                 return json.dumps(list_scenarios(), indent=2)
             if action == "status":
-                assert orchestration_id is not None  # enforced by the schema
-                result = await fetch_scenario_status(orchestration_id, server_url=server_url)
+                if orchestration_id is None:
+                    raise ValueError("orchestration_id is required when action='status'")
+                safe_orch_id = validate_url_path_segment(orchestration_id, field_name="orchestration_id")
+                result = await fetch_scenario_status(safe_orch_id, server_url=server_url)
                 return json.dumps(result, indent=2)
-            assert scenario_id is not None  # enforced by the schema
+            if scenario_id is None:
+                raise ValueError("scenario_id is required when action='run'")
+            safe_scenario_id = validate_url_path_segment(scenario_id, field_name="scenario_id")
             result = await invoke_scenario_via_server(
-                scenario_id,
+                safe_scenario_id,
                 server_url=server_url,
                 context=context,
                 pr_number=pr_number,
