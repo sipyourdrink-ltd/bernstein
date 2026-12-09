@@ -12,7 +12,11 @@ package that fails to import when it registers the same id twice.
 from __future__ import annotations
 
 import importlib
+import json
+import os
+import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +24,7 @@ import pytest
 from bernstein.core.models import ModelConfig
 
 from bernstein.agents.registry import AgentDefinition, AgentRegistry
-from bernstein.core.registry_guard import DuplicateGuard, DuplicateRegistrationError
+from bernstein.core.registry_guard import DuplicateGuard, DuplicateRegistrationError, load_decision_journal
 
 _FIXTURE_PACKAGE = "tests.fixtures.duplicate_registry_package"
 
@@ -389,7 +393,7 @@ def test_superseded_registration_raises_on_import_naming_canonical_id(
 
 
 def test_registry_mutations_are_journaled(tmp_path: Path) -> None:
-    from bernstein.core.registry_guard import load_decision_journal, reconstruct_registry_state
+    from bernstein.core.registry_guard import reconstruct_registry_state
 
     journal_path = tmp_path / ".sdd" / "runtime" / "registry_decisions.jsonl"
     guard = DuplicateGuard("widgets", journal_path=journal_path)
@@ -411,6 +415,243 @@ def test_registry_mutations_are_journaled(tmp_path: Path) -> None:
     assert reconstructed["w3"].module_path == "pkg.w3"
     assert reconstructed["w3"].content_hash == e3.content_hash
     assert e1.key not in reconstructed
+
+
+def test_schema_and_nested_unordered_fields_hash_identically_across_processes() -> None:
+    script = textwrap.dedent("""
+        import json
+        from dataclasses import dataclass, replace
+        from bernstein.agents.registry import AgentDefinition
+        from bernstein.core.models import ModelConfig
+        from bernstein.core.protocols.schema_registry import SchemaRegistry, SchemaVersion
+        from bernstein.core.registry_guard import compute_implementation_hash
+
+        fields = frozenset({"red", "blue", "amber", "green", "pink", "white"})
+        schema = SchemaVersion(17, {name: "str" for name in fields}, required_fields=fields)
+        def register(value):
+            registry = SchemaRegistry()
+            registry.register(value)
+            return registry._guard.content_hash_for("17")
+
+        @dataclass(frozen=True)
+        class Labels:
+            values: frozenset[str]
+
+        definition = AgentDefinition("worker", "code", ModelConfig("example", "normal"), "1")
+        metadata = {"tags": [{"mixed", frozenset({5, "level", 2}), Labels(fields)}, fields]}
+        print(json.dumps([
+            register(schema),
+            register(replace(schema, required_fields=fields - {"blue"})),
+            compute_implementation_hash(replace(definition, metadata=metadata)),
+            compute_implementation_hash(replace(definition, metadata={"tags": metadata["tags"][::-1]})),
+        ]))
+    """)
+    results = []
+    for seed in ("1", "17", "99"):
+        child = subprocess.run(
+            [sys.executable, "-c", script],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        results.append(json.loads(child.stdout))
+
+    assert results[0] == results[1] == results[2]
+    schema, changed_schema, nested, reordered_list = results[0]
+    assert schema != changed_schema
+    assert nested != reordered_list
+
+
+def test_unordered_values_are_distinct_from_sequences_and_literal_mappings() -> None:
+    from dataclasses import replace
+
+    from bernstein.core.registry_guard import compute_implementation_hash
+
+    definition = _make_definition("worker")
+    values = [frozenset({"blue"}), {"blue"}, ["blue"], ["frozenset", ["blue"]], {"frozenset": ['"blue"']}]
+    hashes = {
+        compute_implementation_hash(replace(definition, metadata={"other": frozenset(), "tags": value}))
+        for value in values
+    }
+    assert len(hashes) == len(values)
+
+
+def test_unordered_metadata_preserves_nested_dataclass_types() -> None:
+    from dataclasses import dataclass, replace
+
+    @dataclass(frozen=True)
+    class Seconds:
+        value: int
+
+    @dataclass(frozen=True)
+    class Minutes:
+        value: int
+
+    @dataclass(frozen=True)
+    class Timeout:
+        duration: Seconds | Minutes
+
+    def registered_hash(duration: Seconds | Minutes) -> str | None:
+        registry = AgentRegistry()
+        definition = replace(_make_definition("worker"), metadata={"timeouts": frozenset({Timeout(duration)})})
+        registry.register_definition(definition)
+        return registry._duplicate_guard.content_hash_for(definition.name)
+
+    seconds = registered_hash(Seconds(30))
+    minutes = registered_hash(Minutes(30))
+    assert seconds and minutes and seconds != minutes
+
+
+@pytest.mark.parametrize("action", ["register", "unregister", "supersede"])
+def test_journal_failure_leaves_mutation_retryable(tmp_path: Path, action: str) -> None:
+    journal = tmp_path / "decisions.jsonl"
+    guard = DuplicateGuard("widgets", journal_path=journal)
+    guard.register("existing", "pkg.old")
+
+    def mutate() -> None:
+        if action == "register":
+            guard.register("new", "pkg.new")
+        elif action == "unregister":
+            guard.forget("existing")
+        else:
+            guard.supersede("existing", "replacement", retired_module="pkg.old")
+
+    prior_entries = guard.entries()
+    prior_history = guard.decision_records()
+    saved = journal.rename(tmp_path / "saved.jsonl")
+    journal.mkdir()  # An ordinary file cannot be opened here, regardless of user permissions.
+    with pytest.raises(OSError):
+        mutate()
+    journal.rmdir()
+    saved.rename(journal)
+    assert guard.entries() == prior_entries
+    assert guard.decision_records() == load_decision_journal(journal) == prior_history
+    assert guard.is_superseded("existing") is None
+
+    mutate()
+    assert guard.decision_records() == load_decision_journal(journal)
+    assert [row.action for row in guard.decision_records()] == ["register", action]
+    assert (guard.entry_for("existing") is not None) == (action == "register")
+    assert (guard.entry_for("new") is not None) == (action == "register")
+    assert guard.is_superseded("existing") == ("replacement" if action == "supersede" else None)
+
+
+def test_switching_journals_resumes_each_at_its_last_decision(tmp_path: Path) -> None:
+    first, second = tmp_path / "first.jsonl", tmp_path / "second.jsonl"
+    guard = DuplicateGuard("widgets")
+    guard.register("one", "pkg.one")
+    guard.attach_journal(first)
+    guard.attach_journal(first)
+    guard.register("two", "pkg.two")
+    second.mkdir()
+    with pytest.raises(OSError):
+        guard.attach_journal(second)
+    guard.register("three", "pkg.three")
+    assert load_decision_journal(first) == guard.decision_records()
+
+    second.rmdir()
+    guard.attach_journal(second)
+    guard.register("four", "pkg.four")
+    guard.attach_journal(first)
+    assert load_decision_journal(first) == load_decision_journal(second) == guard.decision_records()
+
+
+def test_failed_flush_preserves_prior_journal_bytes_and_retry_writes_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    journal = tmp_path / "decisions.jsonl"
+    original = DuplicateGuard("previous", journal_path=journal)
+    original.register("prior", "pkg.prior")
+    prior_bytes = journal.read_bytes()
+    guard = DuplicateGuard("widgets")
+    guard.register("one", "pkg.one")
+    guard.register("two", "pkg.two")
+    sync = os.fsync
+
+    def fail_first_flush(fd: int) -> None:
+        monkeypatch.setattr(os, "fsync", sync)
+        raise OSError("synthetic flush failure")
+
+    monkeypatch.setattr(os, "fsync", fail_first_flush)
+    with pytest.raises(OSError, match="synthetic flush failure"):
+        guard.attach_journal(journal)
+    assert journal.read_bytes() == prior_bytes
+    guard.attach_journal(journal)
+    assert load_decision_journal(journal) == original.decision_records() + guard.decision_records()
+
+
+def test_agent_registration_and_removal_keep_value_and_guard_together(tmp_path: Path) -> None:
+    journal = tmp_path / "decisions.jsonl"
+    registry = AgentRegistry(definitions_dir=tmp_path, auto_reload=False)
+    registry._duplicate_guard.attach_journal(journal)
+    definition = _make_definition("workflow-agent")
+    journal.mkdir()
+    with pytest.raises(OSError):
+        registry.register_definition(definition)
+    assert registry.get_definition(definition.name) is None
+    journal.rmdir()
+    registry.register_definition(definition)
+
+    saved = journal.rename(tmp_path / "saved.jsonl")
+    journal.mkdir()
+    with pytest.raises(OSError):
+        registry.unregister_definition(definition.name)
+    assert registry.get_definition(definition.name) is definition
+    journal.rmdir()
+    saved.rename(journal)
+    assert registry.unregister_definition(definition.name)
+    assert registry.get_definition(definition.name) is None
+    assert [row.action for row in load_decision_journal(journal)] == ["register", "unregister"]
+
+
+def test_programmatic_replacement_survives_overlapping_removal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+    from threading import Event
+
+    from bernstein.core.registry_guard import reconstruct_registry_state
+
+    registry = AgentRegistry(definitions_dir=tmp_path)
+    guard = registry._duplicate_guard
+    journal = tmp_path / "decisions.jsonl"
+    guard.attach_journal(journal)
+    first = _make_definition("worker")
+    second = replace(first, version="2.0.0")
+    registry.register_definition(first)
+    forgotten, resume = Event(), Event()
+    started, registered = Event(), Event()
+    forget = guard.forget
+
+    def pause_after_forget(name: str) -> None:
+        forget(name)
+        forgotten.set()
+        assert resume.wait(10)
+
+    def register_second() -> None:
+        started.set()
+        registry.register_definition(second)
+        registered.set()
+
+    monkeypatch.setattr(guard, "forget", pause_after_forget)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        removal = pool.submit(registry.unregister_definition, first.name)
+        try:
+            assert forgotten.wait(10)
+            registration = pool.submit(register_second)
+            assert started.wait(10)
+            # A serialized replacement waits until removal can finish.
+            registered.wait(1)
+        finally:
+            resume.set()
+        assert removal.result(timeout=10)
+        registration.result(timeout=10)
+
+    assert registry.get_definition(first.name) is second
+    decisions = load_decision_journal(journal)
+    assert [row.action for row in decisions] == ["register", "unregister", "register"]
+    assert guard.entries() == reconstruct_registry_state(decisions)
 
 
 class TestTriggerSourceAndSchemaRegistryMigrations:

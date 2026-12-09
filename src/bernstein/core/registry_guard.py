@@ -35,12 +35,15 @@ import contextlib
 import hashlib
 import inspect
 import json
+import os
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
+
+from bernstein.core.persistence.file_locks import cross_process_lock
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -156,6 +159,26 @@ class RegistryDecisionRecord:
         )
 
 
+def _canonical_field(value: Any) -> Any:
+    """Tag containers so unordered members cannot alias a user-supplied mapping or list."""
+    if isinstance(value, dict):
+        items = [(_canonical_field(key), _canonical_field(item)) for key, item in value.items()]
+        return ["mapping", sorted(items, key=lambda pair: json.dumps(pair[0], sort_keys=True))]
+    if isinstance(value, (list, tuple)):
+        return ["sequence", [_canonical_field(item) for item in value]]
+    if isinstance(value, (set, frozenset)):
+        members = sorted((_canonical_field(item) for item in value), key=lambda item: json.dumps(item, sort_keys=True))
+        return [type(value).__name__, members]
+    if is_dataclass(value) and not isinstance(value, type):
+        members = {field.name: getattr(value, field.name) for field in fields(value)}
+        return ["dataclass", type(value).__module__, type(value).__qualname__, _canonical_field(members)]
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+    # Opaque metadata retains the caller's representation. Callers can supply
+    # an explicit content hash when that representation is process-specific.
+    return ["opaque", repr(value)]
+
+
 def compute_implementation_hash(
     implementation: Any = None,
     *,
@@ -188,7 +211,12 @@ def compute_implementation_hash(
                     hasher.update(Path(source_file).read_bytes())
         if implementation is not target:
             if is_dataclass(implementation):
-                payload = json.dumps(asdict(implementation), sort_keys=True, default=repr)
+                try:
+                    # Keep the established digest bytes for plain JSON-shaped definitions.
+                    payload = json.dumps(asdict(implementation), sort_keys=True)
+                except TypeError:
+                    # Walk the original fields so nested dataclass types survive in unordered metadata.
+                    payload = "\0" + json.dumps(_canonical_field(implementation), sort_keys=True)
                 hasher.update(payload.encode("utf-8"))
             else:
                 hasher.update(repr(implementation).encode("utf-8"))
@@ -293,8 +321,9 @@ class DuplicateGuard:
     Args:
         registry_name: Short human-readable label used in error messages
             (for example ``"agent definition"`` or ``"sandbox backend"``).
-        journal_path: Optional JSONL path where every mutation writes a
-            :class:`RegistryDecisionRecord` row.
+        journal_path: Optional JSONL path where every mutation flushes a
+            :class:`RegistryDecisionRecord` before updating the in-memory state.
+            A guard remembers its position in each attached path for its lifetime.
     """
 
     def __init__(self, registry_name: str, *, journal_path: Path | None = None) -> None:
@@ -303,15 +332,21 @@ class DuplicateGuard:
         self._superseded_keys: dict[str, str] = {}
         self._superseded_modules: dict[str, str] = {}
         self._decisions: list[RegistryDecisionRecord] = []
-        self._journal_path = journal_path
+        self._journal_path = journal_path.resolve() if journal_path is not None else None
+        self._journal_offsets: dict[Path, int] = {}
         self._lock = threading.RLock()
 
     def attach_journal(self, journal_path: Path) -> None:
-        """Attach a JSONL decision journal path and flush buffered records."""
+        """Flush decisions this guard has not yet written to this journal, then switch."""
         with self._lock:
-            self._journal_path = journal_path
-            for decision in self._decisions:
-                self._append_journal_row(decision)
+            path = journal_path.resolve()
+            if path == self._journal_path:
+                return
+            offset = self._journal_offsets.get(path, 0)
+            self._append_journal_rows(path, self._decisions[offset:])
+            if self._journal_path is not None:
+                self._journal_offsets[self._journal_path] = len(self._decisions)
+            self._journal_path = path
 
     def register(
         self,
@@ -371,7 +406,6 @@ class DuplicateGuard:
                 content_hash=resolved_hash,
                 registered_at=now,
             )
-            self._entries[key] = entry
             self._record_decision(
                 RegistryDecisionRecord(
                     registry_name=self._registry_name,
@@ -382,6 +416,7 @@ class DuplicateGuard:
                     at=now,
                 )
             )
+            self._entries[key] = entry
             return entry
 
     def forget(self, key: str, *, module_path: str = "") -> None:
@@ -392,7 +427,7 @@ class DuplicateGuard:
         duplicate.
         """
         with self._lock:
-            existing = self._entries.pop(key, None)
+            existing = self._entries.get(key)
             if existing is not None:
                 self._record_decision(
                     RegistryDecisionRecord(
@@ -404,6 +439,7 @@ class DuplicateGuard:
                         at=time.time(),
                     )
                 )
+                del self._entries[key]
 
     def supersede(
         self,
@@ -416,12 +452,9 @@ class DuplicateGuard:
         """Retire ``key`` (and optionally ``retired_module``) in favor of ``canonical_id``."""
         now = time.time()
         with self._lock:
-            existing = self._entries.pop(key, None)
+            existing = self._entries.get(key)
             resolved_module = retired_module or module_path or (existing.module_path if existing else "")
             resolved_hash = existing.content_hash if existing else ""
-            self._superseded_keys[key] = canonical_id
-            if retired_module:
-                self._superseded_modules[retired_module] = canonical_id
             decision = RegistryDecisionRecord(
                 registry_name=self._registry_name,
                 action="supersede",
@@ -432,6 +465,10 @@ class DuplicateGuard:
                 at=now,
             )
             self._record_decision(decision)
+            self._entries.pop(key, None)
+            self._superseded_keys[key] = canonical_id
+            if retired_module:
+                self._superseded_modules[retired_module] = canonical_id
             return decision
 
     def module_path_for(self, key: str) -> str | None:
@@ -467,13 +504,28 @@ class DuplicateGuard:
             return list(self._decisions)
 
     def _record_decision(self, decision: RegistryDecisionRecord) -> None:
-        self._decisions.append(decision)
         if self._journal_path is not None:
-            self._append_journal_row(decision)
+            self._append_journal_rows(self._journal_path, (decision,))
+        self._decisions.append(decision)
 
-    def _append_journal_row(self, decision: RegistryDecisionRecord) -> None:
-        if self._journal_path is None:
+    @staticmethod
+    def _append_journal_rows(journal_path: Path, decisions: Iterable[RegistryDecisionRecord]) -> None:
+        data = b"".join(
+            (json.dumps(row.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+            for row in decisions
+        )
+        if not data:
             return
-        self._journal_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._journal_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(decision.to_dict(), sort_keys=True, separators=(",", ":")) + "\n")
+        # Roll back only our own bytes if a short write or sync fails. Other
+        # guards writing the same journal must stay outside that interval.
+        lock = journal_path.with_name(journal_path.name + ".lock")
+        with cross_process_lock(lock), journal_path.open("ab", buffering=0) as handle:
+            start = handle.seek(0, os.SEEK_END)
+            try:
+                if handle.write(data) != len(data):
+                    raise OSError("incomplete registry decision journal write")
+                os.fsync(handle.fileno())
+            except BaseException:
+                handle.truncate(start)
+                os.fsync(handle.fileno())
+                raise

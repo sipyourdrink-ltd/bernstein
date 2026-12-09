@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -98,6 +99,7 @@ class AgentRegistry:
         self._auto_reload = auto_reload
         self._reload_interval_s = reload_interval_s
         self._definitions: dict[str, AgentDefinition] = {}
+        self._definition_lock = threading.RLock()
         self._file_hashes: dict[str, str] = {}
         self._last_reload: float = 0.0
         self._instances: dict[str, AgentInstance] = {}
@@ -132,8 +134,9 @@ class AgentRegistry:
                 registered it first and the module attempting the second
                 registration.
         """
-        self._duplicate_guard.register(definition.name, caller_module_name(), implementation=definition)
-        self._definitions[definition.name] = definition
+        with self._definition_lock:
+            self._duplicate_guard.register(definition.name, caller_module_name(), implementation=definition)
+            self._definitions[definition.name] = definition
         logger.info("Registered agent definition: %s (v%s)", definition.name, definition.version)
 
     def unregister_definition(self, name: str) -> bool:
@@ -145,12 +148,13 @@ class AgentRegistry:
         Returns:
             True if removed, False if not found.
         """
-        if name in self._definitions:
-            del self._definitions[name]
+        with self._definition_lock:
+            if name not in self._definitions:
+                return False
             self._duplicate_guard.forget(name)
-            logger.info("Unregistered agent definition: %s", name)
-            return True
-        return False
+            del self._definitions[name]
+        logger.info("Unregistered agent definition: %s", name)
+        return True
 
     def get_definition(self, name: str) -> AgentDefinition | None:
         """Get an agent definition by name.
