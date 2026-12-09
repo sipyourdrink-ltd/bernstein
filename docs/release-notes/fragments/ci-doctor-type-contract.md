@@ -1,4 +1,4 @@
-# Bound the doctor environment type-contract check
+## Bound the doctor environment type-contract check
 
 The focused doctor regression now type-checks the real status implementation,
 its parameter-preserving decorator, and the Finding contract as explicit
