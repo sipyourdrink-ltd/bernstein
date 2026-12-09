@@ -4,9 +4,34 @@
   "description": "Report a task result only from a worker-held state: open, claimed, or in_progress; every other status is refused. This completes the task on the Bernstein server. Host effects: makes network requests.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["task_id", "result_summary"],
+  "required": [
+    "task_id",
+    "result_summary"
+  ],
   "properties": {
-    "task_id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[A-Za-z0-9_.:-]+$"},
-    "result_summary": {"type": "string", "minLength": 1, "maxLength": 8192}
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "not": {
+        "anyOf": [
+          {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          {
+            "pattern": "[\\x00-\\x1f]"
+          }
+        ]
+      }
+    },
+    "result_summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 8192
+    }
   }
 }

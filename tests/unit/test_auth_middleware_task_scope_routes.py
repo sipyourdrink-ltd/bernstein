@@ -309,7 +309,7 @@ def _create_task(application: FastAPI, index: int, title: str, role: str = "back
     return str(response.json()["id"])
 
 
-def _probe_body(segment: str, task_id: str) -> dict[str, Any]:
+def _probe_body(segment: str, task_id: str, *, agent_id: str | None = None) -> dict[str, Any]:
     """Fill a probe body template with a concrete task id.
 
     The placeholder is substituted whether the template carries it as a bare
@@ -321,7 +321,10 @@ def _probe_body(segment: str, task_id: str) -> dict[str, Any]:
             return [_fill(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
         return task_id if value == "{task_id}" else value
 
-    return {key: _fill(value) for key, value in _BODY_SCOPED_PROBES[segment].items()}
+    body = {key: _fill(value) for key, value in _BODY_SCOPED_PROBES[segment].items()}
+    if agent_id is not None and "agent_id" in body:
+        body["agent_id"] = agent_id
+    return body
 
 
 def test_body_scoped_segments_all_have_a_probe() -> None:
@@ -367,11 +370,12 @@ def test_body_scoped_routes_allow_the_agents_own_task(authed_app: FastAPI) -> No
 
     for index, segment in enumerate(sorted(TASK_BODY_SCOPED_SEGMENTS)):
         own_id = _create_task(authed_app, 20 + index, f"own-{segment}")
-        _, token = store.create_identity(f"session-own-{segment}", "backend", task_ids=[own_id])
+        session_id = f"session-own-{segment}"
+        _, token = store.create_identity(session_id, "backend", task_ids=[own_id])
         response = _client(authed_app, 30 + index).post(
             f"/tasks/{segment}",
             headers={"Authorization": f"Bearer {token}"},
-            json=_probe_body(segment, own_id),
+            json=_probe_body(segment, own_id, agent_id=session_id),
         )
 
         expected = _BODY_SCOPED_OK_STATUS.get(segment, 200)
@@ -395,7 +399,7 @@ def test_body_scoped_routes_allow_an_unscoped_manager_token(authed_app: FastAPI)
         response = _client(authed_app, 50 + index).post(
             f"/tasks/{segment}",
             headers={"Authorization": f"Bearer {token}"},
-            json=_probe_body(segment, target_id),
+            json=_probe_body(segment, target_id, agent_id="session-manager"),
         )
 
         expected = _BODY_SCOPED_OK_STATUS.get(segment, 200)

@@ -4,18 +4,87 @@
   "description": "Claim the next eligible task for an agent. This changes task assignment state on the Bernstein server. Host effects: makes network requests.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["claimer_id"],
+  "required": [
+    "claimer_id"
+  ],
   "properties": {
-    "claimer_id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[A-Za-z0-9_.:-]+$"},
-    "role": {"type": ["string", "null"], "maxLength": 64},
-    "project": {"type": ["string", "null"], "maxLength": 256},
-    "capability": {"type": ["string", "null"], "maxLength": 256},
+    "claimer_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "not": {
+        "anyOf": [
+          {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          {
+            "pattern": "[\\x00-\\x1f]"
+          }
+        ]
+      }
+    },
+    "role": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 64
+    },
+    "project": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 256
+    },
+    "capability": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 256
+    },
     "completed_ids": {
       "type": "array",
       "maxItems": 4096,
-      "items": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[A-Za-z0-9_.:-]+$"}
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[A-Za-z0-9_.:-]+$",
+        "not": {
+          "anyOf": [
+            {
+              "enum": [
+                ".",
+                ".."
+              ]
+            },
+            {
+              "pattern": "[\\x00-\\x1f]"
+            }
+          ]
+        }
+      }
     },
-    "max_attempts": {"type": ["integer", "null"], "minimum": 0, "maximum": 100000},
-    "claimer_card_fingerprint": {"type": ["string", "null"], "maxLength": 256}
+    "max_attempts": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 100000
+    },
+    "claimer_card_fingerprint": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 256
+    }
   }
 }

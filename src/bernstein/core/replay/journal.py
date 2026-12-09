@@ -37,12 +37,14 @@ an intact chain.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import io
 import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
 from dataclasses import dataclass, field
@@ -54,6 +56,7 @@ from bernstein.core.security.path_containment import PathContainmentError, conta
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+    from typing import IO
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +69,31 @@ class JournalPathError(PathContainmentError):
     so callers that already handle a bad run id with ``except ValueError``
     keep working unchanged.
     """
+
+
+class UnsafeJournalError(OSError):
+    """Raised when a journal entry or opened descriptor fails safety checks.
+
+    Covers symlinks, hardlinks (``st_nlink != 1``), non-regular files (FIFOs,
+    directories, device nodes), unexpected file creation races under
+    ``O_CREAT | O_EXCL``, and ``(st_dev, st_ino)`` mismatches between preflight
+    ``lstat`` and ``os.fstat`` on the opened descriptor.
+    """
+
+
+_UNSAFE_OPEN_ERRNOS: frozenset[int] = frozenset(
+    code
+    for code in (
+        getattr(errno, "ELOOP", None),
+        getattr(errno, "EMLINK", None),
+        getattr(errno, "EFTYPE", None),
+        getattr(errno, "EISDIR", None),
+        getattr(errno, "ENOTDIR", None),
+        getattr(errno, "ENXIO", None),
+        getattr(errno, "EEXIST", None),
+    )
+    if isinstance(code, int)
+)
 
 
 #: Name of the canonical per-run event journal inside ``.sdd/runs/<id>/``.
@@ -117,6 +145,27 @@ _GENESIS_HASH = ""
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
+#: Default byte ceiling when opening a journal for ``resume`` or ACP projection (64 MiB).
+MAX_JOURNAL_READ_BYTES: int = 64 * 1024 * 1024
+
+_FILE_ATTRIBUTE_REPARSE_POINT: int = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def is_symlink_or_reparse_point(path: Path) -> bool:
+    """Return ``True`` when *path* is a symlink, Windows junction, or reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+        isjunction_fn = getattr(os.path, "isjunction", None)
+        if callable(isjunction_fn) and bool(isjunction_fn(path)):
+            return True
+        st = path.lstat()
+    except OSError:
+        return False
+    attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    return bool(stat.S_ISLNK(st.st_mode) or (attrs & _FILE_ATTRIBUTE_REPARSE_POINT))
+
+
 def _validated_run_id(run_id: str) -> str:
     """Return *run_id* unchanged when it is a safe path segment, else raise.
 
@@ -126,7 +175,15 @@ def _validated_run_id(run_id: str) -> str:
     """
     if run_id in {".", ".."} or not _RUN_ID_RE.match(run_id):
         raise JournalPathError(f"unsafe run_id for journal path: {run_id!r}")
-    return run_id
+    anchor = os.path.normpath(os.path.join(os.sep, "bernstein_journal_anchor"))
+    anchor_prefix = os.path.join(anchor, "")
+    normalized = os.path.normpath(os.path.join(anchor, run_id))
+    if not normalized.startswith(anchor_prefix):
+        raise JournalPathError(f"unsafe run_id for journal path: {run_id!r}")
+    leaf = os.path.basename(normalized)
+    if not leaf or leaf != run_id:
+        raise JournalPathError(f"unsafe run_id for journal path: {run_id!r}")
+    return leaf
 
 
 def run_journal_path(sdd_dir: Path, run_id: str) -> Path:
@@ -135,8 +192,8 @@ def run_journal_path(sdd_dir: Path, run_id: str) -> Path:
     Every reader of a run journal must derive its path here rather than
     rebuilding ``<sdd>/runs/<run_id>/journal.jsonl`` by hand, so that a
     crafted run id cannot address a journal outside the runs root and a
-    symlinked run directory cannot redirect the read. This is the run-level
-    twin of ``checkpoint_retry.task_journal_path``.
+    symlinked or reparse-point run directory cannot redirect the read or write.
+    This is the run-level twin of ``checkpoint_retry.task_journal_path``.
 
     ``verify_journal`` is not a substitute: it is an unkeyed Merkle
     recompute, so a journal planted outside the tree verifies cleanly.
@@ -150,13 +207,38 @@ def run_journal_path(sdd_dir: Path, run_id: str) -> Path:
 
     Raises:
         JournalPathError: The run id is not a safe path segment, or the
-            resolved journal escapes the runs root.
+            resolved journal escapes ``<sdd>/runs/<run_id>/journal.jsonl``.
     """
     safe_run_id = _validated_run_id(run_id)
+    if is_symlink_or_reparse_point(sdd_dir):
+        raise JournalPathError(f"sdd_dir is a symlink or reparse point and escapes journal root for run_id: {run_id!r}")
+    runs_root = sdd_dir / "runs"
+    if is_symlink_or_reparse_point(runs_root):
+        raise JournalPathError(f"runs root is a symlink or reparse point and escapes sdd_dir for run_id: {run_id!r}")
+    runs_abs = os.path.abspath(runs_root)
+    runs_abs_prefix = os.path.join(runs_abs, "")
+    candidate_run_str = os.path.normpath(os.path.join(runs_abs, safe_run_id))
+    if not candidate_run_str.startswith(runs_abs_prefix):
+        raise JournalPathError(f"run_id escapes the journal runs root: {run_id!r}")
+    candidate_run_dir = runs_root / os.path.basename(candidate_run_str)
+    if is_symlink_or_reparse_point(candidate_run_dir):
+        raise JournalPathError(
+            f"run_id names a symlinked or reparse-point directory and escapes the journal runs root: {run_id!r}"
+        )
     try:
-        return contained_path(sdd_dir / "runs", safe_run_id, JOURNAL_FILENAME, label="run id")
+        canonical_sdd = sdd_dir.resolve()
+        canonical_runs = runs_root.resolve() if runs_root.exists() else canonical_sdd / "runs"
+        if canonical_runs != canonical_sdd / "runs":
+            raise JournalPathError(f"runs root escapes canonical sdd_dir for run_id: {run_id!r}")
+        run_dir = contained_path(runs_root, safe_run_id, label="run id")
+        if run_dir != canonical_runs / safe_run_id or candidate_run_dir.resolve() != canonical_runs / safe_run_id:
+            raise JournalPathError(f"run_id resolves away and escapes its run directory: {run_id!r}")
+        jpath = contained_path(run_dir, JOURNAL_FILENAME, label="run id")
     except PathContainmentError as exc:
         raise JournalPathError(f"run_id escapes the journal runs root: {run_id!r}") from exc
+    if jpath.parent != run_dir or jpath.name != JOURNAL_FILENAME or is_symlink_or_reparse_point(jpath):
+        raise JournalPathError(f"journal entry for {run_id!r} is a symlink or escapes its run directory")
+    return jpath
 
 
 def contained_run_journal(runs_root: Path, entry_name: str, filename: str = JOURNAL_FILENAME) -> Path | None:
@@ -385,6 +467,333 @@ class JournalVerifyResult:
 _StatToken = tuple[int, int, int]
 
 
+def _supports_posix_dir_fd_walk() -> bool:
+    return bool(
+        os.open in os.supports_dir_fd
+        and os.mkdir in os.supports_dir_fd
+        and getattr(os, "O_NOFOLLOW", 0)
+        and getattr(os, "O_DIRECTORY", 0)
+    )
+
+
+def _open_anchored_run_dir_fd(
+    sdd_dir: Path,
+    run_id: str,
+    *,
+    create_dirs: bool,
+    expected_run_dir_inode: tuple[int, int] | None = None,
+) -> int | None:
+    """Walk ``sdd_dir -> 'runs' -> run_id`` via ``O_DIRECTORY | O_NOFOLLOW`` descriptors.
+
+    Returns ``None`` if ``create_dirs`` is ``False`` and an ancestor directory
+    is genuinely absent. Raises :class:`UnsafeJournalError` if any component is
+    a symlink, non-directory, or changes ``(st_dev, st_ino)`` when bound.
+    """
+    safe_run_id = _validated_run_id(run_id)
+    dir_flags = (
+        os.O_RDONLY
+        | int(getattr(os, "O_DIRECTORY", 0))
+        | int(getattr(os, "O_NOFOLLOW", 0))
+        | int(getattr(os, "O_CLOEXEC", 0))
+    )
+    mkdir_with_fd = os.mkdir in os.supports_dir_fd
+
+    if create_dirs:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(sdd_dir, 0o755)
+    try:
+        sdd_fd = os.open(sdd_dir, dir_flags)
+    except FileNotFoundError as exc:
+        if expected_run_dir_inode is not None or create_dirs:
+            raise UnsafeJournalError(f"sdd_dir {sdd_dir} missing during anchored open") from exc
+        return None
+    except OSError as exc:
+        raise UnsafeJournalError(f"unsafe sdd_dir {sdd_dir}: {exc}") from exc
+
+    runs_fd: int | None = None
+    run_fd: int | None = None
+    try:
+        if create_dirs and mkdir_with_fd:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir("runs", 0o755, dir_fd=sdd_fd)
+        try:
+            runs_fd = os.open("runs", dir_flags, dir_fd=sdd_fd)
+        except FileNotFoundError as exc:
+            if expected_run_dir_inode is not None or create_dirs:
+                raise UnsafeJournalError("runs directory missing during anchored open") from exc
+            return None
+        except OSError as exc:
+            raise UnsafeJournalError(f"unsafe runs directory under {sdd_dir}: {exc}") from exc
+
+        if create_dirs and mkdir_with_fd:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(safe_run_id, 0o755, dir_fd=runs_fd)
+        try:
+            run_fd = os.open(safe_run_id, dir_flags, dir_fd=runs_fd)
+        except FileNotFoundError as exc:
+            if expected_run_dir_inode is not None or create_dirs:
+                raise UnsafeJournalError(f"run directory {safe_run_id!r} missing during anchored open") from exc
+            return None
+        except OSError as exc:
+            raise UnsafeJournalError(f"unsafe run directory {safe_run_id!r}: {exc}") from exc
+
+        run_st = os.fstat(run_fd)
+        if not stat.S_ISDIR(run_st.st_mode):
+            raise UnsafeJournalError(f"run directory {safe_run_id!r} is not a directory")
+        if expected_run_dir_inode is not None:
+            if expected_run_dir_inode[1] == 0 or run_st.st_ino == 0:
+                raise UnsafeJournalError(f"unverifiable zero inode on run directory {safe_run_id!r}")
+            if (run_st.st_dev, run_st.st_ino) != expected_run_dir_inode:
+                raise UnsafeJournalError(f"run directory {safe_run_id!r} inode changed before open")
+        handed_off = run_fd
+        run_fd = None
+        return handed_off
+    finally:
+        if run_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(run_fd)
+        if runs_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(runs_fd)
+        with contextlib.suppress(OSError):
+            os.close(sdd_fd)
+
+
+def _read_bounded_fd_bytes(fd: int, max_bytes: int | None, path: Path) -> bytes:
+    """Read *fd* via raw ``os.read`` (closing *fd*) while enforcing *max_bytes*.
+
+    ``max_bytes=None`` means unbounded; an integer ceiling requests at most
+    ``max_bytes + 1`` bytes in total from the kernel without ``BufferedReader``
+    read-ahead and raises :class:`UnsafeJournalError` as soon as ``total > max_bytes``.
+    """
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            step = 65536 if max_bytes is None else min(65536, max_bytes + 1 - total)
+            chunk = os.read(fd, max(1, step))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise UnsafeJournalError(f"journal {path} exceeds {max_bytes}-byte read cap during read")
+        return b"".join(chunks)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _open_verified_read_fd(
+    path: Path,
+    *,
+    expected_inode: tuple[int, int] | None = None,
+    must_not_exist: bool = False,
+    max_bytes: int | None = None,
+    sdd_dir: Path | None = None,
+    run_id: str | None = None,
+    expected_run_dir_inode: tuple[int, int] | None = None,
+) -> tuple[int, tuple[int, int]] | None:
+    """Open *path* read-only without following symlinks or blocking, and verify ``fstat``.
+
+    ``max_bytes=None`` skips the ``fstat`` byte-size pre-check (unbounded).
+    When *run_id* is supplied, :func:`_validated_run_id` runs unconditionally
+    on every platform before any filesystem branch.
+    """
+    safe_run_id = _validated_run_id(run_id) if run_id is not None else None
+    if expected_inode is not None and expected_inode[1] == 0:
+        raise UnsafeJournalError(f"refused unverifiable zero expected_inode for journal {path}")
+
+    run_dir_fd: int | None = None
+    if sdd_dir is not None and safe_run_id is not None and _supports_posix_dir_fd_walk():
+        run_dir_fd = _open_anchored_run_dir_fd(
+            sdd_dir,
+            safe_run_id,
+            create_dirs=False,
+            expected_run_dir_inode=expected_run_dir_inode,
+        )
+        if run_dir_fd is None:
+            if expected_inode is not None:
+                raise UnsafeJournalError(f"journal ancestor disappeared before open for {path}")
+            return None
+    elif not getattr(os, "O_NOFOLLOW", 0):
+        if sdd_dir is not None and (
+            is_symlink_or_reparse_point(sdd_dir) or is_symlink_or_reparse_point(sdd_dir / "runs")
+        ):
+            raise UnsafeJournalError(f"refused symlinked or reparse-point journal ancestor under {sdd_dir}")
+        if is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path):
+            raise UnsafeJournalError(f"refused symlinked or reparse-point journal {path}")
+
+    flags = (
+        os.O_RDONLY
+        | int(getattr(os, "O_BINARY", 0))
+        | int(getattr(os, "O_NOFOLLOW", 0))
+        | int(getattr(os, "O_NONBLOCK", 0))
+        | int(getattr(os, "O_CLOEXEC", 0))
+    )
+    try:
+        fd = os.open(JOURNAL_FILENAME, flags, dir_fd=run_dir_fd) if run_dir_fd is not None else os.open(path, flags)
+    except FileNotFoundError as exc:
+        if expected_inode is not None:
+            raise UnsafeJournalError(f"journal {path} disappeared between check and open") from exc
+        return None
+    except OSError as exc:
+        raise UnsafeJournalError(f"cannot safely open journal {path}: {exc}") from exc
+    finally:
+        if run_dir_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(run_dir_fd)
+
+    if must_not_exist:
+        os.close(fd)
+        raise UnsafeJournalError(f"journal {path} appeared unexpectedly between check and open")
+
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise UnsafeJournalError(f"cannot fstat journal {path}: {exc}") from exc
+
+    inode = (st.st_dev, st.st_ino)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        os.close(fd)
+        raise UnsafeJournalError(f"refused unsafe journal {path} (mode={oct(st.st_mode)}, nlink={st.st_nlink})")
+    if expected_inode is not None:
+        if st.st_ino == 0:
+            os.close(fd)
+            raise UnsafeJournalError(f"refused unverifiable zero st_ino on journal {path}")
+        if inode != expected_inode:
+            os.close(fd)
+            raise UnsafeJournalError(
+                f"journal {path} inode changed between check and open ({expected_inode} -> {inode})"
+            )
+    if max_bytes is not None and st.st_size > max_bytes:
+        os.close(fd)
+        raise UnsafeJournalError(f"journal {path} size {st.st_size} exceeds {max_bytes}-byte read cap")
+    with contextlib.suppress(OSError, AttributeError):
+        os.set_blocking(fd, True)
+    return fd, inode
+
+
+def _open_verified_append_fd(
+    path: Path,
+    *,
+    expected_inode: tuple[int, int] | None = None,
+    exclusive_create: bool = False,
+    strict_errors: bool = False,
+    sdd_dir: Path | None = None,
+    run_id: str | None = None,
+    expected_run_dir_inode: tuple[int, int] | None = None,
+) -> tuple[int, tuple[int, int]]:
+    """Open *path* for append without following symlinks or blocking, and verify ``fstat``.
+
+    When *run_id* is supplied, :func:`_validated_run_id` runs unconditionally
+    on every platform before any filesystem branch.
+    """
+    safe_run_id = _validated_run_id(run_id) if run_id is not None else None
+    if expected_inode is not None and expected_inode[1] == 0:
+        raise UnsafeJournalError(f"refused unverifiable zero expected_inode for journal {path}")
+
+    run_dir_fd: int | None = None
+    if strict_errors and sdd_dir is not None and safe_run_id is not None and _supports_posix_dir_fd_walk():
+        run_dir_fd = _open_anchored_run_dir_fd(
+            sdd_dir,
+            safe_run_id,
+            create_dirs=True,
+            expected_run_dir_inode=expected_run_dir_inode,
+        )
+    else:
+        if sdd_dir is not None and (
+            is_symlink_or_reparse_point(sdd_dir) or is_symlink_or_reparse_point(sdd_dir / "runs")
+        ):
+            raise UnsafeJournalError(f"refused symlinked or reparse-point journal ancestor under {sdd_dir}")
+        try:
+            parent_st = path.parent.lstat()
+        except OSError as exc:
+            if strict_errors or exc.errno in _UNSAFE_OPEN_ERRNOS:
+                raise UnsafeJournalError(f"cannot verify journal parent {path.parent}: {exc}") from exc
+            raise
+        if not stat.S_ISDIR(parent_st.st_mode) or is_symlink_or_reparse_point(path.parent):
+            raise UnsafeJournalError(f"journal parent {path.parent} is not a real directory")
+        if not getattr(os, "O_NOFOLLOW", 0) and is_symlink_or_reparse_point(path):
+            raise UnsafeJournalError(f"refused symlinked or reparse-point journal {path}")
+
+    flags = (
+        os.O_WRONLY
+        | os.O_APPEND
+        | int(getattr(os, "O_BINARY", 0))
+        | int(getattr(os, "O_NOFOLLOW", 0))
+        | int(getattr(os, "O_NONBLOCK", 0))
+        | int(getattr(os, "O_CLOEXEC", 0))
+    )
+    if exclusive_create:
+        flags |= os.O_CREAT | os.O_EXCL
+    elif expected_inode is None:
+        flags |= os.O_CREAT
+
+    mode = 0o600
+    try:
+        fd = (
+            os.open(JOURNAL_FILENAME, flags, mode, dir_fd=run_dir_fd)
+            if run_dir_fd is not None
+            else os.open(path, flags, mode)
+        )
+    except OSError as exc:
+        if strict_errors or expected_inode is not None or exclusive_create or exc.errno in _UNSAFE_OPEN_ERRNOS:
+            raise UnsafeJournalError(f"cannot safely open journal {path} for append: {exc}") from exc
+        lst: os.stat_result | None = None
+        with contextlib.suppress(FileNotFoundError):
+            lst = path.lstat()
+        if lst is not None and (not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1):
+            raise UnsafeJournalError(
+                f"refused unsafe journal {path} (mode={oct(lst.st_mode)}, nlink={lst.st_nlink})"
+            ) from exc
+        raise
+    finally:
+        if run_dir_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(run_dir_fd)
+
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise UnsafeJournalError(f"cannot fstat journal {path}: {exc}") from exc
+
+    inode = (st.st_dev, st.st_ino)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        os.close(fd)
+        raise UnsafeJournalError(f"refused unsafe journal {path} (mode={oct(st.st_mode)}, nlink={st.st_nlink})")
+    if (strict_errors or expected_inode is not None) and st.st_ino == 0:
+        os.close(fd)
+        raise UnsafeJournalError(f"refused unverifiable zero st_ino on journal {path}")
+    if expected_inode is not None and inode != expected_inode:
+        os.close(fd)
+        raise UnsafeJournalError(f"journal {path} inode changed before append ({expected_inode} -> {inode})")
+    with contextlib.suppress(OSError, AttributeError):
+        os.set_blocking(fd, True)
+    return fd, inode
+
+
+def _torn_tail_indices_from_bytes(raw_bytes: bytes, discarded: tuple[int, ...]) -> tuple[int, ...]:
+    """Identify trailing-fragment physical line indices from already-read bytes."""
+    if not discarded:
+        return ()
+    physical_lines = io.TextIOWrapper(
+        io.BytesIO(raw_bytes),
+        encoding="utf-8",
+        errors="surrogateescape",
+    ).readlines()
+    last_physical = len(physical_lines) - 1
+    if max(discarded) != last_physical:
+        return ()
+    discarded_set = set(discarded)
+    for lineno in range(min(discarded), last_physical + 1):
+        if lineno not in discarded_set:
+            return ()
+    return tuple(discarded)
+
+
 class EventJournal:
     """Append-only Merkle-chained per-run event journal.
 
@@ -406,22 +815,42 @@ class EventJournal:
         sdd_dir: Path,
         *,
         hash_profile: str = HASH_PROFILE_LEGACY,
+        expected_inode: tuple[int, int] | None = None,
+        expected_run_dir_inode: tuple[int, int] | None = None,
+        strict_identity: bool = False,
     ) -> None:
         if hash_profile not in (HASH_PROFILE_LEGACY, HASH_PROFILE_JCS_V2):
             raise ValueError(f"unknown hash_profile {hash_profile!r}")
 
         self._run_id = run_id
         self._hash_profile = hash_profile
+        self._sdd_dir = sdd_dir
         self._runs_root = sdd_dir / "runs"
+        self._verified_inode: tuple[int, int] | None = expected_inode
+        self._expected_run_dir_inode: tuple[int, int] | None = expected_run_dir_inode
+        self._strict_identity: bool = strict_identity
         # Path-injection barrier (py/path-injection). A run_id names one journal
         # directory and must be a single safe path segment. The writer shares
-        # ``run_journal_path`` with every run-journal reader, so there is one
-        # definition of where a run journal lives and one barrier guarding it:
-        # the path is the normalised, containment-checked value, never the raw
-        # join, so every filesystem sink below is built from a location proven
-        # to sit under the runs root even when the run directory is a symlink.
+        # ``run_journal_path`` with every run-journal reader, so symlinked or
+        # reparse-point ancestors and leaves are refused before any open.
         self._path = run_journal_path(sdd_dir, run_id)
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        if strict_identity and _supports_posix_dir_fd_walk():
+            anchored_fd = _open_anchored_run_dir_fd(
+                sdd_dir,
+                run_id,
+                create_dirs=True,
+                expected_run_dir_inode=expected_run_dir_inode,
+            )
+            if anchored_fd is not None:
+                try:
+                    dir_st = os.fstat(anchored_fd)
+                    if self._expected_run_dir_inode is None and dir_st.st_ino != 0:
+                        self._expected_run_dir_inode = (dir_st.st_dev, dir_st.st_ino)
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.close(anchored_fd)
+        else:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
         # Reentrant on purpose. ``record`` dispatches the post-append observer
         # while still holding this lock (see :meth:`record`), and
         # :meth:`event_count` must take it to read the count cache coherently.
@@ -443,7 +872,18 @@ class EventJournal:
         self._prune_old_runs()
 
     @classmethod
-    def resume(cls, run_id: str, sdd_dir: Path, *, hash_profile: str = HASH_PROFILE_LEGACY) -> EventJournal:
+    def resume(
+        cls,
+        run_id: str,
+        sdd_dir: Path,
+        *,
+        hash_profile: str = HASH_PROFILE_LEGACY,
+        expected_inode: tuple[int, int] | None = None,
+        expected_run_dir_inode: tuple[int, int] | None = None,
+        must_not_exist: bool = False,
+        strict_identity: bool | None = None,
+        max_bytes: int | None = None,
+    ) -> EventJournal:
         """Open a journal whose file may already exist, recovering the tail.
 
         The plain constructor targets a fresh run: it starts the chain at
@@ -455,34 +895,63 @@ class EventJournal:
 
         ``resume`` re-verifies the existing chain and continues from its
         tail. It fails closed: a journal whose chain does not recompute is
-        refused rather than silently extended from a poisoned anchor.
-
-        Args:
-            run_id: Unique identifier for the run.
-            sdd_dir: Path to the ``.sdd`` directory.
-            hash_profile: Profile for a new journal only. An existing journal
-                retains its recorded profile, or legacy when absent.
-
-        Returns:
-            A journal positioned at the verified chain tail (or at genesis
-            for a missing/empty file).
-
-        Raises:
-            ValueError: The existing chain fails verification.
+        refused rather than silently extended from a poisoned anchor, and
+        the underlying descriptor is opened with ``O_NOFOLLOW | O_NONBLOCK``
+        and checked via ``os.fstat`` for ``S_ISREG``, ``st_nlink == 1``, and
+        optional ``expected_inode`` ``(st_dev, st_ino)``. ``max_bytes=None``
+        selects ``MAX_JOURNAL_READ_BYTES`` (64 MiB) when strict identity is
+        active (ACP callers) and leaves non-strict callers unbounded unless
+        an explicit integer ceiling is supplied.
         """
         if hash_profile not in (HASH_PROFILE_LEGACY, HASH_PROFILE_JCS_V2):
             raise ValueError(f"unknown hash_profile {hash_profile!r}")
-        # Recorded evidence takes precedence over a new-run selection.
-        loaded = load_events(run_journal_path(sdd_dir, run_id))
+        effective_strict = (
+            strict_identity
+            if strict_identity is not None
+            else (expected_inode is not None or expected_run_dir_inode is not None or must_not_exist)
+        )
+        effective_max_bytes = (
+            max_bytes if max_bytes is not None else (MAX_JOURNAL_READ_BYTES if effective_strict else None)
+        )
+        jpath = run_journal_path(sdd_dir, run_id)
+        opened = _open_verified_read_fd(
+            jpath,
+            expected_inode=expected_inode,
+            must_not_exist=must_not_exist,
+            max_bytes=effective_max_bytes,
+            sdd_dir=sdd_dir if effective_strict else None,
+            run_id=run_id if effective_strict else None,
+            expected_run_dir_inode=expected_run_dir_inode,
+        )
+        if opened is None:
+            return cls(
+                run_id,
+                sdd_dir,
+                hash_profile=hash_profile,
+                expected_inode=None,
+                expected_run_dir_inode=expected_run_dir_inode,
+                strict_identity=effective_strict,
+            )
+
+        fd, verified_inode = opened
+        raw_bytes = _read_bounded_fd_bytes(fd, effective_max_bytes, jpath)
+
+        loaded = _scan_events_from_file(io.BytesIO(raw_bytes))
         if loaded.events:
             first_event = loaded.events[0]
             hash_profile = str(first_event.get("hash_profile", HASH_PROFILE_LEGACY))
-        journal = cls(run_id, sdd_dir, hash_profile=hash_profile)
-        loaded = load_events(journal.path)
+        journal = cls(
+            run_id,
+            sdd_dir,
+            hash_profile=hash_profile,
+            expected_inode=verified_inode if effective_strict else None,
+            expected_run_dir_inode=expected_run_dir_inode,
+            strict_identity=effective_strict,
+        )
         events = loaded.events
         if loaded.discarded_line_indices:
             joined = ", ".join(str(index) for index in loaded.discarded_line_indices)
-            tail = _torn_tail_indices(journal.path)
+            tail = _torn_tail_indices_from_bytes(raw_bytes, loaded.discarded_line_indices)
             if tail:
                 raise ValueError(
                     f"cannot resume journal {journal.path}: reader discarded physical line(s): {joined}; "
@@ -491,7 +960,7 @@ class EventJournal:
             raise ValueError(f"cannot resume journal {journal.path}: reader discarded physical line(s): {joined}")
         if not events:
             return journal
-        result = verify_journal(journal.path)
+        result = verify_events(events)
         if not result.chain_consistent or result.coverage != JournalCoverageStatus.COMPLETE:
             msg = f"cannot resume journal {journal.path}: {'; '.join(result.errors) or 'chain verification failed'}"
             raise ValueError(msg)
@@ -575,6 +1044,8 @@ class EventJournal:
             pre_token: _StatToken | None = None
             try:
                 pre_token = self._stat_token()
+            except UnsafeJournalError:
+                raise
             except OSError:
                 pass  # unreadable: the count before this append is unknowable
             else:
@@ -613,9 +1084,28 @@ class EventJournal:
                 entry["hash_profile"] = self._hash_profile
             entry.update(data)
             line = json.dumps(entry, default=str)
+            encoded = (line + "\n").encode("utf-8")
+            exclusive_create = self._strict_identity and self._verified_inode is None
             try:
-                with self._path.open("a", encoding="utf-8") as f:
-                    f.write(line + "\n")
+                fd, inode = _open_verified_append_fd(
+                    self._path,
+                    expected_inode=self._verified_inode,
+                    exclusive_create=exclusive_create,
+                    strict_errors=self._strict_identity,
+                    sdd_dir=self._sdd_dir if self._strict_identity else None,
+                    run_id=self._run_id if self._strict_identity else None,
+                    expected_run_dir_inode=self._expected_run_dir_inode,
+                )
+                with os.fdopen(fd, "wb", buffering=0) as f:
+                    view = memoryview(encoded)
+                    written_total = 0
+                    while written_total < len(view):
+                        chunk_written = f.write(view[written_total:])
+                        if chunk_written is None or chunk_written <= 0:
+                            raise OSError(errno.EIO, f"short or non-blocking write on journal {self._path}")
+                        written_total += chunk_written
+            except UnsafeJournalError:
+                raise
             except OSError as exc:
                 logger.warning("EventJournal: failed to write event %r: %s", event, exc)
                 # The cache is deliberately left alone. A failed append either
@@ -626,7 +1116,9 @@ class EventJournal:
                 # already covers, and mutation-testing confirms no behaviour
                 # distinguishes the two.
                 return
-            self._count_cache = self._cache_after_append(prior, pre_token, len((line + "\n").encode("utf-8")))
+            if self._strict_identity:
+                self._verified_inode = inode
+            self._count_cache = self._cache_after_append(prior, pre_token, len(encoded))
             self._index = index + 1
             self._head = e_hash
             # Dispatch while the append lock still establishes total order.
@@ -712,9 +1204,17 @@ class EventJournal:
                 mistaken for an empty one.
         """
         try:
-            st = self._path.stat()
+            st = self._path.lstat()
         except FileNotFoundError:
             return None
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise UnsafeJournalError(
+                f"refused unsafe journal {self._path} (mode={oct(st.st_mode)}, nlink={st.st_nlink})"
+            )
+        if self._verified_inode is not None and (st.st_dev, st.st_ino) != self._verified_inode:
+            raise UnsafeJournalError(
+                f"journal {self._path} inode changed ({self._verified_inode} -> {(st.st_dev, st.st_ino)})"
+            )
         return (st.st_ino, st.st_dev, st.st_size)
 
     def _tail_is_clean(self) -> bool:
@@ -733,7 +1233,11 @@ class EventJournal:
         of the three divergences it exists to close.
         """
         try:
-            with self._path.open("rb") as handle:
+            opened = _open_verified_read_fd(self._path, expected_inode=self._verified_inode, max_bytes=None)
+            if opened is None:
+                return True
+            fd, _inode = opened
+            with os.fdopen(fd, "rb") as handle:
                 if handle.seek(0, os.SEEK_END) == 0:
                     return True
                 handle.seek(-1, os.SEEK_END)
@@ -904,33 +1408,14 @@ def _is_decodable(line: str) -> bool:
     return True
 
 
-def load_events(path: Path, *, strict: bool = False) -> JournalLoadResult:
-    """Load all events from a journal JSONL file in append order.
+def _scan_events_from_file(raw_file: IO[bytes], *, strict: bool = False) -> JournalLoadResult:
+    """Single scan implementation shared by :func:`load_events` and :func:`load_events_from_file`.
 
-    One scan implementation serves both reader policies, so a journal-format
-    change can never make a diagnostic reader drift from the rest of replay:
-
-    * tolerant (default): malformed lines are skipped so a partial trailing
-      write cannot wedge an ordinary reader;
-    * ``strict=True``: any non-blank line that does not decode as a JSON
-      object raises :class:`JournalParseError` naming the 0-based physical
-      line index. Diagnostic readers (``bernstein audit diagnose``) use this
-      so no reported index can ever count parsed rows rather than physical
-      journal lines, and no finding is derived from a filtered sequence.
-
-    "Malformed" includes *undecodable*. A crash partway through an append can
-    land inside a multi-byte character as easily as between two, and a strict
-    decode would make the same class of crash produce two different outcomes
-    depending on where in the byte stream it stopped: a discarded line index
-    in one case, a bare ``UnicodeDecodeError`` out of the reader in the other.
-    Bytes that are not valid UTF-8 are therefore surfaced through the same two
-    policies as unparsable JSON - discarded by the tolerant reader, raised as
-    :class:`JournalParseError` naming the physical line by the strict one.
+    Leaves *raw_file* open (the wrapper detaches on exit) so callers retain
+    ownership of closing their own descriptor.
     """
     events: list[dict[str, Any]] = []
     discarded: list[int] = []
-    if not path.exists():
-        return JournalLoadResult(events=events)
     # Binary handle, decoded through the *same* TextIOWrapper machinery as
     # ``path.open(encoding="utf-8")``: universal-newline splitting is what
     # defines a physical line here, and re-implementing it over bytes would
@@ -939,7 +1424,8 @@ def load_events(path: Path, *, strict: bool = False) -> JournalLoadResult:
     # error policy changes. ``surrogateescape`` rather than ``replace``
     # because it is reversible: a caller inspecting or repairing a torn tail
     # still has the original bytes, which ``replace`` would destroy.
-    with path.open("rb") as raw_file, io.TextIOWrapper(raw_file, encoding="utf-8", errors="surrogateescape") as f:
+    f = io.TextIOWrapper(raw_file, encoding="utf-8", errors="surrogateescape")
+    try:
         for lineno, raw in enumerate(f):
             line = raw.strip()
             if not line:
@@ -965,7 +1451,48 @@ def load_events(path: Path, *, strict: bool = False) -> JournalLoadResult:
             if strict:
                 _validate_strict_row(row, lineno)
             events.append(row)
+    finally:
+        f.detach()
     return JournalLoadResult(events=events, discarded_line_indices=tuple(discarded))
+
+
+def load_events_from_file(raw_file: IO[bytes], *, strict: bool = False) -> JournalLoadResult:
+    """Load all events from an already-open binary journal file in append order.
+
+    Shares the exact scan implementation and tolerant/strict policies of
+    :func:`load_events`, enabling callers that verify an opened descriptor
+    (such as ``O_NOFOLLOW`` + ``fstat``) to read directly without reopening.
+    """
+    return _scan_events_from_file(raw_file, strict=strict)
+
+
+def load_events(path: Path, *, strict: bool = False) -> JournalLoadResult:
+    """Load all events from a journal JSONL file in append order.
+
+    One scan implementation serves both reader policies, so a journal-format
+    change can never make a diagnostic reader drift from the rest of replay:
+
+    * tolerant (default): malformed lines are skipped so a partial trailing
+      write cannot wedge an ordinary reader;
+    * ``strict=True``: any non-blank line that does not decode as a JSON
+      object raises :class:`JournalParseError` naming the 0-based physical
+      line index. Diagnostic readers (``bernstein audit diagnose``) use this
+      so no reported index can ever count parsed rows rather than physical
+      journal lines, and no finding is derived from a filtered sequence.
+
+    "Malformed" includes *undecodable*. A crash partway through an append can
+    land inside a multi-byte character as easily as between two, and a strict
+    decode would make the same class of crash produce two different outcomes
+    depending on where in the byte stream it stopped: a discarded line index
+    in one case, a bare ``UnicodeDecodeError`` out of the reader in the other.
+    Bytes that are not valid UTF-8 are therefore surfaced through the same two
+    policies as unparsable JSON - discarded by the tolerant reader, raised as
+    :class:`JournalParseError` naming the physical line by the strict one.
+    """
+    if not path.exists():
+        return JournalLoadResult(events=[])
+    with path.open("rb") as raw_file:
+        return _scan_events_from_file(raw_file, strict=strict)
 
 
 def _torn_tail_indices(path: Path) -> tuple[int, ...]:
@@ -1490,6 +2017,7 @@ __all__ = [
     "compute_event_hash",
     "contained_run_journal",
     "load_events",
+    "load_events_from_file",
     "read_sealed_journal_head",
     "rebuild_state",
     "record_dispatch_knob_selection",
