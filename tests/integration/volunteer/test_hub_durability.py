@@ -9,6 +9,8 @@ from __future__ import annotations
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -69,18 +71,85 @@ def _submit(
     assert resp.status_code == 200, f"submit failed: {resp.text}"
 
 
-def _hub_is_ready(url: str, timeout: float = HUB_START_TIMEOUT) -> bool:
-    deadline = time.monotonic() + timeout
+def _wait_for_hub(url: str, process: subprocess.Popen[bytes], phase: str) -> None:
+    started = time.monotonic()
+    deadline = started + HUB_START_TIMEOUT
+    last_probe = "no response observed"
     with httpx.Client(timeout=3.0) as client:
-        while time.monotonic() < deadline:
+        while (remaining := deadline - time.monotonic()) > 0 and process.poll() is None:
             try:
-                resp = client.get(f"{url}/healthz")
-                if resp.status_code == 200:
-                    return True
-            except (httpx.ConnectError, httpx.RemoteProtocolError, OSError):
-                pass
-            time.sleep(0.2)
-    return False
+                response = client.get(f"{url}/healthz", timeout=min(3.0, remaining))
+                if response.status_code == 200:
+                    return
+                last_probe = f"HTTP {response.status_code}"
+            except (httpx.ConnectError, httpx.RemoteProtocolError, OSError) as exc:
+                last_probe = f"{type(exc).__name__}: {exc}"
+            except httpx.RequestError as exc:
+                exc.add_note(f"{phase} hub GET {url}/healthz failed after {time.monotonic() - started:.2f}s")
+                raise
+            time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+    elapsed = time.monotonic() - started
+    raise AssertionError(f"{phase} hub failed readiness after {elapsed:.2f}s; last /healthz probe: {last_probe}")
+
+
+def _log_tail(path: Path) -> str:
+    with path.open("rb") as stream:
+        size = stream.seek(0, 2)
+        stream.seek(max(0, size - 4096))
+        return stream.read(4096).decode("utf-8", errors="replace") or "(empty)"
+
+
+@contextmanager
+def _running_hub(lease_store_path: Path, url: str, phase: str) -> Iterator[None]:
+    stdout_path = lease_store_path.parent / f"{phase}-hub.stdout"
+    stderr_path = lease_store_path.parent / f"{phase}-hub.stderr"
+    with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "bernstein",
+                "volunteer",
+                "hub",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "18765",
+                "--lease-store",
+                str(lease_store_path),
+            ],
+            stdout=stdout,
+            stderr=stderr,
+        )
+    failure: BaseException | None = None
+    try:
+        _wait_for_hub(url, process, phase)
+        yield
+    except BaseException as exc:
+        failure = exc
+        code = process.poll()
+        state = "still running" if code is None else f"exit code {code}"
+        exc.add_note(f"{phase} hub PID {process.pid} before cleanup: {state}")
+        raise
+    finally:
+        try:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+        except (OSError, subprocess.SubprocessError) as cleanup_error:
+            if failure is None:
+                raise
+            failure.add_note(f"{phase} hub cleanup: {cleanup_error}")
+        if failure is not None:
+            for path in (stdout_path, stderr_path):
+                try:
+                    failure.add_note(f"{path.name} tail:\n{_log_tail(path)}")
+                except OSError as log_error:
+                    failure.add_note(f"{path.name} unavailable: {log_error}")
 
 
 class TestHubDurability:
@@ -99,62 +168,17 @@ class TestHubDurability:
         lease_store_path = tmp_path / "leases.jsonl"
         url = "http://127.0.0.1:18765"
 
-        # Start hub as a real subprocess — same code path as the CLI.
-        hub_proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "bernstein",
-                "volunteer",
-                "hub",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "18765",
-                "--lease-store",
-                str(lease_store_path),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-
-        try:
-            assert _hub_is_ready(url), "hub failed to start"
-
+        with _running_hub(lease_store_path, url, "initial"):
             with httpx.Client(base_url=url, timeout=10.0) as client:
                 _, pubkey_pem = _make_keypair()
                 worker_id = _enroll(client, pubkey_pem)
                 _claim(client, "t-restart-durable", worker_id)
                 _submit(client, "t-restart-durable", worker_id)
-        finally:
-            hub_proc.terminate()
-            hub_proc.wait(timeout=10)
 
         # The hub is dead. Verify the lease store file was written.
         assert lease_store_path.exists(), "lease store file was not created"
 
-        # Restart hub with the same lease store path.
-        hub_proc2 = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "bernstein",
-                "volunteer",
-                "hub",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "18765",
-                "--lease-store",
-                str(lease_store_path),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-
-        try:
-            assert _hub_is_ready(url), "hub failed to restart"
-
+        with _running_hub(lease_store_path, url, "restarted"):
             with httpx.Client(base_url=url, timeout=10.0) as client:
                 # Re-enroll with the same keypair (idempotent → same worker_id).
                 enrolled_worker_id = _enroll(client, pubkey_pem)
@@ -168,6 +192,3 @@ class TestHubDurability:
             assert lease.submission.bundle_digest == "sha256:testdigest"
             assert lease.submission.location == "https://example.com/bundle.tar.gz"
             assert lease.worker_id == worker_id, f"worker_id mismatch: lease={lease.worker_id} vs expected={worker_id}"
-        finally:
-            hub_proc2.terminate()
-            hub_proc2.wait(timeout=10)
