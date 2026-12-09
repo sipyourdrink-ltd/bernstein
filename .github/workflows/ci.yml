@@ -1105,11 +1105,12 @@ jobs:
         run: |
           set -euo pipefail
           uv tool install pipx
-          # Expose uv-managed tool shims and pipx's own bin dir on PATH.
-          UV_TOOL_BIN_DIR="$(uv tool dir --bin)"
-          echo "$UV_TOOL_BIN_DIR" >> "$GITHUB_PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$UV_TOOL_BIN_DIR/pipx" ensurepath
+          # The hosted image's shared /opt/pipx tree is not a private install location.
+          smoke_dir="$(mktemp -d "$RUNNER_TEMP/bernstein-pipx.XXXXXX")"
+          echo "PIPX_HOME=$smoke_dir/pipx-home" >> "$GITHUB_ENV"
+          echo "PIPX_BIN_DIR=$smoke_dir/pipx-bin" >> "$GITHUB_ENV"
+          echo "$(uv tool dir --bin)" >> "$GITHUB_PATH"
+          echo "$smoke_dir/pipx-bin" >> "$GITHUB_PATH"
       - name: pipx install the built wheel
         # Install from the wheel, never editable. Editable installs
         # bypass package-data inclusion and entry-point registration -
