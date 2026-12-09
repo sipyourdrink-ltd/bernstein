@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,8 +12,9 @@ from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
-from bernstein.core.models import ModelConfig
+from bernstein.core.models import AgentBackend, ModelConfig
 from bernstein.core.spawner import AgentSpawner
+from bernstein.core.traces import TraceStore, new_trace
 from click.testing import CliRunner
 
 from bernstein.adapters.base import CLIAdapter, SpawnError, SpawnResult
@@ -326,11 +329,11 @@ def test_cli_model_call_invoke_replay_list_show_with_registered_adapter(tmp_path
         _ADAPTERS.pop("spawn-only-test", None)
 
 
-def _refresh_dead_session(tmp_path: Path, session: Any) -> None:
+def _refresh_dead_session(tmp_path: Path, session: Any, spawner: AgentSpawner | None = None) -> None:
     from bernstein.core.agents.agent_lifecycle import refresh_agent_states
 
-    spawner = MagicMock()
-    spawner.check_alive.return_value = False
+    if spawner is None:
+        spawner = MagicMock(check_alive=MagicMock(return_value=False))
     orch = SimpleNamespace(
         _workdir=tmp_path,
         _agents={session.id: session},
@@ -353,6 +356,8 @@ def _refresh_dead_session(tmp_path: Path, session: Any) -> None:
             "_release_task_to_session",
             "_preserve_runner_logs",
             "_write_retry_checkpoint",
+            "_maybe_preserve_worktree",
+            "_handle_orphaned_task_guarded",
             "_dispose_dead_worktree",
             "_reevaluate_pending_death_judgments",
             "_release_orphaned_file_locks",
@@ -386,6 +391,51 @@ def test_refresh_clean_exit_preserves_successful_call(tmp_path: Path) -> None:
     assert final is not None
     assert final.status == "succeeded"
     assert final.output_text == "completed output\n"
+
+
+@pytest.mark.parametrize(("exit_code", "expected_status"), [(0, "succeeded"), (7, "failed")])
+def test_natural_in_process_exit_preserves_recorded_outcome(
+    tmp_path: Path, make_task, monkeypatch: pytest.MonkeyPatch, exit_code: int, expected_status: str
+) -> None:
+    adapter = _SpawnOnlyTestAdapter()
+
+    def spawn(*, workdir: Path, **_: Any) -> SpawnResult:
+        log_path = workdir / "adapter-output.log"
+        program = (
+            "import sys\n"
+            "sys.stdout.buffer.write(('🌱' * 5000 + '\\r\\nworker output\\r\\n').encode('utf-8'))\n"
+            "sys.exit(int(sys.argv[1]))"
+        )
+        with log_path.open("wb") as output:
+            proc = subprocess.Popen([sys.executable, "-c", program, str(exit_code)], stdout=output)
+        return SpawnResult(pid=proc.pid, log_path=log_path, proc=proc)
+
+    monkeypatch.setattr(adapter, "spawn", spawn)
+    spawner = AgentSpawner(
+        adapter,
+        tmp_path / "templates",
+        tmp_path,
+        use_worktrees=False,
+        default_model="fake",
+        backend=AgentBackend.IN_PROCESS,
+    )
+    session = spawner.spawn_for_tasks([make_task(role="backend")])
+    assert spawner._in_process is not None
+    handle = spawner._in_process.active_sessions[session.id]
+    handle.thread.join(timeout=5)
+    assert not handle.thread.is_alive()
+    assert handle.exit_code == exit_code
+
+    _refresh_dead_session(tmp_path, session, spawner)
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None
+    assert (session.exit_code, record.status) == (exit_code, expected_status)
+    assert record.output_text == ("🌱" * 5000 + "\nworker output\n")[-4096:]
+    assert record.error == (f"process exited with status {exit_code}" if exit_code else "")
+
+    spawner._finalize_cooperative_stop(session)
+    spawner._finalize_cooperative_stop(session)
+    assert ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id) == record
 
 
 @pytest.mark.parametrize("cleanup_exit", [-15, 143])
@@ -545,6 +595,9 @@ def test_resume_registers_call_before_launch_and_finalizes(tmp_path: Path, make_
         else:
             session = spawner.spawn_for_resume([task], worktree_path=worktree, changed_files=[])
             assert session.model_call_id
+            assert {t.model_call_id for t in TraceStore(tmp_path / ".sdd" / "traces").read_by_task(task.id)} == {
+                session.model_call_id
+            }
             spawner.reap_completed_agent(session, skip_merge=True)
     records = ModelCallLedger(tmp_path / ".sdd").list_records()
     assert len(records) == 1
@@ -602,6 +655,9 @@ def test_bridge_registers_each_attempt_and_finalizes(tmp_path: Path, make_task, 
         else:
             session = spawner.spawn_for_tasks([task])
             assert session.model_call_id
+            assert {t.model_call_id for t in TraceStore(tmp_path / ".sdd" / "traces").read_by_task(task.id)} == {
+                session.model_call_id
+            }
             if fails:
                 assert session.model_call_id != bridge.call_id
             else:
@@ -680,3 +736,189 @@ def test_durable_cost_rows_join_model_calls_without_double_charging(
     if not live_first:
         assert row.cost_tags["response_profile"] == "terse"
         assert row.cost_tags["profile_content_sha256"] == "f" * 64
+
+
+@pytest.mark.parametrize("live_first", [True, False])
+def test_sessionless_completion_joins_the_assigned_attempt_after_restart(
+    tmp_path: Path, make_task, live_first: bool
+) -> None:
+    _check_recovered_attempt(tmp_path, make_task, live_first=live_first, batch=False)
+
+
+def test_sessionless_batch_completion_reuses_the_shared_sidecar_account(tmp_path: Path, make_task) -> None:
+    _check_recovered_attempt(tmp_path, make_task, live_first=True, batch=True)
+
+
+@pytest.mark.parametrize("live_first", [True, False])
+def test_reaped_batch_keeps_its_primary_account_after_secondary_trace_rotation(
+    tmp_path: Path, make_task, live_first: bool
+) -> None:
+    _check_recovered_attempt(tmp_path, make_task, live_first=live_first, batch=True, archive_trace=True)
+
+
+@pytest.mark.parametrize("live_first", [True, False])
+def test_reaped_batch_charges_one_runner_sidecar_when_all_trace_copies_are_archived(
+    tmp_path: Path, make_task, live_first: bool
+) -> None:
+    _check_recovered_attempt(
+        tmp_path, make_task, live_first=live_first, batch=True, archive_trace=True, archive_all=True
+    )
+
+
+def test_sessionless_completion_keeps_prior_usage_identity_without_dispatch_trace(tmp_path: Path, make_task) -> None:
+    _check_recovered_attempt(tmp_path, make_task, live_first=True, batch=False, archive_trace=True)
+
+
+def _check_recovered_attempt(
+    tmp_path: Path, make_task, *, live_first: bool, batch: bool, archive_trace: bool = False, archive_all: bool = False
+) -> None:
+    from bernstein.core.orchestrator import Orchestrator
+
+    from bernstein.core.cost.cost_tracker import CostTracker, estimate_cost
+    from bernstein.core.observability.metric_collector import MetricsCollector
+    from bernstein.core.tasks.task_lifecycle import _record_completion_metrics
+
+    sdd = tmp_path / ".sdd"
+    task = make_task(id="primary", role="backend")
+    completed_task = make_task(id="secondary", role="backend") if batch else task
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(), tmp_path / "templates", tmp_path, use_worktrees=False, default_model="sonnet"
+    )
+    session = spawner.spawn_for_tasks([task, completed_task] if batch else [task])
+    completed_task.assigned_agent = session.id
+    trace_store = TraceStore(sdd / "traces")
+    accepted_trace = trace_store.read_for_dispatch(completed_task.id, session.id)
+    assert accepted_trace is not None
+    accepted_direct = sdd / "traces" / f"trace-{accepted_trace.trace_id}.json"
+    spawner.reap_completed_agent(session, skip_merge=True)
+    # A newer trace for the same task belongs to a different dispatch.
+    other = spawner.spawn_for_tasks([completed_task])
+    assert other.model_call_id != session.model_call_id
+    spawner.reap_completed_agent(other, skip_merge=True)
+    if archive_trace:
+        traces_dir = sdd / "traces"
+        if not batch:
+            # Remove both copies of this single-task dispatch so this control
+            # still exercises the fallback to a retained, reopened cost row.
+            accepted_direct.rename(accepted_direct.with_suffix(".archived"))
+        trace_log = traces_dir / f"{completed_task.id}.jsonl"
+        trace_log.rename(trace_log.with_suffix(".archived"))
+        if archive_all:
+            for remaining in [*traces_dir.glob("trace-*.json"), *traces_dir.glob("*.jsonl")]:
+                remaining.rename(remaining.with_suffix(remaining.suffix + ".archived"))
+    runtime = sdd / "runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    (runtime / f"{session.id}.tokens").write_text('{"in":1000,"out":200}\n')
+    tracker_id = "reaped-attempt"
+    orch = SimpleNamespace(
+        _workdir=tmp_path,
+        _agents={},
+        _cost_tracker=CostTracker(run_id=tracker_id),
+        _config=SimpleNamespace(max_cost_per_agent=0),
+        _post_bulletin=MagicMock(),
+        _convergence_guard=None,
+    )
+    collector = MetricsCollector(sdd / "metrics")
+    if not batch:
+        collector.start_task(completed_task.id, "backend", model="sonnet", provider="test")
+
+    def live_sample() -> None:
+        # Deliver the values captured from the live execution in either order.
+        orch._agents = {session.id: session}
+        Orchestrator._record_live_costs(orch)
+        orch._agents = {}
+
+    def recovered_completion() -> None:
+        with (
+            patch("bernstein.core.tasks.task_lifecycle.get_collector", return_value=collector),
+            patch("bernstein.core.tasks.task_lifecycle.CompletionBudget"),
+        ):
+            _record_completion_metrics(orch, completed_task, None, True, None, None, True)
+
+    first, second = (live_sample, recovered_completion) if live_first else (recovered_completion, live_sample)
+    first()
+    orch._cost_tracker = CostTracker.load(sdd, tracker_id)
+    assert orch._cost_tracker is not None
+    second()
+    orch._cost_tracker = CostTracker.load(sdd, tracker_id)
+    assert orch._cost_tracker is not None
+    recovered_completion()
+    restored = CostTracker.load(sdd, tracker_id)
+    assert restored is not None
+    assert restored.spent_usd == pytest.approx(estimate_cost("sonnet", 1000, 200))
+    [row] = restored.usages
+    assert (row.agent_id, row.input_tokens, row.output_tokens) == (session.id, 1000, 200)
+    if archive_trace and not live_first and not row.cost_tags.get("model_call_id"):
+        # No accepted trace or earlier cost row remains to identify the model.
+        # For this two-task fixture both possible task indexes must be absent.
+        assert not accepted_direct.exists()
+        assert trace_store.read_for_dispatch(task.id, session.id) is None
+        assert trace_store.read_for_dispatch(completed_task.id, session.id) is None
+        assert (row.task_id, row.model) == (completed_task.id, "unknown")
+    else:
+        assert (row.task_id, row.model, row.cost_tags.get("model_call_id")) == (
+            task.id,
+            "sonnet",
+            session.model_call_id,
+        )
+        call = ModelCallLedger(sdd).get_record(row.cost_tags["model_call_id"])
+        assert call is not None and call.journal_entry_id == row.task_id
+
+
+def test_legacy_dispatch_trace_preserves_known_model_without_borrowing_another_call(tmp_path: Path, make_task) -> None:
+    from bernstein.core.cost.cost_tracker import CostTracker
+    from bernstein.core.observability.metric_collector import MetricsCollector
+    from bernstein.core.tasks.task_lifecycle import _record_completion_metrics
+
+    task = make_task(role="backend")
+    task.assigned_agent = "legacy-agent"
+    sdd = tmp_path / ".sdd"
+    traces = TraceStore(sdd / "traces")
+    legacy = new_trace("legacy-agent", [task.id], "backend", "sonnet", "")
+    assert "model_call_id" not in legacy.to_dict()
+    traces.write(legacy)
+    other = new_trace("different-agent", [task.id], "backend", "opus", "")
+    other.model_call_id = "unrelated-call"
+    traces.write(other)
+    runtime = sdd / "runtime"
+    runtime.mkdir(parents=True)
+    (runtime / "legacy-agent.tokens").write_text('{"in":1000,"out":200}\n')
+    orch = SimpleNamespace(_workdir=tmp_path, _cost_tracker=CostTracker(run_id="legacy"), _convergence_guard=None)
+    with (
+        patch("bernstein.core.tasks.task_lifecycle.get_collector", return_value=MetricsCollector(sdd / "metrics")),
+        patch("bernstein.core.tasks.task_lifecycle.CompletionBudget"),
+    ):
+        _record_completion_metrics(orch, task, None, True, None, None, True)
+    restored = CostTracker.load(sdd, "legacy")
+    assert restored is not None
+    [row] = restored.usages
+    assert (row.agent_id, row.model, row.input_tokens, row.output_tokens) == ("legacy-agent", "sonnet", 1000, 200)
+    assert "model_call_id" not in row.cost_tags
+
+
+def test_archived_cost_trace_requires_one_attributable_identity(tmp_path: Path) -> None:
+    from bernstein.core.tasks.task_lifecycle import _find_cost_dispatch_trace
+
+    store = TraceStore(tmp_path)
+    original = new_trace("assigned", ["first", "secondary"], "backend", "sonnet", "")
+    original.model_call_id = "accepted-one"
+    store.write(original)
+    unrelated = new_trace("different", ["secondary"], "backend", "opus", "")
+    unrelated.model_call_id = "another-agent"
+    store.write(unrelated)
+    (tmp_path / "secondary.jsonl").rename(tmp_path / "secondary.first-archive")
+    direct = tmp_path / f"trace-{original.trace_id}.json"
+    direct.rename(direct.with_suffix(".archived"))
+    # Only the primary task's index still links the original batch and call.
+    recovered = _find_cost_dispatch_trace(tmp_path, "secondary", "assigned")
+    assert recovered is not None and recovered.model_call_id == "accepted-one"
+    direct.with_suffix(".archived").rename(direct)
+    (tmp_path / "first.jsonl").rename(tmp_path / "first.archived")
+    recovered = _find_cost_dispatch_trace(tmp_path, "secondary", "assigned")
+    assert recovered is not None and recovered.model_call_id == "accepted-one"
+
+    contradictory = new_trace("assigned", ["other-primary", "secondary"], "backend", "opus", "")
+    contradictory.model_call_id = "accepted-two"
+    store.write(contradictory)
+    (tmp_path / "secondary.jsonl").rename(tmp_path / "secondary.second-archive")
+    assert _find_cost_dispatch_trace(tmp_path, "secondary", "assigned") is None

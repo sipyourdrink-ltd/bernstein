@@ -419,8 +419,24 @@ def list_users(
             scim_type="invalidFilter",
         )
 
+    from bernstein.core.security.tenant_gate import (
+        identity_accessible_in_tenant,
+        resolve_request_effective_tenant,
+    )
+
+    try:
+        effective_tenant = resolve_request_effective_tenant(request)
+    except PermissionError as exc:
+        return _scim_error(403, str(exc))
+    except LookupError as exc:
+        return _scim_error(404, str(exc), scim_type="invalidValue")
+
+    app = request.scope.get("app") or getattr(request, "app", None)
     store: Any = identity_store_for_request(request)
-    identities: list[Any] = sorted(store.list_identities(), key=_principal_sort_key)
+    identities: list[Any] = sorted(
+        (i for i in store.list_identities() if identity_accessible_in_tenant(app, i, effective_tenant)),
+        key=_principal_sort_key,
+    )
 
     start = max(startIndex, 1)
     page_size = len(identities) if count is None else max(count, 0)

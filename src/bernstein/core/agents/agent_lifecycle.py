@@ -630,9 +630,9 @@ def _handle_dead_agent(orch: Any, session: AgentSession, tasks_snapshot: dict[st
     _preserve_runner_logs(orch, session)
     workdir = getattr(orch, "_workdir", None)
     if isinstance(workdir, Path):
-        from bernstein.core.cost.model_call_ledger import finalize_session_model_call
+        from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
 
-        finalize_session_model_call(workdir / ".sdd", session, execution_succeeded=session.exit_code == 0)
+        finalize_session_model_call_on_cleanup(workdir / ".sdd", session, execution_succeeded=session.exit_code == 0)
     # issue #5844: record the checkpointed-retry reference before any of this
     # session's tasks reach a retry decision below, and before _dispose_dead_worktree
     # touches the worktree.

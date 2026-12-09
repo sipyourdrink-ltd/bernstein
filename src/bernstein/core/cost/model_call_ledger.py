@@ -45,6 +45,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import stat
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -387,41 +389,53 @@ class ModelCallLedger:
     # -- reading ---------------------------------------------------------
 
     def _ensure_loaded(self) -> None:
-        """Load rows from disk once."""
+        """Read a committed snapshot, including from existing read-only copies."""
         if self._loaded:
             return
+        # Normal writers create the sidecar before touching the data. A fresh
+        # reader waits for the row sync (or rollback) before caching it.
+        if not os.access(self._lock_path, os.W_OK):
+            self._reload()
+            # A first writer may have created the sidecar while this older
+            # snapshot was being read. If so, wait for its committed view.
+            if not os.access(self._lock_path, os.W_OK):
+                return
+        with cross_process_lock(self._lock_path):
+            self._reload()
+
+    def _reload(self) -> None:
+        """Reload the snapshot. A writer calls this with the sidecar locked."""
+        self._loaded = False
         self._records = []
         self._refusals = []
-        if self._path.exists():
+        try:
+            lines = self._path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            lines = []
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
             try:
-                lines = self._path.read_text().splitlines()
-            except OSError as exc:
-                logger.warning("model call ledger: failed to read %s: %s", self._path, exc)
-                lines = []
-            for line in lines:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    parsed: Any = json.loads(stripped)
-                except json.JSONDecodeError as exc:
-                    logger.debug("model call ledger: skipping malformed row: %s", exc)
-                    continue
-                if not isinstance(parsed, dict):
-                    continue
-                row = _as_object(parsed)
-                kind = row.get("kind")
-                if kind == _ROW_KIND_RECORD:
-                    self._upsert_in_memory(ModelCallRecord.from_dict(_as_object(row.get("record"))))
-                elif kind == _ROW_KIND_REFUSAL:
-                    self._refusals.append(
-                        TransitionRefusal(
-                            record_id=str(row.get("record_id", "")),
-                            from_status=str(row.get("from_status", "")),
-                            to_status=str(row.get("to_status", "")),
-                            at=float(row.get("at", 0.0)),
-                        )
+                parsed: Any = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                logger.debug("model call ledger: skipping malformed row: %s", exc)
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            row = _as_object(parsed)
+            kind = row.get("kind")
+            if kind == _ROW_KIND_RECORD:
+                self._upsert_in_memory(ModelCallRecord.from_dict(_as_object(row.get("record"))))
+            elif kind == _ROW_KIND_REFUSAL:
+                self._refusals.append(
+                    TransitionRefusal(
+                        record_id=str(row.get("record_id", "")),
+                        from_status=str(row.get("from_status", "")),
+                        to_status=str(row.get("to_status", "")),
+                        at=float(row.get("at", 0.0)),
                     )
+                )
         self._loaded = True
 
     def list_records(self, *, limit: int = 100) -> list[ModelCallRecord]:
@@ -507,7 +521,7 @@ class ModelCallLedger:
                 from ``record.status``.
         """
         with cross_process_lock(self._lock_path):
-            self._loaded = False
+            self._reload()
             current = self.get_record(record.id) or record
             return self._transition(current, to_status)
 
@@ -520,9 +534,8 @@ class ModelCallLedger:
                 to_status=to_status,
                 at=time.time(),
             )
-            self._ensure_loaded()
-            self._refusals.append(refusal)
             self._append_row({"kind": _ROW_KIND_REFUSAL, **refusal.to_dict()})
+            self._refusals.append(refusal)
             logger.warning(
                 "model call ledger: refused transition %s -> %s on record %s",
                 record.status,
@@ -679,9 +692,15 @@ class ModelCallLedger:
             input_text=input_text,
             journal_entry_id=journal_entry_id,
         )
-        running = self.transition(record, "running")
-        self._store(running)
-        return running
+        return self._start_call(record)
+
+    def _start_call(self, record: ModelCallRecord) -> ModelCallRecord:
+        """Commit admission before publishing the ID or invoking the adapter."""
+        with cross_process_lock(self._lock_path):
+            self._reload()
+            running = self._transition(self.get_record(record.id) or record, "running")
+            self._store_locked(running)
+            return running
 
     def finish_call(
         self,
@@ -692,7 +711,7 @@ class ModelCallLedger:
     ) -> ModelCallRecord:
         """Finalize a running call, refusing stale terminal snapshots."""
         with cross_process_lock(self._lock_path):
-            self._loaded = False
+            self._reload()
             current = self.get_record(running.id) or running
             return self._finish_call(current, output_text=output_text, error=error)
 
@@ -704,17 +723,16 @@ class ModelCallLedger:
         error: str,
     ) -> ModelCallRecord:
         """Check and persist a terminal transition under the ledger lock."""
-        if error:
-            terminal = replace(
-                self._transition(running, "failed"),
-                error=error,
-            )
-        else:
-            terminal = replace(
-                self._transition(running, "succeeded"),
-                output_text=output_text,
-            )
-        self._store_locked(terminal)
+        terminal = replace(
+            self._transition(running, "failed" if error else "succeeded"),
+            output_text=output_text,
+            error=error,
+        )
+        try:
+            self._store_locked(terminal)
+        except OSError as exc:
+            exc.add_note(f"Model call {running.id}: check the stored status before retrying finalization by ID")
+            raise
         return terminal
 
     def finalize_call(
@@ -733,7 +751,7 @@ class ModelCallLedger:
         if not record_id:
             return None
         with cross_process_lock(self._lock_path):
-            self._loaded = False
+            self._reload()
             current = self.get_record(record_id)
             if current is None:
                 return None
@@ -802,11 +820,15 @@ class ModelCallLedger:
 
     def _run(self, record: ModelCallRecord, call: Callable[[], str]) -> ModelCallRecord:
         """Drive *record* through the status graph around *call*."""
-        running = self.transition(record, "running")
+        running = self._start_call(record)
         try:
             output = call()
-        except Exception as exc:
-            self.finish_call(running, error=f"{type(exc).__name__}: {exc}")
+        except BaseException as exc:
+            try:
+                self.finish_call(running, error=f"{type(exc).__name__}: {exc}")
+            except Exception:
+                exc.add_note(f"Model call {running.id}: terminal persistence failed")
+                logger.exception("Could not finalize failed model call %s; retry finalization by ID", running.id)
             raise
         return self.finish_call(running, output_text=output)
 
@@ -820,23 +842,56 @@ class ModelCallLedger:
     def _store(self, record: ModelCallRecord) -> None:
         """Serialize record appends with terminal load/check/write operations."""
         with cross_process_lock(self._lock_path):
-            self._loaded = False
+            self._reload()
             self._store_locked(record)
 
     def _store_locked(self, record: ModelCallRecord) -> None:
         """Append a row while the caller holds the ledger lock."""
-        self._ensure_loaded()
-        self._upsert_in_memory(record)
         self._append_row({"kind": _ROW_KIND_RECORD, "record": record.to_dict()})
+        self._upsert_in_memory(record)
 
     def _append_row(self, row: dict[str, Any]) -> None:
-        """Append one JSON row to the ledger file."""
+        """Commit a private JSONL row under the sidecar lock before publishing it."""
+        payload = (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self._path, flags, 0o600)
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            with self._path.open("a") as handle:
-                handle.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
-        except OSError as exc:
-            logger.warning("model call ledger: failed to write %s: %s", self._path, exc)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError(f"Model call ledger must be a regular, singly linked file: {self._path}")
+            if hasattr(os, "fchmod") and stat.S_IMODE(info.st_mode) & 0o077:
+                os.fchmod(fd, stat.S_IMODE(info.st_mode) & 0o600)
+            if info.st_size:
+                # An older copy or interrupted append may end without a
+                # newline. Keep that last physical row apart from the new one.
+                os.lseek(fd, -1, os.SEEK_END)
+                if os.read(fd, 1) != b"\n":
+                    payload = b"\n" + payload
+            try:
+                if os.write(fd, payload) != len(payload):
+                    raise OSError(f"Short write to model call ledger {self._path}")
+                os.fsync(fd)
+                if info.st_size == 0 and os.name == "posix":
+                    # The sidecar may have created .sdd/runtime on first use.
+                    # Sync the directory entries from the ledger to the workspace.
+                    for parent in (self._path.parent, self._sdd_dir, self._sdd_dir.parent):
+                        directory = os.open(parent, os.O_RDONLY)
+                        try:
+                            os.fsync(directory)
+                        finally:
+                            os.close(directory)
+            except BaseException as exc:
+                # The writer lock covers append, sync, and rollback. Even an
+                # observed sync failure can leave the new bytes visible.
+                try:
+                    os.ftruncate(fd, info.st_size)
+                    os.fsync(fd)
+                except OSError as rollback_error:
+                    self._loaded = False
+                    exc.add_note(f"Could not confirm ledger rollback for {self._path}: {rollback_error}")
+                raise
+        finally:
+            os.close(fd)
 
 
 def _validate_adapter_parameters(adapter: Any, parameters: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -886,6 +941,23 @@ def begin_adapter_call(
     )
 
 
+def _session_output_tail(log_path: str) -> str:
+    """Read at most four UTF-8 bytes per retained character, normalizing newlines as in text mode."""
+    max_chars = 4096
+    path = Path(log_path)
+    try:
+        if path.is_file():
+            with path.open("rb") as stream:
+                size = stream.seek(0, os.SEEK_END)
+                max_bytes = max_chars * 4
+                stream.seek(max(0, size - max_bytes))
+                tail = stream.read(max_bytes).decode("utf-8", errors="replace")
+                return tail.replace("\r\n", "\n").replace("\r", "\n")[-max_chars:]
+    except OSError:
+        pass
+    return ""
+
+
 def finalize_session_model_call(
     sdd_dir: Path,
     session: Any,
@@ -899,31 +971,44 @@ def finalize_session_model_call(
         return None
 
     resolved_error = error
+    exit_code = getattr(session, "exit_code", None)
     if not resolved_error and not execution_succeeded:
         abort_reason = getattr(session, "abort_reason", "")
         abort_detail = getattr(session, "abort_detail", "")
-        exit_code = getattr(session, "exit_code", None)
         if isinstance(abort_reason, str) and abort_reason:
             resolved_error = abort_detail if isinstance(abort_detail, str) and abort_detail else abort_reason
         elif isinstance(exit_code, int) and exit_code != 0:
             resolved_error = f"exit_code={exit_code}"
 
     output_text = ""
-    if not resolved_error:
+    if not resolved_error or (not error and isinstance(exit_code, int)):
         log_path_raw = getattr(session, "log_path", "")
         if isinstance(log_path_raw, str) and log_path_raw:
-            try:
-                log_file = Path(log_path_raw)
-                if log_file.is_file():
-                    output_text = log_file.read_text(errors="replace")[-4096:]
-            except OSError:
-                output_text = ""
-        if not output_text:
-            finish_reason = getattr(session, "finish_reason", "")
-            output_text = finish_reason if isinstance(finish_reason, str) and finish_reason else "completed"
+            output_text = _session_output_tail(log_path_raw)
+    if not resolved_error and not output_text:
+        finish_reason = getattr(session, "finish_reason", "")
+        output_text = finish_reason if isinstance(finish_reason, str) and finish_reason else "completed"
 
     return ModelCallLedger(sdd_dir).finalize_call(
         model_call_id,
         output_text=output_text,
         error=resolved_error,
     )
+
+
+def finalize_session_model_call_on_cleanup(
+    sdd_dir: Path,
+    session: Any,
+    *,
+    error: str = "",
+    execution_succeeded: bool = False,
+) -> None:
+    """Keep cleanup and orphan recovery running if the terminal record cannot be stored."""
+    try:
+        finalize_session_model_call(sdd_dir, session, error=error, execution_succeeded=execution_succeeded)
+    except Exception:
+        logger.exception(
+            "Could not finalize model call %s for session %s; retry finalization by ID",
+            getattr(session, "model_call_id", ""),
+            getattr(session, "id", ""),
+        )

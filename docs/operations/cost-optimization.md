@@ -212,6 +212,35 @@ The run emits warnings at the spending thresholds described above. Use the
 cost commands in this guide to inspect spend, and see
 [OTLP export](../observability/otlp-export.md) for telemetry configuration.
 
+To inspect an existing call, copy its `id` from the first command into the second.
+
+```bash
+bernstein cost model-call list --sdd-dir .sdd --limit 1
+bernstein cost model-call show --sdd-dir .sdd --record-id 'ID_FROM_LIST'
+```
+
+The ledger syncs a `running` row before a recorded adapter call or replay
+starts, and before a spawn publishes its model-call ID. An admission write
+error stops that launch. On POSIX the ledger creates its prompt/output file
+with owner-only permissions and restricts older files on their next append.
+If a terminal write fails during session cleanup, the log names the call ID
+and cleanup continues. After restoring storage, check the recorded status and
+retry a known outcome with `ModelCallLedger.finalize_call(id, ...)`.
+
+On a natural in-process exit, a zero exit code produces `status: succeeded`.
+A nonzero exit produces `status: failed` and an exit diagnostic in `error`.
+When the adapter supplies a readable output log, `output_text` retains its
+last 4,096 characters. A failed call with no available output has an empty
+`output_text`. An older record reporting an unknown exit cannot establish
+the worker's actual exit code.
+
+After a worker has been reaped, completion accounting uses the trace for the
+assigned agent and task to recover the model and model-call ID. A live usage
+sample and a later completion report then count the same cumulative tokens
+once, including when a batch shares one worker's token log. An older trace can
+still identify the model. A retained usage row can supply a missing call ID
+when it identifies a single matching attempt.
+
 ## Cost comparison: Bernstein vs. manual
 
 For a typical 50-task feature:

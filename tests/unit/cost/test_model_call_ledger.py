@@ -69,7 +69,7 @@ class TestRecordIdentity:
         assert record.started_at >= record.created_at
         assert record.finished_at >= record.started_at
 
-        # Exactly one record on disk, and it round-trips through JSONL.
+        # An invocation has one logical ID throughout its durable lifecycle.
         stored = ledger.list_records()
         assert len(stored) == 1
         assert stored[0] == record
@@ -79,8 +79,11 @@ class TestRecordIdentity:
             for line in (tmp_path / ".sdd" / "runtime" / "model_calls.jsonl").read_text().splitlines()
             if line.strip()
         ]
-        assert len(rows) == 1
-        assert rows[0]["kind"] == "model_call"
+        assert [(row["kind"], row["record"]["id"], row["record"]["status"]) for row in rows] == [
+            ("model_call", record.id, "running"),
+            ("model_call", record.id, "succeeded"),
+        ]
+        assert rows[-1]["record"]["output_text"] == record.output_text
 
     def test_content_hash_is_stable_for_identical_inputs(self) -> None:
         """The hash covers call identity only, independent of key order."""

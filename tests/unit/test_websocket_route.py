@@ -51,8 +51,8 @@ class TestWebSocketIntegration:
     def test_sse_bus_message_format_for_ws(self) -> None:
         """Verify that SSEBus messages parse correctly for WebSocket relay."""
         bus = SSEBus()
-        queue = bus.subscribe()
-        bus.publish("task_update", json.dumps({"id": "t1", "status": "done"}))
+        queue = bus.subscribe(tenant_id="default")
+        bus.publish("task_update", json.dumps({"id": "t1", "status": "done"}), tenant_id="default")
 
         raw = queue.get_nowait()
         parsed = _parse_sse_message(raw)
@@ -64,11 +64,11 @@ class TestWebSocketIntegration:
     def test_multiple_events_parse_correctly(self) -> None:
         """Multiple different events should all parse correctly."""
         bus = SSEBus()
-        queue = bus.subscribe()
+        queue = bus.subscribe(tenant_id="default")
 
-        bus.publish("task_update", '{"id": "t1"}')
-        bus.publish("agent_update", '{"agent": "a1"}')
-        bus.publish("heartbeat")
+        bus.publish("task_update", '{"id": "t1"}', tenant_id="default")
+        bus.publish("agent_update", '{"agent": "a1"}', tenant_id="default")
+        bus.publish_heartbeat()
 
         events = []
         while not queue.empty():

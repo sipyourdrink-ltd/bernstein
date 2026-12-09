@@ -36,12 +36,20 @@ from bernstein.core.models import (
     Task,
 )
 from bernstein.core.protocols.a2a.server_receipts import build_receipt_issuer
+from bernstein.core.security.tenanting import (
+    DEFAULT_TENANT_ID,
+    normalize_tenant_id,
+    try_normalize_tenant_id,
+)
 from bernstein.core.server.access_log import StructuredAccessLogMiddleware
 from bernstein.core.server.json_logging import setup_json_logging
 from bernstein.core.server.server_middleware import (
     CrashGuardMiddleware,
     IPAllowlistMiddleware,
+    LoopbackHostMiddleware,
     ReadOnlyMiddleware,
+    WebSocketAdmissionEndpoint,
+    WebSocketAdmissionMiddleware,
 )
 from bernstein.core.server.server_models import (
     A2AArtifactResponse,
@@ -58,6 +66,8 @@ from bernstein.core.tasks.task_store import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
+    from starlette.requests import HTTPConnection
 
     from bernstein.core.fleet import FleetAggregator
 
@@ -134,69 +144,37 @@ class ContentLengthMiddleware:
             )
             return
 
-        # Streaming enforcement: when the client omits Content-Length (e.g.
-        # chunked transfer encoding), wrap the receive channel so we tally
-        # bytes and reject once the cap is crossed.  This guarantees the cap
-        # cannot be bypassed by omitting the header.
-        max_bytes = self._max_body_bytes
-        seen_bytes = 0
-        cap_exceeded = False
-
-        async def limited_receive() -> Any:
-            nonlocal seen_bytes, cap_exceeded
+        # Validate the complete write body before the handler can consume it
+        # or act on a partial request. Retain at most the configured byte cap.
+        body = bytearray()
+        while True:
             message = await receive()
-            if message.get("type") == "http.request":
-                chunk = message.get("body", b"")
-                if chunk:
-                    seen_bytes += len(chunk)
-                    if seen_bytes > max_bytes:
-                        cap_exceeded = True
-            return message
-
-        # Track whether the wrapped app has started its response so we don't
-        # double-send if the body overflow is detected after headers were sent.
-        response_started = False
-        response_finished = False
-
-        async def wrapped_send(message: Any) -> None:
-            nonlocal response_started, response_finished
-            if response_finished:
-                # Inner app is still trying to send after we've already
-                # emitted our 413 - drop its messages on the floor.
+            if message["type"] == "http.disconnect":
                 return
-            msg_type = message.get("type")
-            if msg_type == "http.response.start":
-                if cap_exceeded:
-                    # Body already crossed the cap - discard the inner app's
-                    # response and emit our 413 instead.
-                    await self._send_json(
-                        send,
-                        413,
-                        {
-                            "detail": (f"Request body {seen_bytes} bytes exceeds {self._max_body_bytes}-byte limit"),
-                        },
-                    )
-                    response_started = True
-                    response_finished = True
-                    return
-                response_started = True
-            elif msg_type == "http.response.body" and cap_exceeded:
-                # Shouldn't happen (we already finished), but guard anyway.
-                return
-            await send(message)
-
-        try:
-            await self.app(scope, limited_receive, wrapped_send)
-        finally:
-            if cap_exceeded and not response_started:
-                # Inner app finished without emitting a response - send 413.
+            chunk = message.get("body", b"")
+            seen_bytes = len(body) + len(chunk)
+            if seen_bytes > self._max_body_bytes:
                 await self._send_json(
                     send,
                     413,
-                    {
-                        "detail": (f"Request body {seen_bytes} bytes exceeds {self._max_body_bytes}-byte limit"),
-                    },
+                    {"detail": f"Request body {seen_bytes} bytes exceeds {self._max_body_bytes}-byte limit"},
                 )
+                return
+            body.extend(chunk)
+            if not message.get("more_body", False):
+                break
+
+        buffered: bytes | None = bytes(body)
+        del body, chunk, message
+
+        async def validated_receive() -> Any:
+            nonlocal buffered
+            if buffered is None:
+                return await receive()
+            payload, buffered = buffered, None
+            return {"type": "http.request", "body": payload, "more_body": False}
+
+        await self.app(scope, validated_receive, send)
 
     @staticmethod
     async def _send_json(send: Any, status: int, body: dict[str, Any]) -> None:
@@ -403,6 +381,7 @@ class SSEBus:
         self._subscriber_last_read: dict[int, float] = {}
         # map queue id -> owning IP so per-IP accounting works
         self._subscriber_ip: dict[int, str] = {}
+        self._subscriber_tenant: dict[int, str] = {}
         self._task_subscriptions: dict[int, tuple[str, str, frozenset[str]]] = {}
         self._max_buffer = max_buffer
         self._stale_timeout_s = stale_timeout_s
@@ -468,33 +447,67 @@ class SSEBus:
     def subscribe(
         self,
         *,
+        tenant_id: str,
         client_ip: str | None = None,
         task_role: str | None = None,
-        tenant_id: str = "default",
         task_ids: frozenset[str] = frozenset(),
     ) -> asyncio.Queue[str]:
-        """Create a new subscriber queue.
+        """Create a new tenant-scoped subscriber queue.
 
         Args:
+            tenant_id: Required tenant identifier for this subscriber. No
+                default is permitted; transports must resolve the caller's
+                tenant via :meth:`subscribe_for_connection`.
             client_ip: Optional remote IP string. When provided, the
                 connection is subject to the reconnect-frequency
                 limiter and the per-IP buffer budget. ``None`` opts out
                 (used by synthetic callers - heartbeat loop, unit tests).
+            task_role: Optional role filter for ``/events/tasks`` streams.
+            task_ids: Optional allowed task-id filter for role streams.
 
         Raises:
-            PermissionError: If *client_ip* has exceeded the reconnect
-                limit and is currently in cooldown.
+            ValueError: If *tenant_id* is missing, blank, or invalid.
+            SSEReconnectRateLimitError: If *client_ip* has exceeded the
+                reconnect limit and is currently in cooldown.
         """
+        if not isinstance(tenant_id, str) or not tenant_id.strip():  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueError("SSEBus.subscribe requires a non-empty tenant_id")
+        normalized_tenant = normalize_tenant_id(tenant_id)
         if client_ip is not None and not self._record_connect_attempt(client_ip):
-            raise PermissionError(f"SSE reconnect rate limit exceeded for {client_ip}")
+            raise SSEReconnectRateLimitError(f"SSE reconnect rate limit exceeded for {client_ip}")
         queue: asyncio.Queue[str] = asyncio.Queue(maxsize=self._max_buffer)
         self._subscribers.append(queue)
+        self._subscriber_tenant[id(queue)] = normalized_tenant
         if task_role is not None:
-            self._task_subscriptions[id(queue)] = (task_role, tenant_id, task_ids)
+            self._task_subscriptions[id(queue)] = (task_role, normalized_tenant, task_ids)
         self._subscriber_last_read[id(queue)] = time.time()
         if client_ip is not None:
             self._subscriber_ip[id(queue)] = client_ip
         return queue
+
+    def subscribe_for_connection(
+        self,
+        connection: HTTPConnection,
+        *,
+        client_ip: str | None = None,
+        task_role: str | None = None,
+        task_ids: frozenset[str] = frozenset(),
+    ) -> asyncio.Queue[str]:
+        """Resolve *connection*'s tenant via the shared HTTP gate and subscribe.
+
+        Every stream transport (SSE, WebSocket, cost stream, role task stream)
+        must subscribe through this single gate so no transport can invent its
+        own default tenant.
+        """
+        from bernstein.core.security.tenant_gate import resolve_request_effective_tenant
+
+        effective_tenant = resolve_request_effective_tenant(connection)
+        return self.subscribe(
+            tenant_id=effective_tenant,
+            client_ip=client_ip,
+            task_role=task_role,
+            task_ids=task_ids,
+        )
 
     def unsubscribe(self, queue: asyncio.Queue[str]) -> None:
         """Remove a subscriber queue."""
@@ -502,6 +515,7 @@ class SSEBus:
             self._subscribers.remove(queue)
         self._subscriber_last_read.pop(id(queue), None)
         self._subscriber_ip.pop(id(queue), None)
+        self._subscriber_tenant.pop(id(queue), None)
         self._task_subscriptions.pop(id(queue), None)
 
     def mark_read(self, queue: asyncio.Queue[str]) -> None:
@@ -528,21 +542,62 @@ class SSEBus:
 
     # ---- publish ----------------------------------------------------------
 
+    def publish_heartbeat(self, data: str = "{}") -> None:
+        """Broadcast a system-wide keepalive heartbeat to every active subscriber."""
+        self._deliver(
+            event_type="heartbeat",
+            data=data,
+            event_tenant=None,
+            broadcast=True,
+        )
+
     def publish(
         self,
         event_type: str,
         data: str = "{}",
         *,
+        tenant_id: str,
         task_role: str | None = None,
-        tenant_id: str | None = None,
         task_id: str | None = None,
     ) -> None:
-        """Push an event to all subscribers (non-blocking).
+        """Push a tenant-scoped event to matching subscribers (non-blocking).
+
+        Every published event must carry a valid non-empty ``tenant_id``.
+        In tests (``PYTEST_CURRENT_TEST`` set), a missing/blank/invalid
+        ``tenant_id`` raises ``ValueError``; in production it fails closed and
+        delivers to no subscriber.
 
         If a subscriber's queue is full, or pushing would exceed the
         per-IP buffer budget, the event is dropped for that
         subscriber. A warning is logged when drops are observed.
         """
+        raw_tenant = tenant_id if isinstance(tenant_id, str) else ""  # pyright: ignore[reportUnnecessaryIsInstance]
+        event_tenant = try_normalize_tenant_id(raw_tenant) if raw_tenant.strip() else None
+        if event_tenant is None:
+            if "PYTEST_CURRENT_TEST" in os.environ:
+                raise ValueError(f"SSEBus.publish({event_type!r}) requires a valid non-empty tenant_id")
+            logger.warning("SSE bus: dropping %s event with missing or invalid tenant_id", event_type)
+            return
+        self._deliver(
+            event_type=event_type,
+            data=data,
+            event_tenant=event_tenant,
+            task_role=task_role,
+            task_id=task_id,
+            broadcast=False,
+        )
+
+    def _deliver(
+        self,
+        *,
+        event_type: str,
+        data: str,
+        event_tenant: str | None,
+        task_role: str | None = None,
+        task_id: str | None = None,
+        broadcast: bool = False,
+    ) -> None:
+        """Deliver one formatted SSE frame to eligible subscriber queues."""
         message = f"event: {event_type}\ndata: {data}\n\n"
         dropped = 0
         # Compute the per-IP buffered totals once per publish so we do not
@@ -555,16 +610,23 @@ class SSEBus:
         # Snapshot the subscriber list so mutations during publish (tests
         # exercise this) do not raise.
         for queue in self._subscribers.copy():
-            subscription = self._task_subscriptions.get(id(queue))
-            if event_type == "task.created":
-                # Titles only enter an explicitly authorized task subscription.
-                if subscription is None:
+            if not broadcast:
+                if event_tenant is None:
                     continue
-                role, tenant, allowed_ids = subscription
-                if role != task_role or tenant != tenant_id or (allowed_ids and task_id not in allowed_ids):
+                subscription = self._task_subscriptions.get(id(queue))
+                if event_type == "task.created":
+                    # Titles only enter an explicitly authorized task subscription.
+                    if subscription is None:
+                        continue
+                    role, sub_tenant, allowed_ids = subscription
+                    if role != task_role or sub_tenant != event_tenant or (allowed_ids and task_id not in allowed_ids):
+                        continue
+                elif subscription is not None:
                     continue
-            elif subscription is not None and event_type != "heartbeat":
-                continue
+                else:
+                    sub_tenant = self._subscriber_tenant.get(id(queue))
+                    if sub_tenant is None or sub_tenant != event_tenant:
+                        continue
             owner = self._subscriber_ip.get(id(queue))
             if owner is not None and per_ip_used[owner] >= self._max_buffer_per_ip:
                 dropped += 1
@@ -606,6 +668,10 @@ class SSEBus:
         return len(stale)
 
 
+class SSEReconnectRateLimitError(PermissionError):
+    """Raised by :meth:`SSEBus.subscribe` when a client IP trips reconnect cooldown."""
+
+
 # ---------------------------------------------------------------------------
 # SSE reconnect limiter middleware
 # ---------------------------------------------------------------------------
@@ -613,6 +679,8 @@ class SSEBus:
 
 class SSEReconnectLimiterMiddleware:
     """Front-door limiter for the /events, /events/cost and /events/thread SSE endpoints.
+
+    The ``/api/v1`` aliases of these endpoints count against the same budget.
 
     Rejects requests from IPs that have reconnected more than
     ``RECONNECT_MAX_PER_WINDOW`` times inside ``RECONNECT_WINDOW_S`` for
@@ -632,7 +700,11 @@ class SSEReconnectLimiterMiddleware:
         if scope.get("type") != "http" or scope.get("method", "").upper() != "GET":
             await self.app(scope, receive, send)
             return
-        if scope.get("path") not in self._SSE_PATHS:
+        path = str(scope.get("path", ""))
+        # Versioned aliases share the canonical routes' reconnect budget.
+        if path.startswith("/api/v1/"):
+            path = path[len("/api/v1") :]
+        if path not in self._SSE_PATHS:
             await self.app(scope, receive, send)
             return
         fastapi_app = scope.get("app")
@@ -701,7 +773,7 @@ async def _sse_heartbeat_loop(bus: SSEBus, interval_s: float = 15.0) -> None:
     cleanup_counter = 0
     while True:
         await asyncio.sleep(interval_s)
-        bus.publish("heartbeat", json.dumps({"ts": time.time()}))
+        bus.publish_heartbeat(json.dumps({"ts": time.time()}))
         # Run stale subscriber cleanup every 4th heartbeat (~60s)
         cleanup_counter += 1
         if cleanup_counter % 4 == 0:
@@ -745,7 +817,7 @@ async def _start_fleet_aggregator(app: FastAPI) -> FleetAggregator | None:
     return aggregator
 
 
-def _install_artifact_event_publisher(bus: SSEBus | None) -> None:
+def _install_artifact_event_publisher(bus: SSEBus | None, store: TaskStore | None = None) -> None:
     """Point the lineage write boundary's event sink at ``bus`` (issue #2559).
 
     Passing ``None`` clears the sink, which the lifespan does on shutdown so a
@@ -763,6 +835,27 @@ def _install_artifact_event_publisher(bus: SSEBus | None) -> None:
         set_artifact_event_publisher(None)
         return
 
+    def _resolve_artifact_tenant(event: Any) -> str:
+        explicit = getattr(event, "tenant_id", None)
+        if isinstance(explicit, str) and explicit.strip():
+            return normalize_tenant_id(explicit)
+        if store is not None:
+            step_id = getattr(event, "step_id", None)
+            if isinstance(step_id, str) and step_id:
+                task = store.get_task(step_id)
+                if task is not None:
+                    return normalize_tenant_id(task.tenant_id)
+            actor = getattr(event, "actor", None)
+            if isinstance(actor, str) and actor:
+                owners = {
+                    normalize_tenant_id(t.tenant_id)
+                    for tid in store.session_task_ids(actor)
+                    if (t := store.get_task(tid)) is not None
+                }
+                if len(owners) == 1:
+                    return next(iter(owners))
+        return DEFAULT_TENANT_ID
+
     def _publish(event: Any) -> None:
         payload = event.to_payload()
         sse = SSEEvent.artifact_produced(
@@ -770,7 +863,11 @@ def _install_artifact_event_publisher(bus: SSEBus | None) -> None:
             entry_hash=payload.pop("entry_hash"),
             **payload,
         )
-        bus.publish(sse.event.value, json.dumps(sse.data, sort_keys=True))
+        bus.publish(
+            sse.event.value,
+            json.dumps(sse.data, sort_keys=True),
+            tenant_id=_resolve_artifact_tenant(event),
+        )
 
     set_artifact_event_publisher(_publish)
 
@@ -1042,6 +1139,8 @@ def create_app(
     slack_signing_secret: str | None = None,
     claim_control_path: Path | None = None,
     claim_controller_id: str | None = None,
+    enforce_loopback_host: bool | None = None,
+    defer_auth_dirs: bool = False,
 ) -> FastAPI:
     """Build and return the FastAPI application.
 
@@ -1142,6 +1241,7 @@ def create_app(
         sse_bus.publish(
             "task_update",
             json.dumps({"id": task_obj.id, "status": task_obj.status.value}),
+            tenant_id=task_obj.tenant_id,
         )
 
     def _publish_task_created(task_obj: Any) -> None:
@@ -1224,7 +1324,7 @@ def create_app(
         # live delivery while a server is up, and the sink is cleared on
         # shutdown so a stopped server never holds a stale bus reference.
         store.add_task_created_listener(_publish_task_created)
-        _install_artifact_event_publisher(sse_bus)
+        _install_artifact_event_publisher(sse_bus, store=store)
         # Launch the node-stale reaper whenever the /cluster/nodes routes are
         # mounted (always) rather than only when cluster auth is enabled. Node
         # liveness reaping is not part of the auth layer, and a worker can only
@@ -1309,6 +1409,9 @@ def create_app(
         lifespan=lifespan,
     )
 
+    # Must stay first so probes stop after every gate and before routing.
+    application.add_middleware(WebSocketAdmissionEndpoint)
+
     # Crash guard - outermost middleware, catches unhandled exceptions
     application.add_middleware(CrashGuardMiddleware)
 
@@ -1348,7 +1451,7 @@ def create_app(
     from bernstein.core.identity.agent_jwt import AgentIdentityStore
 
     _auth_dir = sdd_dir / "auth"
-    _agent_identity_store = AgentIdentityStore(_auth_dir)
+    _agent_identity_store = AgentIdentityStore(_auth_dir, create_dir=not defer_auth_dirs)
     application.state.identity_store = _agent_identity_store  # type: ignore[attr-defined]
 
     # RFC 8707: optional resource-indicator binding. Configured via the
@@ -1443,6 +1546,19 @@ def create_app(
 
     application.add_middleware(CORSMiddleware, **cors_kwargs)
 
+    # DNS-rebinding defense on loopback binds: rejects non-loopback Host
+    # headers (including static /ui/ requests) before CORS/auth/routing run.
+    loopback_guard = (
+        enforce_loopback_host
+        if enforce_loopback_host is not None
+        else os.environ.get("BERNSTEIN_LOOPBACK_HOST_GUARD", "").strip().lower() in ("1", "true", "yes")
+    )
+    if loopback_guard:
+        application.add_middleware(LoopbackHostMiddleware)
+
+    # Must stay last so WebSocket probes traverse every installed gate.
+    application.add_middleware(WebSocketAdmissionMiddleware)
+
     # Attach shared state for route modules to access via request.app.state
     bulletin = BulletinBoard()
     message_board = MessageBoard()
@@ -1463,9 +1579,13 @@ def create_app(
     application.state.a2a_handler = a2a_handler  # type: ignore[attr-defined]
     application.state.a2a_federation = a2a_federation  # type: ignore[attr-defined]
     # Mints the lineage receipt every inbound A2A response carries (#2609).
-    # ``None`` when key material or the lineage root is unavailable, in which
-    # case responses are served unattested rather than not at all.
-    application.state.a2a_receipt_issuer = build_receipt_issuer(sdd_dir)  # type: ignore[attr-defined]
+    # Built eagerly only when A2A server mode is enabled or keys already exist;
+    # otherwise deferred until an A2A route needs it so uninitialized workdirs
+    # are not populated with key material on passive `gui serve` boots.
+    a2a_enabled = os.environ.get("BERNSTEIN_A2A_SERVER_ENABLED", "").strip().lower() in ("1", "true", "yes")
+    application.state.a2a_receipt_issuer = (  # type: ignore[attr-defined]
+        build_receipt_issuer(sdd_dir) if (a2a_enabled or (sdd_dir / "a2a").is_dir()) else None
+    )
     # Inbound A2A JSON-RPC auth (#2609): API key + OAuth2 client-credentials,
     # both declared in the agent card. Built from ``BERNSTEIN_A2A_*`` env at
     # app creation; the JSON-RPC surface is inert unless

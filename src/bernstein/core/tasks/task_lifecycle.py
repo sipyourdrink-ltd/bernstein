@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from bernstein.core.git_ops import MergeResult
+    from bernstein.core.traces import AgentTrace
     from bernstein.core.wal import WALWriter
 else:
     from pathlib import Path
@@ -448,12 +449,43 @@ def _operator_pinned_model(
     return None
 
 
+def _retry_adapter_is_claude_compatible(
+    role: str,
+    role_model_policy: dict[str, dict[str, Any]] | None,
+    default_adapter_name: str | None,
+) -> bool:
+    """Return whether the adapter that will run the retry routes Claude tier names.
+
+    The escalation ladder's rungs ("haiku"/"sonnet"/"opus") are Claude
+    routing labels. They mean something only when the adapter running the
+    retry is Claude-compatible; on any other adapter (an OpenAI-compatible
+    gateway, a provider-pinned role) a bare tier name has no route and must
+    never be stamped onto the retry (#6605).
+
+    The adapter is resolved the way spawn resolves it: the role's
+    ``role_model_policy.<role>.provider`` pin wins over the run-level
+    default adapter name. Callers that supply neither (legacy tests, ad-hoc
+    scripts) get ``True`` - the historical Claude-tier-always behaviour,
+    which is correct for Claude-only runs.
+    """
+    entry = role_model_policy.get(role) if isinstance(role_model_policy, dict) else None
+    adapter_for_role = (entry.get("provider") if isinstance(entry, dict) else None) or default_adapter_name
+    if isinstance(adapter_for_role, str) and adapter_for_role:
+        from bernstein.adapters.registry import adapter_name_for_provider
+        from bernstein.core.bandit_router import BanditRouter
+
+        resolved = adapter_name_for_provider(adapter_for_role, "") or adapter_for_role
+        return BanditRouter.router_applicable(resolved)
+    return True
+
+
 def _choose_retry_escalation(
     task: Task,
     next_retry: int,
     current_model: str | None,
     current_effort: str,
     pinned_model: str | None = None,
+    adapter_is_claude_compatible: bool = True,
 ) -> tuple[str | None, str]:
     """Decide model and effort for the retry based on terminal reason and context.
 
@@ -466,6 +498,14 @@ def _choose_retry_escalation(
     A supplied provider-prefixed model is retained instead of a bare Claude
     tier. With no model context, leave resolution to the adapter as on the
     first attempt. Effort follows the existing branch policy independently.
+
+    ``adapter_is_claude_compatible`` (see
+    :func:`_retry_adapter_is_claude_compatible`) gates the ladder itself: on a
+    non-Claude adapter the tier rungs have no route, so an unpinned tier label
+    is dropped (the spawn re-resolves the adapter's configured default, the
+    same source the first attempt used) and any other unprefixed name is
+    retained rather than escalated into a tier (#6605). Callers that omit it
+    get the historical Claude-tier ladder, correct for Claude-only runs.
 
     Returns (new_model, new_effort).
     """
@@ -484,6 +524,19 @@ def _choose_retry_escalation(
         # Retain the supplied provider/model identity; the local Claude ladder
         # cannot establish a replacement in that provider's model catalog.
         if "/" in current_model and escalated in _MODEL_LADDER:
+            return current_model
+        if not adapter_is_claude_compatible:
+            # The ladder's rungs are Claude routing labels with no route on
+            # this adapter (#6605). An unpinned tier label is an escalation
+            # artifact, not an operator pin - the first attempt's spawn
+            # coerced it to the adapter's configured default, so leaving the
+            # retry unset re-resolves that same default. A metadata
+            # ``pinned_model`` marker (e.g. an A/B comparison) makes the tier
+            # name a genuine pin; any other unprefixed name is a real model
+            # identity and is retained, never escalated into a tier.
+            task_metadata = task.metadata if isinstance(task.metadata, dict) else {}
+            if current_model in _MODEL_LADDER and not task_metadata.get("pinned_model"):
+                return None
             return current_model
         return escalated
 
@@ -706,6 +759,7 @@ def maybe_retry_task(
     session_id: str | None = None,
     role_model_policy: dict[str, dict[str, Any]] | None = None,
     run_pinned_model: str | None = None,
+    default_adapter_name: str | None = None,
 ) -> bool:
     """Queue a retry for a failed task with model/effort escalation.
 
@@ -715,7 +769,12 @@ def maybe_retry_task(
     Model escalation applies only when the operator did not name a model. A
     per-role ``role_model_policy.<role>.model`` or a run-level ``--model``
     (threaded in as ``run_pinned_model``) is carried through every retry
-    verbatim - see :func:`_operator_pinned_model` and #4274.
+    verbatim - see :func:`_operator_pinned_model` and #4274. When the retrying
+    role's adapter is not Claude-compatible (see
+    :func:`_retry_adapter_is_claude_compatible`), the tier ladder is skipped
+    entirely: an unpinned tier label is left unset so the spawn re-resolves
+    the adapter's configured default, and no other unprefixed name is
+    escalated into a tier the adapter cannot route (#6605).
 
     Args:
         task: The failed task to potentially retry.
@@ -728,9 +787,13 @@ def maybe_retry_task(
         workdir: Optional repo root used to inspect the failed agent log.
         session_id: Optional failed session ID for failure-context extraction.
         role_model_policy: Optional ``AgentSpawner.role_model_policy`` snapshot,
-            read for its per-role ``model`` pin.
+            read for its per-role ``model`` pin and ``provider`` adapter pin.
         run_pinned_model: Optional run-level ``--model`` pin
             (``AgentSpawner.default_model``).
+        default_adapter_name: Optional ``AgentSpawner.default_adapter_name``,
+            the run-level adapter the compatibility check falls back to when
+            the role has no ``provider`` pin. Callers that omit it (legacy
+            tests, ad-hoc scripts) get the historical Claude-tier ladder.
 
     Returns:
         True if a retry task was created, False otherwise.
@@ -784,12 +847,25 @@ def maybe_retry_task(
     current_effort = task.effort or "high"
 
     pinned_model = _operator_pinned_model(task.role, role_model_policy, run_pinned_model)
+    adapter_is_claude_compatible = _retry_adapter_is_claude_compatible(
+        task.role, role_model_policy, default_adapter_name
+    )
+    logger.info(
+        "Retry escalation adapter check for task %s (role=%s): "
+        "role_model_policy_provider=%r default_adapter_name=%r claude_compatible=%s",
+        task.id,
+        task.role,
+        (role_model_policy.get(task.role, {}) if isinstance(role_model_policy, dict) else {}).get("provider"),
+        default_adapter_name,
+        adapter_is_claude_compatible,
+    )
     new_model, escalated_effort = _choose_retry_escalation(
         task,
         next_retry,
         current_model,
         current_effort,
         pinned_model=pinned_model,
+        adapter_is_claude_compatible=adapter_is_claude_compatible,
     )
     # An effort-only override skips role-template resolution at spawn. When
     # the model was never resolved here, replay both original inputs instead
@@ -1465,8 +1541,7 @@ def retry_or_fail_task(
         # value that has to be coerced/papered over downstream in
         # spawner_core.py. Callers that don't pass role_model_policy /
         # default_adapter_name (legacy tests, ad-hoc scripts) get
-        # ``adapter_for_role is None`` -> treated as Claude-compatible,
-        # i.e. today's historical behavior, unchanged.
+        # Claude-compatible -> today's historical behavior, unchanged.
         role_policy_entry = role_model_policy.get(task.role, {}) if isinstance(role_model_policy, dict) else {}
         pinned_model = role_policy_entry.get("model") if isinstance(role_policy_entry, dict) else None
         # The two pin routes converge here (#4274). The adapter check below
@@ -1477,24 +1552,18 @@ def retry_or_fail_task(
         # with "opus" anyway. The pin is now honoured on its own merit,
         # whatever the adapter turns out to be.
         operator_pinned_model = _operator_pinned_model(task.role, role_model_policy, run_pinned_model)
-        adapter_for_role = (
-            role_policy_entry.get("provider") if isinstance(role_policy_entry, dict) else None
-        ) or default_adapter_name
-        adapter_is_claude_compatible = True
-        if isinstance(adapter_for_role, str) and adapter_for_role:
-            from bernstein.core.bandit_router import BanditRouter
-
-            adapter_is_claude_compatible = BanditRouter.router_applicable(adapter_for_role)
+        adapter_is_claude_compatible = _retry_adapter_is_claude_compatible(
+            task.role, role_model_policy, default_adapter_name
+        )
         logger.info(
             "Retry escalation adapter check for task %s (role=%s): "
             "role_policy_provider=%r role_policy_model=%r default_adapter_name=%r "
-            "-> adapter_for_role=%r claude_compatible=%s",
+            "claude_compatible=%s",
             task_id,
             task.role,
             role_policy_entry.get("provider"),
             pinned_model,
             default_adapter_name,
-            adapter_for_role,
             adapter_is_claude_compatible,
         )
 
@@ -1522,7 +1591,20 @@ def retry_or_fail_task(
         elif adapter_is_claude_compatible:
             retry_model = tier_model
         else:
-            retry_model = pinned_model or task.model  # type: ignore[assignment]  # dynamic status
+            # Non-Claude adapter, no operator pin: the tier ladder's rungs
+            # have no route on the configured endpoint (#6605). An unpinned
+            # tier label is an escalation artifact, not a pin - leave the
+            # model unset so the spawn re-resolves the adapter's configured
+            # default, the same source the first attempt used (mirrors
+            # _choose_retry_escalation). A metadata ``pinned_model`` marker
+            # makes the tier name a genuine pin; any other unprefixed name
+            # is a real model identity and is retained.
+            task_metadata = task.metadata if isinstance(task.metadata, dict) else {}
+            if task.model in _MODEL_LADDER and not task_metadata.get("pinned_model"):
+                retry_model = None
+                retry_effort = task.effort
+            else:
+                retry_model = pinned_model or task.model  # type: ignore[assignment]  # dynamic status
 
         logger.info(
             "Retry model decision for task %s (role=%s, retry_count=%s, scope=%s): "
@@ -2201,6 +2283,7 @@ def _claim_task_with_conflict_retry(
     task: Task,
     base: str,
     session_id: str | None,
+    node_id: str | None = None,
 ) -> tuple[httpx.Response | None, str | None]:
     """POST ``/tasks/{id}/claim``, recovering from stale-version 409s instead of looping forever.
 
@@ -2231,6 +2314,13 @@ def _claim_task_with_conflict_retry(
          bounded retries rather than an infinite tight loop.
     Retries within one call are capped at ``_CLAIM_CONFLICT_MAX_ATTEMPTS``.
 
+    ``node_id`` is the cluster-registry ID this orchestrator registered
+    under (from its heartbeat client), sent alongside the parent
+    ``session_id`` so the server's health gate can judge the registered
+    node while the parent session stays the recorded claim owner (#7853).
+    ``None`` on a single-host run with no registration; the param is then
+    omitted and the claim behaves as before.
+
     Per-attempt status and retry preparation are logged at DEBUG. Conflict
     outcomes are logged at INFO or WARNING.
 
@@ -2247,6 +2337,8 @@ def _claim_task_with_conflict_retry(
         params: dict[str, Any] = {"expected_version": current_task.version}
         if session_id is not None:
             params["claimed_by_session"] = session_id
+        if node_id is not None:
+            params["node_id"] = node_id
         resp = orch._client.post(f"{base}/tasks/{current_task.id}/claim", params=params)
         logger.debug(
             "claim attempt %d/%d task=%s sent_version=%s -> HTTP %d",
@@ -2807,6 +2899,11 @@ def claim_and_spawn_batches(
         claim_failed = False
         claimed_tasks: list[Task] = []
         _orch_session_id: str | None = getattr(orch, "session_id", None)
+        # The registry-assigned node ID, distinct from the parent session
+        # recorded as claim owner: the server's by-ID health gate keys on
+        # it (#7853). None until the heartbeat client has registered (and
+        # on single-host runs, where no gate applies).
+        _orch_node_id: str | None = getattr(getattr(orch, "_heartbeat_client", None), "node_id", None)
         for task in batch:
             if _claim_conflict_backoff_active(orch, task.id):
                 logger.debug(
@@ -2817,7 +2914,9 @@ def claim_and_spawn_batches(
                 claim_failed = True
                 break
             try:
-                resp, conflict_reason = _claim_task_with_conflict_retry(orch, task, base, _orch_session_id)
+                resp, conflict_reason = _claim_task_with_conflict_retry(
+                    orch, task, base, _orch_session_id, _orch_node_id
+                )
                 if conflict_reason is not None:
                     _record_claim_conflict_episode(orch, task.id)
                     result.errors.append(f"claim:{task.id}: {conflict_reason}")
@@ -4383,6 +4482,9 @@ def _record_cost_and_convergence(
     cost_usd: float,
     janitor_passed: bool,
     tokens_sidecar_source: str = "",
+    *,
+    usage_task_id: str | None = None,
+    runner_sidecar: bool = False,
 ) -> None:
     """Record cost tracking, convergence, and completion budget.
 
@@ -4418,13 +4520,14 @@ def _record_cost_and_convergence(
         cost_tags["profile_content_sha256"] = profile_sha
     orch._cost_tracker.record_cumulative(
         agent_id=agent_id,
-        task_id=task.id,
+        task_id=usage_task_id or task.id,
         model=model,
         total_input_tokens=tokens_in,
         total_output_tokens=tokens_out,
         total_cost_usd=cost_usd if cost_usd > 0 else None,
         tenant_id=task.tenant_id,
         cost_tags=cost_tags or None,
+        runner_sidecar=runner_sidecar,
     )
     try:
         orch._cost_tracker.save(orch._workdir / ".sdd")
@@ -4444,6 +4547,72 @@ def _record_cost_and_convergence(
         )
     except Exception as exc:
         logger.debug("Completion budget update failed for task %s: %s", task.id, exc)
+
+
+def _find_cost_dispatch_trace(traces_dir: Path, task_id: str, agent_id: str) -> AgentTrace | None:
+    """Recover the dispatch even when this task's trace index has been archived."""
+    import json
+    from itertools import chain
+
+    from bernstein.core.traces import AgentTrace, TraceStore
+
+    trace = TraceStore(traces_dir).read_for_dispatch(task_id, agent_id)
+    if trace is not None:
+        return trace
+
+    # TraceStore writes a direct trace and an identical copy to every task's
+    # index. Search the surviving copies only when the normal index missed.
+    # Process one record at a time and require the exact assigned session and
+    # task membership before accepting the primary task, model and call ID.
+    found = None
+    for path in chain(traces_dir.glob("trace-*.json"), traces_dir.glob("*.jsonl")):
+        if not path.is_file():
+            continue
+        try:
+            with path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        data = json.loads(line)
+                        if not isinstance(data, dict) or data.get("session_id") != agent_id:
+                            continue
+                        candidate = AgentTrace.from_dict(data)
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue
+                    if not isinstance(candidate.task_ids, list) or task_id not in candidate.task_ids:
+                        continue
+                    if found is not None and (found.task_ids[0], found.model, found.model_call_id) != (
+                        candidate.task_ids[0],
+                        candidate.model,
+                        candidate.model_call_id,
+                    ):
+                        return None
+                    found = candidate
+        except (OSError, UnicodeError) as exc:
+            logger.debug("Could not read cost recovery trace %s: %s", path, exc)
+    return found
+
+
+def _recover_cost_session(orch: Any, task: Task, agent_id: str, collector: Any) -> SimpleNamespace:
+    """Recover the pricing identity for this task's assigned dispatch after reaping."""
+    trace = _find_cost_dispatch_trace(orch._workdir / ".sdd" / "traces", task.id, agent_id)
+    agent_metrics = collector.agent_metrics.get(agent_id) if hasattr(collector, "agent_metrics") else None
+    model = (trace.model if trace else "") or getattr(agent_metrics, "model", "") or ""
+    call_id = trace.model_call_id if trace else ""
+    task_ids = trace.task_ids if trace else []
+    if not call_id:
+        # A prior live sample can survive a missing or pre-call-ID trace. Only
+        # reuse an unambiguous identity for the same assigned agent and task.
+        usage_task = task_ids[0] if task_ids else task.id
+        identities = {
+            (row.model, row.cost_tags.get("model_call_id", ""))
+            for row in orch._cost_tracker.usages
+            if row.agent_id == agent_id and row.task_id == usage_task and (not model or row.model == model)
+        }
+        if len(identities) == 1:
+            model, call_id = identities.pop()
+    return SimpleNamespace(
+        id=agent_id, model_config=SimpleNamespace(model=model or "unknown"), model_call_id=call_id, task_ids=task_ids
+    )
 
 
 def _record_completion_metrics(
@@ -4490,23 +4659,19 @@ def _record_completion_metrics(
     # row said cost_usd=0.0, model=null). The sidecar file itself survives
     # (keyed by agent id at .sdd/runtime/<agent_id>.tokens), and
     # task.assigned_agent still names the dead agent, so reconstruct a
-    # minimal session-shaped shim (id + model from the collector's
-    # AgentMetrics, recorded at spawn) and read the sidecar anyway.
+    # session identity from the accepted dispatch trace. Older traces can
+    # still supply the model, and the collector's agent metrics are a fallback.
     sidecar_session: Any = session
-    if session is None and getattr(task, "assigned_agent", None):
-        agent_id = task.assigned_agent
-        agent_m = collector.agent_metrics.get(agent_id) if hasattr(collector, "agent_metrics") else None
-        dead_model = getattr(agent_m, "model", "") or ""
-        sidecar_session = SimpleNamespace(
-            id=agent_id,
-            model_config=SimpleNamespace(model=dead_model),
-        )
+    usage_task_id = None
+    runner_sidecar = False
+    if session is None and task.assigned_agent:
+        sidecar_session = _recover_cost_session(orch, task, task.assigned_agent, collector)
         logger.info(
             "completion_cost_fallback: task_id=%s session gone (agent reaped before "
             "completion sweep) - reading sidecar via task.assigned_agent=%s model=%r",
             task.id,
-            agent_id,
-            dead_model,
+            sidecar_session.id,
+            sidecar_session.model_config.model,
         )
     if sidecar_session is not None:
         from pathlib import Path as _CliPath
@@ -4542,6 +4707,16 @@ def _record_completion_metrics(
                 task_m.tokens_prompt = sidecar_in
                 task_m.tokens_completion = sidecar_out
                 task_m.tokens_used = sidecar_in + sidecar_out
+        # The runner emits one cumulative sidecar for the whole dispatch. The live
+        # sampler charges it to the first task, including when a sibling completes first.
+        dispatch_tasks = getattr(sidecar_session, "task_ids", None)
+        runner_sidecar = (sidecar_in > 0 or sidecar_out > 0) and (sidecar_cost, sidecar_in, sidecar_out) == (
+            cost_usd,
+            tokens_prompt,
+            tokens_completion,
+        )
+        if dispatch_tasks and runner_sidecar:
+            usage_task_id = dispatch_tasks[0]
         # Attribute the model/route where the CLI log knows it but the record
         # does not (dead-session completions record model=None -> "unknown").
         if _cli_model and task_m is not None and not (task_m.model or "").strip():
@@ -4567,7 +4742,22 @@ def _record_completion_metrics(
     else:
         tokens_sidecar_source = ""
 
-    _record_cost_and_convergence(orch, task, session, task_m, cost_usd, janitor_passed, tokens_sidecar_source)
+    usage_metrics = (
+        task_m
+        if task_m is not None
+        else SimpleNamespace(tokens_prompt=tokens_prompt, tokens_completion=tokens_completion)
+    )
+    _record_cost_and_convergence(
+        orch,
+        task,
+        sidecar_session,
+        usage_metrics,
+        cost_usd,
+        janitor_passed,
+        tokens_sidecar_source,
+        usage_task_id=usage_task_id,
+        runner_sidecar=runner_sidecar,
+    )
     collector.complete_task(
         task.id,
         success=janitor_passed,

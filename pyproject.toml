@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bernstein"
-version = "4.0.0"
+version = "4.0.4"
 description = "An open-source governance layer for AI agents. No model in the coordination loop, so replaying a plan reproduces its task graph byte-identically, and run receipts are byte-identical across independent builds. Signed lineage plus an opt-in HMAC audit chain a reviewer checks offline, without rerunning it. Runs CLI agents through 55 selectable adapter names, including Claude Code, Codex and Gemini CLI; governs any deliverable from code to research to audit evidence packs. Cluster mode, air-gap deploy."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -75,7 +75,9 @@ dependencies = [
     "pluggy>=1.5",
     "mcp>=2.3.0,<2.4",
     "watchdog>=4.0",
-    "opentelemetry-api>=1.45.1",
+    # FastAPI native telemetry still passes logger arguments positionally.
+    # OpenTelemetry 1.46 makes them keyword-only. Keep a compatible stack.
+    "opentelemetry-api>=1.45.1,<1.46",
     "opentelemetry-sdk>=1.41.1",
     "opentelemetry-exporter-otlp>=1.41.1",
     "pillow>=13.0.0",
@@ -205,6 +207,11 @@ dev = [
     # Rendering-fetcher tests (#3120) exercise the headless browser against
     # a local fixture server. Runtime extra: bernstein[research-render].
     "playwright>=1.65.0",
+    # Official Agent Client Protocol v1 Python SDK used by the ACP v1
+    # conformance suite (tests/integration/acp/test_acp_v1_sdk.py and
+    # test_acp_v1_conformance.py). Runtime wire parsing in
+    # bernstein.core.protocols.acp stays dependency-free.
+    "agent-client-protocol>=1.1",
     # NOTE: semgrep is intentionally NOT a dev dep. Its transitive pins
     # (click<8.2, opentelemetry-sdk<1.38) collide with our production
     # floors (click>=8.3.3, opentelemetry-sdk>=1.41.1). Install via
@@ -416,7 +423,8 @@ graph_trace_ingest = "bernstein.adapters.graph_trace_ingest:GraphTraceIngestPlug
 # redirect map / import chain points to files stripped from the wheel.
 exclude = [
     ".sdd/",
-    "tests/",
+    # Anchor top-level tests/ so templates/demo/tests/ survives into sdist and wheel.
+    "/tests/",
     "scripts/",
     "docs/",
     ".github/",
@@ -548,6 +556,9 @@ artifacts = [
 # install exited 2 with "can't open file .../tools/verify_audit_receipt.py".
 # Loader: bernstein.core.verifier.audit_receipt_verifier.VERIFIER_SCRIPT.
 "tools/verify_audit_receipt.py" = "bernstein/_default_templates/tools/verify_audit_receipt.py"
+# Built-in demo app for `bernstein demo`. Kept outside `_default_templates/`
+# so `bernstein init` never copies the Flask demo into a user project.
+"templates/demo" = "bernstein/_demo_template"
 # ascii_logo.md now lives in-package at src/bernstein/_default_templates/ -
 # no force-include needed. The dev-repo copy at docs/assets/ascii_logo.md is
 # the display fallback read by cli/display/splash_v2.py when running from a
@@ -564,6 +575,17 @@ artifacts = [
 # tests/unit/test_adapter_verification_data_in_wheel.py.
 "tests/contract/contracts" = "tests/contract/contracts"
 "tests/golden" = "tests/golden"
+# These wheel inputs live below directories matched by the global docs/ and
+# scripts/ exclusions. Keep them available when building the wheel from sdist.
+"src/bernstein/_default_templates/docs/_unanswered.json" = "src/bernstein/_default_templates/docs/_unanswered.json"
+"templates/roles/docs/config.yaml" = "templates/roles/docs/config.yaml"
+"templates/roles/docs/system_prompt.md" = "templates/roles/docs/system_prompt.md"
+"templates/roles/docs/task_prompt.md" = "templates/roles/docs/task_prompt.md"
+"templates/skills/backend/scripts/lint.sh" = "templates/skills/backend/scripts/lint.sh"
+"templates/skills/docs/SKILL.md" = "templates/skills/docs/SKILL.md"
+"templates/skills/docs/references/doc-structure.md" = "templates/skills/docs/references/doc-structure.md"
+"templates/skills/docs/references/docstring-style.md" = "templates/skills/docs/references/docstring-style.md"
+"templates/skills/docs/scripts/check-links.sh" = "templates/skills/docs/scripts/check-links.sh"
 
 [tool.ruff]
 target-version = "py312"
@@ -955,6 +977,9 @@ dev = [
     "boto3-stubs>=1.44.0",  # boto3 (s3 / r2 extras), published by the mypy_boto3 project
     "botocore-stubs>=1.43.126",  # botocore, same publisher
     "playwright>=1.65.0",
+    # Official Agent Client Protocol v1 Python SDK (mirror of
+    # [project.optional-dependencies].dev) for tests/integration/acp/.
+    "agent-client-protocol>=1.1",
 ]
 
 # Documentation toolchain (mkdocs.yml): MkDocs Material, the `social` card

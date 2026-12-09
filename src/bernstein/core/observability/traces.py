@@ -131,6 +131,8 @@ class AgentTrace:
     # entry is ``{"label", "content_sha256", "token_estimate", "char_count"}``
     # in prompt order. Empty when no receipt was captured.
     context_receipt: list[dict[str, Any]] = field(default_factory=list)
+    # Optional for traces created before adapter-call accounting.
+    model_call_id: str = ""
 
     @property
     def duration_s(self) -> float | None:
@@ -140,6 +142,8 @@ class AgentTrace:
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        if not self.model_call_id:
+            d.pop("model_call_id")
         return d
 
     @classmethod
@@ -160,6 +164,7 @@ class AgentTrace:
             task_snapshots=cast("list[dict[str, Any]]", d.get("task_snapshots", [])),
             settings_snapshot=cast("dict[str, Any]", d.get("settings_snapshot", {})),
             context_receipt=cast("list[dict[str, Any]]", d.get("context_receipt", [])),
+            model_call_id=d.get("model_call_id", ""),
         )
 
 
@@ -436,6 +441,23 @@ class TraceStore:
             except (json.JSONDecodeError, KeyError):
                 continue
         return traces
+
+    def read_for_dispatch(self, task_id: str, session_id: str) -> AgentTrace | None:
+        """Recover the accepted attempt for this task and assigned session."""
+        if not task_id or Path(task_id).name != task_id:
+            return None
+        try:
+            return next(
+                (
+                    trace
+                    for trace in reversed(self.read_by_task(task_id))
+                    if trace.session_id == session_id and task_id in trace.task_ids
+                ),
+                None,
+            )
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            logger.warning("Could not read dispatch trace for task %s: %s", task_id, exc)
+            return None
 
     def read_by_trace_id(self, trace_id: str) -> AgentTrace | None:
         """Return a specific trace by trace_id.

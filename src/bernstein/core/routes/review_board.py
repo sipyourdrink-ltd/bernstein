@@ -145,6 +145,11 @@ def _contained_run_dir(sdd_dir: Path, run_id: str) -> Path:
 @router.get("/review-board/runs")
 def review_board_runs(request: Request) -> JSONResponse:
     """List run ids that have a journal to project, newest first."""
+    from bernstein.core.security.tenant_gate import resolve_request_effective_tenant
+    from bernstein.core.security.tenanting import DEFAULT_TENANT_ID
+
+    if resolve_request_effective_tenant(request) != DEFAULT_TENANT_ID:
+        return JSONResponse({"runs": []})
     sdd_dir = _resolve_workdir(request) / ".sdd"
     return JSONResponse({"runs": list_board_runs(sdd_dir)})
 

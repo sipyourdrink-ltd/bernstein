@@ -3199,27 +3199,32 @@ class Orchestrator:
         return signals_dir / name
 
     def _mark_finalization_started(self) -> None:
-        """Write the entry sentinel for demo teardown.
+        """Write the run-bound entry sentinel for teardown and ``--wait``.
 
-        Written *before* the seal/receipt so teardown can detect that
-        finalization is in progress. Without this, teardown cannot
-        distinguish "finalization hasn't started yet" from "already done"
-        from "crashed" — all three present as "no completion marker exists."
+        Written *before* ``run_completed`` and the seal/receipt so teardown and
+        ``--wait`` can detect that finalization is in progress without racing
+        the ``run_completed`` journal write or trusting a prior run's sentinel.
         """
         try:
-            self._finalization_marker(".finalizing").touch()
+            self._finalization_marker(".finalizing").write_text(
+                json.dumps({"run_id": self._run_id, "ts": time.time()}),
+                encoding="utf-8",
+            )
         except OSError as exc:
             logger.warning("failed to write .finalizing marker: %s", exc)
 
     def _mark_finalization_done(self) -> None:
-        """Write the completion sentinel for demo teardown.
+        """Write the run-bound completion sentinel for teardown and ``--wait``.
 
         Written in a finally so it appears on both success and failure.
-        A missing .finalized always means "still running", never "failed
-        silently" — that is what makes it safe to wait on.
+        A missing or mismatched ``.finalized`` always means "still running",
+        never "failed silently" — that is what makes it safe to wait on.
         """
         try:
-            self._finalization_marker(".finalized").write_text(json.dumps({"ts": time.time()}))
+            self._finalization_marker(".finalized").write_text(
+                json.dumps({"run_id": self._run_id, "ts": time.time()}),
+                encoding="utf-8",
+            )
         except OSError as exc:
             logger.warning("failed to write .finalized marker: %s", exc)
 
@@ -3290,6 +3295,9 @@ class Orchestrator:
         # longer exist.  Must happen after the server is confirmed reachable but
         # before the first tick.
         self._reconcile_claimed_tasks()
+        for stale_sentinel in (".finalizing", ".finalized"):
+            with contextlib.suppress(OSError):
+                (self._workdir / ".sdd" / "runtime" / stale_sentinel).unlink(missing_ok=True)
         self._record_run_started()
         # The owner record names the ``run_started`` row itself: recovery
         # verifies it against the journal's first event, so it is published
@@ -3518,15 +3526,15 @@ class Orchestrator:
         self._regenerate_final_retrospective(trigger_path="tick-loop-drain")
 
         self._post_bulletin("status", "run stopped")
-        self._recorder.record(
-            "run_completed",
-            run_id=self._run_id,
-            ticks=self._tick_count,
-            fingerprint=self._recorder.fingerprint(),
-            outcome=self._closure_outcome.value,
-        )
         self._mark_finalization_started()
         try:
+            self._recorder.record(
+                "run_completed",
+                run_id=self._run_id,
+                ticks=self._tick_count,
+                fingerprint=self._recorder.fingerprint(),
+                outcome=self._closure_outcome.value,
+            )
             self._record_run_quiescence()
             self._finalize_delegation_manifest()
             self._seal_journal_into_lineage_spine()
@@ -4417,6 +4425,7 @@ class Orchestrator:
             session_id=session.id if session is not None else None,
             role_model_policy=getattr(self._spawner, "role_model_policy", None),
             run_pinned_model=getattr(self._spawner, "default_model", None),
+            default_adapter_name=getattr(self._spawner, "default_adapter_name", None),
         )
 
     def _handle_anomaly_signal(self, signal: object) -> None:
@@ -4549,7 +4558,8 @@ class Orchestrator:
         """
         from bernstein.core.cost.cost import read_tokens_sidecar_totals  # local: avoid import cycle
 
-        any_change = False
+        budget_changed = False
+        new_sidecar_account = False
         for session in self._agents.values():
             if session.status == "dead":
                 continue
@@ -4559,7 +4569,8 @@ class Orchestrator:
             # the orchestrator root (never inside a per-task worktree).
             sidecar_path = self._workdir / ".sdd" / "runtime" / f"{session.id}.tokens"
             sidecar_in, sidecar_out = read_tokens_sidecar_totals(sidecar_path)
-            if sidecar_in > 0 or sidecar_out > 0:
+            runner_sidecar = sidecar_in > 0 or sidecar_out > 0
+            if runner_sidecar:
                 total_in, total_out = sidecar_in, sidecar_out
                 token_source = str(sidecar_path)
             elif session.tokens_used > 0:
@@ -4582,6 +4593,8 @@ class Orchestrator:
             # Issue #1320: tag the call with the session's role so the
             # ledger can attribute spend by role without an extra lookup.
             role_label = getattr(session, "role", "") or ""
+            if runner_sidecar and not self._cost_tracker.has_runner_sidecar_account(session.id):
+                new_sidecar_account = True
             delta_cost = self._cost_tracker.record_cumulative(
                 agent_id=session.id,
                 task_id=task_id,
@@ -4590,9 +4603,10 @@ class Orchestrator:
                 total_output_tokens=total_out,
                 role=role_label,
                 cost_tags={"model_call_id": session.model_call_id} if session.model_call_id else None,
+                runner_sidecar=runner_sidecar,
             )
             if delta_cost > 0:
-                any_change = True
+                budget_changed = True
 
             if (
                 self._config.max_cost_per_agent > 0
@@ -4600,15 +4614,19 @@ class Orchestrator:
                 and self._cost_tracker.spent_for_agent(session.id) >= self._config.max_cost_per_agent
             ):
                 self._kill_agent_for_cost_cap(session)
-                any_change = True
+                budget_changed = True
 
-        if not any_change:
+        # A legacy snapshot may already include the observed tokens. Save its
+        # stream identity without reporting a budget change that never happened.
+        if not budget_changed and not new_sidecar_account:
             return
 
         try:
             self._cost_tracker.save(self._workdir / ".sdd")
         except OSError as exc:
             logger.warning("Failed to persist live cost tracker: %s", exc)
+        if not budget_changed:
+            return
         status = self._cost_tracker.status()
         self._post_bulletin(
             "status",

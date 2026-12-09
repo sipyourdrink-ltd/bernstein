@@ -12,6 +12,7 @@ actually return.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import time
@@ -20,6 +21,7 @@ from typing import Any
 
 import httpx
 import pytest
+from textual.pilot import Pilot
 from textual.widgets import RichLog, Static
 
 from bernstein.cli import dashboard_app
@@ -94,6 +96,26 @@ def _write_local_agents(tmp_path: Path) -> None:
     runtime.mkdir(parents=True)
     agents = {"agents": [{"id": "local-agent", "role": "qa", "status": "working"}]}
     (runtime / "agents.json").write_text(json.dumps(agents))
+
+
+async def _drain_initial_poll(app: BernsteinApp, pilot: Pilot[Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop recurring HTTP polls and wait for the initial on_mount poll worker to settle."""
+    for timer in list(getattr(app, "_timers", ())):
+        callback = getattr(timer, "_callback", None)
+        if getattr(callback, "__name__", None) == "_schedule_poll":
+            timer.stop()
+    monkeypatch.setattr(app, "_schedule_poll", lambda: None)
+    orig_run_worker = app.run_worker
+
+    def _block_periodic_polls(work: Any, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("group") == "poll":
+            return None
+        return orig_run_worker(work, *args, **kwargs)
+
+    monkeypatch.setattr(app, "run_worker", _block_periodic_polls)
+    while app._poll_worker is not None and app.is_running and not app._poll_worker.is_cancelled:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
 
 
 # -- polling ---------------------------------------------------------------
@@ -316,7 +338,7 @@ async def test_malformed_legacy_rows_keep_the_remote_dashboard_alive(monkeypatch
 
     app = BernsteinApp()
     async with app.run_test() as pilot:
-        await pilot.pause()
+        await _drain_initial_poll(app, pilot, monkeypatch)
         app._apply_data(frame)
         await pilot.pause()
         assert "worker-1" in str(app.query_one("#cluster-nodes", Static).render())
@@ -342,7 +364,7 @@ async def test_remote_cluster_survives_invalid_sibling_response_shapes(monkeypat
     app = BernsteinApp()
 
     async with app.run_test() as pilot:
-        await pilot.pause()
+        await _drain_initial_poll(app, pilot, monkeypatch)
         app._apply_data(frame)
         app._apply_data(
             {
@@ -373,7 +395,7 @@ async def test_invalid_bandit_fields_do_not_break_expert_cluster_view(monkeypatc
     monkeypatch.setattr(dashboard_app, "_fetch_all", lambda: frame)
     app = BernsteinApp()
     async with app.run_test() as pilot:
-        await pilot.pause()
+        await _drain_initial_poll(app, pilot, monkeypatch)
         app.action_toggle_expert()
         app._apply_data(frame)
         await pilot.pause()
@@ -401,7 +423,7 @@ async def test_large_cost_values_do_not_break_cluster_dashboard(monkeypatch: pyt
     app = BernsteinApp()
 
     async with app.run_test() as pilot:
-        await pilot.pause()
+        await _drain_initial_poll(app, pilot, monkeypatch)
         app.action_toggle_expert()
         app._apply_data(frame)
         assert app.query_one(BigStats).done == 1
@@ -444,7 +466,7 @@ async def test_remote_dashboard_counts_use_cluster_capacity(monkeypatch: pytest.
     app = BernsteinApp()
 
     async with app.run_test() as pilot:
-        await pilot.pause()
+        await _drain_initial_poll(app, pilot, monkeypatch)
         app._apply_data(frame)
         header = app.query_one(DashboardHeader)
         assert header.remote_cluster and header.active_agents == 2 and header.cluster_capacity == 4
@@ -453,6 +475,7 @@ async def test_remote_dashboard_counts_use_cluster_capacity(monkeypatch: pytest.
         assert app.check_action("agents_down", ()) is False
 
         app._apply_data({**frame, "cluster_active_agents": None, "cluster_capacity": None})
+        await pilot.pause()
         assert header.active_agents is None and header.cluster_capacity is None
         assert app.query_one(BigStats).agents is None
 
@@ -595,7 +618,7 @@ async def test_agents_panel_renders_the_cluster_and_no_boot_log(monkeypatch: pyt
 
     app = BernsteinApp()
     async with app.run_test() as pilot:
-        await pilot.pause(0.3)
+        await _drain_initial_poll(app, pilot, monkeypatch)
         app._apply_data(_frame(cluster))
         await pilot.pause()
 
@@ -611,6 +634,8 @@ async def test_agents_panel_drops_the_cluster_section_off_cluster(monkeypatch: p
 
     app = BernsteinApp()
     async with app.run_test() as pilot:
+        await _drain_initial_poll(app, pilot, monkeypatch)
+
         app._apply_data(_frame({"nodes": [], "reachable": True}))
         await pilot.pause()
         assert app.query("Static#cluster-nodes")
@@ -619,6 +644,30 @@ async def test_agents_panel_drops_the_cluster_section_off_cluster(monkeypatch: p
         await pilot.pause()
         assert not app.query("Static#cluster-nodes")
         assert app.query("Static#no-agents")
+
+
+@pytest.mark.asyncio
+async def test_drain_initial_poll_surfaces_apply_data_exception_without_hanging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BERNSTEIN_SERVER_URL", LOCAL)
+    monkeypatch.setattr(dashboard_app, "_fetch_all", lambda: _frame(None))
+
+    app = BernsteinApp()
+
+    def _boom(_data: dict[str, Any]) -> None:
+        raise RuntimeError("boom in _apply_data")
+
+    monkeypatch.setattr(app, "_apply_data", _boom)
+
+    drained = False
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="boom in _apply_data"):
+        async with app.run_test() as pilot:
+            await asyncio.wait_for(_drain_initial_poll(app, pilot, monkeypatch), timeout=2.0)
+            drained = True
+    assert drained is True
+    assert time.monotonic() - started < 2.0
 
 
 def test_remote_view_cannot_hot_restart_into_a_local_orchestrator(monkeypatch: pytest.MonkeyPatch) -> None:

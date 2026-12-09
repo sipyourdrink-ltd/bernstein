@@ -49,7 +49,7 @@ def _operator() -> dict[str, str]:
     return {"Authorization": f"Bearer {_OPERATOR_TOKEN}"}
 
 
-def _agent(application: FastAPI, role: str, task_id: str) -> dict[str, str]:
+def _agent(application: FastAPI, role: str, task_id: str, *, agent_id: str | None = None) -> dict[str, str]:
     """Mint an agent identity token for *role* scoped to *task_id*.
 
     The token is in scope for the task on purpose: these tests exercise the
@@ -57,7 +57,8 @@ def _agent(application: FastAPI, role: str, task_id: str) -> dict[str, str]:
     before the role is ever compared.
     """
     store: Any = application.state.identity_store
-    _, token = store.create_identity(f"session-{role}-{next(_peer)}", role, task_ids=[task_id])
+    sid = agent_id or f"session-{role}-{next(_peer)}"
+    _, token = store.create_identity(sid, role, task_ids=[task_id])
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -171,7 +172,7 @@ def test_agent_claim_batch_skips_tasks_of_another_role(app: FastAPI) -> None:
 
     response = _client(app).post(
         "/tasks/claim-batch",
-        headers=_agent(app, "qa", task_id),
+        headers=_agent(app, "qa", task_id, agent_id="qa-agent"),
         json={"task_ids": [task_id], "agent_id": "qa-agent"},
     )
 

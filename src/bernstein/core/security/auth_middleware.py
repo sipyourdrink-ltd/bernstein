@@ -165,9 +165,11 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from bernstein.core.identity.agent_jwt import task_allowlist
 from bernstein.core.routes.route_table import iter_route_paths, route_path_templates
 from bernstein.core.security.sanitize import sanitize_log
+from bernstein.core.security.tenant_gate import enforce_principal_tenant_scope
 from bernstein.core.security.tenanting import (
     DEFAULT_TENANT_ID,
     bind_request_tenant,
+    normalize_tenant_id,
     requested_tenant_override,
 )
 
@@ -880,6 +882,30 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
         # configured to fail closed.
         return bool(os.environ.get("BERNSTEIN_AUTH_TOKEN", "").strip())
 
+    async def _dispatch_with_tenant_gate(
+        self,
+        request: Request,
+        call_next: Callable[[Request], Any],
+        path: str,
+    ) -> StarletteResponse:
+        """Apply the central principal-bound tenant gate before invoking the route."""
+        app = request.scope.get("app")
+        addressed_task_id = _addressed_task_id(
+            path,
+            task_id_route_patterns(app),
+            task_collection_route_patterns(app),
+            request.method,
+        )
+        tenant_error = enforce_principal_tenant_scope(
+            request,
+            path,
+            addressed_task_id=addressed_task_id,
+        )
+        if tenant_error is not None:
+            return tenant_error
+        response: StarletteResponse = await call_next(request)
+        return response
+
     async def dispatch(
         self,
         request: Request,
@@ -908,13 +934,13 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
             # against.  ``cross_tenant`` stays False so a mismatched
             # ``?tenant=`` selector is still refused, matching how the same
             # request behaves once auth is switched back on.
+            request.state.auth_disabled = True  # type: ignore[attr-defined]
             bind_request_tenant(request, requested_tenant_override(request))
-            response: StarletteResponse = await call_next(request)
-            return response
+            return await self._dispatch_with_tenant_gate(request, call_next, path)
 
         # Truly-public paths are always accessible.
         if path in AUTH_PUBLIC_PATHS:
-            response = await call_next(request)
+            response: StarletteResponse = await call_next(request)
             return response
 
         # Static GUI shell assets under /ui/ are public (see
@@ -962,8 +988,7 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
             # Dashboard credentials carry no tenant of their own, so they are
             # bound to the default tenant with no reach beyond it.
             bind_request_tenant(request, DEFAULT_TENANT_ID)
-            response = await call_next(request)
-            return response
+            return await self._dispatch_with_tenant_gate(request, call_next, path)
 
         auth_header = request.headers.get("authorization", "")
         has_bearer = auth_header.startswith("Bearer ")
@@ -982,8 +1007,7 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
             if sso_result is not None:
                 if isinstance(sso_result, JSONResponse):
                     return sso_result
-                response = await call_next(request)
-                return response
+                return await self._dispatch_with_tenant_gate(request, call_next, path)
 
         # Strategy 2: Agent identity JWT (zero-trust, task-scoped)
         if self._agent_identity_store is not None:
@@ -1005,8 +1029,7 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
                 # is the SSO ``admin`` user's job, where the operator scope is
                 # an explicit, per-user, revocable grant.
                 bind_request_tenant(request, DEFAULT_TENANT_ID)
-                response = await call_next(request)
-                return response
+                return await self._dispatch_with_tenant_gate(request, call_next, path)
 
         # Strategy 3b: Cluster shared secret. A cluster worker presents the
         # cluster secret to register, heartbeat, and pull tasks; on the
@@ -1057,8 +1080,7 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
                 # worker fleet, so it is bound to the default tenant and
                 # reaches nothing beyond it.
                 bind_request_tenant(request, DEFAULT_TENANT_ID)
-                response = await call_next(request)
-                return response
+                return await self._dispatch_with_tenant_gate(request, call_next, path)
 
         return JSONResponse(
             status_code=401,
@@ -1177,10 +1199,24 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
         # the stored ``tenant_id`` is checked against the signed ``tenant_id``
         # claim on every authentication (``_validate_jwt_claims``), so the
         # value is cryptographically pinned to the token the agent presented.
-        # An agent works one tenant's tasks - the tenant its token was issued
-        # for - whichever tenant it names in a header.
+        # When the spawner minted a task-scoped credential without an explicit
+        # non-default ``tenant_id`` claim, derive the tenant from the single
+        # tenant owning its assigned ``task_ids`` so named-tenant worker
+        # sessions can heartbeat and report on their own tasks.
         credential = getattr(agent_identity, "credential", None)
-        bind_request_tenant(request, getattr(credential, "tenant_id", None))
+        cred_tenant = normalize_tenant_id(getattr(credential, "tenant_id", None))
+        if cred_tenant == DEFAULT_TENANT_ID and agent_identity.task_ids:
+            app_obj = request.scope.get("app")
+            store_obj = getattr(getattr(app_obj, "state", None), "store", None)
+            if store_obj is not None and hasattr(store_obj, "get_task"):
+                task_tenants = {
+                    normalize_tenant_id(getattr(t, "tenant_id", None))
+                    for tid in agent_identity.task_ids
+                    if (t := store_obj.get_task(tid)) is not None
+                }
+                if len(task_tenants) == 1:
+                    cred_tenant = next(iter(task_tenants))
+        bind_request_tenant(request, cred_tenant)
 
         required_permission = _get_required_permission(path, request.method)
 
@@ -1258,8 +1294,7 @@ class SSOAuthMiddleware(BaseHTTPMiddleware):
                     },
                 )
 
-        response: StarletteResponse = await call_next(request)
-        return response
+        return await self._dispatch_with_tenant_gate(request, call_next, path)
 
 
 def _template_to_pattern(template: str, capture: str | None = None) -> re.Pattern[str]:
@@ -1359,30 +1394,35 @@ def _build_task_collection_route_patterns(app: Any) -> _CollectionRoutePatterns:
     )
 
 
+def _route_table_signature(app: Any) -> tuple[int, ...]:
+    """Return a structural signature of *app*'s top-level route list."""
+    router = getattr(app, "router", None)
+    routes = getattr(router, "routes", None)
+    if not isinstance(routes, list):
+        return ()
+    typed_routes = cast("list[object]", routes)
+    return tuple(id(route) for route in typed_routes)
+
+
 def _memoise_on_app_state[T](app: Any | None, attr: str, build: Callable[[Any], T]) -> T | tuple[()]:
-    """Return ``build(app)``, memoised on ``app.state`` under *attr*.
+    """Return ``build(app)``, memoised on ``app.state`` keyed by route-table shape.
 
-    The route table is fixed once the app is built, so the compiled result is
-    cached for the life of the app.
-
-    Args:
-        app: The FastAPI/Starlette application, or None when the ASGI scope
-            carries none.
-        attr: ``app.state`` attribute the result is memoised under.
-        build: Builds the value from the app.
-
-    Returns:
-        The built value, or an empty tuple when there is no app.
+    Keying on :func:`_route_table_signature` keeps steady-state lookups O(1)
+    while automatically rebuilding if a plugin or test registers routes after
+    the first request.
     """
     if app is None:
         return ()
+    sig = _route_table_signature(app)
     state = getattr(app, "state", None)
     cached = getattr(state, attr, None) if state is not None else None
-    if cached is not None:
-        return cast("T", cached)
+    if isinstance(cached, tuple):
+        cached_pair = cast("tuple[object, ...]", cached)
+        if len(cached_pair) == 2 and cached_pair[0] == sig:
+            return cast("T", cached_pair[1])
     value = build(app)
     if state is not None:
-        setattr(state, attr, value)
+        setattr(state, attr, (sig, value))
     return value
 
 

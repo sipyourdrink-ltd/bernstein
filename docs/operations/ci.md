@@ -20,10 +20,10 @@ remain required.
 |-------|--------|-------|
 | Per-PR macOS matrix | Gated (#1468) | `.github/workflows/ci.yml` |
 | Per-PR Python matrix | 3.13 only; 3.12 on cadenced full-main runs | `.github/workflows/ci.yml` |
-| Per-PR install smoke | 1 pipx + 1 uv cell; full 6 on push | `.github/workflows/ci.yml` |
+| Per-PR install smoke | 1 pipx + 1 uv cell on ubuntu; 2 pipx + 1 uv on push/dispatch; macOS wheel smoke in nightly shard 1 | `.github/workflows/ci.yml` |
 | `install-smoke-rpm` gating | Path-gated (#3947); skips diffs it cannot regress | `.github/workflows/ci.yml` |
 | RPM smoke safety net | Daily, regardless of diff | `.github/workflows/install-smoke-rpm-nightly.yml` |
-| macOS safety net | Nightly + push-on-sensitive | `.github/workflows/ci-macos-nightly.yml` |
+| macOS safety net | Nightly + manual dispatch (`max-parallel: 2`, incl. built-wheel smoke on shard 1) | `.github/workflows/ci-macos-nightly.yml` |
 | Required check | Single `CI gate` job | `.github/workflows/ci.yml` |
 | Gate-evasion floor | Required on quality/corpus/benchmark/tool/baseline changes (#6154) | `.github/gate-evasion-baseline.json` |
 | Post-merge full suite | Current `main`, every 45 minutes when CI-relevant pushes landed | `.github/workflows/ci-post-merge-cadence.yml` |
@@ -157,8 +157,10 @@ with `sys.platform == "darwin"` branches).
 
 ### What runs when
 
-The two macOS jobs are `test-macos` (four sharded macOS runners, the
-whole suite) and `adapter-integration-macos` (one short job).
+The two macOS jobs are `test-macos` (four sharded `macos-15-intel` runners
+capped at `max-parallel: 2`, the whole suite) and `adapter-integration-macos`
+(one short `macos-15-intel` job); targeting standard hosted Intel macOS
+avoids GitHub's >15-minute `macos-latest` (`arm64`) broker queue abandonment.
 
 | Event | macOS jobs trigger? | Notes |
 |-------|---------------------|-------|
@@ -191,9 +193,10 @@ The planner job `determine-changes` in `ci.yml` sets
 - `.github/workflows/ci.yml`
 - `.github/workflows/ci-macos-nightly.yml`
 
-Keep this list in sync with the classifier in `determine-changes` and
-the `push` path filter in `ci-macos-nightly.yml`. The two are
-deliberately duplicated so the nightly remains self-contained.
+Keep this list in sync with the classifier in `determine-changes`.
+`ci-macos-nightly.yml` carries no `push` trigger because `ci.yml`'s
+`test-macos` and `adapter-integration-macos` already cover macOS-sensitive
+pushes to `main`.
 
 ### Operator levers
 
@@ -210,19 +213,24 @@ A failed scheduled run of `ci-macos-nightly.yml` opens (or comments
 on) a tracking issue labelled `ci-macos-nightly`. The issue is
 re-used while the break persists; close it after the fix lands.
 
-Manual dispatch and push-event runs do NOT open issues, to keep the
+Manual dispatch runs do NOT open issues, to keep the
 operator-driven feedback loop quiet.
 
 ## Python and install-smoke matrix policy
 
-The `test`, `install-smoke-pipx`, and `install-smoke-uv` matrices are
-event-conditional (via `fromJSON` expressions on `github.event_name`):
+The `test` and `install-smoke-pipx` matrices are
+event-conditional (via `fromJSON` expressions on `github.event_name`),
+while `install-smoke-pipx` and `install-smoke-uv` stay on `ubuntu-latest`
+in `ci.yml` so pure-Python wheel smokes do not contend for hosted
+`macos-latest` (`arm64`) runners against GitHub's 15-minute broker
+acquisition timeout (macOS built-wheel `pipx` + `uv tool` smoke runs
+inside `ci-macos-nightly.yml` shard 1 without an extra VM acquisition):
 
 | Job | PR lane | merge_group | ordinary main push | workflow_dispatch / release push |
 |-----|---------|-------------|--------------------|----------------------------------|
 | `test` | ubuntu + windows, Python 3.13 (12 jobs) | ubuntu, Python 3.13 (8 jobs) | skipped | ubuntu 3.12 + 3.13 and windows 3.13 (20 jobs) |
-| `install-smoke-pipx` | ubuntu / 3.13 (1 cell) | ubuntu / 3.13 (1 cell) | ubuntu + macos x 3.12 + 3.13 (4 cells) | same as ordinary main push |
-| `install-smoke-uv` | ubuntu (1 cell) | ubuntu (1 cell) | ubuntu + macos (2 cells) | same as ordinary main push |
+| `install-smoke-pipx` | ubuntu / 3.13 (1 cell) | ubuntu / 3.13 (1 cell) | ubuntu x 3.12 + 3.13 (2 cells) | same as ordinary main push |
+| `install-smoke-uv` | ubuntu (1 cell) | ubuntu (1 cell) | ubuntu (1 cell) | same as ordinary main push |
 
 Rationale: the sharded `test` suite takes longer than the observed interval
 between main pushes, so branch-scoped cancellation prevented most per-merge
@@ -342,7 +350,8 @@ workflows so the shared runner pool serves the test matrix first:
 
 | Lane | Workflow | Jobs | Contains |
 |------|----------|------|----------|
-| Policy | `pr-policy.yml` | 1 | text hygiene, main-red-guard (advisory), trunk andon gate, pre-merge autosync |
+| Policy | `pr-policy.yml` | 2 | text hygiene, main-red-guard (advisory), trunk andon gate, read-only autosync computation |
+| PR publishing | `pr-publish.yml` | 4 conditional | validates the originating run, verifies autosync drift and publishes an observability comment or an autosync commit |
 | Labels | `pr-labels.yml` (`pull_request_target`) | 1 | area labels (`actions/labeler`), size label (`pr-size-labeler`) |
 | Docs | `docs-drift.yml` | 1 | drift check + data-freshness check (folded into one job) |
 
@@ -471,6 +480,37 @@ and holds it to the same standard, and asserts the discovered set of lanes
 exactly, so a widened matcher cannot quietly demand a PAT of a lane that
 only reads pull requests.
 
+#### Dependabot auto-merge and manual queue entry (#6845)
+
+`.github/workflows/dependabot-auto-merge.yml` runs on Dependabot `pull_request`
+events with `secrets.GITHUB_TOKEN` and arms auto-merge only for ready
+`version-update:semver-patch` and `version-update:semver-minor` updates
+(including the patch/minor groups in `.github/dependabot.yml`); major updates
+(`version-update:semver-major`) and Draft PRs are skipped (#6758). As observed
+on #6770, #6800, and #6813, auto-merge enabled by `github-actions[bot]` under
+`GITHUB_TOKEN` does not advance the PR into the merge queue even after every
+required check (`CI gate`, `quorum`, and any applicable bundle checks) is
+green; the PR waits until a maintainer clears the bot-owned auto-merge and
+enqueues it under their own credentials.
+
+We deliberately keep manual enqueueing rather than storing a write-capable PAT
+or GitHub App token in Dependabot secrets. On a ready patch/minor Dependabot
+PR, `dependabot-auto-merge.yml` has already enabled auto-merge as
+`github-actions[bot]`: a second `gh pr merge <number> --auto` is a silent
+no-op that leaves `github-actions[bot]` as the enabler, and the GitHub UI shows
+**Disable auto-merge** instead of **Merge when ready**. Disable the bot
+auto-merge first, then re-arm or enqueue under a maintainer identity (omit
+`--squash` / `--merge`; the merge queue owns the merge method):
+
+```sh
+gh pr merge <number> --disable-auto && gh pr merge <number> --auto
+```
+
+In the GitHub UI, click **Disable auto-merge** first, then **Merge when
+ready**. A single `gh pr merge <number> --auto` (or **Merge when ready**
+directly) applies only when auto-merge is still off (for example, on major
+Dependabot PRs that the workflow skips).
+
 ### What the pool actually spends
 
 The free-tier public-repo ceiling is 20 concurrent jobs, so the budget
@@ -493,8 +533,9 @@ the durable fix for that is the merge queue (see *Concurrency policy*).
 Advisory lanes are kept cheap instead of removed:
 `pr-observability-summary` runs only on PRs labelled `deep-review`,
 `dependabot-auto-merge` gates its only job on the Dependabot user id
-and never arms a Draft (its `ready_for_review` event brings the update
-back through the same gates),
+and never arms a Draft (its `ready_for_review` event brings the update back
+through the same gates; queue entry remains manual because the workflow stays
+on `GITHUB_TOKEN`, see #6845),
 `pr-policy` and `pr-labels` are consolidated single-job lanes, and the
 vulture / refurb / perflint jobs run weekly rather than per PR.
 
@@ -727,9 +768,9 @@ companion update must be resolved before a scanner bump can land.
 
 ## crate-ci/typos version
 
-The spelling job and deterministic auto-heal installation use the same typos v1.52.0 commit. The spelling scan keeps its default read-only mode, and auto-heal retains its strategy condition and explicit `write_changes: false` input.
+The spelling job and deterministic auto-heal installation use the same typos v1.52.2 commit. The spelling scan keeps its default read-only mode, and auto-heal retains its strategy condition and explicit `write_changes: false` input.
 
-The action is pinned to `4c8b7f51ca60df14e3c5ca82770dfbbe6c3dae85`. Its upstream `v1.52.0` tag resolves to that commit.
+The action is pinned to `276087d9a4f06398b3e04825487805e2d7375888`. Its upstream `v1.52.2` tag resolves to that commit.
 
 ## peter-evans/create-pull-request version
 
