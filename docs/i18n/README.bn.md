@@ -177,7 +177,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 সার্ভারে প্রমাণীকরণ চালু থাকলে টার্মিনালের জন্য `BERNSTEIN_AUTH_TOKEN` সেট করুন এবং ব্রাউজারের লগইন স্ক্রিনে অনুমোদিত টোকেন দিন। [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### একটি রান প্রমাণ করুন
-<!-- l10n: en="prove a run" hash="sha256:d4095258a0e7" -->
+<!-- l10n: en="prove a run" hash="sha256:b6f69f983d77" -->
 
 এখানে ডিটারমিনিজম বিশ্বাস করার জিনিস নয়, যাচাই করার জিনিস। অডিট চালু রেখে একবার চালান, তারপর যা লেখা হলো তা যাচাই করুন:
 
@@ -200,6 +200,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 ওয়েব ইন্টারফেসে **Governance** খুলে **Verify a receipt** দিয়ে সার্ভারে রান রসিদ যাচাই করুন। ব্রাউজার শুধু অখণ্ডতা যাচাইয়ের ফল ও কী-এর উৎস দেখায়। দেখুন [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt)।
 
 একই যাচাইযোগ্যতা মূল্যায়নের সংখ্যাগুলোর ক্ষেত্রেও খাটে। `bernstein bench run <suite> --reliability k` (একে `bernstein eval --reliability k` ও লেখা যায়) প্রতিটি টাস্ক নির্দিষ্ট কোঅর্ডিনেশনের অধীনে `k` বার চালায়, তারপর `pass@1` সিলিং-এর পাশাপাশি একটি `pass^k` মেঝে (সবগুলো `k` চেষ্টাই পাস করতে হবে) জানায়। ওই ফলাফল একটি স্বাক্ষরিত রসিদে সিল করা হয় যা `bernstein bench reliability-verify` অফলাইনে আবার হিসাব করে, তাই বানানো মেঝে যাচাইয়ে ধরা পড়ে। বিস্তারিত: [pass^k নির্ভরযোগ্যতার মেঝে](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md)।
+
+`bernstein model admit` কেবল তখনই অপারেটরের মডেল অনুমোদন নথিভুক্ত করতে পারে, যখন একটি বিশ্বস্ত স্বাক্ষরিত মূল্যায়ন নির্দিষ্ট মডেল ও কাজের শ্রেণিগুলোকে আবদ্ধ করে এবং অপারেটর-স্বীকৃত পরীক্ষার স্যুটে উত্তীর্ণ হয়। পুরোনো বান্ডলগুলো পড়া যায়; ডিফল্ট রাউটিং মোড অপরিবর্তিত থাকে। দেখুন [যাচাইকৃত প্রমাণের ভিত্তিতে মডেল অনুমোদন](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/model-admission.md)।
 
 মেশিনে পাঠযোগ্য পরীক্ষার ফলের জন্য `bernstein govern audit --format json` বা `--format sarif` এবং CI-তে উত্তীর্ণ হওয়ার শর্ত হিসেবে `--strict --quiet` ব্যবহার করুন। দেখুন: [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). `cosai` প্রমাণ প্যাকে 2026-01-08 তারিখের গবেষণাপত্রের নির্দিষ্ট সংস্করণের MCP হুমকির শ্রেণিগুলো এবং কভারেজের অবশিষ্ট ঘাটতি উল্লেখ করা হয়।
 
