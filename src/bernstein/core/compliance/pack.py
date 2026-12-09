@@ -17,9 +17,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
+import tempfile
 import zipfile
 from datetime import UTC, datetime
 from importlib import metadata
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core.compliance.article12 import (
@@ -42,14 +45,19 @@ from bernstein.core.lineage.identity import sign_detached
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from datetime import date
-    from pathlib import Path
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    from bernstein.core.lineage.spine import SpineEntry
 
 __all__ = [
     "PACK_FORMAT_VERSION",
     "PACK_KIND_ARTICLE12",
+    "PACK_KIND_ARTICLE50",
     "PACK_KIND_INCIDENT",
     "PACK_KIND_OVERSIGHT",
     "PACK_KIND_RETENTION",
+    "build_article50_pack",
     "build_incident_pack",
     "build_oversight_pack",
     "build_pack",
@@ -65,6 +73,7 @@ _OPERATOR_KID = "operator-pack-signer"
 #: legacy default). The three regulator-mapped kinds below each project a
 #: different obligation out of the same chain.
 PACK_KIND_ARTICLE12 = "article-12"
+PACK_KIND_ARTICLE50 = "article-50"
 PACK_KIND_RETENTION = "retention"
 PACK_KIND_INCIDENT = "incident"
 PACK_KIND_OVERSIGHT = "oversight"
@@ -397,6 +406,21 @@ def _seal_pack(
     is Ed25519-signed by the operator key. Build timestamps sit in
     ``manifest_core`` and are excluded from ``input_hashes``.
     """
+    operator_pem = None
+    if kind == PACK_KIND_ARTICLE50:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        operator_pem = _load_operator_signer(operator_key_path)
+        operator = serialization.load_pem_private_key(operator_pem.encode("ascii"), password=None)
+        if not isinstance(operator, Ed25519PrivateKey):
+            raise ValueError("an Ed25519 operator key is required")
+        members = {
+            **members,
+            "operator-public.pem": operator.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            ),
+        }
     input_hashes = {name: _sha256(content) for name, content in sorted(members.items())}
     manifest: dict[str, Any] = {
         "schema": _PACK_SCHEMA,
@@ -411,10 +435,24 @@ def _seal_pack(
     manifest["output_hash"] = _sha256(manifest_bytes_no_output)
     manifest_bytes = _canonical_json(manifest)
 
-    operator_pem = _load_operator_signer(operator_key_path)
+    if operator_pem is None:
+        operator_pem = _load_operator_signer(operator_key_path)
     sig = sign_detached(manifest_bytes, operator_pem, kid=_OPERATOR_KID)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == PACK_KIND_ARTICLE50:
+        payloads = {**members, "pack-manifest.json": manifest_bytes, "pack-manifest.json.sig": sig.encode("ascii")}
+        # Every byte of this kind, including its two seals and ZIP headers, is reproducible.
+        with tempfile.TemporaryDirectory(dir=output_path.parent) as staging:
+            staged = Path(staging) / "pack.zip"
+            with zipfile.ZipFile(staged, "w") as archive:
+                for name in sorted(payloads):
+                    info = zipfile.ZipInfo(name)  # DOS epoch, ZIP_STORED, no extra fields
+                    info.create_system = 3
+                    info.external_attr = 0o100644 << 16
+                    archive.writestr(info, payloads[name])
+            staged.replace(output_path)
+        return output_path
     order = member_order or []
     written: set[str] = set()
     with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -845,4 +883,235 @@ def build_incident_pack(
             "audit-slice.jsonl",
             "gaps.json",
         ],
+    )
+
+
+def _article50_spine_checkpoint(raw: bytes, audit_key: bytes, run_id: str) -> tuple[int, str, int]:
+    """Authenticate the head and identify the row and signing scheme it commits to."""
+    import hmac
+
+    from bernstein.core.lineage.spine import HASH_PROFILE_JCS_V2, HASH_PROFILE_LEGACY, _compute_hmac
+    from bernstein.core.security.key_derivation import DOMAIN_LINEAGE, SCHEME_V1, SCHEME_V2, derive_store_key
+
+    error = ValueError(f"source_unavailable: {run_id} spine head verification failed")
+    try:
+        body = json.loads(raw)
+    except ValueError as exc:
+        raise error from exc
+    if not isinstance(body, dict):
+        raise error
+    tag = body.pop("hmac", None)
+    count, head_hash = body.get("count"), body.get("head_hash")
+    profile = body.get("hash_profile", HASH_PROFILE_LEGACY)
+    if (
+        type(count) is not int
+        or count < 0
+        or not isinstance(head_hash, str)
+        or (count == 0 and head_hash != "")
+        or profile not in (HASH_PROFILE_LEGACY, HASH_PROFILE_JCS_V2)
+        or not isinstance(tag, str)
+        or not tag.isascii()
+    ):
+        raise error
+    if hmac.compare_digest(tag, _compute_hmac(derive_store_key(audit_key, DOMAIN_LINEAGE), body, profile)):
+        return count, head_hash, SCHEME_V2
+    # The original writer MAC'd legacy v1 heads with the raw audit key.
+    if profile == HASH_PROFILE_LEGACY and hmac.compare_digest(tag, _compute_hmac(audit_key, body, profile)):
+        return count, head_hash, SCHEME_V1
+    raise error
+
+
+def _article50_candidates(lineage_dir: Path, since: date, until: date) -> dict[tuple[str, str], tuple[SpineEntry, str]]:
+    """Select the last in-window production per run/path from authenticated snapshots."""
+    from bernstein.core.compliance.ai_bom import _spine_timestamp_to_iso
+    from bernstein.core.lineage.spine import (
+        ARTIFACT_ATTEMPT_STEP_PREFIX,
+        JOURNAL_SEAL_STEP_PREFIX,
+        LineageSpine,
+        SpineStatus,
+    )
+    from bernstein.core.persistence.anchored_read import ContainedMissingError, read_contained_regular_file
+    from bernstein.core.security.audit import load_audit_key
+
+    if not lineage_dir.is_dir():
+        raise ValueError("source_unavailable: lineage directory does not exist")
+    selected: dict[tuple[str, str], tuple[SpineEntry, str]] = {}
+    start, end = since.isoformat(), until.isoformat()
+    audit_key = None
+    for child in sorted(lineage_dir.iterdir()):
+        if not child.is_dir():
+            continue
+        # Writers fsync the log before replacing the head. Pin the head first so
+        # a concurrent append can only leave that checkpoint behind the captured log.
+        try:
+            head = read_contained_regular_file(
+                lineage_dir, f"{child.name}/spine.head", allow_within_root_symlinks=False
+            )
+        except ContainedMissingError:
+            head = None
+        try:
+            log = read_contained_regular_file(
+                lineage_dir, f"{child.name}/spine.jsonl", max_bytes=sys.maxsize, allow_within_root_symlinks=False
+            )
+        except ContainedMissingError:
+            if head is not None:
+                raise ValueError(f"source_unavailable: {child.name} has a spine head but no log") from None
+            continue
+        if audit_key is None:
+            audit_key = load_audit_key()
+        # Verify and project the same immutable bytes even if a run is still appending.
+        with tempfile.TemporaryDirectory() as snapshot:
+            spine = LineageSpine(Path(snapshot), run_id=child.name, hmac_key=audit_key)
+            spine.run_dir.mkdir()
+            spine.spine_path.write_bytes(log)
+            head_count, head_hash, head_scheme = 0, "", 0
+            if head is not None:
+                head_count, head_hash, head_scheme = _article50_spine_checkpoint(head, audit_key, child.name)
+                spine.head_path.write_bytes(head)
+            checked = spine.verify()
+            if checked.status == SpineStatus.TAMPERED or head_count > checked.count:
+                raise ValueError(f"source_unavailable: {child.name} spine verification failed")
+            for position, entry in enumerate(spine.iter_entries(), start=1):
+                if position == head_count and (entry.entry_hash, entry.v) != (head_hash, head_scheme):
+                    raise ValueError(f"source_unavailable: {child.name} spine head does not match its log prefix")
+                if entry.step_id.startswith((JOURNAL_SEAL_STEP_PREFIX, ARTIFACT_ATTEMPT_STEP_PREFIX)):
+                    continue
+                day = _spine_timestamp_to_iso(entry.timestamp, label=child.name).split("T", 1)[0]
+                if start <= day <= end:
+                    selected[(child.name, entry.artifact_path)] = (entry, day)
+    return selected
+
+
+def _article50_sidecar(
+    root: Path, run_id: str, entry: SpineEntry, public_key: Ed25519PublicKey | None
+) -> tuple[str, bytes]:
+    """Return the original sidecar only after checking its complete artifact binding."""
+    from bernstein.core.lineage.artifact_uri import parse_artifact_key
+    from bernstein.core.lineage.c2pa import ManifestError, manifest_from_dict, manifest_to_dict, verify_manifest
+    from bernstein.core.persistence.anchored_read import (
+        ContainedMissingError,
+        ContainedReadError,
+        read_contained_regular_file,
+    )
+    from bernstein.core.security.audit_dsse import keyid_from_public_key
+
+    if not parse_artifact_key(entry.artifact_path).is_repo:
+        return "unsupported_source", b""
+    try:
+        raw = read_contained_regular_file(root, entry.artifact_path + ".c2pa.json", max_bytes=sys.maxsize)
+    except ContainedMissingError:
+        return "missing_manifest", b""
+    except (ContainedReadError, OSError):
+        return "unreadable_manifest", b""
+    try:
+        doc = json.loads(raw)
+        if not isinstance(doc, dict):
+            return "invalid_credential", b""
+        manifest = manifest_from_dict(doc)
+        if not manifest.is_signed:
+            return "unsigned_manifest", b""
+        if manifest_to_dict(manifest) != doc:
+            return "invalid_credential", b""
+        if (manifest.identity.run_id, manifest.artifact_path, manifest.lineage_entry_hash) != (
+            run_id,
+            entry.artifact_path,
+            entry.entry_hash,
+        ):
+            return "version_mismatch", b""
+        if public_key is None:
+            return "credential_key_unavailable", b""
+        bindings = [a.get("data") for a in manifest.assertions if a.get("label") == "c2pa.hash.data"]
+        if len(bindings) != 1 or not isinstance(bindings[0], dict) or bindings[0].get("alg") != "sha256":
+            return "invalid_credential", b""
+        if (
+            manifest.identity.keyid != keyid_from_public_key(public_key)
+            or manifest.hard_binding_hash() != entry.content_hash
+        ):
+            return "invalid_credential", b""
+        content = read_contained_regular_file(root, entry.artifact_path, max_bytes=sys.maxsize)
+        if not verify_manifest(manifest, content, public_key).ok:
+            return "invalid_credential", b""
+    except (ManifestError, ValueError, TypeError, UnicodeError):
+        return "invalid_credential", b""
+    except (ContainedReadError, OSError):
+        return "artifact_unavailable", b""
+    return "verified", raw
+
+
+def build_article50_pack(
+    *,
+    since: date,
+    until: date,
+    org: str,
+    workdir: Path,
+    lineage_dir: Path,
+    output_path: Path,
+    operator_key_path: Path,
+    credential_public_key: Path | None = None,
+) -> Path:
+    """Seal pre-emitted sidecars for the UTC window. Zero verified credentials fails closed."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+    from bernstein.core.security.audit_dsse import export_public_key_pem
+    from bernstein.core.security.install_key import signing_key_path
+
+    if since > until:
+        raise ValueError("since must be <= until")
+    candidates = _article50_candidates(lineage_dir, since, until)
+    if not candidates:
+        raise ValueError("empty_window: 0 eligible artifact versions")
+    public_key = None
+    if credential_public_key is not None:
+        loaded = serialization.load_pem_public_key(credential_public_key.read_bytes())
+        if not isinstance(loaded, Ed25519PublicKey):
+            raise ValueError("credential verification requires an Ed25519 public key")
+        public_key = loaded
+    else:
+        try:
+            seed = signing_key_path(workdir).read_bytes()
+        except FileNotFoundError:
+            pass
+        else:
+            public_key = Ed25519PrivateKey.from_private_bytes(seed).public_key()
+    rows: list[dict[str, str]] = []
+    members: dict[str, bytes] = {}
+    for index, ((run_id, artifact), (entry, day)) in enumerate(sorted(candidates.items())):
+        status, sidecar = _article50_sidecar(workdir, run_id, entry, public_key)
+        row = {
+            "run_id": run_id,
+            "artifact_path": artifact,
+            "entry_hash": entry.entry_hash,
+            "content_hash": entry.content_hash,
+            "date": day,
+            "status": status,
+        }
+        if status == "verified":
+            name = f"credentials/{index:08d}.c2pa.json"
+            members[name] = sidecar
+            row["member"] = name
+        rows.append(row)
+    verified = len(members)
+    if not verified or public_key is None:
+        details = [{"run_id": r["run_id"], "artifact_path": r["artifact_path"], "status": r["status"]} for r in rows]
+        raise ValueError(f"no_verified_credentials: {_canonical_json(details).decode()}")
+    summary = {
+        "period": {"since": since.isoformat(), "until": until.isoformat()},
+        "expected_count": len(rows),
+        "verified_count": verified,
+        "gap_count": len(rows) - verified,
+    }
+    members["article-50-evidence.json"] = _canonical_json({**summary, "rows": rows})
+    members["credential-public.pem"] = export_public_key_pem(public_key)
+    members["verify-instructions.md"] = (
+        b"Run python -m bernstein_verify pack FILE.zip offline.\n"
+        b"Compare the public keys with independently trusted fingerprints.\n"
+        b"Inspect gap_count for incomplete coverage.\n"
+    )
+    return _seal_pack(
+        kind=PACK_KIND_ARTICLE50,
+        members=members,
+        manifest_core={"org": org, **summary},
+        operator_key_path=operator_key_path,
+        output_path=output_path,
     )
