@@ -23,8 +23,8 @@ a new entry kind on the hash-chained work ledger
 (``core/persistence/work_ledger.py``). The record already carries a
 ``journal_entry_id`` field, so the join to the chain exists without
 putting a per-call, per-token-payload row into a per-task chain whose
-growth rate is orders of magnitude lower; and reuse lookup is a hash
-index over this file rather than a walk of the task-graph chain.
+growth rate is orders of magnitude lower. Reuse lookup compares request
+digests in the model-call records.
 
 Usage::
 
@@ -60,8 +60,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-MODEL_CALL_SCHEMA_VERSION = 1
+MODEL_CALL_SCHEMA_VERSION = 2
 """Schema version stamped on every row this module writes."""
+
+InvocationKind = Literal["callback", "direct", "spawn", "async", "unknown"]
+
 
 ModelCallStatus = Literal["pending", "running", "succeeded", "failed"]
 
@@ -160,6 +163,8 @@ class ModelCallRecord:
             under ``--reuse-identical``; ``""`` when the adapter ran.
         replay_of: Id of the record this one replays; ``""`` otherwise.
         schema_version: :data:`MODEL_CALL_SCHEMA_VERSION` at write time.
+        invocation_kind: Operation that produced the request, or unknown in older rows.
+        adapter_binding: Registry or local implementation identity for direct calls.
     """
 
     id: str
@@ -182,6 +187,8 @@ class ModelCallRecord:
     schema_version: int = MODEL_CALL_SCHEMA_VERSION
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    invocation_kind: InvocationKind = "unknown"
+    adapter_binding: str = ""
 
     @classmethod
     def new(
@@ -198,6 +205,8 @@ class ModelCallRecord:
         replay_of: str = "",
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
+        invocation_kind: InvocationKind = "callback",
+        adapter_binding: str = "",
     ) -> ModelCallRecord:
         """Build a ``pending`` record with a fresh id and ``created_at``.
 
@@ -232,6 +241,8 @@ class ModelCallRecord:
             created_at=time.time(),
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            invocation_kind=invocation_kind,
+            adapter_binding=adapter_binding,
         )
 
     @property
@@ -247,15 +258,13 @@ class ModelCallRecord:
     def content_hash(self) -> str:
         """Return the SHA-256 digest over this call's identity.
 
-        The digest covers exactly the four fields that decide whether two
-        calls are the same call - capability id, model identifier,
-        resolved parameters, input - and nothing that varies between two
-        identical calls (id, instants, output, status). Keys are sorted at
-        every depth, so parameter dicts built in different insertion
-        orders hash the same.
+        The public digest preserves the original encoding of the capability,
+        model identifier, parameters, input and historical token counters.
+        Adapter registration, operation kind and schema are checked separately
+        when deciding whether to serve a previous result.
 
         Returns:
-            Hex digest usable as the ``--reuse-identical`` lookup key.
+            Hex digest of the recorded request.
         """
         document = {
             "capability_id": self.capability_id,
@@ -292,6 +301,8 @@ class ModelCallRecord:
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "content_hash": self.content_hash(),
+            "invocation_kind": self.invocation_kind,
+            "adapter_binding": self.adapter_binding,
         }
 
     @classmethod
@@ -310,6 +321,10 @@ class ModelCallRecord:
             logger.warning("model call ledger: unknown status %r; reading as failed", status)
             status = "failed"
         params: Any = data.get("parameters")
+        schema_version = int(data.get("schema_version", 1))
+        kind = data.get("invocation_kind")
+        if schema_version != MODEL_CALL_SCHEMA_VERSION or kind not in get_args(InvocationKind):
+            kind = "unknown"
         return cls(
             id=str(data.get("id", "")),
             capability_id=str(data.get("capability_id", "")),
@@ -328,10 +343,25 @@ class ModelCallRecord:
             journal_entry_id=str(data.get("journal_entry_id", "")),
             reused_from=str(data.get("reused_from", "")),
             replay_of=str(data.get("replay_of", "")),
-            schema_version=int(data.get("schema_version", MODEL_CALL_SCHEMA_VERSION)),
+            schema_version=schema_version,
+            invocation_kind=cast("InvocationKind", kind),
+            adapter_binding=str(data.get("adapter_binding", "")),
             prompt_tokens=int(data.get("prompt_tokens", 0)),
             completion_tokens=int(data.get("completion_tokens", 0)),
         )
+
+
+def _reuse_provenance(record: ModelCallRecord) -> tuple[int, InvocationKind, str, str, str, str, str]:
+    """Fields that must agree before a matching request can serve prior output."""
+    return (
+        record.schema_version,
+        record.invocation_kind,
+        record.adapter_id,
+        record.adapter_binding,
+        record.model,
+        record.model_version,
+        record.parameter_schema_version,
+    )
 
 
 @dataclass(frozen=True)
@@ -360,6 +390,14 @@ class TransitionRefusal:
         }
 
 
+_FileStamp = tuple[int, int, int, int, int]
+_ANCHOR_BYTES = 128
+
+
+def _file_stamp(info: os.stat_result) -> _FileStamp:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 class ModelCallLedger:
     """Append-only store of :class:`ModelCallRecord` rows.
 
@@ -377,7 +415,10 @@ class ModelCallLedger:
         self._sdd_dir = sdd_dir
         self._path = sdd_dir / "runtime" / "model_calls.jsonl"
         self._lock_path = self._path.with_suffix(".lock")
-        self._records: list[ModelCallRecord] = []
+        self._records: dict[str, ModelCallRecord] = {}
+        self._local_adapters: dict[int, tuple[object, str]] = {}
+        self._stamp: _FileStamp | None = None
+        self._anchor = b""
         self._refusals: list[TransitionRefusal] = []
         self._loaded = False
 
@@ -388,9 +429,15 @@ class ModelCallLedger:
 
     # -- reading ---------------------------------------------------------
 
+    def _current_stamp(self) -> _FileStamp | None:
+        try:
+            return _file_stamp(self._path.stat())
+        except FileNotFoundError:
+            return None
+
     def _ensure_loaded(self) -> None:
         """Read a committed snapshot, including from existing read-only copies."""
-        if self._loaded:
+        if self._loaded and self._stamp == self._current_stamp():
             return
         # Normal writers create the sidecar before touching the data. A fresh
         # reader waits for the row sync (or rollback) before caching it.
@@ -405,38 +452,68 @@ class ModelCallLedger:
 
     def _reload(self) -> None:
         """Reload the snapshot. A writer calls this with the sidecar locked."""
-        self._loaded = False
-        self._records = []
-        self._refusals = []
+        stamp = self._current_stamp()
+        if self._loaded and self._stamp == stamp:
+            return
+        records: dict[str, ModelCallRecord] = {}
+        refusals: list[TransitionRefusal] = []
+        append_only = False
+        anchor = b""
         try:
-            lines = self._path.read_text(encoding="utf-8").splitlines()
+            with self._path.open("rb") as handle:
+                stamp = _file_stamp(os.fstat(handle.fileno()))
+                previous = self._stamp
+                if (
+                    self._loaded
+                    and previous is not None
+                    and previous[1] != 0
+                    and previous[:2] == stamp[:2]  # same device and inode
+                    and previous[2] < stamp[2]
+                    and self._anchor.endswith(b"\n")
+                ):
+                    # Confirm the previous row boundary before consuming just
+                    # the new suffix. Truncation, replacement, and an unfinished
+                    # final row all fall back to a complete rebuild.
+                    handle.seek(previous[2] - len(self._anchor))
+                    append_only = handle.read(len(self._anchor)) == self._anchor
+                    if not append_only:
+                        handle.seek(0)
+                for line in handle:
+                    anchor = line[-_ANCHOR_BYTES:]
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        parsed: Any = json.loads(stripped)
+                    except json.JSONDecodeError as exc:
+                        logger.debug("model call ledger: skipping malformed row: %s", exc)
+                        continue
+                    if not isinstance(parsed, dict):
+                        continue
+                    row = _as_object(parsed)
+                    kind = row.get("kind")
+                    if kind == _ROW_KIND_RECORD:
+                        record = ModelCallRecord.from_dict(_as_object(row.get("record")))
+                        records[record.id] = record
+                    elif kind == _ROW_KIND_REFUSAL:
+                        refusals.append(
+                            TransitionRefusal(
+                                record_id=str(row.get("record_id", "")),
+                                from_status=str(row.get("from_status", "")),
+                                to_status=str(row.get("to_status", "")),
+                                at=float(row.get("at", 0.0)),
+                            )
+                        )
         except FileNotFoundError:
-            lines = []
-        for line in lines:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                parsed: Any = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                logger.debug("model call ledger: skipping malformed row: %s", exc)
-                continue
-            if not isinstance(parsed, dict):
-                continue
-            row = _as_object(parsed)
-            kind = row.get("kind")
-            if kind == _ROW_KIND_RECORD:
-                self._upsert_in_memory(ModelCallRecord.from_dict(_as_object(row.get("record"))))
-            elif kind == _ROW_KIND_REFUSAL:
-                self._refusals.append(
-                    TransitionRefusal(
-                        record_id=str(row.get("record_id", "")),
-                        from_status=str(row.get("from_status", "")),
-                        to_status=str(row.get("to_status", "")),
-                        at=float(row.get("at", 0.0)),
-                    )
-                )
-        self._loaded = True
+            stamp = None
+        # Only publish a completely parsed snapshot. Dict assignment retains
+        # the first recorded order even when a later row finalizes the same ID.
+        if append_only:
+            self._records.update(records)
+            self._refusals.extend(refusals)
+        else:
+            self._records, self._refusals = records, refusals
+        self._stamp, self._anchor, self._loaded = stamp, anchor, True
 
     def list_records(self, *, limit: int = 100) -> list[ModelCallRecord]:
         """Return records in write order, oldest first.
@@ -448,7 +525,7 @@ class ModelCallLedger:
             Up to *limit* records.
         """
         self._ensure_loaded()
-        return self._records[:limit]
+        return list(self._records.values())[:limit]
 
     def get_record(self, record_id: str) -> ModelCallRecord | None:
         """Return the record with *record_id*, or ``None``.
@@ -460,10 +537,7 @@ class ModelCallLedger:
             The matching record, or ``None`` when unknown.
         """
         self._ensure_loaded()
-        for record in self._records:
-            if record.id == record_id:
-                return record
-        return None
+        return self._records.get(record_id)
 
     def refusals(self) -> list[TransitionRefusal]:
         """Return every journaled transition refusal, oldest first."""
@@ -480,21 +554,23 @@ class ModelCallLedger:
             Replay record ids in write order.
         """
         self._ensure_loaded()
-        return [r.id for r in self._records if r.replay_of == record_id]
+        return [r.id for r in list(self._records.values()) if r.replay_of == record_id]
 
-    def find_reusable(self, content_hash: str) -> ModelCallRecord | None:
-        """Return the newest succeeded record with *content_hash*.
+    def find_reusable(self, content_hash: str, *, for_call: ModelCallRecord | None = None) -> ModelCallRecord | None:
+        """Find the newest successful request, optionally requiring execution compatibility.
 
         Args:
-            content_hash: Digest from :meth:`ModelCallRecord.content_hash`.
-
-        Returns:
-            The record whose stored output may serve an identical call, or
-            ``None`` when no succeeded record matches.
+            content_hash: Public digest from :meth:`ModelCallRecord.content_hash`.
+            for_call: Intended call for execution reuse. Its operation, adapter,
+                resolved model and parameter schema must match. A digest-only
+                lookup returns the most recent successful request with that hash.
         """
         self._ensure_loaded()
-        for record in reversed(self._records):
-            if record.status == "succeeded" and record.content_hash() == content_hash:
+        expected = _reuse_provenance(for_call) if for_call is not None else None
+        for record in reversed(list(self._records.values())):
+            if record.status != "succeeded" or (expected is not None and _reuse_provenance(record) != expected):
+                continue
+            if record.content_hash() == content_hash:
                 return record
         return None
 
@@ -522,7 +598,7 @@ class ModelCallLedger:
         """
         with cross_process_lock(self._lock_path):
             self._reload()
-            current = self.get_record(record.id) or record
+            current = self._records.get(record.id) or record
             return self._transition(current, to_status)
 
     def _transition(self, record: ModelCallRecord, to_status: ModelCallStatus) -> ModelCallRecord:
@@ -534,8 +610,9 @@ class ModelCallLedger:
                 to_status=to_status,
                 at=time.time(),
             )
-            self._append_row({"kind": _ROW_KIND_REFUSAL, **refusal.to_dict()})
+            stamp, anchor = self._append_row({"kind": _ROW_KIND_REFUSAL, **refusal.to_dict()})
             self._refusals.append(refusal)
+            self._stamp, self._anchor = stamp, anchor
             logger.warning(
                 "model call ledger: refused transition %s -> %s on record %s",
                 record.status,
@@ -603,8 +680,12 @@ class ModelCallLedger:
             journal_entry_id=journal_entry_id,
         )
 
+        return self._invoke(record, call, reuse_identical=reuse_identical)
+
+    def _invoke(self, record: ModelCallRecord, call: Callable[[], str], *, reuse_identical: bool) -> ModelCallRecord:
+        """Reuse only an identical recorded operation or run the supplied call."""
         if reuse_identical:
-            source = self.find_reusable(record.content_hash())
+            source = self.find_reusable(record.content_hash(), for_call=record)
             if source is not None:
                 now = time.time()
                 reused = replace(
@@ -620,7 +701,7 @@ class ModelCallLedger:
                     "model call ledger: %s reused output of %s (%s)",
                     reused.id,
                     source.id,
-                    capability_id,
+                    record.capability_id,
                 )
                 return reused
 
@@ -651,6 +732,11 @@ class ModelCallLedger:
             logger.warning("model call ledger: replay of unknown record %s", record_id)
             return None
 
+        if original.invocation_kind != "callback":
+            raise ValueError("Incompatible exact replay: callback replay requires a recorded callback operation")
+        return self._replay_record(original, call)
+
+    def _replay_record(self, original: ModelCallRecord, call: Callable[[], str]) -> ModelCallRecord:
         record = ModelCallRecord.new(
             capability_id=original.capability_id,
             adapter_id=original.adapter_id,
@@ -661,6 +747,8 @@ class ModelCallLedger:
             input_text=original.input_text,
             journal_entry_id=original.journal_entry_id,
             replay_of=original.id,
+            invocation_kind=original.invocation_kind,
+            adapter_binding=original.adapter_binding,
         )
         return self._run(record, call)
 
@@ -675,6 +763,7 @@ class ModelCallLedger:
         parameter_schema_version: str = "",
         input_text: str = "",
         journal_entry_id: str = "",
+        invocation_kind: Literal["async", "spawn"] = "async",
     ) -> ModelCallRecord:
         """Start an asynchronous call lifecycle and persist the ``running`` record.
 
@@ -682,6 +771,8 @@ class ModelCallLedger:
         band and is finalized later via :meth:`finalize_call` or
         :meth:`finish_call`.
         """
+        if invocation_kind not in ("async", "spawn"):
+            raise ValueError("An out-of-band model call requires an async or spawn operation")
         record = ModelCallRecord.new(
             capability_id=capability_id,
             adapter_id=adapter_id,
@@ -691,6 +782,7 @@ class ModelCallLedger:
             parameter_schema_version=parameter_schema_version,
             input_text=input_text,
             journal_entry_id=journal_entry_id,
+            invocation_kind=invocation_kind,
         )
         return self._start_call(record)
 
@@ -698,7 +790,7 @@ class ModelCallLedger:
         """Commit admission before publishing the ID or invoking the adapter."""
         with cross_process_lock(self._lock_path):
             self._reload()
-            running = self._transition(self.get_record(record.id) or record, "running")
+            running = self._transition(self._records.get(record.id) or record, "running")
             self._store_locked(running)
             return running
 
@@ -712,7 +804,7 @@ class ModelCallLedger:
         """Finalize a running call, refusing stale terminal snapshots."""
         with cross_process_lock(self._lock_path):
             self._reload()
-            current = self.get_record(running.id) or running
+            current = self._records.get(running.id) or running
             return self._finish_call(current, output_text=output_text, error=error)
 
     def _finish_call(
@@ -752,7 +844,7 @@ class ModelCallLedger:
             return None
         with cross_process_lock(self._lock_path):
             self._reload()
-            current = self.get_record(record_id)
+            current = self._records.get(record_id)
             if current is None:
                 return None
             if current.status in ("succeeded", "failed"):
@@ -769,26 +861,35 @@ class ModelCallLedger:
         parameters: Mapping[str, Any] | None = None,
         adapter_id: str = "",
         model_version: str | None = None,
-        parameter_schema_version: str = "",
+        parameter_schema_version: str | None = None,
         journal_entry_id: str = "",
         reuse_identical: bool = False,
     ) -> ModelCallRecord:
         """Validate *parameters* against *adapter*, invoke, and record the call."""
-        resolved_adapter_id = adapter_id or str(adapter.name())
+        canonical_id, binding = _direct_adapter_identity(adapter, self._local_adapters, adapter_id)
+        resolved_version = _resolve_model_version(adapter, model)
+        schema_version = str(getattr(adapter, "parameter_schema_version", "") or "")
+        if model_version is not None and model_version != resolved_version:
+            raise ValueError("The requested model version differs from the adapter's resolved version")
+        if parameter_schema_version is not None and parameter_schema_version != schema_version:
+            raise ValueError("The requested parameter schema version differs from the adapter's declared version")
         validated_params = _validate_adapter_parameters(adapter, parameters)
-        schema_version = parameter_schema_version or str(getattr(adapter, "parameter_schema_version", "") or "")
-        resolved_version = model_version if model_version is not None else _resolve_model_version(adapter, model)
-        return self.invoke(
+        record = ModelCallRecord.new(
             capability_id=capability_id,
-            adapter_id=resolved_adapter_id,
+            adapter_id=canonical_id,
+            adapter_binding=binding,
+            invocation_kind="direct",
             model=model,
             model_version=resolved_version,
             parameters=validated_params,
             parameter_schema_version=schema_version,
             input_text=input_text,
             journal_entry_id=journal_entry_id,
+        )
+        return self._invoke(
+            record,
+            lambda: str(adapter.invoke(model=model, input_text=input_text, parameters=validated_params)),
             reuse_identical=reuse_identical,
-            call=lambda: str(adapter.invoke(model=model, input_text=input_text, parameters=validated_params)),
         )
 
     def replay_adapter(self, record_id: str, *, adapter: Any) -> ModelCallRecord | None:
@@ -797,6 +898,11 @@ class ModelCallLedger:
         if original is None:
             logger.warning("model call ledger: replay of unknown record %s", record_id)
             return None
+        if original.invocation_kind != "direct" or not original.adapter_binding:
+            raise ValueError("Incompatible exact replay: the record does not identify a direct adapter operation")
+        canonical_id, binding = _direct_adapter_identity(adapter, self._local_adapters)
+        if canonical_id != original.adapter_id or binding != original.adapter_binding:
+            raise ValueError("Incompatible exact replay: the supplied adapter differs from the recorded adapter")
         validated_params = _validate_adapter_parameters(adapter, original.parameters)
         current_schema = str(getattr(adapter, "parameter_schema_version", "") or "")
         if (
@@ -807,9 +913,9 @@ class ModelCallLedger:
             raise ValueError(
                 "Incompatible exact replay: model version, parameter schema, or resolved parameters changed"
             )
-        return self.replay(
-            record_id,
-            call=lambda: str(
+        return self._replay_record(
+            original,
+            lambda: str(
                 adapter.invoke(
                     model=original.model,
                     input_text=original.input_text,
@@ -832,13 +938,6 @@ class ModelCallLedger:
             raise
         return self.finish_call(running, output_text=output)
 
-    def _upsert_in_memory(self, record: ModelCallRecord) -> None:
-        for idx, existing in enumerate(self._records):
-            if existing.id == record.id:
-                self._records[idx] = record
-                return
-        self._records.append(record)
-
     def _store(self, record: ModelCallRecord) -> None:
         """Serialize record appends with terminal load/check/write operations."""
         with cross_process_lock(self._lock_path):
@@ -847,10 +946,11 @@ class ModelCallLedger:
 
     def _store_locked(self, record: ModelCallRecord) -> None:
         """Append a row while the caller holds the ledger lock."""
-        self._append_row({"kind": _ROW_KIND_RECORD, "record": record.to_dict()})
-        self._upsert_in_memory(record)
+        stamp, anchor = self._append_row({"kind": _ROW_KIND_RECORD, "record": record.to_dict()})
+        self._records[record.id] = record
+        self._stamp, self._anchor = stamp, anchor
 
-    def _append_row(self, row: dict[str, Any]) -> None:
+    def _append_row(self, row: dict[str, Any]) -> tuple[_FileStamp, bytes]:
         """Commit a private JSONL row under the sidecar lock before publishing it."""
         payload = (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -880,6 +980,7 @@ class ModelCallLedger:
                             os.fsync(directory)
                         finally:
                             os.close(directory)
+                return _file_stamp(os.fstat(fd)), payload[-_ANCHOR_BYTES:]
             except BaseException as exc:
                 # The writer lock covers append, sync, and rollback. Even an
                 # observed sync failure can leave the new bytes visible.
@@ -892,6 +993,58 @@ class ModelCallLedger:
                 raise
         finally:
             os.close(fd)
+
+
+def _direct_adapter_identity(
+    adapter: Any, local_adapters: dict[int, tuple[object, str]], requested: str = ""
+) -> tuple[str, str]:
+    """Resolve the actual registry entry without instantiating a second adapter."""
+    from bernstein.adapters.base import supports_direct_invoke
+    from bernstein.adapters.caching_adapter import CachingAdapter
+    from bernstein.adapters.registry import adapter_name_for_provider, iter_adapter_specs
+
+    if not supports_direct_invoke(adapter):
+        raise NotImplementedError("This adapter does not implement direct invocation")
+
+    def underlying(entry: Any) -> Any:
+        while isinstance(entry, CachingAdapter):
+            entry = entry.__wrapped__
+        return entry
+
+    adapter = underlying(adapter)
+    implementation_type = type(cast("object", adapter))
+    specs = dict(iter_adapter_specs())
+    # An explicitly registered, configured instance is more specific than a
+    # class registered under a separate key. Only share true instance aliases.
+    keys = [name for name, entry in specs.items() if underlying(entry) is adapter]
+    if not keys:
+        keys = [name for name, entry in specs.items() if entry is implementation_type]
+    if keys:
+        # Multiple aliases can reference exactly the same registered instance or
+        # class. Separately configured instances of one class remain distinct.
+        # get_adapter writes the last requested alias onto the instance. Only
+        # the class declaration and provider aliases are stable across lookups.
+        declared = (getattr(implementation_type, "registry_name", ""), *getattr(adapter, "provides", ()))
+        canonical = next((name for name in declared if name in keys), keys[0])
+        if (
+            requested
+            and requested not in keys
+            and (requested in specs or adapter_name_for_provider(requested, "") not in keys)
+        ):
+            raise ValueError(f"Requested adapter {requested!r} differs from the executing adapter {canonical!r}")
+        return canonical, f"registry:{canonical}:{implementation_type.__module__}.{implementation_type.__qualname__}"
+
+    # A local adapter has no durable registry identity. Retain the admitted
+    # instance for the lifetime of this ledger so Python cannot recycle its ID.
+    # A fresh instance or ledger must obtain a new binding even for the same class.
+    name = adapter.name()
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("An unregistered direct adapter must supply a non-empty name")
+    name = name.strip()
+    if requested and requested != name:
+        raise ValueError(f"Requested adapter {requested!r} differs from the executing adapter {name!r}")
+    _, binding = local_adapters.setdefault(id(adapter), (adapter, uuid.uuid4().hex))
+    return name, f"local:{binding}"
 
 
 def _validate_adapter_parameters(adapter: Any, parameters: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -938,6 +1091,7 @@ def begin_adapter_call(
         parameter_schema_version=schema_version,
         input_text=input_text,
         journal_entry_id=journal_entry_id,
+        invocation_kind="spawn",
     )
 
 

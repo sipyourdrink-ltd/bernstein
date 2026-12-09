@@ -262,9 +262,17 @@ def test_existing_ledger_snapshot_can_be_inspected_without_creating_a_lock(tmp_p
     assert list(frozen.path.parent.iterdir()) == [frozen.path]
 
 
-@pytest.mark.parametrize("workspace", ["warm", "cold", "shared_fallback"])
+@pytest.mark.parametrize(
+    ("workspace", "reject_parameters"),
+    [("warm", False), ("cold", False), ("shared_fallback", False), ("warm", True)],
+)
 def test_admission_failure_returns_the_allocated_worktree_to_its_owner(
-    tmp_path: Path, make_task, mock_adapter_factory, monkeypatch: pytest.MonkeyPatch, workspace: str
+    tmp_path: Path,
+    make_task,
+    mock_adapter_factory,
+    monkeypatch: pytest.MonkeyPatch,
+    workspace: str,
+    reject_parameters: bool,
 ) -> None:
     from bernstein.core.worktree import WorktreeError
 
@@ -284,8 +292,11 @@ def test_admission_failure_returns_the_allocated_worktree_to_its_owner(
         spawner._warm_pool = pool
     elif workspace == "shared_fallback":
         manager.create.side_effect = WorktreeError("fixture checkout unavailable")
-    monkeypatch.setattr(ModelCallLedger, "_append_row", Mock(side_effect=OSError("fixture admission failure")))
-    with pytest.raises(OSError, match="fixture admission failure"):
+    if reject_parameters:
+        monkeypatch.setattr(adapter, "validate_parameters", Mock(side_effect=ValueError("fixture admission failure")))
+    else:
+        monkeypatch.setattr(ModelCallLedger, "_append_row", Mock(side_effect=OSError("fixture admission failure")))
+    with pytest.raises(ValueError if reject_parameters else OSError, match="fixture admission failure"):
         spawner.spawn_for_tasks([make_task(role="backend")])
     adapter.spawn.assert_not_called()
     if workspace == "warm":

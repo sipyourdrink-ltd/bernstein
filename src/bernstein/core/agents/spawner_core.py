@@ -11,6 +11,8 @@ import logging
 import os
 import re
 import shutil
+import signal
+import subprocess
 import threading
 import time
 import uuid
@@ -156,7 +158,6 @@ from bernstein.plugins.manager import get_plugin_manager
 from bernstein.templates.renderer import TemplateError, render_role_prompt
 
 if TYPE_CHECKING:
-    import subprocess
     from collections.abc import Callable, Sequence
 
     from bernstein.adapters.base import CLIAdapter
@@ -270,6 +271,18 @@ def _list_subdirs_cached(path: Path) -> list[str]:
 
 
 logger = logging.getLogger(__name__)
+
+# Large provider payloads stay in their original file for recovery. Cleanup
+# must not read an arbitrary-size file or infer a status from a partial JSON row.
+_MAX_COMPLETION_MARKER_BYTES = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class _UnreadCompletionMarker:
+    observed_exit: int | None
+
+
+_CompletionMarkerOutcome = tuple[str, str] | _UnreadCompletionMarker
 
 #: The ``cli:`` value meaning "auto-detect an adapter" rather than naming
 #: one. It is not a registry name, so it must never be resolved against the
@@ -2466,6 +2479,95 @@ class AgentSpawner:
         stray = manager_stray_writes(self._workdir, baseline)
         return quarantine_manager_stray_writes(self._workdir, session.id, stray)
 
+    def _model_call_exit_before_cleanup(self, session: AgentSession) -> tuple[int | None, bool]:
+        """Observe the owned process before the reaper can change its exit status."""
+        prior = session.exit_code
+        proc = self._procs.get(session.id)
+        if proc is None or prior not in (None, 0):
+            return prior, False
+        try:
+            observed = proc.poll()
+        except (OSError, subprocess.SubprocessError):
+            logger.debug("Cannot observe execution before reaping %s", session.id, exc_info=True)
+            return prior, False
+        return (observed if isinstance(observed, int) else prior), observed is None
+
+    def completion_marker_outcome(self, session: AgentSession, marker: Path) -> _CompletionMarkerOutcome | None:
+        """Read bounded provider evidence before cleanup, retaining inconclusive files."""
+        if not session.model_call_id or not marker.is_file():
+            return None
+        exit_code, _ = self._model_call_exit_before_cleanup(session)
+        try:
+            with marker.open("rb") as stream:
+                raw = stream.read(_MAX_COMPLETION_MARKER_BYTES + 1)
+            if raw.strip() == b"hook:Stop":
+                return None
+            if len(raw) > _MAX_COMPLETION_MARKER_BYTES:
+                return _UnreadCompletionMarker(exit_code)
+            payload = json.loads(raw)
+        except (OSError, UnicodeError, ValueError, RecursionError):
+            return _UnreadCompletionMarker(exit_code)
+        if not isinstance(payload, dict):
+            return _UnreadCompletionMarker(exit_code)
+        subtype, output = payload.get("subtype"), payload.get("result")
+        if not isinstance(subtype, str) or not isinstance(output, str):
+            return _UnreadCompletionMarker(exit_code)
+        if subtype != "success" and subtype != "error" and not subtype.startswith("error_"):
+            return _UnreadCompletionMarker(exit_code)
+        cleanup_requested = (
+            session.abort_reason == AbortReason.SHUTDOWN_SIGNAL and session.finish_reason == "kill_requested"
+        )
+        if session.abort_reason and not cleanup_requested:
+            return output, session.abort_detail or str(session.abort_reason)
+        if cleanup_requested and exit_code in (-signal.SIGTERM, 128 + signal.SIGTERM):
+            exit_code = None
+        error = "" if subtype == "success" else subtype
+        if exit_code not in (None, 0):
+            error = f"{error} (exit_code={exit_code})" if error else f"exit_code={exit_code}"
+        return output, error
+
+    def _finalize_cleanup_call(
+        self,
+        session: AgentSession,
+        *,
+        outcome: _CompletionMarkerOutcome | None = None,
+        error: str = "",
+        execution_succeeded: bool = False,
+    ) -> bool:
+        """Finish cleanup and report whether an explicit provider result is durable."""
+        from bernstein.core.cost.model_call_ledger import ModelCallLedger, finalize_session_model_call_on_cleanup
+
+        if isinstance(outcome, _UnreadCompletionMarker):
+            if outcome.observed_exit is not None:
+                finalize_session_model_call_on_cleanup(
+                    self._workdir / ".sdd",
+                    session,
+                    error=f"exit_code={outcome.observed_exit}" if outcome.observed_exit else "",
+                    execution_succeeded=outcome.observed_exit == 0,
+                )
+            logger.warning(
+                "Retaining unread completion marker for model call %s on %s", session.model_call_id, session.id
+            )
+            return False
+        if outcome is None:
+            finalize_session_model_call_on_cleanup(
+                self._workdir / ".sdd", session, error=error, execution_succeeded=execution_succeeded
+            )
+            return False
+        output, provider_error = outcome
+        try:
+            stored = ModelCallLedger(self._workdir / ".sdd").finalize_call(
+                session.model_call_id, output_text=output, error=provider_error
+            )
+            return stored is not None and stored.status in ("succeeded", "failed")
+        except Exception:
+            logger.exception(
+                "Could not finalize provider result for model call %s on session %s; retry by ID",
+                session.model_call_id,
+                session.id,
+            )
+            return False
+
     def reap_completed_agent(
         self,
         session: AgentSession,
@@ -2473,10 +2575,11 @@ class AgentSpawner:
         defer_cleanup: bool = False,
     ) -> MergeResult | None:
         """Terminate and wait on the subprocess for a completed agent."""
-        # Reaping may itself terminate a live process after work has completed.
-        # Preserve the execution outcome before cleanup replaces its exit code.
-        execution_succeeded = session.status != "dead" and not session.abort_reason and session.exit_code in (None, 0)
-        retain_output = bool(session.model_call_id)
+        retain_output = isinstance(session.model_call_id, str) and bool(session.model_call_id)
+        prior_exit, was_live = self._model_call_exit_before_cleanup(session) if retain_output else (None, False)
+        marker = self._workdir / ".sdd" / "runtime" / "completed" / session.id if retain_output else None
+        marker_present = marker is not None and marker.is_file()
+        outcome = self.completion_marker_outcome(session, marker) if marker is not None and marker_present else None
         result = _reap_completed_agent(
             session,
             skip_merge=skip_merge,
@@ -2502,14 +2605,31 @@ class AgentSpawner:
             quality_gate_config=self._quality_gate_config,
         )
         try:
-            if isinstance(getattr(self, "_workdir", None), Path):
-                from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
-
-                finalize_session_model_call_on_cleanup(
-                    self._workdir / ".sdd",
-                    session,
-                    execution_succeeded=execution_succeeded,
-                )
+            if retain_output:
+                termination_codes = (-signal.SIGTERM, 128 + signal.SIGTERM)
+                if prior_exit not in (None, 0) or (
+                    prior_exit == 0 and (session.exit_code is None or session.exit_code in termination_codes)
+                ):
+                    session.exit_code = prior_exit
+                # A live process reaped after completed work may exit on our
+                # own SIGTERM. An untyped stop marker alone proves no result.
+                cleanup_signal = was_live and session.exit_code in termination_codes
+                confirmed_cleanup = cleanup_signal and not marker_present and session.status != "dead"
+                if (
+                    isinstance(outcome, _UnreadCompletionMarker)
+                    and not cleanup_signal
+                    and session.exit_code is not None
+                ):
+                    outcome = _UnreadCompletionMarker(session.exit_code)
+                if isinstance(outcome, tuple) and session.exit_code not in (None, 0) and not cleanup_signal:
+                    output, error = outcome
+                    outcome = (output, error or f"exit_code={session.exit_code}")
+                if outcome is not None or session.abort_reason:
+                    self._finalize_cleanup_call(session, outcome=outcome)
+                elif session.exit_code is None or (cleanup_signal and marker_present):
+                    logger.warning("Model call %s has no observed terminal outcome after reap", session.model_call_id)
+                else:
+                    self._finalize_cleanup_call(session, execution_succeeded=confirmed_cleanup)
         finally:
             if not defer_cleanup:
                 # Capture output before cleanup removes the source log. Workspace
@@ -7815,23 +7935,40 @@ class AgentSpawner:
         Args:
             session: Agent session to kill.
         """
+        if session.status == "dead" and session.finish_reason == "kill_requested" and session.model_call_id:
+            # The previous stop completed even if its ledger write failed.
+            # Recover a retained result without signaling the old PID again.
+            marker = self._workdir / ".sdd" / "runtime" / "completed" / session.id
+            outcome = self.completion_marker_outcome(session, marker)
+            if outcome is not None:
+                if self._finalize_cleanup_call(session, outcome=outcome):
+                    with suppress(OSError):
+                        marker.unlink()
+                return
+        self.kill_with_model_call_outcome(session, None)
+
+    def kill_with_model_call_outcome(self, session: AgentSession, outcome: _CompletionMarkerOutcome | None) -> bool:
+        """Stop the session and report whether a supplied provider result was persisted."""
         if session.runtime_backend == "openclaw":
-            self._kill_openclaw(session)
-            return
+            return self._kill_openclaw(session, model_call_outcome=outcome)
+        return self._kill_local(session, model_call_outcome=outcome)
 
-        self._kill_local(session)
-
-    def _kill_openclaw(self, session: AgentSession) -> None:
+    def _kill_openclaw(
+        self, session: AgentSession, *, model_call_outcome: _CompletionMarkerOutcome | None = None
+    ) -> bool:
         """Kill an agent running on the OpenClaw remote bridge."""
         try:
             self._bridge_cancel(session)
         except BridgeError as exc:
             logger.warning("OpenClaw cancellation failed for %s: %s", session.id, exc)
-        self._transition_to_dead(
-            session, "remote bridge kill requested", "remote runtime cancellation requested by orchestrator"
+        return self._transition_to_dead(
+            session,
+            "remote bridge kill requested",
+            "remote runtime cancellation requested by orchestrator",
+            model_call_outcome=model_call_outcome,
         )
 
-    def _kill_local(self, session: AgentSession) -> None:
+    def _kill_local(self, session: AgentSession, *, model_call_outcome: _CompletionMarkerOutcome | None = None) -> bool:
         """Kill a locally-running agent (container, in-process, or PID)."""
         # Sandbox-session-routed agents have no local PID; cancel the
         # future on its owning loop instead.
@@ -7843,12 +7980,12 @@ class AgentSpawner:
             # cancelled agent never leaves its container behind. No-op
             # when the exec-done callback already destroyed it.
             self._destroy_sandbox_session(session.id)
-            self._transition_to_dead(
+            return self._transition_to_dead(
                 session,
                 "kill requested",
                 "sandbox session exec cancellation requested by orchestrator",
+                model_call_outcome=model_call_outcome,
             )
-            return
         container_mgr = self._container_manager_for_session(session.id)
         if session.container_id and container_mgr is not None:
             handle = container_mgr.get_handle(session.id)
@@ -7869,9 +8006,21 @@ class AgentSpawner:
                 receipt,
                 reason="kill_requested",
             )
-        self._transition_to_dead(session, "kill requested", "local process kill requested by orchestrator")
+        return self._transition_to_dead(
+            session,
+            "kill requested",
+            "local process kill requested by orchestrator",
+            model_call_outcome=model_call_outcome,
+        )
 
-    def _transition_to_dead(self, session: AgentSession, reason: str, detail: str) -> None:
+    def _transition_to_dead(
+        self,
+        session: AgentSession,
+        reason: str,
+        detail: str,
+        *,
+        model_call_outcome: _CompletionMarkerOutcome | None = None,
+    ) -> bool:
         """Transition session to dead and update team state."""
         if session.status != "dead":
             transition_agent(
@@ -7884,10 +8033,11 @@ class AgentSpawner:
                 abort_detail=detail,
                 finish_reason="kill_requested",
             )
-        from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
-
-        finalize_session_model_call_on_cleanup(self._workdir / ".sdd", session, error=session.abort_detail or detail)
+        recorded = self._finalize_cleanup_call(
+            session, outcome=model_call_outcome, error=session.abort_detail or detail
+        )
         try:
             TeamStateStore(self._workdir / ".sdd").on_kill(session.id)
         except Exception as _ts_exc:
             logger.debug("Team state on_kill failed: %s", _ts_exc)
+        return recorded

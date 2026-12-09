@@ -227,6 +227,19 @@ If a terminal write fails during session cleanup, the log names the call ID
 and cleanup continues. After restoring storage, check the recorded status and
 retry a known outcome with `ModelCallLedger.finalize_call(id, ...)`.
 
+Exact adapter replay uses the recorded direct operation and its canonical
+registry key, resolved model version, validated parameters and schema version.
+The CLI version flags assert what the adapter reports. A mismatched assertion
+stops the call before admission. Registered aliases for the same implementation
+share an identity. A caching wrapper uses its inner adapter’s schema and
+capabilities. A library-supplied unregistered adapter can reuse or replay in
+the same ledger instance. Register it under a stable key for replay after
+reopening the ledger. Older records without an operation kind remain inspectable. A
+spawn, an untyped historical record, or a callback cannot be executed through
+the direct adapter replay command. Long-lived readers pick up committed external
+appends on their next lookup. Replacing or truncating the ledger rebuilds the
+local record index.
+
 On a natural in-process exit, a zero exit code produces `status: succeeded`.
 A nonzero exit produces `status: failed` and an exit diagnostic in `error`.
 When the adapter supplies a readable output log, `output_text` retains its

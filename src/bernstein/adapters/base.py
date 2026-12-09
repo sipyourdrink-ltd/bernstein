@@ -250,6 +250,12 @@ _METERS: dict[str, RateLimitMeter] = {}
 _RATE_LIMIT_EMIT: Callable[[RateLimitMeter, str], None] | None = None
 
 
+def supports_direct_invoke(adapter: Any) -> bool:
+    """Whether the supplied adapter has a real direct invocation implementation."""
+    method = getattr(adapter, "invoke", None)
+    return callable(method) and getattr(method, "__func__", method) is not CLIAdapter.invoke
+
+
 def register_rate_limit_meter(meter: RateLimitMeter) -> None:
     """Make ``meter`` visible to ``bernstein status`` and trace consumers.
 
@@ -1196,9 +1202,7 @@ class CLIAdapter(ABC):
             model=model,
             input_text=input_text,
             parameters=parameters,
-            adapter_id=self.name(),
             model_version=model_version,
-            parameter_schema_version=self.parameter_schema_version,
             journal_entry_id=journal_entry_id,
             reuse_identical=reuse_identical,
         )

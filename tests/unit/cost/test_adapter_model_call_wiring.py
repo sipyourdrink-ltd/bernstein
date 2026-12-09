@@ -162,6 +162,19 @@ def test_adapter_invoke_recorded_validates_parameters_and_persists(tmp_path: Pat
     assert len(adapter.calls) == 1
 
 
+def _reap_finished_test_session(spawner: AgentSpawner, session: Any) -> None:
+    """Supply the exit evidence that the PID-only test adapter does not produce."""
+    if session.runtime_backend == "openclaw":
+        assert not spawner.check_alive(session)
+        assert session.exit_code == 0
+        spawner.reap_completed_agent(session, skip_merge=True)
+        return
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as proc:
+        assert proc.wait(timeout=5) == 0
+        spawner._procs[session.id] = proc
+        spawner.reap_completed_agent(session, skip_merge=True)
+
+
 def test_spawner_records_model_call_and_cost_join(tmp_path: Path, make_task) -> None:
     adapter = _SpawnOnlyTestAdapter()
     spawner = AgentSpawner(adapter, tmp_path / "templates", tmp_path, use_worktrees=False, default_model="mock-model")
@@ -179,7 +192,7 @@ def test_spawner_records_model_call_and_cost_join(tmp_path: Path, make_task) -> 
     assert running.parameter_schema_version == "1.0"
     assert running.journal_entry_id == task.id
 
-    spawner.reap_completed_agent(session, skip_merge=True)
+    _reap_finished_test_session(spawner, session)
     reopened = ModelCallLedger(tmp_path / ".sdd")
     finished = reopened.get_record(session.model_call_id)
     assert finished is not None
@@ -461,6 +474,159 @@ def test_completed_call_survives_cleanup_termination(tmp_path: Path, make_task, 
     assert "agent completed cleanly" in record.output_text
 
 
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_reap_preserves_exit_observed_before_termination(tmp_path: Path, make_task, exit_code: int) -> None:
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(), tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fixture"
+    )
+    session = spawner.spawn_for_tasks([make_task(role="backend")])
+    with subprocess.Popen([sys.executable, "-c", f"raise SystemExit({exit_code})"]) as proc:
+        assert proc.wait(timeout=5) == exit_code
+        assert session.exit_code is None
+        spawner._procs[session.id] = proc
+        spawner.reap_completed_agent(session, skip_merge=True)
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None
+    assert (session.exit_code, record.status) == (exit_code, "failed" if exit_code else "succeeded")
+    assert record.output_text == "agent completed cleanly\n"
+    assert record.error == (f"exit_code={exit_code}" if exit_code else "")
+
+
+def test_reap_keeps_known_failure_over_cleanup_exit(tmp_path: Path, make_task) -> None:
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(), tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fixture"
+    )
+    session = spawner.spawn_for_tasks([make_task(role="backend")])
+    session.exit_code = 9
+    proc = MagicMock()
+    proc.poll.return_value = None
+    proc.wait.return_value = -15
+    spawner._procs[session.id] = proc
+    spawner.reap_completed_agent(session, skip_merge=True)
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None
+    assert (session.exit_code, record.status, record.error) == (9, "failed", "exit_code=9")
+
+
+def test_reap_requires_evidence_for_unknown_outcome(tmp_path: Path, make_task) -> None:
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(), tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fixture"
+    )
+    session = spawner.spawn_for_tasks([make_task(role="backend")])
+    assert session.exit_code is None and session.id not in spawner._procs
+    spawner.reap_completed_agent(session, skip_merge=True)
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None and record.status == "running" and record.finished_at == 0
+
+
+@pytest.mark.parametrize(
+    ("marker_text", "prior_exit", "storage_failure", "status", "output", "error"),
+    [
+        (
+            json.dumps({"subtype": "success", "result": "provider answer"}),
+            None,
+            False,
+            "succeeded",
+            "provider answer",
+            "",
+        ),
+        (
+            json.dumps({"subtype": "success", "result": "provider answer"}),
+            None,
+            True,
+            "succeeded",
+            "provider answer",
+            "",
+        ),
+        (
+            json.dumps({"subtype": "success", "result": "provider answer"}),
+            9,
+            False,
+            "failed",
+            "provider answer",
+            "exit_code=9",
+        ),
+        (
+            json.dumps({"subtype": "error_max_turns", "result": "partial provider answer"}),
+            None,
+            False,
+            "failed",
+            "partial provider answer",
+            "error_max_turns",
+        ),
+        (
+            json.dumps({"subtype": "error_max_turns", "result": "partial provider answer"}),
+            9,
+            False,
+            "failed",
+            "partial provider answer",
+            "error_max_turns (exit_code=9)",
+        ),
+        ("hook:Stop", None, False, "failed", "", "local process kill requested by orchestrator"),
+        pytest.param('{"result":', None, False, "running", "", "", id="incomplete-provider-marker"),
+        pytest.param("oversized", None, False, "running", "", "", id="oversized-provider-marker"),
+    ],
+)
+def test_recycler_preserves_provider_result_without_worktree(
+    tmp_path: Path,
+    make_task,
+    monkeypatch: pytest.MonkeyPatch,
+    marker_text: str,
+    prior_exit: int | None,
+    storage_failure: bool,
+    status: str,
+    output: str,
+    error: str,
+) -> None:
+    from bernstein.core.agents import agent_recycling
+
+    adapter = _SpawnOnlyTestAdapter()
+    spawner = AgentSpawner(adapter, tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fixture")
+    session = spawner.spawn_for_tasks([make_task(role="backend")])
+    assert spawner.get_worktree_path(session.id) is None
+    session.exit_code = prior_exit
+    marker = tmp_path / ".sdd" / "runtime" / "completed" / session.id
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    if marker_text == "oversized":
+        from bernstein.core.agents.spawner_core import _MAX_COMPLETION_MARKER_BYTES
+
+        marker_text = json.dumps({"result": "x" * _MAX_COMPLETION_MARKER_BYTES, "subtype": "success"})
+    marker.write_text(marker_text, encoding="utf-8")
+    orch = SimpleNamespace(
+        _workdir=tmp_path,
+        _agents={session.id: session},
+        _spawner=spawner,
+        _idle_shutdown_ts={},
+        _signal_mgr=MagicMock(),
+        _config=SimpleNamespace(evolve_mode=False),
+    )
+    monkeypatch.setattr(spawner, "check_alive", lambda _: True)
+    kill = MagicMock()
+    monkeypatch.setattr(adapter, "kill", kill)
+    with monkeypatch.context() as storage:
+        if storage_failure:
+            storage.setattr(ModelCallLedger, "_append_row", MagicMock(side_effect=OSError("storage unavailable")))
+        agent_recycling.recycle_idle_agents(orch, {})
+    kill.assert_called_once()
+    assert session.status == "dead"
+    orch._signal_mgr.clear_signals.assert_called_once_with(session.id)
+    if storage_failure:
+        assert marker.read_text(encoding="utf-8") == marker_text
+        pending = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+        assert pending is not None and pending.status == "running"
+        spawner.kill(session)
+        kill.assert_called_once()
+    assert marker.exists() == (status == "running")
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None
+    assert (record.status, record.output_text, record.error) == (status, output, error)
+    spawner.kill(session)
+    assert ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id) == record
+    if status == "running":
+        assert marker.read_text(encoding="utf-8") == marker_text
+        kill.assert_called_once()
+
+
 @pytest.mark.parametrize("timed_out", [False, True])
 def test_forced_stop_finalizes_without_worktree(tmp_path: Path, make_task, timed_out: bool) -> None:
     from bernstein.core.models import AbortReason
@@ -559,6 +725,7 @@ def test_reap_captures_stopped_output_before_workspace_removal(tmp_path: Path, m
         log.write_text("final output at process stop\n")
         return -15
 
+    proc.poll.return_value = None
     proc.wait.side_effect = stopped
     spawner._procs[session.id] = proc
     spawner.reap_completed_agent(session, skip_merge=True)
@@ -598,7 +765,7 @@ def test_resume_registers_call_before_launch_and_finalizes(tmp_path: Path, make_
             assert {t.model_call_id for t in TraceStore(tmp_path / ".sdd" / "traces").read_by_task(task.id)} == {
                 session.model_call_id
             }
-            spawner.reap_completed_agent(session, skip_merge=True)
+            _reap_finished_test_session(spawner, session)
     records = ModelCallLedger(tmp_path / ".sdd").list_records()
     assert len(records) == 1
     assert records[0].status == ("failed" if fails else "succeeded")
@@ -662,7 +829,7 @@ def test_bridge_registers_each_attempt_and_finalizes(tmp_path: Path, make_task, 
                 assert session.model_call_id != bridge.call_id
             else:
                 assert session.model_call_id == bridge.call_id
-            spawner.reap_completed_agent(session, skip_merge=True)
+            _reap_finished_test_session(spawner, session)
         assert spawn.call_count == int(fails and fallback)
     records = ModelCallLedger(tmp_path / ".sdd").list_records()
     assert len(records) == (2 if fails and fallback else 1)
@@ -721,7 +888,7 @@ def test_durable_cost_rows_join_model_calls_without_double_charging(
     orch._cost_tracker = restored
     second()
     second()
-    spawner.reap_completed_agent(session, skip_merge=True)
+    _reap_finished_test_session(spawner, session)
     restored = CostTracker.load(tmp_path / ".sdd", "join-test")
     assert restored is not None
     assert restored.spent_usd == pytest.approx(expected_cost)

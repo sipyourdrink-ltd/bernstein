@@ -1800,17 +1800,22 @@ def model_call_group() -> None:
 
 
 def _resolve_invokable_adapter(adapter_id: str) -> Any | None:
-    """Return a registered adapter implementing direct ``invoke()``, or ``None``."""
-    from bernstein.adapters.base import CLIAdapter
-    from bernstein.adapters.registry import get_adapter
+    """Return a registered adapter implementing direct invocation."""
+    from bernstein.adapters.base import supports_direct_invoke
+    from bernstein.adapters.registry import adapter_name_for_provider, get_adapter
 
     try:
-        adapter = get_adapter(adapter_id)
+        try:
+            adapter = get_adapter(adapter_id)
+        except ValueError:
+            canonical = adapter_name_for_provider(adapter_id, "")
+            if canonical is None or canonical == adapter_id:
+                return None
+            adapter = get_adapter(canonical)
     except Exception:
+        # Preserve the CLI's closed result for an unavailable registry plugin.
         return None
-    if type(adapter).invoke is CLIAdapter.invoke:
-        return None
-    return adapter
+    return adapter if supports_direct_invoke(adapter) else None
 
 
 def _fail_closed_model_call(replay: bool = False) -> None:
@@ -1836,9 +1841,11 @@ def _fail_closed_model_call(replay: bool = False) -> None:
 @click.option("--capability-id", type=str, required=True, help="Capability making the call.")
 @click.option("--adapter-id", type=str, required=True, help="Adapter the call goes to.")
 @click.option("--model", type=str, required=True, help="Model identifier.")
-@click.option("--model-version", type=str, default="", help="Provider version string for model.")
+@click.option("--model-version", type=str, default=None, help="Require this resolved adapter model version.")
 @click.option("--parameters", type=str, default="{}", help="JSON object of resolved parameters.")
-@click.option("--parameter-schema-version", type=str, default="", help="Adapter parameter schema version.")
+@click.option(
+    "--parameter-schema-version", type=str, default=None, help="Require this adapter parameter schema version."
+)
 @click.option("--input", "input_text", type=str, required=True, help="Input text being sent.")
 @click.option("--journal-entry-id", type=str, default="", help="Work ledger entry this call belongs to.")
 @click.option("--reuse-identical", is_flag=True, default=False, help="Short-circuit on matching content hash.")
@@ -1847,9 +1854,9 @@ def model_call_invoke(
     capability_id: str,
     adapter_id: str,
     model: str,
-    model_version: str,
+    model_version: str | None,
     parameters: str,
-    parameter_schema_version: str,
+    parameter_schema_version: str | None,
     input_text: str,
     journal_entry_id: str,
     reuse_identical: bool,
@@ -1880,7 +1887,7 @@ def model_call_invoke(
             capability_id=capability_id,
             adapter_id=adapter_id,
             model=model,
-            model_version=model_version or None,
+            model_version=model_version,
             parameters=parsed_params,
             parameter_schema_version=parameter_schema_version,
             input_text=input_text,

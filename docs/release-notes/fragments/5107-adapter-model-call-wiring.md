@@ -16,3 +16,7 @@
 - `bernstein cost model-call invoke|replay` execute registered adapters implementing
   direct `CLIAdapter.invoke()` (while continuing to fail closed for spawn-only or
   unregistered adapters), and add hidden `list` and `show` subcommands. Refs #5107.
+- New records distinguish direct adapter calls, callbacks and asynchronous
+  launches. Exact adapter replay checks the recorded operation, adapter and
+  versioned parameters. Existing records without this provenance stay readable.
+  Long-lived ledger readers refresh after a different process adds records.
