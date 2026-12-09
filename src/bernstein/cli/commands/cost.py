@@ -1799,7 +1799,7 @@ def model_call_group() -> None:
     """Model call ledger operations: invoke with reuse, replay records."""
 
 
-def _resolve_invokable_adapter(adapter_id: str) -> Any | None:
+def _resolve_invocable_adapter(adapter_id: str) -> Any | None:
     """Return a registered adapter implementing direct invocation."""
     from bernstein.adapters.base import supports_direct_invoke
     from bernstein.adapters.registry import adapter_name_for_provider, get_adapter
@@ -1868,7 +1868,7 @@ def model_call_invoke(
     """
     from bernstein.core.cost.model_call_ledger import ModelCallLedger
 
-    adapter = _resolve_invokable_adapter(adapter_id)
+    adapter = _resolve_invocable_adapter(adapter_id)
     if adapter is None:
         _fail_closed_model_call(replay=False)
         return
@@ -1919,7 +1919,7 @@ def model_call_replay(sdd_dir: str, record_id: str) -> None:
     if original is None:
         raise click.ClickException(f"Model call record {record_id!r} not found")
 
-    adapter = _resolve_invokable_adapter(original.adapter_id)
+    adapter = _resolve_invocable_adapter(original.adapter_id)
     if adapter is None:
         _fail_closed_model_call(replay=True)
         return

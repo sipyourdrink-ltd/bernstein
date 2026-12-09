@@ -404,7 +404,7 @@ class _SchemaFixture(CLIAdapter):
         raise AssertionError("the fixture does not launch workers")
 
 
-class _InvokableSchemaFixture(_SchemaFixture):
+class _InvocableSchemaFixture(_SchemaFixture):
     def invoke(self, *, model, input_text, parameters):
         return f"{model}/{parameters['temperature']}"
 
@@ -445,7 +445,7 @@ def test_wrapped_direct_adapter_shares_registered_identity_and_spawn_only_remain
     from bernstein.core.cost.model_call_ledger import ModelCallLedger
 
     ledger = ModelCallLedger(tmp_path / ".sdd")
-    inner = _InvokableSchemaFixture()
+    inner = _InvocableSchemaFixture()
     monkeypatch.setitem(_ADAPTERS, "wrapped-test", inner)
     wrapped = CachingAdapter(inner, tmp_path)
     record = wrapped.invoke_recorded(ledger=ledger, capability_id="test", model="local", input_text="hello")
