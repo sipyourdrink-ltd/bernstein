@@ -18,7 +18,8 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 
@@ -1673,6 +1674,88 @@ def _render_fallback(
             return agent.prompt_body
 
     return f"You are a {role} specialist."
+
+
+_NUMERIC_SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "max_tokens")
+
+
+def _numeric_sampling(config: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Select the four numeric fields consumed by adapter sampling transports."""
+    if not config:
+        return {}
+    values: dict[str, Any] = {}
+    for key in _NUMERIC_SAMPLING_FIELDS:
+        value = config.get(key)
+        numeric = isinstance(value, (int, float)) if key in ("temperature", "top_p") else isinstance(value, int)
+        if numeric and not isinstance(value, bool):
+            values[key] = value
+    return values
+
+
+def _dispatch_sampling(config: dict[str, Any] | None, parameters: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Overlay validated sampling without mutating this or a later attempt's configuration."""
+    sampling = _numeric_sampling(parameters)
+    if not sampling:
+        return config
+    return {**(config or {}), **sampling}
+
+
+def _task_turn_override(adapter: CLIAdapter, tasks: list[Task]) -> int | None:
+    """Return the explicit grouped cap only when the executing adapter accepts it."""
+    from bernstein.adapters.caching_adapter import CachingAdapter
+
+    cap = max((task.max_turns for task in tasks if task.max_turns is not None), default=None)
+    if cap is None:
+        return None
+    while isinstance(adapter, CachingAdapter):
+        adapter = adapter.__wrapped__
+    if "explicit_max_turns" in inspect.signature(adapter.spawn).parameters:
+        return cap
+    logger.warning(
+        "Adapter %s spawn() does not accept explicit_max_turns; task max_turns=%d ignored, "
+        "falling back to adapter-computed turns",
+        adapter.name(),
+        cap,
+    )
+    return None
+
+
+def _check_dispatch_options(
+    adapter: CLIAdapter, requested: Mapping[str, Any], normalized: dict[str, Any], *, accepts_sampling: bool = True
+) -> None:
+    """Reject normalized options that the selected spawn cannot actually dispatch."""
+    sampling = _numeric_sampling(normalized) if accepts_sampling else {}
+    missing = requested.keys() - normalized.keys()
+    unexpected = normalized.keys() - requested.keys() - sampling.keys()
+    invalid_sampling = (normalized.keys() & set(_NUMERIC_SAMPLING_FIELDS)) - sampling.keys()
+    if missing or unexpected or invalid_sampling:
+        raise ValueError(
+            f"Cannot dispatch normalized adapter parameters: missing={sorted(missing)}, "
+            f"unsupported={sorted(unexpected | invalid_sampling)}"
+        )
+    if not isinstance(normalized["effort"], str) or (
+        "task_scope" in requested and not isinstance(normalized["task_scope"], str)
+    ):
+        raise ValueError("Cannot dispatch normalized effort or task scope: expected a string")
+    for key in ("timeout_seconds", "budget_multiplier", "explicit_max_turns"):
+        if key not in normalized:
+            continue
+        value = normalized[key]
+        expects_integer = key in ("timeout_seconds", "explicit_max_turns")
+        numeric = isinstance(value, int) if expects_integer else isinstance(value, (int, float))
+        if not numeric or isinstance(value, bool) or value < 0:
+            expected_type = "integer" if expects_integer else "number"
+            raise ValueError(f"Cannot dispatch normalized {key}: expected a nonnegative {expected_type}")
+    if "explicit_max_turns" in normalized and normalized["explicit_max_turns"] > requested["explicit_max_turns"]:
+        raise ValueError("Cannot dispatch a normalized turn limit above the explicit task cap")
+    if sampling:
+        ensure_sampling_params_supported(adapter, sampling)
+
+
+def _check_fixed_dispatch(requested: Mapping[str, Any], normalized: dict[str, Any]) -> None:
+    """A fixed transport cannot apply further adapter-normalized settings."""
+    if requested != normalized:
+        raise ValueError("Cannot dispatch normalized parameters on this fixed transport")
 
 
 def _resolve_adapter_policy_name(spawner: Any, adapter: Any) -> str:
@@ -3829,7 +3912,8 @@ class AgentSpawner:
         model: str,
         parameters: Mapping[str, Any],
         input_text: str,
-        journal_entry_id: str,
+        journal_entry_id: str = "",
+        check_dispatch: Callable[[dict[str, Any]], None] | None = None,
     ) -> ModelCallRecord:
         """Admit a fresh local or bridge spawn before its adapter can run."""
         from bernstein.core.cost.model_call_ledger import begin_adapter_call
@@ -3844,6 +3928,7 @@ class AgentSpawner:
                 parameters=parameters,
                 input_text=input_text,
                 journal_entry_id=journal_entry_id,
+                check_dispatch=check_dispatch,
             )
         except BaseException:
             # Admission did not publish a session. Return a borrowed slot or
@@ -3866,6 +3951,7 @@ class AgentSpawner:
         self,
         *,
         session: AgentSession,
+        tasks: list[Task],
         prompt: str,
         spawn_cwd: Path,
         model_config: ModelConfig,
@@ -3884,37 +3970,35 @@ class AgentSpawner:
         _enforce_spawner_role_policy(self, role=session.role, adapter_name=self._runtime_bridge.name())
         from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
 
+        request = SpawnRequest(
+            agent_id=session.id,
+            image="openclaw-agent",
+            command=[],
+            prompt=prompt,
+            workdir=str(spawn_cwd),
+            timeout_seconds=session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
+            log_path=str(preferred_log_path),
+            role=session.role,
+            model=model_config.model,
+            effort=model_config.effort,
+            labels={"session_id": session.id},
+        )
+        model, effort = self._runtime_bridge.resolve_model_settings(request)
+        effective_config = replace(model_config, model=model, effort=effort)
+        self._notify_cost_anomaly_spawn(tasks, effective_config)
+        bridge_options = {"effort": effort, "timeout_seconds": request.timeout_seconds}
         record = self._begin_spawn_model_call(
             session,
             adapter=self._runtime_bridge,
             adapter_id=self._runtime_bridge.name(),
-            model=model_config.model,
-            parameters={
-                "effort": model_config.effort,
-                "timeout_seconds": session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
-            },
-            input_text=prompt,
-            journal_entry_id=session.task_ids[0] if session.task_ids else "",
+            model=model,
+            parameters=bridge_options,
+            check_dispatch=partial(_check_fixed_dispatch, bridge_options),
+            input_text=request.prompt,
         )
         session.model_call_id = record.id
         try:
-            bridge_status: AgentStatus = self._run_bridge_call(
-                self._runtime_bridge.spawn(
-                    SpawnRequest(
-                        agent_id=session.id,
-                        image="openclaw-agent",
-                        command=[],
-                        prompt=prompt,
-                        workdir=str(spawn_cwd),
-                        timeout_seconds=session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
-                        log_path=str(preferred_log_path),
-                        role=session.role,
-                        model=model_config.model,
-                        effort=model_config.effort,
-                        labels={"session_id": session.id},
-                    )
-                )
-            )
+            bridge_status: AgentStatus = self._run_bridge_call(self._runtime_bridge.spawn(request))
         except BaseException as exc:
             finalize_session_model_call_on_cleanup(
                 self._workdir / ".sdd", session, error=f"{type(exc).__name__}: {exc}"
@@ -3923,10 +4007,17 @@ class AgentSpawner:
         if not isinstance(bridge_status, object):
             finalize_session_model_call_on_cleanup(self._workdir / ".sdd", session, error="bridge did not accept spawn")
             return False
+        session.model_config = effective_config
         session.runtime_backend = self._runtime_bridge.name()
+        session.endpoint_adapter_name = session.runtime_backend
+        session.endpoint_model = model
+        # A bridge transport URL is not an inference endpoint or a model vendor.
+        session.endpoint_profile_name = ""
+        session.endpoint_base_url = ""
+        session.model_vendor = ""
+        session.provider = session.runtime_backend
         session.pid = None
         session.log_path = str(preferred_log_path)
-        session.provider = session.provider or self._runtime_bridge.name()
         session.bridge_session_key = bridge_status.metadata.get("session_key") or None
         session.bridge_run_id = bridge_status.metadata.get("run_id") or None
         transition_agent(session, "working", actor="spawner", reason="remote bridge run accepted")
@@ -4989,7 +5080,8 @@ class AgentSpawner:
                     adapter_name=in_proc_name,
                     adapter=in_proc_adapter,
                 )
-        self._notify_cost_anomaly_spawn(tasks, model_config)
+        if runtime_bridge is None:
+            self._notify_cost_anomaly_spawn(tasks, model_config)
         provider_for_rate_limit = provider_name or effective_adapter_name
         # Local mock spawns simulate orchestration without calling external APIs;
         # only skip burst rate limiting when the resolved spawn target itself is mock.
@@ -5621,9 +5713,9 @@ class AgentSpawner:
                     raise SamplingParamsRefusal(self._runtime_bridge.name(), _bridge_sampling_keys)
                 try:
                     _enforce_spawner_role_policy(self, role=session.role, adapter_name=self._runtime_bridge.name())
-                    self._notify_cost_anomaly_spawn(tasks, model_config)
                     remote_spawned = self._spawn_via_runtime_bridge(
                         session=session,
+                        tasks=tasks,
                         prompt=prompt,
                         spawn_cwd=spawn_cwd,
                         model_config=model_config,
@@ -5863,28 +5955,50 @@ class AgentSpawner:
                         _budget_mult = (
                             max(float(t.metadata.get("budget_multiplier", 1.0)) for t in tasks) if direct_spawn else 1.0
                         )
+                        recording_adapter = target_adapter
+                        recording_name = adapter_name
+                        local_options = direct_spawn or spawned_in_process
                         _resolved_spawn_params: dict[str, Any] = {
                             "effort": model_config.effort,
                             "timeout_seconds": session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
-                            "task_scope": max_scope
-                            if not spawned_in_process and not self._sandbox_session_routing_active()
-                            else "medium",
-                            "budget_multiplier": _budget_mult,
                         }
+                        if spawned_in_process:
+                            recording_adapter = getattr(self._in_process, "_adapter", self._adapter)
+                            recording_name = _resolve_adapter_policy_name(self, recording_adapter)
+                        elif direct_spawn:
+                            _resolved_spawn_params.update(task_scope=max_scope, budget_multiplier=_budget_mult)
+                        if local_options:
+                            _resolved_spawn_params.update(_numeric_sampling(attempt_mcp))
+                        if direct_spawn:
+                            cap = _task_turn_override(target_adapter, tasks)
+                            if cap is not None:
+                                _resolved_spawn_params["explicit_max_turns"] = cap
                         _spawn_call_record = (
                             self._begin_spawn_model_call(
                                 session,
-                                adapter=target_adapter,
-                                adapter_id=adapter_name,
+                                adapter=recording_adapter,
+                                adapter_id=recording_name,
                                 model=model_config.model,
                                 parameters=_resolved_spawn_params,
                                 input_text=prompt,
-                                journal_entry_id=tasks[0].id if tasks else "",
+                                check_dispatch=partial(
+                                    _check_dispatch_options, recording_adapter, _resolved_spawn_params
+                                )
+                                if local_options
+                                else partial(_check_fixed_dispatch, _resolved_spawn_params),
                             )
                             if isinstance(getattr(self, "_workdir", None), Path)
                             else None
                         )
                         session.model_call_id = _spawn_call_record.id if _spawn_call_record is not None else ""
+                        execution_options = (
+                            _spawn_call_record.parameters
+                            if local_options and _spawn_call_record is not None
+                            else _resolved_spawn_params
+                        )
+                        attempt_model = (
+                            replace(model_config, effort=execution_options["effort"]) if local_options else model_config
+                        )
                         try:
                             # Apply OS-level resource limits to non-sandboxed spawns.
                             spawned_in_process = (
@@ -5900,7 +6014,7 @@ class AgentSpawner:
                                     adapter_name=in_proc_name,
                                     adapter=in_proc_adapter,
                                 )
-                            self._notify_cost_anomaly_spawn(tasks, model_config)
+                            self._notify_cost_anomaly_spawn(tasks, attempt_model)
                             target_adapter.set_resource_limits(self._resource_limits)
                             spawn_start = time.perf_counter()
                             if spawned_in_process:
@@ -5910,10 +6024,10 @@ class AgentSpawner:
                                 fake_pid, actual_log_path = self._in_process.run(
                                     prompt=prompt,
                                     workdir=spawn_cwd,
-                                    model_config=model_config,
+                                    model_config=attempt_model,
                                     session_id=session_id,
-                                    mcp_config=attempt_mcp,
-                                    timeout_seconds=session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
+                                    mcp_config=_dispatch_sampling(attempt_mcp, execution_options),
+                                    timeout_seconds=execution_options["timeout_seconds"],
                                 )
                                 result = SpawnResult(pid=fake_pid, log_path=actual_log_path)
                             elif self._sandbox_session_routing_active():
@@ -5961,29 +6075,10 @@ class AgentSpawner:
                                     system_addendum=style_addendum,
                                 )
                             else:
-                                # Explicit per-task max_turns override (Task.max_turns):
-                                # thread it to the adapter as explicit_max_turns, but
-                                # only when its spawn() signature accepts the
-                                # parameter. Adapters without support keep their own
-                                # auto-computed turn budget; warn so the operator
-                                # knows the cap was not applied. When several grouped
-                                # tasks carry a value the largest wins, mirroring
-                                # budget_multiplier above.
                                 _extra_spawn_kwargs: dict[str, Any] = {}
                                 _spawn_params = inspect.signature(target_adapter.spawn).parameters
-                                _explicit_turns = max(
-                                    (t.max_turns for t in tasks if t.max_turns is not None), default=None
-                                )
-                                if _explicit_turns is not None:
-                                    if "explicit_max_turns" in _spawn_params:
-                                        _extra_spawn_kwargs["explicit_max_turns"] = _explicit_turns
-                                    else:
-                                        logger.warning(
-                                            "Adapter %s spawn() does not accept explicit_max_turns; "
-                                            "task max_turns=%d ignored, falling back to adapter-computed turns",
-                                            adapter_name,
-                                            _explicit_turns,
-                                        )
+                                if "explicit_max_turns" in execution_options:
+                                    _extra_spawn_kwargs["explicit_max_turns"] = execution_options["explicit_max_turns"]
                                 # Task identity for adapters that brand their
                                 # output per task (log attribution, per-task
                                 # behaviour). Grouped spawns are led by their
@@ -6018,12 +6113,12 @@ class AgentSpawner:
                                 result = target_adapter.spawn(
                                     prompt=prompt,
                                     workdir=spawn_cwd,
-                                    model_config=model_config,
+                                    model_config=attempt_model,
                                     session_id=session_id,
-                                    mcp_config=attempt_mcp,
-                                    timeout_seconds=session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
-                                    task_scope=_resolved_spawn_params["task_scope"],
-                                    budget_multiplier=_resolved_spawn_params["budget_multiplier"],
+                                    mcp_config=_dispatch_sampling(attempt_mcp, execution_options),
+                                    timeout_seconds=execution_options["timeout_seconds"],
+                                    task_scope=execution_options["task_scope"],
+                                    budget_multiplier=execution_options["budget_multiplier"],
                                     system_addendum=style_addendum,
                                     **_extra_spawn_kwargs,
                                 )
@@ -6036,8 +6131,10 @@ class AgentSpawner:
                                 session.provider = adapter_name
                             else:
                                 session.provider = None
-                            session.model_vendor = getattr(target_adapter, "model_vendor", "") or ""
-                            session.model_config = model_config
+                            session.model_vendor = getattr(recording_adapter, "model_vendor", "") or ""
+                            session.model_config = attempt_model
+                            if local_options:
+                                session.timeout_s = execution_options["timeout_seconds"]
                             if openclaw_endpoint is not None:
                                 session.endpoint_adapter_name = "openclaw"
                                 session.endpoint_model = model_config.model
@@ -6574,6 +6671,17 @@ class AgentSpawner:
         # agent must attribute its output to the task it continues.
         _resume_extra: dict[str, Any] = {}
         _resume_params = inspect.signature(resume_adapter.spawn).parameters
+        accepts_extra = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _resume_params.values())
+        resume_options: dict[str, Any] = {
+            "effort": model_config.effort,
+            "timeout_seconds": session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
+            "task_scope": resume_scope,
+        }
+        if accepts_extra or "budget_multiplier" in _resume_params:
+            resume_options["budget_multiplier"] = 1.0
+        cap = _task_turn_override(resume_adapter, tasks)
+        if cap is not None:
+            resume_options["explicit_max_turns"] = cap
         if "task_id" in _resume_params:
             _resume_extra["task_id"] = tasks[0].id
         if "task_title" in _resume_params:
@@ -6639,26 +6747,36 @@ class AgentSpawner:
                 capability_id=f"agent.{session.role}" if session.role else "agent.spawn",
                 adapter_id=resume_adapter.name(),
                 model=model_config.model,
-                parameters={
-                    "effort": model_config.effort,
-                    "timeout_seconds": session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
-                    "task_scope": resume_scope,
-                    "budget_multiplier": 1.0,
-                },
+                parameters=resume_options,
+                check_dispatch=lambda normalized: _check_dispatch_options(
+                    resume_adapter,
+                    resume_options,
+                    normalized,
+                    accepts_sampling=accepts_extra or "mcp_config" in _resume_params,
+                ),
                 input_text=prompt,
-                journal_entry_id=tasks[0].id,
             )
             session.model_call_id = record.id
+            execution_options = record.parameters
+            attempt_model = replace(model_config, effort=execution_options["effort"])
+            for key in ("budget_multiplier", "explicit_max_turns"):
+                if key in execution_options:
+                    _resume_extra[key] = execution_options[key]
+            sampling = _numeric_sampling(execution_options)
+            if sampling:
+                _resume_extra["mcp_config"] = sampling
             result = resume_adapter.spawn(
                 prompt=prompt,
                 workdir=worktree_path,
-                model_config=model_config,
+                model_config=attempt_model,
                 session_id=session_id,
-                timeout_seconds=session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
-                task_scope=resume_scope,
+                timeout_seconds=execution_options["timeout_seconds"],
+                task_scope=execution_options["task_scope"],
                 system_addendum=_resume_addendum,
                 **_resume_extra,
             )
+            session.model_config = attempt_model
+            session.timeout_s = execution_options["timeout_seconds"]
         except BaseException as exc:
             finalize_session_model_call_on_cleanup(
                 self._workdir / ".sdd", session, error=f"{type(exc).__name__}: {exc}"

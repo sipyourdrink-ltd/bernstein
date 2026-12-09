@@ -190,7 +190,7 @@ def test_spawner_records_model_call_and_cost_join(tmp_path: Path, make_task) -> 
     assert running.adapter_id == "spawn-only-test"
     assert running.model == "mock-model"
     assert running.parameter_schema_version == "1.0"
-    assert running.journal_entry_id == task.id
+    assert running.journal_entry_id == ""
 
     _reap_finished_test_session(spawner, session)
     reopened = ModelCallLedger(tmp_path / ".sdd")
@@ -748,7 +748,7 @@ def test_resume_registers_call_before_launch_and_finalizes(tmp_path: Path, make_
         records = ModelCallLedger(tmp_path / ".sdd").list_records()
         assert len(records) == 1
         assert records[0].status == "running"
-        assert records[0].journal_entry_id == task.id
+        assert records[0].journal_entry_id == ""
         assert records[0].parameters["task_scope"] == kwargs["task_scope"]
         assert records[0].parameters["timeout_seconds"] == kwargs["timeout_seconds"]
         if fails:
@@ -835,7 +835,7 @@ def test_bridge_registers_each_attempt_and_finalizes(tmp_path: Path, make_task, 
     assert len(records) == (2 if fails and fallback else 1)
     bridge_record = next(record for record in records if record.id == bridge.call_id)
     assert bridge_record.status == ("failed" if fails else "succeeded")
-    assert bridge_record.journal_entry_id == task.id
+    assert bridge_record.journal_entry_id == ""
     if fails:
         assert "fake bridge launch failed" in bridge_record.error
     if fallback:
@@ -897,7 +897,7 @@ def test_durable_cost_rows_join_model_calls_without_double_charging(
     call = ModelCallLedger(tmp_path / ".sdd").get_record(row.cost_tags["model_call_id"])
     assert call is not None
     assert call.status == "succeeded"
-    assert call.journal_entry_id == row.task_id == task.id
+    assert call.journal_entry_id == "" and row.task_id == task.id
     assert call.model == row.model == "sonnet"
     assert (row.input_tokens, row.output_tokens) == (1000, 200)
     if not live_first:
@@ -1029,7 +1029,7 @@ def _check_recovered_attempt(
             session.model_call_id,
         )
         call = ModelCallLedger(sdd).get_record(row.cost_tags["model_call_id"])
-        assert call is not None and call.journal_entry_id == row.task_id
+        assert call is not None and call.journal_entry_id == ""
 
 
 def test_legacy_dispatch_trace_preserves_known_model_without_borrowing_another_call(tmp_path: Path, make_task) -> None:
@@ -1089,3 +1089,413 @@ def test_archived_cost_trace_requires_one_attributable_identity(tmp_path: Path) 
     store.write(contradictory)
     (tmp_path / "secondary.jsonl").rename(tmp_path / "secondary.second-archive")
     assert _find_cost_dispatch_trace(tmp_path, "secondary", "assigned") is None
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_openclaw_admission_gateway_and_accepted_trace_agree_on_effective_model(
+    tmp_path: Path, make_task, fallback: bool
+) -> None:
+    from bernstein.bridges.openclaw import OpenClawBridge
+    from bernstein.bridges.openclaw_gateway import GatewayAcceptedRun
+
+    bridge = OpenClawBridge(
+        BridgeConfig(
+            bridge_type="openclaw",
+            endpoint="ws://fixture.invalid",
+            api_key="synthetic",
+            extra={"agent_id": "fixture", "model_override": "gateway-choice", "fallback_to_local": fallback},
+        ),
+        workdir=tmp_path,
+    )
+    local = _SpawnOnlyTestAdapter()
+    local.model_vendor = "fixture-local-vendor"
+    spawner = AgentSpawner(
+        local,
+        tmp_path / "templates",
+        tmp_path,
+        use_worktrees=False,
+        default_model="local-choice",
+        runtime_bridge=bridge,
+    )
+    spawner._role_model_policy = {"backend": {"endpoint": "local-profile"}}
+    task = make_task(role="backend")
+    task.model, task.effort = "local-choice", "max"
+    captured = {}
+    noticed = []
+    spawner._cost_anomaly_spawn_observer = lambda _tasks, config: noticed.append((config.model, config.effort))
+
+    async def submit(**kwargs):
+        stored = ModelCallLedger(tmp_path / ".sdd").list_records()
+        assert len(stored) == 1 and stored[0].status == "running"
+        captured.update(kwargs)
+        assert (stored[0].model, stored[0].parameters["effort"]) == (kwargs["model"], kwargs["thinking"])
+        assert stored[0].parameters["timeout_seconds"] == kwargs["timeout_seconds"]
+        if fallback:
+            raise BridgeError("synthetic gateway refusal")
+        return GatewayAcceptedRun("local-run", kwargs["session_key"], 1.0)
+
+    with (
+        patch.object(bridge._gateway, "submit_agent_run", side_effect=submit),
+        patch.object(local, "spawn", wraps=local.spawn) as local_spawn,
+    ):
+        session = spawner.spawn_for_tasks([task])
+    assert (captured["model"], captured["thinking"]) == ("gateway-choice", "xhigh")
+    assert (captured["metadata"]["bernstein.model"], captured["metadata"]["bernstein.effort"]) == (
+        "local-choice",
+        "max",
+    )
+    expected = ("local-choice", "max") if fallback else ("gateway-choice", "xhigh")
+    assert (session.model_config.model, session.model_config.effort) == expected
+    trace = TraceStore(tmp_path / ".sdd" / "traces").read_for_dispatch(task.id, session.id)
+    assert trace is not None and (trace.model, trace.effort) == expected
+    assert trace.model_call_id == session.model_call_id
+    from bernstein.core.orchestrator import Orchestrator
+
+    recorder = MagicMock()
+    event_source = SimpleNamespace(
+        _agents={session.id: session}, _recorder=recorder, _record_mutation_capability_once=lambda _: None
+    )
+    Orchestrator._record_spawned_events(event_source, SimpleNamespace(spawned=[session.id]))
+    event = next(call.kwargs for call in recorder.record.call_args_list if call.args == ("agent_spawned",))
+    expected_adapter = local.name() if fallback else bridge.name()
+    assert (event["endpoint_adapter_name"], event["endpoint_model"]) == (expected_adapter, expected[0])
+    assert event["endpoint_profile_name"] == ("local-profile" if fallback else "")
+    assert session.model_vendor == ("fixture-local-vendor" if fallback else "")
+    assert local_spawn.call_count == int(fallback)
+    assert noticed == (
+        [("gateway-choice", "xhigh"), ("local-choice", "max")] if fallback else [("gateway-choice", "xhigh")]
+    )
+    records = ModelCallLedger(tmp_path / ".sdd").list_records()
+    assert [(r.model, r.status) for r in records] == (
+        [("gateway-choice", "failed"), ("local-choice", "running")] if fallback else [("gateway-choice", "running")]
+    )
+    assert all(not r.journal_entry_id for r in records)
+
+
+def test_explicit_work_ledger_entry_hash_remains_joinable_and_legacy_pointer_stays_readable(tmp_path: Path) -> None:
+    from bernstein.core.cost.model_call_ledger import begin_adapter_call
+    from bernstein.core.persistence.work_ledger import WorkLedger
+
+    work = WorkLedger.open(tmp_path / "work-ledger")
+    entry = work.append(kind="model.recorded", task_id="task-1", payload={"fixture": "dispatch"})
+    ledger = ModelCallLedger(tmp_path / ".sdd")
+    row = begin_adapter_call(
+        tmp_path / ".sdd",
+        adapter=_SpawnOnlyTestAdapter(),
+        capability_id="fixture",
+        adapter_id="fixture",
+        model="local",
+        journal_entry_id=entry.entry_hash,
+    )
+    assert entry.entry_hash != entry.task_id and ledger.get_record(row.id).journal_entry_id == entry.entry_hash
+    legacy = row.to_dict()
+    legacy.update(id="historical", schema_version=1, journal_entry_id="previous-task-id")
+    with ledger.path.open("a") as stream:
+        stream.write(json.dumps({"kind": "model_call", "record": legacy}) + "\n")
+    assert ModelCallLedger(tmp_path / ".sdd").get_record("historical").journal_entry_id == "previous-task-id"
+
+
+class _NormalizingSpawn(_SpawnOnlyTestAdapter):
+    def __init__(self) -> None:
+        self.validations: list[dict[str, Any]] = []
+        self.received: list[dict[str, Any]] = []
+
+    def plugin_info(self):
+        from bernstein.adapters.plugin_sdk import AdapterCapability
+
+        return SimpleNamespace(capabilities=(AdapterCapability.SUPPORTS_SAMPLING_PARAMS,))
+
+    def validate_parameters(self, parameters):
+        self.validations.append(dict(parameters))
+        out = {**parameters, "effort": "low", "timeout_seconds": 29, "task_scope": "small", "budget_multiplier": 2.0}
+        if "top_p" in out:
+            out.update(top_p=0.25, top_k=4, max_tokens=32)
+        if "explicit_max_turns" in out:
+            out["explicit_max_turns"] = min(6, out["explicit_max_turns"])
+        return out
+
+    def spawn(
+        self,
+        *,
+        prompt,
+        workdir,
+        model_config,
+        session_id,
+        mcp_config=None,
+        timeout_seconds=1800,
+        task_scope="medium",
+        budget_multiplier=1.0,
+        explicit_max_turns=None,
+        **kwargs,
+    ):
+        self.received.append(
+            {
+                "effort": model_config.effort,
+                "timeout_seconds": timeout_seconds,
+                "task_scope": task_scope,
+                "budget_multiplier": budget_multiplier,
+                "explicit_max_turns": explicit_max_turns,
+                "mcp_config": mcp_config,
+            }
+        )
+        return super().spawn(prompt=prompt, workdir=workdir, model_config=model_config, session_id=session_id)
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_normalized_local_options_are_the_actual_fresh_or_resume_dispatch(
+    tmp_path: Path, make_task, resume: bool
+) -> None:
+    adapter = _NormalizingSpawn()
+    config = {"temperature": 0.0, "top_p": 0.75, "top_k": 8, "max_tokens": 64, "unrelated": "fixture-option"}
+    spawner = AgentSpawner(
+        adapter, tmp_path / "templates", tmp_path, use_worktrees=False, default_model="local", mcp_config=config
+    )
+    tasks = [make_task(id="T-one"), make_task(id="T-two")]
+    tasks[0].max_turns, tasks[1].max_turns = 3, 9
+    if resume:
+        worktree = tmp_path / "preserved-options"
+        worktree.mkdir()
+        session = spawner.spawn_for_resume(tasks, worktree_path=worktree, changed_files=[])
+    else:
+        session = spawner.spawn_for_tasks(tasks)
+    assert len(adapter.validations) == len(adapter.received) == 1
+    assert adapter.validations[0].get("explicit_max_turns") == 9
+    opts = adapter.received[0]
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None and record.status == "running"
+    expected = {
+        "effort": "low",
+        "timeout_seconds": 29,
+        "task_scope": "small",
+        "budget_multiplier": 2.0,
+        "explicit_max_turns": 6,
+    }
+    assert {key: opts[key] for key in expected} == expected
+    if not resume:
+        sampling = {"temperature": 0.0, "top_p": 0.25, "top_k": 4, "max_tokens": 32}
+        assert {k: opts["mcp_config"][k] for k in sampling} == sampling
+        assert opts["mcp_config"]["unrelated"] == "fixture-option"
+        assert config["top_p"] == 0.75
+        expected.update(sampling)
+    else:
+        assert opts["mcp_config"] is None
+    assert record.parameters == expected
+    assert session.model_config.effort == "low" and session.timeout_s == 29
+
+
+@pytest.mark.parametrize("mode", ["extra", "missing", "unsupported-turns"])
+def test_unrepresentable_normalization_is_refused_before_row_and_launch(tmp_path: Path, make_task, mode: str) -> None:
+    adapter = _SpawnOnlyTestAdapter()
+
+    def invalid(params):
+        if mode == "missing":
+            return {key: value for key, value in params.items() if key != "timeout_seconds"}
+        return {**params, ("extra-provider-option" if mode == "extra" else "explicit_max_turns"): 9}
+
+    with (
+        patch.object(adapter, "validate_parameters", side_effect=invalid) as validator,
+        patch.object(adapter, "spawn", wraps=adapter.spawn) as launch,
+    ):
+        spawner = AgentSpawner(adapter, tmp_path / "templates", tmp_path, use_worktrees=False, default_model="local")
+        with pytest.raises(ValueError, match="dispatch"):
+            spawner.spawn_for_tasks([make_task()])
+    assert validator.call_count == 1 and launch.call_count == 0
+    assert not ModelCallLedger(tmp_path / ".sdd").path.exists()
+
+
+def test_cached_spawn_only_records_an_explicit_turn_limit_supported_by_the_inner(tmp_path: Path, make_task) -> None:
+    from bernstein.adapters.caching_adapter import CachingAdapter
+
+    inner = _SpawnOnlyTestAdapter()
+    wrapped = CachingAdapter(inner, tmp_path)
+    spawner = AgentSpawner(wrapped, tmp_path / "templates", tmp_path, use_worktrees=False, default_model="local")
+    task = make_task()
+    task.max_turns = 11
+    with patch.object(inner, "spawn", wraps=inner.spawn) as launch:
+        session = spawner.spawn_for_tasks([task])
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None and "explicit_max_turns" not in record.parameters
+    assert launch.call_count == 1 and "explicit_max_turns" not in launch.call_args.kwargs
+
+
+def test_in_process_uses_the_executing_adapter_and_only_forwarded_options(tmp_path: Path, make_task) -> None:
+    class Worker(_NormalizingSpawn):
+        def name(self):
+            return "fixture-in-process"
+
+        def validate_parameters(self, parameters):
+            self.validations.append(dict(parameters))
+            return {**parameters, "effort": "minimal", "timeout_seconds": 17, "top_p": 0.5}
+
+    primary = _NormalizingSpawn()
+    actual = Worker()
+    spawner = AgentSpawner(
+        primary,
+        tmp_path / "templates",
+        tmp_path,
+        use_worktrees=False,
+        backend=AgentBackend.IN_PROCESS,
+        default_model="local",
+        mcp_config={"temperature": 0.0, "top_p": 0.75},
+    )
+    assert spawner._in_process is not None
+    spawner._in_process._adapter = actual
+    task = make_task()
+    task.max_turns = 5
+    with patch.object(spawner._in_process, "run", return_value=(12345, tmp_path / "inproc.log")) as run:
+        session = spawner.spawn_for_tasks([task])
+    opts = run.call_args.kwargs
+    stored = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert stored is not None and stored.adapter_id == "fixture-in-process"
+    assert len(actual.validations) == 1
+    admitted = actual.validations[0]
+    assert admitted.keys() == {"effort", "timeout_seconds", "temperature", "top_p"}
+    assert (admitted["temperature"], admitted["top_p"]) == (0.0, 0.75)
+    assert primary.validations == []
+    assert stored.parameters == {"effort": "minimal", "timeout_seconds": 17, "temperature": 0.0, "top_p": 0.5}
+    assert opts["model_config"].effort == session.model_config.effort == "minimal"
+    assert opts["timeout_seconds"] == session.timeout_s == 17
+    assert opts["mcp_config"]["top_p"] == 0.5
+
+
+@pytest.mark.parametrize("supports_sampling", [True, False])
+def test_validator_added_sampling_reaches_only_a_capable_transport(tmp_path: Path, make_task, supports_sampling: bool):
+    from bernstein.adapters.plugin_sdk import SamplingParamsRefusal
+
+    adapter = _NormalizingSpawn() if supports_sampling else _SpawnOnlyTestAdapter()
+    with (
+        patch.object(
+            adapter, "validate_parameters", side_effect=lambda options: {**options, "temperature": 0.0}
+        ) as validation,
+        patch.object(adapter, "spawn", wraps=adapter.spawn) as launch,
+    ):
+        spawner = AgentSpawner(adapter, tmp_path / "templates", tmp_path, use_worktrees=False, default_model="local")
+        ledger = ModelCallLedger(tmp_path / ".sdd")
+        if supports_sampling:
+            session = spawner.spawn_for_tasks([make_task()])
+            record = ledger.get_record(session.model_call_id)
+            assert record is not None and record.parameters["temperature"] == 0.0
+            assert launch.call_args.kwargs["mcp_config"] == {"temperature": 0.0}
+        else:
+            with pytest.raises(SamplingParamsRefusal):
+                spawner.spawn_for_tasks([make_task()])
+            assert not ledger.path.exists()
+            launch.assert_not_called()
+    validation.assert_called_once()
+
+
+def test_wrapped_explicit_limit_is_validated_against_operator_cap(tmp_path: Path, make_task) -> None:
+    from bernstein.adapters.caching_adapter import CachingAdapter
+
+    inner = _NormalizingSpawn()
+    wrapped = CachingAdapter(inner, tmp_path)
+    spawner = AgentSpawner(wrapped, tmp_path / "templates", tmp_path, use_worktrees=False, default_model="local")
+    task = make_task()
+    task.max_turns = 9
+    with patch.object(inner, "validate_parameters", side_effect=lambda options: {**options, "explicit_max_turns": 12}):
+        with pytest.raises(ValueError, match="task cap"):
+            spawner.spawn_for_tasks([task])
+    ledger = ModelCallLedger(tmp_path / ".sdd")
+    assert not ledger.path.exists() and not inner.received
+    session = spawner.spawn_for_tasks([task])
+    row = ledger.get_record(session.model_call_id)
+    assert row is not None and row.parameters["explicit_max_turns"] == inner.received[0]["explicit_max_turns"] == 6
+
+
+@pytest.mark.parametrize(
+    ("route", "normalized_timeout"),
+    [("fresh", 29), ("resume", 29), ("fresh", None), ("resume", None), ("fresh", 0), ("alternate", 41)],
+)
+def test_registered_timeout_matches_adapter_and_reopened_ledger(
+    tmp_path: Path, make_task, route: str, normalized_timeout: int | None
+) -> None:
+    from tests.unit.test_cost_anomaly_lifecycle_regressions import _spawn
+    from tests.unit.test_task_lifecycle import _claim_orch
+
+    class TimeoutAdapter(_NormalizingSpawn):
+        def validate_parameters(self, parameters):
+            self.validations.append(dict(parameters))
+            if normalized_timeout is None:
+                return dict(parameters)
+            # The accepted alternate has its own timeout, distinct from the primary's.
+            value = normalized_timeout if len(self.validations) == 1 else normalized_timeout + 1
+            return {**parameters, "timeout_seconds": value}
+
+    adapter = TimeoutAdapter()
+    orch = _claim_orch(tmp_path)
+    spawner = AgentSpawner(adapter, tmp_path / "templates", tmp_path, use_worktrees=False, default_model="local")
+    spawner.set_max_agent_runtime_s(orch._config.max_agent_runtime_s)
+    orch._spawner = spawner
+    task = make_task()
+    batch_timeout = spawner._resolve_spawn_timeout([task])
+    if route == "resume":
+        worktree = tmp_path / "preserved"
+        worktree.mkdir()
+        orch._preserved_worktrees[task.id] = worktree
+
+    with ExitStack() as stack:
+        if route == "alternate":
+            orch._config.ab_test = True
+            stack.enter_context(
+                patch("bernstein.core.ab_test_results.model_for_task", side_effect=lambda _, primary, alt: alt)
+            )
+            spawn = spawner.spawn_for_tasks
+
+            def spawn_with_resident_primary(tasks, **kwargs):
+                session = spawn(tasks, **kwargs)
+                if "model_override" not in kwargs:
+                    orch._agents[session.id] = session
+                return session
+
+            stack.enter_context(patch.object(spawner, "spawn_for_tasks", side_effect=spawn_with_resident_primary))
+        result = _spawn(orch, task)
+
+    assert len(result.spawned) == 1, result.errors
+    registered = orch._agents[result.spawned[0]]
+    row = ModelCallLedger(tmp_path / ".sdd").get_record(registered.model_call_id)
+    assert row is not None and row.model == registered.model_config.model
+    expected = batch_timeout if normalized_timeout is None else normalized_timeout + int(route == "alternate")
+    assert len(adapter.validations) == len(adapter.received) == (2 if route == "alternate" else 1)
+    assert row.parameters["timeout_seconds"] == adapter.received[-1]["timeout_seconds"] == expected
+    assert registered.timeout_s == expected
+
+
+def test_alternate_registration_supplies_batch_timeout_for_an_unset_session(tmp_path: Path, make_task) -> None:
+    from bernstein.core.models import AgentSession
+
+    from bernstein.core.tasks.task_lifecycle import _batch_timeout_seconds
+    from tests.unit.test_cost_anomaly_lifecycle_regressions import _spawn
+    from tests.unit.test_task_lifecycle import _claim_orch
+
+    orch = _claim_orch(tmp_path)
+    orch._config.ab_test = True
+    task = make_task()
+    primary = AgentSession(id="primary", role=task.role, task_ids=[task.id], model_config=ModelConfig("local", "low"))
+    alternate = AgentSession(id="alternate", role=task.role, task_ids=[task.id], model_config=ModelConfig("alt", "low"))
+
+    def staged_spawn(batch, model_override=None):
+        if model_override is not None:
+            return alternate
+        orch._agents[primary.id] = primary
+        return primary
+
+    orch._spawner.spawn_for_tasks.side_effect = staged_spawn
+    with patch("bernstein.core.ab_test_results.model_for_task", return_value="alt"):
+        result = _spawn(orch, task)
+    assert result.spawned == [alternate.id] and set(orch._agents) == {alternate.id}
+    assert alternate.timeout_s == _batch_timeout_seconds([task], orch._config.max_agent_runtime_s)
+
+
+@pytest.mark.parametrize(
+    "timeout", [0.5, 1.0, float("nan"), float("inf"), True], ids=["fraction", "float", "nan", "infinite", "boolean"]
+)
+def test_normalized_timeout_must_fit_the_integer_watchdog_before_admission(tmp_path: Path, make_task, timeout) -> None:
+    adapter = _NormalizingSpawn()
+    spawner = AgentSpawner(adapter, tmp_path / "templates", tmp_path, use_worktrees=False, default_model="local")
+    with patch.object(
+        adapter, "validate_parameters", side_effect=lambda values: {**values, "timeout_seconds": timeout}
+    ) as validate:
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            spawner.spawn_for_tasks([make_task()])
+    validate.assert_called_once()
+    assert not adapter.received and not ModelCallLedger(tmp_path / ".sdd").path.exists()

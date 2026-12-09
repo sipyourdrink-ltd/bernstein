@@ -3200,7 +3200,6 @@ def claim_and_spawn_batches(
                         if isinstance(_ab_split_tracker, dict):
                             _ab_split_tracker[ab_task.id] = routed_model
                         alt_session = orch._spawner.spawn_for_tasks(batch, model_override=routed_model)
-                        alt_session.timeout_s = batch_timeout_s
                         # Replace the primary session with the routed alt session
                         del orch._agents[session.id]
                         session = alt_session
@@ -3217,7 +3216,9 @@ def claim_and_spawn_batches(
                         primary_model,
                     )
 
-            session.timeout_s = batch_timeout_s
+            # The selected worker's watchdog already uses its admitted timeout.
+            if session.timeout_s is None:
+                session.timeout_s = batch_timeout_s
             orch._agents[session.id] = session
             for _t in batch:
                 orch._task_to_session[_t.id] = session.id

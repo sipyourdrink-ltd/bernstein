@@ -240,6 +240,23 @@ the direct adapter replay command. Long-lived readers pick up committed external
 appends on their next lookup. Replacing or truncating the ledger rebuilds the
 local record index.
 
+An OpenClaw call records the model override and thinking level sent to the
+gateway. An omitted model stays empty. The accepted session, trace and cost
+observation use those settings. A local fallback keeps its original route.
+The accepted endpoint receipt names the bridge and the submitted model. Its
+provider-endpoint and model-vendor fields stay empty when the gateway supplies
+no such information. Ordinary spawns leave `journal_entry_id` empty. A caller
+holding a work-ledger entry can supply its entry hash explicitly.
+
+For local direct spawns and resumes, the ledger records the validated effort,
+timeout, task scope, supported retry multiplier and any explicit turn cap the
+executing adapter accepts. Numeric sampling fields are recorded when the
+adapter receives them. The in-process path carries effort, timeout and supported
+sampling. A validator that adds an unrepresentable option or drops a requested
+field stops the attempt before a running row or worker is created. MCP servers,
+endpoint strings and other configuration stay outside the model-parameter map.
+Sandbox and container command builders retain their fixed transport settings.
+
 On a natural in-process exit, a zero exit code produces `status: succeeded`.
 A nonzero exit produces `status: failed` and an exit diagnostic in `error`.
 When the adapter supplies a readable output log, `output_text` retains its

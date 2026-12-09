@@ -20,3 +20,9 @@
   launches. Exact adapter replay checks the recorded operation, adapter and
   versioned parameters. Existing records without this provenance stay readable.
   Long-lived ledger readers refresh after a different process adds records.
+- OpenClaw admissions and accepted traces retain the submitted gateway model
+  and thinking level. Spawn attempts leave their journal reference empty when
+  the caller has no work-ledger entry hash.
+- Direct, resumed and in-process local calls submit their validated options.
+  The record includes the sampling values and explicit turn cap the selected
+  transport carries. Incompatible normalization fails before admission.

@@ -1076,9 +1076,12 @@ def begin_adapter_call(
     parameters: Mapping[str, Any] | None = None,
     input_text: str = "",
     journal_entry_id: str = "",
+    check_dispatch: Callable[[dict[str, Any]], None] | None = None,
 ) -> ModelCallRecord:
-    """Validate *parameters* against *adapter* and begin an async call record."""
+    """Validate once and check transport compatibility before persisting admission."""
     validated_params = _validate_adapter_parameters(adapter, parameters)
+    if check_dispatch is not None:
+        check_dispatch(validated_params)
     schema_raw = getattr(adapter, "parameter_schema_version", "")
     schema_version = schema_raw if isinstance(schema_raw, str) else ""
     model_version = _resolve_model_version(adapter, model)
