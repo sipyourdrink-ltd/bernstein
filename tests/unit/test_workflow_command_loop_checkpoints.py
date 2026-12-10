@@ -168,7 +168,7 @@ def test_existing_run_checks_original_manifest_before_effects(tmp_path, monkeypa
     assert original == wr.load_spec_snapshot(tmp_path, "drift") and counts["body"] == 1
 
 
-def _process_entry(path, method, entered, release, results):
+def _process_entry(path, method, ready, entered, release, results, *, wait_for_first=False):
     def observe(stage, detail=None):
         # Each spawned caller owns its trace. A parent can read it even if the result queue stays empty.
         entry = json.dumps([time.monotonic(), stage, detail])
@@ -204,6 +204,10 @@ def _process_entry(path, method, entered, release, results):
         ):
             run = getattr(wr.WorkflowRunner(workdir=path), method)
             spec = manifest(when=False)
+            observe("ready for contention")
+            ready.wait()
+            if wait_for_first and not entered.wait(8):
+                raise AssertionError("first caller did not enter the command")
             observe("workflow call", method)
             result = run(spec, run_id="contended")
         results.put((method, result.succeeded))
@@ -225,9 +229,15 @@ def test_process_exclusion_before_a_second_caller_can_dispatch(tmp_path, first, 
     with pytest.raises(Interrupted):
         runner.run(manifest(when=False), run_id="contended")
     ctx = multiprocessing.get_context("spawn")
+    # Give spawned callers a separate startup budget before timing lock contention.
+    ready = ctx.Barrier(3, timeout=30)
     entered, release, results = ctx.Event(), ctx.Event(), ctx.Queue()
-    a = ctx.Process(target=_process_entry, args=(tmp_path, first, entered, release, results))
-    b = ctx.Process(target=_process_entry, args=(tmp_path, second, entered, release, results))
+    a = ctx.Process(target=_process_entry, args=(tmp_path, first, ready, entered, release, results))
+    b = ctx.Process(
+        target=_process_entry,
+        args=(tmp_path, second, ready, entered, release, results),
+        kwargs={"wait_for_first": True},
+    )
 
     def process_state():
         return (
@@ -243,8 +253,9 @@ def test_process_exclusion_before_a_second_caller_can_dispatch(tmp_path, first, 
         try:
             a.start()
             observations.append(f"{time.monotonic():.6f} after first start")
-            assert entered.wait(8)
             b.start()
+            ready.wait()
+            assert entered.wait(8)
             losing = results.get(timeout=8)
             assert losing[0] == second and "active caller" in losing[1]
             assert (tmp_path / "effects").read_text() == "body\n"
