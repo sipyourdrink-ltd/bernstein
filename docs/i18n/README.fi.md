@@ -169,7 +169,7 @@ Käynnissä olevaa ajoa voidaan seurata kummasta tahansa käyttöliittymästä. 
 Jos palvelin vaatii todennuksen, aseta terminaalille `BERNSTEIN_AUTH_TOKEN` ja anna valtuutettu tunniste selaimen kirjautumisnäkymässä. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### ajon todistaminen
-<!-- l10n: en="prove a run" hash="sha256:a880d9a9bef1" -->
+<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
 
 Deterministiikka on täällä ominaisuus, jonka voit tarkistaa, ei asia jota pitäisi uskoa sokeasti. Aja kerran auditointi päällä ja vahvista tallennetut tiedot:
 
@@ -191,6 +191,8 @@ Ajokuitti sitoo lokin kärjen, alkuperärungon kärjen (jos merkintöjä tallenn
 
 Avaa verkkokäyttöliittymässä **Governance** ja tarkista ajokuitti palvelimella valitsemalla **Verify a receipt**. Selain näyttää pelkän eheystarkistuksen tuloksen ja avaimen lähteen. Katso [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
 
+Julkaistujen artefaktien [50 artiklan todistepaketti](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) kokoaa valitulta UTC-päivämääräväliltä aiemmin myönnetyt sisällön alkuperätodistukset ja ilmoittaa kattavuuden puutteet. Tarkastaja voi varmentaa ZIP-tiedoston ja sen allekirjoitukset ilman verkkoyhteyttä.
+
 Sama todennettavuus koskee arviointituloksia. `bernstein bench run <suite> --reliability k` (myös muodossa `bernstein eval --reliability k`) ajaa jokaisen tehtävän `k` kertaa kiinteällä koordinoinnilla ja raportoi alarajan `pass^k` (kaikkien `k` yrityksen on onnistuttava) ylärajan `pass@1` rinnalla. Tulos sinetöidään allekirjoitettuun kuittiin, jonka `bernstein bench reliability-verify` laskee uudelleen offline-tilassa, jolloin väärennetty alaraja hylätään tarkistuksessa. Lisätietoja: [pass^k-luotettavuuden alaraja](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
 
 Käytä `bernstein govern audit --format json`- tai `--format sarif`-valintaa koneluettaviin tarkistustuloksiin ja `--strict --quiet`-valintaa CI:n hyväksymisehtona. Katso [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). `cosai`-todistepaketti sisältää MCP-uhkaluokat 2026-01-08 päivätyn julkaisun kiinnitetystä versiosta ja kertoo jäljellä olevat kattavuuspuutteet.
@@ -200,7 +202,7 @@ Käytä `bernstein govern audit --format json`- tai `--format sarif`-valintaa ko
 `self-conformance-bench-v1` mittaa viisi vertailutulospaketin peukalointitestiä allekirjoitetuilla verrokeilla ja offline-toistolla; katso [opas](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### miten se toimii
-<!-- l10n: en="how it works" hash="sha256:b734c935f998" -->
+<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
 
 Jokainen tavoite etenee neljän vaiheen läpi:
 
@@ -212,6 +214,8 @@ Jokainen tavoite etenee neljän vaiheen läpi:
 Miksi aikatauluttaja on toteutettu puhtaalla Pythonilla ja mitä kompromisseja siihen liittyy: [miksi deterministinen](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Kustannusseurannan `can_spawn()`-tarkistus palauttaa arvon `False`, kun korjatut kokonaiskulut saavuttavat budjetille asetetun pysäytysrajan tai ylittävät sen, vaikka uusia tokeneita ei olisi raportoitu. Uudelleenkäynnistyksen jälkeen pelkistä tallennetuista tokenimääristä ei voi päätellä tietylle agentin, tehtävän ja mallin yhdistelmälle aiemmin raportoitua tarkkaa kokonaiskustannusta.
+
+Kun samassa prosessissa toimiva työntekijä päättyy itsestään, mallikutsujen kirjanpito tallentaa, onnistuiko vai epäonnistuiko suoritus, ja säilyttää lokin saatavilla olevan loppuosan. [Tarkastele mallikutsun tietuetta](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### arkipäiväiset komennot
 <!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->

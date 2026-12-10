@@ -169,7 +169,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 Якщо сервер вимагає автентифікацію, задайте `BERNSTEIN_AUTH_TOKEN` для термінала й введіть дозволений токен на екрані входу в браузері. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### підтвердження виконання
-<!-- l10n: en="prove a run" hash="sha256:a880d9a9bef1" -->
+<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
 
 Детермінізм тут — це властивість, яку ви перевіряєте, а не те, що приймається на віру. Запустіть один раз з увімкненим аудитом, а потім перевірте збережені записи:
 
@@ -191,6 +191,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 
 У вебінтерфейсі відкрийте **Governance** і виберіть **Verify a receipt**, щоб перевірити квитанцію виконання на сервері. Браузер показує результат перевірки лише цілісності й джерело ключа. Див. [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
 
+Для опублікованих артефактів [пакет доказів за статтею 50](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) збирає раніше видані посвідчення походження вмісту за вказаний діапазон дат у UTC і показує прогалини в покритті. Аудитор може перевірити ZIP-архів та його підписи без підключення до мережі.
+
 Така ж перевірюваність застосовується до оціночних показників. `bernstein bench run <suite> --reliability k` (також записується як `bernstein eval --reliability k`) запускає кожне завдання `k` разів за фіксованої координації, а потім звітує про нижню межу `pass^k` (усі `k` спроб мають бути успішними) разом із верхньою межею `pass@1`. Цей результат запечатується в підписаній квитанції, яку `bernstein bench reliability-verify` перераховує офлайн, тому сфальсифікована нижня межа не пройде верифікацію. Подробиці: [нижня межа надійності pass^k](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
 
 Для машинозчитуваних результатів перевірок використовуйте `bernstein govern audit --format json` або `--format sarif`, а для перевірки в CI — `--strict --quiet`. Докладніше: [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). Пакет доказів `cosai` містить класи загроз MCP із зафіксованої версії документа від 2026-01-08 і вказує на решту прогалин у покритті.
@@ -200,7 +202,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` вимірює п’ять перевірок підміни пакета результатів із підписаними контрольними зразками та офлайн-відтворенням; див. [посібник](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### як це працює
-<!-- l10n: en="how it works" hash="sha256:b734c935f998" -->
+<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
 
 Кожна мета проходить чотири етапи:
 
@@ -212,6 +214,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 Чому планувальник написаний чистою мовою Python і на які компроміси це спирається: [чому детермінізм](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Перевірка `can_spawn()` у модулі обліку витрат повертає `False`, коли сукупні витрати після коригування досягають заданого порога зупинки за бюджетом або перевищують його, навіть якщо про нові токени не повідомляли. Після перезапуску самих лише збережених лічильників токенів недостатньо, щоб відновити точну суму витрат, раніше зазначену для конкретної комбінації агента, завдання й моделі.
+
+Коли виконавець, що працює в тому самому процесі, самостійно завершує роботу, реєстр викликів моделі фіксує успіх чи збій і зберігає доступну кінцеву частину журналу виконавця. [Переглянути запис про виклик моделі](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### повсякденні команди
 <!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->

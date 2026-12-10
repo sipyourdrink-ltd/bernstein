@@ -169,7 +169,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 אם השרת דורש אימות, יש להגדיר `BERNSTEIN_AUTH_TOKEN` עבור הטרמינל ולהזין אסימון מורשה במסך הכניסה בדפדפן. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### הוכחת ריצה
-<!-- l10n: en="prove a run" hash="sha256:a880d9a9bef1" -->
+<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
 
 דטרמיניזם כאן הוא מאפיין שאתה בודק בעצמך, לא משהו שמקבלים כמובן מאליו. הרץ פעם אחת עם ביקורת מופעלת, ואז אמת את מה שתועד:
 
@@ -191,6 +191,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 
 בממשק האינטרנט, פתחו את **Governance** והשתמשו ב-**Verify a receipt** כדי לבדוק קבלת ריצה בשרת. הדפדפן מציג את תוצאת בדיקת השלמות בלבד ואת מקור המפתח. ראו [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
 
+עבור תוצרים שפורסמו, [חבילת הראיות לסעיף 50](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) מרכזת את אישורי מקור התוכן שכבר הונפקו עבור טווח תאריכים לפי UTC ומציינת פערים בכיסוי. מבקר יכול לאמת את קובץ ה־ZIP ואת החתימות שלו ללא חיבור לרשת.
+
 אותה יכולת בדיקה חלה על מספרי הערכה. הפקודה `bernstein bench run <suite> --reliability k` (הנכתבת גם `bernstein eval --reliability k`) מריצה כל משימה `k` פעמים תחת תיאום קבוע, ומדווחת על רצפת `pass^k` (כל `k` הניסיונות חייבים לעבור) לצד תקרת `pass@1`. תוצאה זו נחתמת בקבלה חתומה אותה `bernstein bench reliability-verify` מחשב מחדש באופן לא מקוון, כך שרצפה מפוברקת תיכשל באימות. פרטים: [רצפת מהימנות pass^k](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
 
 לתוצאות בדיקה קריאות למכונה, השתמשו ב־`bernstein govern audit --format json` או ב־`--format sarif`, וב־`--strict --quiet` כתנאי מעבר ב־CI. ראו [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). חבילת הראיות `cosai` כוללת את קטגוריות איומי ה־MCP מהגרסה המקובעת של המסמך מתאריך 2026-01-08, ומציינת את הפערים שנותרו בכיסוי.
@@ -200,7 +202,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` בודק חמש דרכים לשיבוש חבילת תוצאות של מבחני ביצועים, באמצעות דגימות בקרה חתומות ואימות חוזר ללא חיבור לרשת; ראו [מדריך](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### איך זה עובד
-<!-- l10n: en="how it works" hash="sha256:b734c935f998" -->
+<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
 
 כל יעד מתקדם דרך ארבעה שלבים:
 
@@ -212,6 +214,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 מדוע המתזמן נכתב ב-Python טהור ואילו פשרות נובעות מכך: [מדוע דטרמיניסטי](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 בדיקת `can_spawn()` במנגנון מעקב העלויות מחזירה `False` כאשר ההוצאה המצטברת לאחר התיקון מגיעה לסף העצירה שהוגדר לתקציב או חורגת ממנו, גם אם לא דווח על טוקנים חדשים. לאחר הפעלה מחדש, מוני הטוקנים שנשמרו לבדם אינם מאפשרים לשחזר את העלות המצטברת המדויקת שדווחה קודם לכן עבור שילוב מסוים של סוכן, משימה ומודל.
+
+כאשר רכיב עבודה שרץ בתוך אותו תהליך מסתיים מעצמו, יומן הקריאות למודל מתעד אם הוא הצליח או נכשל ושומר את החלק הזמין מסוף יומן הריצה שלו. [עיון ברשומה של קריאה למודל](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### פקודות יומיומיות
 <!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->

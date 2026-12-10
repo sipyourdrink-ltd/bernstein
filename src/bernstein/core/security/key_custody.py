@@ -72,6 +72,7 @@ from cryptography.hazmat.primitives import serialization
 
 from bernstein.core.persistence.lineage_signer import (
     Ed25519FileKeySigner,
+    FileKeyFormat,
     LineageSignerError,
     _load_ed25519_private,
 )
@@ -209,12 +210,20 @@ class FileBasedKMSAdapter:
 
     __slots__ = ("_signer", "key_path", "kid")
 
-    def __init__(self, key_path: Path, *, kid: str | None = None, require_owner_only: bool = False) -> None:
+    def __init__(
+        self,
+        key_path: Path,
+        *,
+        kid: str | None = None,
+        require_owner_only: bool = False,
+        key_format: FileKeyFormat = "auto",
+    ) -> None:
+        """Use auto-detection, or require PEM or exactly 32 raw bytes for a known on-disk format."""
         self.key_path = key_path
         self.kid = kid
         if require_owner_only and key_path.exists():
             enforce_private_key_permissions(key_path)
-        self._signer = Ed25519FileKeySigner.from_path(key_path)
+        self._signer = Ed25519FileKeySigner.from_path(key_path, key_format=key_format)
 
     def sign(self, payload: bytes) -> bytes:
         return self._signer.sign(payload)

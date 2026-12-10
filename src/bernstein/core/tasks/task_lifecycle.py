@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from bernstein.core.git_ops import MergeResult
+    from bernstein.core.traces import AgentTrace
     from bernstein.core.wal import WALWriter
 else:
     from pathlib import Path
@@ -3199,7 +3200,6 @@ def claim_and_spawn_batches(
                         if isinstance(_ab_split_tracker, dict):
                             _ab_split_tracker[ab_task.id] = routed_model
                         alt_session = orch._spawner.spawn_for_tasks(batch, model_override=routed_model)
-                        alt_session.timeout_s = batch_timeout_s
                         # Replace the primary session with the routed alt session
                         del orch._agents[session.id]
                         session = alt_session
@@ -3216,7 +3216,9 @@ def claim_and_spawn_batches(
                         primary_model,
                     )
 
-            session.timeout_s = batch_timeout_s
+            # The selected worker's watchdog already uses its admitted timeout.
+            if session.timeout_s is None:
+                session.timeout_s = batch_timeout_s
             orch._agents[session.id] = session
             for _t in batch:
                 orch._task_to_session[_t.id] = session.id
@@ -4481,6 +4483,9 @@ def _record_cost_and_convergence(
     cost_usd: float,
     janitor_passed: bool,
     tokens_sidecar_source: str = "",
+    *,
+    usage_task_id: str | None = None,
+    runner_sidecar: bool = False,
 ) -> None:
     """Record cost tracking, convergence, and completion budget.
 
@@ -4502,6 +4507,8 @@ def _record_cost_and_convergence(
     tokens_in = task_m.tokens_prompt if task_m else 0
     tokens_out = task_m.tokens_completion if task_m else 0
     cost_tags: dict[str, str] = {}
+    if session is not None and session.model_call_id:
+        cost_tags["model_call_id"] = session.model_call_id
     if tokens_sidecar_source:
         cost_tags["tokens_sidecar_source"] = tokens_sidecar_source
     response_profile = getattr(session, "response_profile", "") if session else ""
@@ -4514,13 +4521,14 @@ def _record_cost_and_convergence(
         cost_tags["profile_content_sha256"] = profile_sha
     orch._cost_tracker.record_cumulative(
         agent_id=agent_id,
-        task_id=task.id,
+        task_id=usage_task_id or task.id,
         model=model,
         total_input_tokens=tokens_in,
         total_output_tokens=tokens_out,
         total_cost_usd=cost_usd if cost_usd > 0 else None,
         tenant_id=task.tenant_id,
         cost_tags=cost_tags or None,
+        runner_sidecar=runner_sidecar,
     )
     try:
         orch._cost_tracker.save(orch._workdir / ".sdd")
@@ -4540,6 +4548,72 @@ def _record_cost_and_convergence(
         )
     except Exception as exc:
         logger.debug("Completion budget update failed for task %s: %s", task.id, exc)
+
+
+def _find_cost_dispatch_trace(traces_dir: Path, task_id: str, agent_id: str) -> AgentTrace | None:
+    """Recover the dispatch even when this task's trace index has been archived."""
+    import json
+    from itertools import chain
+
+    from bernstein.core.traces import AgentTrace, TraceStore
+
+    trace = TraceStore(traces_dir).read_for_dispatch(task_id, agent_id)
+    if trace is not None:
+        return trace
+
+    # TraceStore writes a direct trace and an identical copy to every task's
+    # index. Search the surviving copies only when the normal index missed.
+    # Process one record at a time and require the exact assigned session and
+    # task membership before accepting the primary task, model and call ID.
+    found = None
+    for path in chain(traces_dir.glob("trace-*.json"), traces_dir.glob("*.jsonl")):
+        if not path.is_file():
+            continue
+        try:
+            with path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        data = json.loads(line)
+                        if not isinstance(data, dict) or data.get("session_id") != agent_id:
+                            continue
+                        candidate = AgentTrace.from_dict(data)
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue
+                    if not isinstance(candidate.task_ids, list) or task_id not in candidate.task_ids:
+                        continue
+                    if found is not None and (found.task_ids[0], found.model, found.model_call_id) != (
+                        candidate.task_ids[0],
+                        candidate.model,
+                        candidate.model_call_id,
+                    ):
+                        return None
+                    found = candidate
+        except (OSError, UnicodeError) as exc:
+            logger.debug("Could not read cost recovery trace %s: %s", path, exc)
+    return found
+
+
+def _recover_cost_session(orch: Any, task: Task, agent_id: str, collector: Any) -> SimpleNamespace:
+    """Recover the pricing identity for this task's assigned dispatch after reaping."""
+    trace = _find_cost_dispatch_trace(orch._workdir / ".sdd" / "traces", task.id, agent_id)
+    agent_metrics = collector.agent_metrics.get(agent_id) if hasattr(collector, "agent_metrics") else None
+    model = (trace.model if trace else "") or getattr(agent_metrics, "model", "") or ""
+    call_id = trace.model_call_id if trace else ""
+    task_ids = trace.task_ids if trace else []
+    if not call_id:
+        # A prior live sample can survive a missing or pre-call-ID trace. Only
+        # reuse an unambiguous identity for the same assigned agent and task.
+        usage_task = task_ids[0] if task_ids else task.id
+        identities = {
+            (row.model, row.cost_tags.get("model_call_id", ""))
+            for row in orch._cost_tracker.usages
+            if row.agent_id == agent_id and row.task_id == usage_task and (not model or row.model == model)
+        }
+        if len(identities) == 1:
+            model, call_id = identities.pop()
+    return SimpleNamespace(
+        id=agent_id, model_config=SimpleNamespace(model=model or "unknown"), model_call_id=call_id, task_ids=task_ids
+    )
 
 
 def _record_completion_metrics(
@@ -4586,23 +4660,19 @@ def _record_completion_metrics(
     # row said cost_usd=0.0, model=null). The sidecar file itself survives
     # (keyed by agent id at .sdd/runtime/<agent_id>.tokens), and
     # task.assigned_agent still names the dead agent, so reconstruct a
-    # minimal session-shaped shim (id + model from the collector's
-    # AgentMetrics, recorded at spawn) and read the sidecar anyway.
+    # session identity from the accepted dispatch trace. Older traces can
+    # still supply the model, and the collector's agent metrics are a fallback.
     sidecar_session: Any = session
-    if session is None and getattr(task, "assigned_agent", None):
-        agent_id = task.assigned_agent
-        agent_m = collector.agent_metrics.get(agent_id) if hasattr(collector, "agent_metrics") else None
-        dead_model = getattr(agent_m, "model", "") or ""
-        sidecar_session = SimpleNamespace(
-            id=agent_id,
-            model_config=SimpleNamespace(model=dead_model),
-        )
+    usage_task_id = None
+    runner_sidecar = False
+    if session is None and task.assigned_agent:
+        sidecar_session = _recover_cost_session(orch, task, task.assigned_agent, collector)
         logger.info(
             "completion_cost_fallback: task_id=%s session gone (agent reaped before "
             "completion sweep) - reading sidecar via task.assigned_agent=%s model=%r",
             task.id,
-            agent_id,
-            dead_model,
+            sidecar_session.id,
+            sidecar_session.model_config.model,
         )
     if sidecar_session is not None:
         from pathlib import Path as _CliPath
@@ -4638,6 +4708,16 @@ def _record_completion_metrics(
                 task_m.tokens_prompt = sidecar_in
                 task_m.tokens_completion = sidecar_out
                 task_m.tokens_used = sidecar_in + sidecar_out
+        # The runner emits one cumulative sidecar for the whole dispatch. The live
+        # sampler charges it to the first task, including when a sibling completes first.
+        dispatch_tasks = getattr(sidecar_session, "task_ids", None)
+        runner_sidecar = (sidecar_in > 0 or sidecar_out > 0) and (sidecar_cost, sidecar_in, sidecar_out) == (
+            cost_usd,
+            tokens_prompt,
+            tokens_completion,
+        )
+        if dispatch_tasks and runner_sidecar:
+            usage_task_id = dispatch_tasks[0]
         # Attribute the model/route where the CLI log knows it but the record
         # does not (dead-session completions record model=None -> "unknown").
         if _cli_model and task_m is not None and not (task_m.model or "").strip():
@@ -4663,7 +4743,22 @@ def _record_completion_metrics(
     else:
         tokens_sidecar_source = ""
 
-    _record_cost_and_convergence(orch, task, session, task_m, cost_usd, janitor_passed, tokens_sidecar_source)
+    usage_metrics = (
+        task_m
+        if task_m is not None
+        else SimpleNamespace(tokens_prompt=tokens_prompt, tokens_completion=tokens_completion)
+    )
+    _record_cost_and_convergence(
+        orch,
+        task,
+        sidecar_session,
+        usage_metrics,
+        cost_usd,
+        janitor_passed,
+        tokens_sidecar_source,
+        usage_task_id=usage_task_id,
+        runner_sidecar=runner_sidecar,
+    )
     collector.complete_task(
         task.id,
         success=janitor_passed,

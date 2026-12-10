@@ -178,6 +178,20 @@ recorded in the existing `.sdd/audit` HMAC chain using the install audit key.
 The request identifies the spawn session and role; its digest also binds the
 complete resolved execution subject.
 
+To check the registry's retained AuthZEN request payload against an
+`external_policy.decision` event, compare
+`AuthZenRequest.from_payload(payload).digest()` from
+`bernstein.core.security.authzen` with `details.authzen_request_digest`.
+The value is `sha256:` followed by lowercase hex. It binds the request at
+registry entry, including its metadata. For verification with an independent
+RFC 8785 encoder, use I-JSON numbers and keep integers within the safe range
+of ±(2⁵³−1). Bernstein's encoder preserves larger integers exactly.
+
+Older events may lack the AuthZEN digest. The existing
+`details.request_digest` and `resource_id` both use bare SHA-256 hex for the
+internal hook request. Re-evaluating the verdict also requires the applicable
+policy and evaluation inputs.
+
 For an injected registry, this native-plus-external gate runs on each final
 direct-adapter attempt, including provider/model failover. It uses that
 attempt's adapter, model and effective `base_url` configuration, rather than

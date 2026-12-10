@@ -169,7 +169,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 सर्वर पर प्रमाणीकरण चालू हो तो टर्मिनल के लिए `BERNSTEIN_AUTH_TOKEN` सेट करें और ब्राउज़र की लॉगिन स्क्रीन पर अधिकृत टोकन डालें। [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### रन को साबित कीजिए
-<!-- l10n: en="prove a run" hash="sha256:a880d9a9bef1" -->
+<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
 
 यहाँ डिटर्मिनिज़्म भरोसे की चीज़ नहीं, जाँचने की चीज़ है। ऑडिट चालू करके एक बार चलाइए, फिर जो दर्ज हुआ उसे सत्यापित कीजिए:
 
@@ -191,6 +191,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 
 वेब इंटरफ़ेस में **Governance** खोलें और सर्वर पर रन रसीद जाँचने के लिए **Verify a receipt** का उपयोग करें। ब्राउज़र केवल अखंडता जाँच का परिणाम और कुंजी का स्रोत दिखाता है। देखें [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt)।
 
+प्रकाशित आर्टिफ़ैक्ट के लिए [अनुच्छेद 50 का साक्ष्य पैक](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) UTC की चुनी हुई तारीख़ों के दायरे में पहले से जारी सामग्री के मूल-स्रोत संबंधी प्रमाणपत्र इकट्ठा करता है और बताता है कि कहाँ साक्ष्य उपलब्ध नहीं हैं। ऑडिटर ZIP फ़ाइल और उसके हस्ताक्षरों का ऑफ़लाइन सत्यापन कर सकता है।
+
 यही जाँच-योग्यता मूल्यांकन के आँकड़ों पर भी लागू होती है। `bernstein bench run <suite> --reliability k` (जिसे `bernstein eval --reliability k` भी लिखा जाता है) हर टास्क को तय कोऑर्डिनेशन के तहत `k` बार चलाता है, फिर `pass@1` की ऊपरी सीमा के साथ-साथ `pass^k` निचली सीमा (सभी `k` कोशिशें पास होनी चाहिए) बताता है। वह नतीजा एक हस्ताक्षरित रसीद में सील होता है जिसे `bernstein bench reliability-verify` ऑफ़लाइन दोबारा गिनता है, इसलिए गढ़ी हुई निचली सीमा सत्यापन में गिर जाती है। विवरण: [pass^k विश्वसनीयता की निचली सीमा](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md)।
 
 मशीन द्वारा पढ़े जा सकने वाले जाँच परिणामों के लिए `bernstein govern audit --format json` या `--format sarif` और CI में पास या फ़ेल तय करने के लिए `--strict --quiet` इस्तेमाल करें। देखें: [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). `cosai` साक्ष्य पैक में 2026-01-08 के दस्तावेज़ के निश्चित संस्करण से MCP खतरों की श्रेणियाँ शामिल हैं और कवरेज में बची कमियाँ बताई गई हैं।
@@ -200,7 +202,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` हस्ताक्षरित नियंत्रण नमूनों और ऑफ़लाइन रीप्ले से बेंचमार्क बंडल में छेड़छाड़ की पाँच जाँचें मापता है; [मार्गदर्शिका](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md) देखें।
 
 ### यह काम कैसे करता है
-<!-- l10n: en="how it works" hash="sha256:b734c935f998" -->
+<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
 
 हर लक्ष्य चार चरणों से गुज़रता है:
 
@@ -212,6 +214,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 शेड्यूलर सादा Python क्यों है, और इसके बदले क्या छोड़ा गया: [क्यों डिटर्मिनिस्टिक](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)।
 
 अगर सुधार के बाद कुल खर्च बजट के लिए तय रोक सीमा तक पहुँच जाता है या उससे ऊपर चला जाता है, तो खर्च का हिसाब रखने वाले मॉड्यूल की `can_spawn()` जाँच `False` लौटाती है, भले ही किसी नए टोकन की सूचना न मिली हो। रीस्टार्ट के बाद सिर्फ़ सहेजी गई टोकन गिनती से किसी ख़ास एजेंट, कार्य और मॉडल के संयोजन के लिए पहले बताई गई सटीक संचयी लागत का पता नहीं लगाया जा सकता।
+
+उसी प्रोसेस में चल रहा कोई वर्कर जब अपने आप समाप्त होता है, तो मॉडल कॉल का रजिस्टर दर्ज करता है कि वह सफल हुआ या विफल, और उसके लॉग का उपलब्ध अंतिम हिस्सा सहेजता है। [मॉडल कॉल का रिकॉर्ड देखें](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring)।
 
 ### रोज़मर्रा के कमांड
 <!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->

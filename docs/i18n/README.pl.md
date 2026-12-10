@@ -169,7 +169,7 @@ Trwający przebieg można obserwować w dowolnym interfejsie operatora. Oba korz
 Jeśli serwer wymaga uwierzytelniania, ustaw `BERNSTEIN_AUTH_TOKEN` dla terminala i wpisz autoryzowany token na ekranie logowania w przeglądarce. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### udowodnij poprawność przebiegu
-<!-- l10n: en="prove a run" hash="sha256:a880d9a9bef1" -->
+<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
 
 Determinizm w tym projekcie można sprawdzić, zamiast przyjmować go na wiarę. Uruchom zadanie z włączonym audytem, a następnie zweryfikuj zarejestrowane dane:
 
@@ -191,6 +191,8 @@ Pokwitowanie przebiegu łączy nagłówek dziennika, nagłówek pochodzenia (je�
 
 W interfejsie webowym otwórz **Governance** i użyj **Verify a receipt**, aby sprawdzić pokwitowanie przebiegu na serwerze. Przeglądarka pokazuje wynik sprawdzenia samej integralności oraz źródło klucza. Zobacz [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
 
+W przypadku opublikowanych artefaktów [pakiet dowodowy dla art. 50](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) zbiera wcześniej wystawione poświadczenia pochodzenia treści dla wybranego zakresu dat w UTC i wskazuje luki. Audytor może zweryfikować archiwum ZIP oraz jego podpisy bez dostępu do sieci.
+
 Taka sama weryfikowalność dotyczy wyników benchmarków. Polecenie `bernstein bench run <suite> --reliability k` (dostępne także jako `bernstein eval --reliability k`) uruchamia każde zadanie `k` razy przy stałej koordynacji, raportując dolny próg `pass^k` (wszystkie `k` prób musi zakończyć się sukcesem) obok górnego `pass@1`. Wynik zostaje przypieczętowany w podpisanym pokwitowaniu przeliczanym offline przez `bernstein bench reliability-verify`, co uniemożliwia sfałszowanie wskaźników. Szczegóły: [próg niezawodności pass^k](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
 
 Użyj `bernstein govern audit --format json` lub `--format sarif`, aby uzyskać wyniki czytelne maszynowo, oraz `--strict --quiet` jako warunku zaliczenia kontroli CI. Zobacz [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). Pakiet dowodowy `cosai` zawiera klasy zagrożeń MCP z przypiętej wersji dokumentu z 2026-01-08 i wskazuje pozostałe luki w pokryciu.
@@ -200,7 +202,7 @@ Użyj `bernstein govern audit --format json` lub `--format sarif`, aby uzyskać 
 `self-conformance-bench-v1` mierzy pięć prób wykrywania manipulacji pakietem wyników, z podpisanymi próbkami kontrolnymi i odtwarzaniem offline; zobacz [przewodnik](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### jak to działa
-<!-- l10n: en="how it works" hash="sha256:b734c935f998" -->
+<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
 
 Każdy cel realizowany jest w czterech etapach:
 
@@ -212,6 +214,8 @@ Każdy cel realizowany jest w czterech etapach:
 Dlaczego harmonogram został zaimplementowany w czystym Pythonie i jakie niesie to kompromisy: [dlaczego determinizm](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Funkcja `can_spawn()` w module śledzenia kosztów zwraca `False`, gdy łączne wydatki po korekcie osiągną lub przekroczą ustawiony próg zatrzymania dla budżetu, nawet jeśli nie zgłoszono nowych tokenów. Po ponownym uruchomieniu same zapisane liczniki tokenów nie pozwalają odtworzyć dokładnego łącznego kosztu zgłoszonego wcześniej dla danej kombinacji agenta, zadania i modelu.
+
+Gdy wykonawca działający w tym samym procesie sam kończy pracę, rejestr wywołań modelu odnotowuje powodzenie lub niepowodzenie wykonania i zachowuje dostępny końcowy fragment dziennika. [Sprawdź wpis dotyczący wywołania modelu](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### codzienne polecenia
 <!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
