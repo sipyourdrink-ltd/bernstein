@@ -212,3 +212,37 @@ class TestRefusals:
             with pytest.raises(OSError):
                 open_anchored(tmp_path, "ab", "blob", flags=os.O_RDONLY)
         assert _open_fd_count() == before
+
+
+def test_nested_regular_file_is_opened_relative_to_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bernstein.core.persistence import anchored_read
+
+    if not anchored_read.CONTAINED_READ_SUPPORTED:
+        pytest.skip("descriptor-relative opens are unavailable")
+    (tmp_path / "output").mkdir()
+    (tmp_path / "output" / "report.txt").write_bytes(b"report")
+    opened: list[tuple[str, int]] = []
+    original_open = os.open
+
+    def record_open(path: str | os.PathLike[str], flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if dir_fd is not None:
+            opened.append((os.fspath(path), flags))
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", record_open)
+    assert anchored_read.read_contained_regular_file(tmp_path, "output/report.txt") == b"report"
+    assert [name for name, _ in opened] == ["output", "report.txt"]
+    assert all(flags & os.O_NOFOLLOW for _, flags in opened)
+
+
+def test_within_root_links_keep_reading_the_declared_artifact(tmp_path: Path) -> None:
+    from bernstein.core.persistence import anchored_read
+
+    if not anchored_read.CONTAINED_READ_SUPPORTED:
+        pytest.skip("descriptor-relative symlink reads are unavailable")
+    report = tmp_path / "report.txt"
+    report.write_bytes(b"report")
+    (tmp_path / "relative").symlink_to(report.name)
+    (tmp_path / "absolute").symlink_to(report)
+    for name in ("report.txt", "relative", "absolute"):
+        assert anchored_read.read_contained_regular_file(tmp_path, name) == b"report"
