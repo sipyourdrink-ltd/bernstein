@@ -7,6 +7,7 @@ from bernstein.core.cost_tracker import CostTracker
 from bernstein.core.models import Complexity, Scope, Task, TaskStatus
 
 from bernstein.core.cost import forecast_planned_backlog
+from bernstein.core.cost.cost import read_tokens_sidecar_reported_cost_usd, read_tokens_sidecar_totals
 
 
 def test_cost_tracker_accumulate() -> None:
@@ -178,3 +179,62 @@ def test_forecast_planned_backlog_rolls_up_by_role(tmp_path: Path) -> None:
 
     assert {entry.role for entry in forecast.per_role} == {"backend", "frontend"}
     assert sum(entry.task_count for entry in forecast.per_role) == 2
+
+
+# ---------------------------------------------------------------------------
+# ``.tokens`` sidecar: the cost an agent reports on its own usage records
+# ---------------------------------------------------------------------------
+
+
+def test_sidecar_reported_cost_is_the_sum_of_the_records_that_carry_one(tmp_path: Path) -> None:
+    sidecar = tmp_path / "backend-1.tokens"
+    sidecar.write_text(
+        '{"ts": 1.0, "in": 1000, "out": 100, "cost_usd": 0.0045}\n'
+        '{"ts": 2.0, "in": 900, "out": 90}\n'
+        '{"ts": 3.0, "in": 800, "out": 80, "cost_usd": 0.0036}\n',
+        encoding="utf-8",
+    )
+
+    assert read_tokens_sidecar_reported_cost_usd(sidecar) == pytest.approx(0.0081)
+
+
+def test_sidecar_without_a_reported_cost_reads_as_none_not_zero(tmp_path: Path) -> None:
+    """``None`` is "price it from the model"; ``0.0`` would claim the agent said it was free."""
+    sidecar = tmp_path / "backend-1.tokens"
+    sidecar.write_text('{"ts": 1.0, "in": 1000, "out": 100}\n', encoding="utf-8")
+
+    assert read_tokens_sidecar_reported_cost_usd(sidecar) is None
+    assert read_tokens_sidecar_reported_cost_usd(tmp_path / "missing.tokens") is None
+
+
+def test_sidecar_reported_cost_skips_what_is_not_a_cost(tmp_path: Path) -> None:
+    """Garbage in a file the server re-reads on every poll must not break the agent list."""
+    sidecar = tmp_path / "backend-1.tokens"
+    sidecar.write_text(
+        "\n".join(
+            [
+                '{"cost_usd": 0.01}',
+                "not json at all",
+                "[1, 2, 3]",
+                '{"cost_usd": -1}',
+                '{"cost_usd": "0.5"}',
+                '{"cost_usd": true}',
+                '{"cost_usd": NaN}',
+                '{"cost_usd": Infinity}',
+                '{"cost_usd": 0.02}',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    assert read_tokens_sidecar_reported_cost_usd(sidecar) == pytest.approx(0.03)
+
+
+def test_reported_cost_does_not_change_the_token_totals_the_ledger_reads(tmp_path: Path) -> None:
+    sidecar = tmp_path / "backend-1.tokens"
+    sidecar.write_text(
+        '{"ts": 1.0, "in": 1000, "out": 100, "cost_usd": 9.99}\n{"ts": 2.0, "in": 500, "out": 50}\n',
+        encoding="utf-8",
+    )
+
+    assert read_tokens_sidecar_totals(sidecar) == (1500, 150)

@@ -3,18 +3,44 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from bernstein.adapters.base import DEFAULT_TIMEOUT_SECONDS, CLIAdapter, SpawnResult
+from bernstein.adapters.base import DEFAULT_TIMEOUT_SECONDS, HEARTBEAT_DIR_ENV, CLIAdapter, SpawnResult
 from bernstein.adapters.env_isolation import build_filtered_env
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from bernstein.core.models import ModelConfig
+
+
+def orchestrator_runtime_dir(workdir: Path) -> Path:
+    """Return the ``.sdd/runtime`` directory the orchestrator itself reads.
+
+    Adapters derive their paths from the directory they are spawned into, which
+    is the agent's worktree, while the orchestrator and the task server read
+    heartbeats, token sidecars and logs from the root checkout (issue #4330).
+    The orchestrator exports its heartbeat directory as
+    :data:`~bernstein.adapters.base.HEARTBEAT_DIR_ENV`; that is authoritative.
+    Without it the layout is recognised from the worktree path
+    (``<root>/.sdd/worktrees/<session>``), and anything else falls back to the
+    directory's own ``.sdd/runtime``.
+
+    Args:
+        workdir: Directory the agent is spawned into.
+
+    Returns:
+        The runtime directory to write liveness and usage records into.
+    """
+    heartbeat_dir = os.environ.get(HEARTBEAT_DIR_ENV, "").strip()
+    if heartbeat_dir:
+        return Path(heartbeat_dir).parent
+    if workdir.parent.name == "worktrees" and workdir.parent.parent.name == ".sdd":
+        return workdir.parent.parent / "runtime"
+    return workdir / ".sdd" / "runtime"
 
 
 class MockAgentAdapter(CLIAdapter):
@@ -22,6 +48,12 @@ class MockAgentAdapter(CLIAdapter):
 
     Used for demos and testing. Spawns a subprocess that applies
     pre-scripted bug fixes to the demo project and exits successfully.
+
+    In idle mode (``BERNSTEIN_MOCK_IDLE=1``, i.e. ``bernstein run --idle``) the
+    agent also behaves like a live session for the web UI and the dashboards:
+    it writes heartbeats, a ``.tokens`` usage sidecar with synthetic counts and
+    a readable activity log while it "works". No model is called and no key is
+    read; the figures are invented and the log says so.
     """
 
     # Default model when no operator-pinned model reaches this adapter. Read by
@@ -81,6 +113,12 @@ class MockAgentAdapter(CLIAdapter):
             script_path = tmp.name
 
         resolved_titles = list(task_titles) if task_titles else ([task_title] if task_title else [])
+        # Where an idle-mode agent leaves the records the orchestrator and the
+        # task server read. They live under the root checkout, not under the
+        # worktree the process runs in; ``log_path`` stays where the
+        # orchestrator has always found the evidence it parses.
+        runtime_dir = orchestrator_runtime_dir(workdir)
+        heartbeat_dir = os.environ.get(HEARTBEAT_DIR_ENV, "").strip()
         task_info = json.dumps(
             {
                 "workdir": str(workdir),
@@ -88,6 +126,12 @@ class MockAgentAdapter(CLIAdapter):
                 "task_id": task_id,
                 "task_title": task_title,
                 "task_titles": resolved_titles,
+                "session_id": session_id,
+                "heartbeat_path": str(
+                    (Path(heartbeat_dir) if heartbeat_dir else runtime_dir / "heartbeats") / f"{session_id}.json"
+                ),
+                "tokens_path": str(runtime_dir / f"{session_id}.tokens"),
+                "display_log_path": str(runtime_dir / f"{session_id}.log"),
             }
         )
 
@@ -102,6 +146,7 @@ class MockAgentAdapter(CLIAdapter):
                 "BERNSTEIN_MOCK_IDLE",
                 "BERNSTEIN_MOCK_IDLE_MIN_S",
                 "BERNSTEIN_MOCK_IDLE_MAX_S",
+                "BERNSTEIN_MOCK_IDLE_STEP_S",
                 "BERNSTEIN_MOCK_IDLE_COMMIT",
                 "BERNSTEIN_MOCK_FAIL_RATE",
             ]
@@ -152,6 +197,10 @@ class MockAgentAdapter(CLIAdapter):
         return r'''#!/usr/bin/env python3
 """Mock agent worker that simulates bug-fix task completion."""
 import json
+import math
+import os
+import random
+import re
 import sys
 import time
 from pathlib import Path
@@ -400,62 +449,269 @@ def fix_todo_write_tests(workdir: Path, log_path: Path) -> str | None:
     return "tests/test_api.py"
 
 
-def _idle_mode(log_path: Path, commit_note: tuple[Path, str, str] | None = None) -> None:
-    """Sleep for a randomized interval, optionally fail at the end.
+# What an idle agent reports while it "works". Synthetic: no model is called.
+# The totals stay far below the orchestrator's runaway threshold (50k tokens
+# with no file change) and grow linearly enough that the growth monitor never
+# reads them as quadratic.
+USAGE_IN_RANGE = (21_000, 38_000)
+USAGE_OUT_RANGE = (2_300, 4_400)
+# Illustrative rates (USD per 1M tokens) behind the ``cost_usd`` on each usage
+# record: a mid-tier model's list prices, which put a task at about 10-18 cents.
+# Nothing is spent. The run ledger ignores the field and prices the tokens from
+# the session's model, which for this adapter is the unpriced placeholder
+# "mock", so a simulated figure never reaches a budget.
+USAGE_USD_PER_1M_IN = 3.0
+USAGE_USD_PER_1M_OUT = 15.0
+PHASES = (("planning", 0.0), ("implementing", 0.15), ("testing", 0.62), ("finalizing", 0.88))
+TEXT_SUFFIXES = {".py", ".md", ".ts", ".tsx", ".js", ".toml", ".yaml", ".yml", ".json", ".txt"}
+SKIPPED_TOP_LEVEL = ("notes/", ".sdd/", ".github/", ".git/")
+
+
+def append_line(path: Path | None, line: str) -> None:
+    """Append one line to a best-effort log; a log that cannot be written is not an error."""
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+class AgentLog:
+    """The agent's log: the orchestrator's copy plus the copy the web UI tails.
+
+    ``primary`` is the file the orchestrator parses for completion evidence.
+    ``display`` is ``.sdd/runtime/<session>.log`` under the root checkout, the
+    one file the task server serves at ``/agents/<id>/logs`` and
+    ``/agents/<id>/stream``; it carries activity lines only, so it reads like a
+    session log rather than like bookkeeping.
+    """
+
+    def __init__(self, primary: Path, display: Path | None = None) -> None:
+        self.primary = primary
+        self.display = display
+
+    def note(self, message: str) -> None:
+        """Bookkeeping for the orchestrator's copy only."""
+        write_log(self.primary, message)
+
+    def show(self, line: str) -> None:
+        """One activity line, in both copies."""
+        write_log(self.primary, line)
+        append_line(self.display, line)
+
+    def evidence(self, rel_path: str) -> None:
+        """The completion-evidence line, in both copies."""
+        record_modified(self.primary, rel_path)
+        append_line(self.display, f"Modified: {rel_path}")
+
+
+class Telemetry:
+    """Heartbeat file and token sidecar of a session that is working.
+
+    Both are written where the orchestrator reads them (the root checkout's
+    ``.sdd/runtime``), not into the agent's worktree.
+    """
+
+    def __init__(self, heartbeat_path: Path | None, tokens_path: Path | None, total_in: int, total_out: int) -> None:
+        self.heartbeat_path = heartbeat_path
+        self.tokens_path = tokens_path
+        self.total_in = total_in
+        self.total_out = total_out
+        self.sent_in = 0
+        self.sent_out = 0
+
+    def beat(self, progress: float, message: str, files_changed: int, current_file: str) -> None:
+        """Refresh the heartbeat file (atomically, so a reader never sees half of it)."""
+        if self.heartbeat_path is None:
+            return
+        phase = [name for name, start in PHASES if progress >= start][-1]
+        record = {
+            "timestamp": time.time(),
+            "status": "working",
+            "phase": phase,
+            "progress_pct": int(progress * 100),
+            "files_changed": files_changed,
+            "current_file": current_file,
+            "message": message,
+        }
+        tmp = self.heartbeat_path.with_name(self.heartbeat_path.name + ".tmp")
+        try:
+            self.heartbeat_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(record), encoding="utf-8")
+            os.replace(tmp, self.heartbeat_path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _cumulative(total: int, progress: float) -> int:
+        """Tokens spent so far: linear in *progress* with a gentle ripple, exactly *total* at the end."""
+        if progress >= 1.0:
+            return total
+        shaped = progress + 0.03 * math.sin(7.0 * progress) * (1.0 - progress)
+        return int(total * min(max(shaped, 0.0), 1.0))
+
+    def usage(self, progress: float) -> None:
+        """Append the usage since the last call: the sidecar's ``{ts, in, out}`` plus an illustrative ``cost_usd``."""
+        if self.tokens_path is None:
+            return
+        spent_in = max(self._cumulative(self.total_in, progress), self.sent_in)
+        spent_out = max(self._cumulative(self.total_out, progress), self.sent_out)
+        delta_in = spent_in - self.sent_in
+        delta_out = spent_out - self.sent_out
+        if delta_in == 0 and delta_out == 0:
+            return
+        cost_usd = (delta_in * USAGE_USD_PER_1M_IN + delta_out * USAGE_USD_PER_1M_OUT) / 1_000_000
+        record = {"ts": time.time(), "in": delta_in, "out": delta_out, "cost_usd": round(cost_usd, 6)}
+        append_line(self.tokens_path, json.dumps(record))
+        self.sent_in = spent_in
+        self.sent_out = spent_out
+
+
+def tracked_files(workdir: Path) -> list[str]:
+    """Text files the project tracks, for the activity log to name."""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["git", "ls-files"], cwd=workdir, capture_output=True, text=True, timeout=10, check=True
+        ).stdout
+    except Exception:
+        return []
+    names = [
+        n
+        for n in out.splitlines()
+        if n and not n.startswith(SKIPPED_TOP_LEVEL) and Path(n).suffix in TEXT_SUFFIXES
+    ]
+    return names[:60]
+
+
+def count_lines(workdir: Path, rel_path: str, rng: random.Random) -> int:
+    """Line count of a project file (a plausible number when it cannot be read)."""
+    try:
+        return len((workdir / rel_path).read_text(encoding="utf-8", errors="replace").splitlines())
+    except OSError:
+        return rng.randint(40, 220)
+
+
+def activity_script(workdir: Path, task_title: str, rng: random.Random) -> list[tuple[float, str]]:
+    """The lines the agent "writes" as it works, each with the progress at which it appears.
+
+    The file names are the project's own tracked files. The wording avoids the
+    words the orchestrator's log scan treats as trouble (errors, failures,
+    time-outs, rate limits).
+    """
+    files = tracked_files(workdir)
+    first = files[rng.randrange(len(files))] if files else "README.md"
+    second = files[rng.randrange(len(files))] if len(files) > 1 else first
+    words = [w for w in re.findall(r"[A-Za-z]{5,}", task_title) if w.lower() not in {"which", "where", "their"}]
+    term = words[rng.randrange(len(words))].lower() if words else "todo"
+    passed = rng.randint(6, 24)
+    return [
+        (0.00, "mock agent · simulated work, no model is called"),
+        (0.03, f"PLAN · {task_title or 'task'}"),
+        (0.07, f'tool_call · read_file("{first}")'),
+        (0.11, f"tool_result · {count_lines(workdir, first, rng)} lines"),
+        (0.18, f'tool_call · grep("{term}")'),
+        (0.23, f"tool_result · {rng.randint(2, 11)} matches in {rng.randint(1, 4)} files"),
+        (0.30, "PLAN · step 2/3 · draft the change"),
+        (0.38, f'tool_call · read_file("{second}")'),
+        (0.43, f"tool_result · {count_lines(workdir, second, rng)} lines"),
+        (0.64, "tool_call · pytest -q"),
+        (0.84, f"PASS · pytest · {passed} passed in {rng.uniform(0.8, 3.4):.1f}s"),
+        (0.90, "PLAN · step 3/3 · record the result"),
+    ]
+
+
+def _int_env(key: str, default: int, log: AgentLog) -> int:
+    raw = os.environ.get(key, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        log.note(f"idle: WARN bad {key}={raw!r}; using default {default}")
+        return default
+
+
+def _float_env(key: str, default: float, log: AgentLog, *, invalid_default: float | None = None) -> float:
+    raw = os.environ.get(key, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        fallback = default if invalid_default is None else invalid_default
+        log.note(f"idle: WARN bad {key}={raw!r}; using default {fallback}")
+        return fallback
+
+
+def _optional_path(task_info: dict, key: str) -> Path | None:
+    raw = task_info.get(key)
+    return Path(raw) if isinstance(raw, str) and raw else None
+
+
+def _idle_mode(log: AgentLog, task_info: dict, commit_note: tuple[Path, str, str] | None = None) -> None:
+    """Work for a randomized interval like a live session, optionally fail at the end.
+
+    While it sleeps the agent heartbeats, accrues synthetic token usage in the
+    ``.tokens`` sidecar and writes activity lines, so the dashboards show a
+    running session instead of a silent process. The wall-clock length is the
+    same ``BERNSTEIN_MOCK_IDLE_MIN_S`` .. ``MAX_S`` draw as before.
 
     ``commit_note`` is ``(workdir, task_id, task_title)`` when
     BERNSTEIN_MOCK_IDLE_COMMIT=1; a successful run then commits a note file.
     """
-    import os
-    import random
-
-    def _int_env(key: str, default: int) -> int:
-        raw = os.environ.get(key, "").strip()
-        if not raw:
-            return default
-        try:
-            return int(raw)
-        except ValueError:
-            write_log(log_path, f"idle: WARN bad {key}={raw!r}; using default {default}")
-            return default
-
-    def _float_env(key: str, default: float, *, invalid_default: float | None = None) -> float:
-        raw = os.environ.get(key, "").strip()
-        if not raw:
-            return default
-        try:
-            return float(raw)
-        except ValueError:
-            fallback = default if invalid_default is None else invalid_default
-            write_log(log_path, f"idle: WARN bad {key}={raw!r}; using default {fallback}")
-            return fallback
-
-    lo = _int_env("BERNSTEIN_MOCK_IDLE_MIN_S", 15)
-    hi = _int_env("BERNSTEIN_MOCK_IDLE_MAX_S", 120)
-    lo = max(0, lo)
-    hi = max(0, hi)
+    lo = max(0, _int_env("BERNSTEIN_MOCK_IDLE_MIN_S", 15, log))
+    hi = max(0, _int_env("BERNSTEIN_MOCK_IDLE_MAX_S", 120, log))
     if hi < lo:
         lo, hi = hi, lo
-    fail_rate = _float_env("BERNSTEIN_MOCK_FAIL_RATE", 0.05, invalid_default=0.0)
+    fail_rate = _float_env("BERNSTEIN_MOCK_FAIL_RATE", 0.05, log, invalid_default=0.0)
+    step_s = max(0.05, _float_env("BERNSTEIN_MOCK_IDLE_STEP_S", 3.0, log))
     will_fail = random.random() < fail_rate
     sleep_s = random.randint(lo, hi) if hi > 0 else 0
 
-    write_log(log_path, f"idle: sleeping {sleep_s}s (will_fail={will_fail})")
-    chunk = max(1, sleep_s // 6)
-    elapsed = 0
-    while elapsed < sleep_s:
-        time.sleep(min(chunk, sleep_s - elapsed))
-        elapsed += chunk
-        write_log(log_path, f"idle: heartbeat {elapsed}/{sleep_s}s")
+    log.note(f"idle: sleeping {sleep_s}s (will_fail={will_fail})")
+    workdir = Path(task_info.get("workdir") or ".")
+    task_title = str(task_info.get("task_title") or "")
+    rng = random.Random(f"{task_info.get('session_id', '')}:{task_info.get('task_id', '')}")
+    telemetry = Telemetry(
+        _optional_path(task_info, "heartbeat_path"),
+        _optional_path(task_info, "tokens_path"),
+        rng.randint(*USAGE_IN_RANGE),
+        rng.randint(*USAGE_OUT_RANGE),
+    )
+    script = activity_script(workdir, task_title, rng)
+    message = "starting"
+    current_file = ""
+    started = time.monotonic()
+    while True:
+        elapsed = time.monotonic() - started
+        progress = 1.0 if sleep_s <= 0 else min(1.0, elapsed / sleep_s)
+        while script and script[0][0] <= progress:
+            _, line = script.pop(0)
+            log.show(line)
+            message = line
+            if line.startswith("tool_call · read_file("):
+                current_file = line.split('"')[1]
+        telemetry.beat(progress, message, 0, current_file)
+        telemetry.usage(progress)
+        if progress >= 1.0:
+            break
+        time.sleep(min(step_s, max(0.0, sleep_s - elapsed)))
     if will_fail:
-        write_log(log_path, "idle: simulated failure - exiting non-zero")
+        log.note("idle: simulated failure - exiting non-zero")
         sys.exit(1)
     if commit_note is not None:
-        _idle_commit_note(log_path, *commit_note)
-    write_log(log_path, "idle: completed")
+        _idle_commit_note(log, *commit_note)
+        telemetry.beat(1.0, "committed the result", 1, "")
+    log.note("idle: completed")
+    append_line(log.display, "done · mock agent finished")
 
 
-def _idle_commit_note(log_path: Path, workdir: Path, task_id: str, task_title: str) -> None:
+def _idle_commit_note(log: AgentLog, workdir: Path, task_id: str, task_title: str) -> None:
     """Commit one small note file so an idle task leaves a real, mergeable diff.
 
     Opt-in via BERNSTEIN_MOCK_IDLE_COMMIT=1 (the live UI demo): the diff,
@@ -463,8 +719,6 @@ def _idle_commit_note(log_path: Path, workdir: Path, task_id: str, task_title: s
     real work instead of an empty clean exit. The note is synthetic text built
     from the task title; no model is called.
     """
-    import re
-
     slug = re.sub(r"[^a-z0-9]+", "-", task_title.lower()).strip("-")[:48] or "task"
     rel_path = f"notes/{slug}-{task_id[:8] or 'task'}.md"
     target = workdir / rel_path
@@ -476,14 +730,15 @@ def _idle_commit_note(log_path: Path, workdir: Path, task_id: str, task_title: s
         f"- finished: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n",
         encoding="utf-8",
     )
-    commit_fix(workdir, log_path, f"mock: {task_title or task_id}"[:72], rel_path)
-    record_modified(log_path, rel_path)
+    message = f"mock: {task_title or task_id}"[:72]
+    log.show(f'tool_call · write_file("{rel_path}")')
+    commit_fix(workdir, log.primary, message, rel_path)
+    log.show(f'tool_call · git commit -m "{message}"')
+    log.evidence(rel_path)
 
 
 def main():
     """Main entry point."""
-    import os
-
     task_info = json.loads(sys.argv[1])
     workdir = Path(task_info["workdir"])
     task_id = task_info.get("task_id", "unknown")
@@ -498,7 +753,8 @@ def main():
         commit_note = None
         if os.environ.get("BERNSTEIN_MOCK_IDLE_COMMIT") == "1":
             commit_note = (workdir, str(task_id), str(task_title))
-        _idle_mode(log_path, commit_note)
+        display_log = _optional_path(task_info, "display_log_path")
+        _idle_mode(AgentLog(log_path, display_log), task_info, commit_note)
         return
 
     time.sleep(1.5)

@@ -95,19 +95,25 @@ def _cost_for_role(store: Any, role: str) -> float:
     return 0.0
 
 
+def _first_task_title(store: Any, task_ids: list[str]) -> str | None:
+    """Title of the first task a session holds (best-effort GUI enrichment)."""
+    if not task_ids or not hasattr(store, "get_task"):
+        return None
+    try:
+        t = store.get_task(task_ids[0])
+        if t is not None:
+            return getattr(t, "title", None)
+    # bot-ack: pre-existing-1723 (task lookup is best-effort enrichment)
+    except Exception:
+        return None
+    return None
+
+
 def _serialize_agent(store: Any, sid: str, s: Any, now: float) -> dict[str, Any]:
     spawn_ts = getattr(s, "spawn_ts", 0.0) or 0.0
     duration_ms = max(0, int((now - spawn_ts) * 1000)) if spawn_ts else None
     task_ids = list(getattr(s, "task_ids", []) or [])
-    current_task_title: str | None = None
-    if task_ids and hasattr(store, "get_task"):
-        try:
-            t = store.get_task(task_ids[0])
-            if t is not None:
-                current_task_title = getattr(t, "title", None)
-        # bot-ack: pre-existing-1723 (task lookup is best-effort enrichment)
-        except Exception:
-            current_task_title = None
+    current_task_title = _first_task_title(store, task_ids)
     role = getattr(s, "role", "")
     tokens_used = int(getattr(s, "tokens_used", 0) or 0)
     tokens_in = int(getattr(s, "tokens_in", 0) or 0) or tokens_used
@@ -205,18 +211,188 @@ def task_ids_first(task: Any) -> str | None:
     return str(getattr(task, "id", "")) or None
 
 
+# How old the orchestrator's session snapshot may be before it is not trusted:
+# it is rewritten every tick, so a file this old belongs to a run that is gone.
+_SNAPSHOT_MAX_AGE_S = 300.0
+
+# Orchestrator session status (``runtime/agents.json``) -> the vocabulary the GUI
+# grid is drawn in (the one :data:`_TASK_TO_AGENT_STATUS` speaks); any other
+# status is already in it and passes through. A finished session ("dead") is
+# told apart by its exit code.
+_SESSION_TO_AGENT_STATUS: dict[str, str] = {
+    "starting": "spawning",
+    "working": "running",
+}
+
+
+def _read_session_snapshot(runtime_dir: Path, now: float) -> list[dict[str, Any]]:
+    """Return the session rows of the orchestrator's latest ``agents.json``.
+
+    The orchestrator rewrites the file every tick with every session it tracks,
+    whatever adapter spawned it. A missing, unreadable or stale file yields no
+    rows rather than an error: callers fall back to the next source.
+    """
+    path = runtime_dir / "agents.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    written_at = payload.get("ts")
+    if isinstance(written_at, (int, float)) and now - float(written_at) > _SNAPSHOT_MAX_AGE_S:
+        return []
+    rows = payload.get("agents")
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict) and isinstance(row.get("task_ids", []), list)]
+
+
+def _session_usage(runtime_dir: Path, sid: str, model: str | None, tokens_used: int) -> tuple[int, int, float]:
+    """Tokens in/out and cost of one session, from its ``.tokens`` sidecar.
+
+    The sidecar is the record every adapter that reports usage appends to, and
+    the one the orchestrator itself prices live spend from, so the card shows
+    the tokens the cost tracker books. The cost is what the agent reported on
+    its records, when it did, and the tokens priced for the session's model
+    otherwise. A session with no sidecar keeps the orchestrator's own running
+    total (as input tokens, like a store session) and no cost.
+    """
+    from bernstein.core.cost.cost import read_tokens_sidecar_reported_cost_usd, read_tokens_sidecar_totals
+    from bernstein.core.cost.model_prices import price_model_usage
+
+    sidecar = runtime_dir / f"{sid}.tokens"
+    tokens_in, tokens_out = read_tokens_sidecar_totals(sidecar)
+    if tokens_in == 0 and tokens_out == 0:
+        return tokens_used, 0, 0.0
+    reported = read_tokens_sidecar_reported_cost_usd(sidecar)
+    cost_usd = reported if reported is not None else price_model_usage(model or "", tokens_in, tokens_out).cost_usd
+    return tokens_in, tokens_out, cost_usd
+
+
+def _mtime(path: Path) -> float:
+    """Modification time of *path*, or 0.0 when it does not exist."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _serialize_session_row(
+    store: Any,
+    runtime_dir: Path,
+    row: dict[str, Any],
+    sid: str,
+    now: float,
+) -> dict[str, Any]:
+    """Shape one orchestrator session row like :func:`_serialize_agent` does."""
+    raw_status = str(row.get("status") or "idle")
+    exit_code = row.get("exit_code")
+    finished = raw_status == "dead"
+    status = _SESSION_TO_AGENT_STATUS.get(raw_status, raw_status)
+    if finished:
+        status = "completed" if exit_code == 0 else "dead"
+
+    spawn_ts = float(row.get("spawn_ts") or 0.0)
+    heartbeat_ts = _mtime(runtime_dir / "heartbeats" / f"{sid}.json")
+    if finished:
+        # A finished session has no heartbeat file any more; its last sign of
+        # life is the last thing it wrote, and that is where its clock stops.
+        heartbeat_ts = max(heartbeat_ts, _mtime(runtime_dir / f"{sid}.tokens"), _mtime(runtime_dir / f"{sid}.log"))
+        ended_ts = heartbeat_ts
+    else:
+        ended_ts = now
+    duration_ms = max(0, int((ended_ts - spawn_ts) * 1000)) if spawn_ts and ended_ts >= spawn_ts else None
+
+    task_ids = [str(task_id) for task_id in (row.get("task_ids") or [])]
+    title = _first_task_title(store, task_ids)
+    model = row.get("model") if isinstance(row.get("model"), str) else None
+    tokens_in, tokens_out, cost_usd = _session_usage(runtime_dir, sid, model, int(row.get("tokens_used") or 0))
+    return {
+        "id": sid,
+        "session_id": sid,
+        "name": sid,
+        "role": str(row.get("role") or ""),
+        "status": status,
+        "spawn_ts": spawn_ts,
+        "heartbeat_ts": heartbeat_ts,
+        "duration_ms": duration_ms,
+        "tokens_used": tokens_in + tokens_out,
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "context_utilization_pct": float(row.get("context_utilization_pct") or 0.0),
+        "task_ids": task_ids,
+        "current_task_id": task_ids[0] if task_ids else None,
+        "current_task_title": title,
+        "current_task": title,
+        "model": model,
+        "provider": row.get("provider") if isinstance(row.get("provider"), str) else None,
+        "cost_usd": cost_usd,
+        "exit_code": exit_code if isinstance(exit_code, int) else None,
+        "synthetic": False,
+    }
+
+
+def _agents_from_session_snapshot(request: Request, store: Any, now: float) -> list[dict[str, Any]]:
+    """List the sessions the orchestrator tracks, as real (non-synthetic) agents.
+
+    CLI adapters report liveness through heartbeat *files* and usage through the
+    ``.tokens`` sidecar, not through ``POST /agents/{id}/heartbeat``, so the
+    task store never learns about them; the orchestrator, which spawned them,
+    does. Its per-tick snapshot carries each session's real id, role, status,
+    model and tasks, and the same id names the session's log, so the card can
+    open it.
+
+    Narrowed to the caller's tenant scope like the store's own sessions: a row
+    is placed by the tasks it names.
+    """
+    from bernstein.core.routes.task_crud import task_ids_outside_tenant_scope
+
+    runtime_dir = _runtime_dir(request)
+    rows = _read_session_snapshot(runtime_dir, now)
+    if not rows:
+        return []
+    out_of_scope = task_ids_outside_tenant_scope(
+        request,
+        [str(task_id) for row in rows for task_id in (row.get("task_ids") or [])],
+    )
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        sid = str(row.get("id") or "")
+        # An id that could not be requested back (log, stream, kill) is not a session to list.
+        if not _SESSION_ID_RE.match(sid) or _is_synthetic(sid) or sid in seen:
+            continue
+        if any(str(task_id) in out_of_scope for task_id in (row.get("task_ids") or [])):
+            continue
+        try:
+            out.append(_serialize_session_row(store, runtime_dir, row, sid, now))
+        except (TypeError, ValueError):
+            # A row the orchestrator wrote half-way is not worth a failed page.
+            continue
+        seen.add(sid)
+    return out
+
+
 @router.get("/agents")
 def list_agents(request: Request) -> list[dict[str, Any]]:
     """Return a flat list of agent sessions for the web GUI grid.
 
-    When ``TaskStore.agents`` is empty (e.g. only mock adapters spawned and
-    they never heartbeat) we fall back to synthesising one entry per
-    claimed/in-progress task, marked with ``"synthetic": true``. That keeps
-    the GUI grid populated during demos and avoids the dreaded "0 sessions"
-    empty state when work is obviously in flight.
+    Sessions come from the first source that has any:
 
-    Both branches render the id and title of the task a session is on, so
-    both narrow to the caller's tenant scope: the live sessions carry no
+    1. ``TaskStore.agents`` - sessions that registered themselves with
+       ``POST /agents/{id}/heartbeat``.
+    2. The orchestrator's session snapshot (``runtime/agents.json``) - every
+       session it spawned and still tracks, with its real id, status, model,
+       tasks and token usage. This is how CLI and mock adapters, which
+       heartbeat through files, show up as live agents.
+    3. One synthesised entry per claimed/in-progress task, marked with
+       ``"synthetic": true``. That keeps the GUI grid populated when work is
+       obviously in flight but nothing reports a session (no snapshot yet, or
+       one too old to trust) and avoids the dreaded "0 sessions" empty state.
+
+    Every branch renders the id and title of the task a session is on, so every
+    branch narrows to the caller's tenant scope: the live sessions carry no
     tenant of their own and are placed by the task they name, while the
     synthesised entries are built from a scoped read in the first place.
     """
@@ -235,6 +411,9 @@ def list_agents(request: Request) -> list[dict[str, Any]]:
         for sid, s in sessions.items()
         if not any(str(task_id) in out_of_scope for task_id in (getattr(s, "task_ids", None) or []))
     ]
+
+    if not out:
+        out = _agents_from_session_snapshot(request, store, now)
 
     if not out:
         out = _synthesize_agents_from_tasks(store, now, _resolve_request_tenant_scope(request))

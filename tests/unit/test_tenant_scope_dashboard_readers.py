@@ -621,6 +621,55 @@ async def test_agent_grid_still_renders_the_callers_own_tasks(
     assert [agent["current_task_id"] for agent in response.json()] == [fx.task_a_id]
 
 
+@pytest.mark.anyio()
+@pytest.mark.parametrize("credential_name", AGENTS_READ_CREDENTIALS)
+async def test_agent_grid_does_not_render_another_tenants_sessions(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+    credential_name: str,
+) -> None:
+    """With no live sessions the grid lists the orchestrator's: a row is the caller's only when its task is."""
+    _seed_agents_snapshot(
+        sdd_dir,
+        [
+            _agent_entry("sess-tenant-a", "backend", fx.task_a_id),
+            _agent_entry("sess-tenant-b", "security", fx.task_b_id),
+        ],
+    )
+    credential = _credential(fx, credential_name)
+
+    response = await client.get("/agents", headers=credential.headers)
+
+    assert response.status_code == 200, f"{credential_name} could not read its own agent grid"
+    body = response.text
+    assert fx.task_b_id not in body, f"{credential_name} saw an out-of-scope task id on the agent grid"
+    assert "sess-tenant-b" not in body, f"{credential_name} saw an out-of-scope session on the agent grid"
+
+
+@pytest.mark.anyio()
+async def test_agent_grid_still_renders_the_callers_own_sessions(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """Positive control: narrowing the orchestrator's sessions does not empty the grid."""
+    _seed_agents_snapshot(
+        sdd_dir,
+        [
+            _agent_entry("sess-tenant-a", "backend", fx.task_a_id),
+            _agent_entry("sess-tenant-b", "security", fx.task_b_id),
+        ],
+    )
+    credential = _credential(fx, "sso_viewer")
+
+    response = await client.get("/agents", headers=credential.headers)
+
+    assert response.status_code == 200
+    assert [agent["session_id"] for agent in response.json()] == ["sess-tenant-a"]
+    assert response.json()[0]["synthetic"] is False
+
+
 # ---------------------------------------------------------------------------
 # GET /export/agents
 # ---------------------------------------------------------------------------

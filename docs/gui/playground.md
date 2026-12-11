@@ -41,7 +41,8 @@ bernstein run --idle
 Effect:
 
 - Forces every agent spawn through the mock adapter.
-- Sets `BERNSTEIN_MOCK_IDLE=1`. Each mock agent sleeps `BERNSTEIN_MOCK_IDLE_MIN_S..MAX_S` seconds (default 15–120) and exits, then the orchestrator spawns a fresh one.
+- Sets `BERNSTEIN_MOCK_IDLE=1`. Each mock agent works for `BERNSTEIN_MOCK_IDLE_MIN_S..MAX_S` seconds (default 15–120) and exits, then the orchestrator spawns a fresh one.
+- While it works, the agent heartbeats, accrues synthetic token usage and writes activity lines to its session log, so the Agents page lists it as running and `Open log full` has something to show. The figures are invented and the log opens with a line saying so.
 - Mutually exclusive with `--dry-run`. See `bernstein run --help` for the `--idle` option, defined in `src/bernstein/cli/run_bootstrap.py`.
 - Cost: zero. No LLM calls.
 
@@ -69,11 +70,12 @@ same for both options.
 
 ## Tuning the idle interval
 
-| Variable                    | Default | Effect                                       |
-|-----------------------------|---------|----------------------------------------------|
-| `BERNSTEIN_MOCK_IDLE`       | unset   | Set to `1` by `--idle`. Forces idle path.    |
-| `BERNSTEIN_MOCK_IDLE_MIN_S` | `15`    | Lower bound of per-spawn sleep, in seconds.  |
-| `BERNSTEIN_MOCK_IDLE_MAX_S` | `120`   | Upper bound of per-spawn sleep, in seconds.  |
+| Variable                     | Default | Effect                                                                  |
+|------------------------------|---------|-------------------------------------------------------------------------|
+| `BERNSTEIN_MOCK_IDLE`        | unset   | Set to `1` by `--idle`. Forces idle path.                               |
+| `BERNSTEIN_MOCK_IDLE_MIN_S`  | `15`    | Lower bound of per-spawn working time, in seconds.                      |
+| `BERNSTEIN_MOCK_IDLE_MAX_S`  | `120`   | Upper bound of per-spawn working time, in seconds.                      |
+| `BERNSTEIN_MOCK_IDLE_STEP_S` | `3`     | Seconds between an idle agent's heartbeat, usage and log updates.       |
 
 For a denser task stream while iterating on the queue UI:
 
@@ -86,4 +88,4 @@ BERNSTEIN_MOCK_IDLE_MIN_S=2 BERNSTEIN_MOCK_IDLE_MAX_S=8 bernstein run --idle
 - Tasks page populated with rotating running / queued / done rows.
 - Agents page shows live token meters from the mock adapter's synthetic counters.
 - Approvals page exercises the queue + diff layout (mock approval requests if the playground seed includes them).
-- Costs page reads zeros - mock adapter records no spend. To exercise the cost layout, switch one task off `--idle` and run a real adapter briefly.
+- Agent cards show an illustrative cost computed from the synthetic tokens. The run ledger ignores it (the mock model is unpriced), so the Costs page still reads zeros - mock adapter records no spend. To exercise the cost layout, switch one task off `--idle` and run a real adapter briefly.
