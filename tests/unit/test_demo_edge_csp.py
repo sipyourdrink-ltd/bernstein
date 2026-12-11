@@ -14,23 +14,38 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import re
 from pathlib import Path
+from types import ModuleType
 
 from bernstein.core.routes.review_board import _board_page_html
 
 _REPO = Path(__file__).resolve().parents[2]
 _EDGE = _REPO / "docker" / "demo-ui" / "demo.caddy"
 _SPA_INDEX = _REPO / "src" / "bernstein" / "gui" / "static" / "index.html"
-_INLINE_SCRIPT = re.compile(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", re.S)
 _CSP_HASH = re.compile(r"'(sha256-[A-Za-z0-9+/=]+)'")
 
 
+def _load_csp_hashes() -> ModuleType:
+    # The extractor is the script an operator runs to recompute the hashes, so
+    # the test drives that code rather than a second copy of it.
+    spec = importlib.util.spec_from_file_location("demo_csp_hashes", _REPO / "docker" / "demo-ui" / "csp_hashes.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_csp_hashes = _load_csp_hashes()
+
+
 def _inline_script_hashes(html: str) -> set[str]:
-    return {
-        "sha256-" + base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()
-        for body in _INLINE_SCRIPT.findall(html)
-    }
+    return {source.strip("'") for source in _csp_hashes.inline_script_hashes(html)}
+
+
+def _hash(body: str) -> str:
+    return "'sha256-" + base64.b64encode(hashlib.sha256(body.encode()).digest()).decode() + "'"
 
 
 def test_edge_csp_hashes_match_the_inline_scripts_the_demo_serves() -> None:
@@ -40,8 +55,35 @@ def test_edge_csp_hashes_match_the_inline_scripts_the_demo_serves() -> None:
         _board_page_html(True)
     )
 
-    assert served, "no inline scripts found; the extraction pattern is stale"
+    assert served, "no inline scripts found; the extraction is stale"
     assert allowed == served, (
         "demo.caddy script-src hashes are out of date: "
         f"missing {sorted(served - allowed)}, stale {sorted(allowed - served)}"
     )
+
+
+def test_extractor_hashes_the_exact_text_of_each_inline_script() -> None:
+    body = "\n  window.x = 1 < 2 && 'a' > 'b';\n"
+    assert _csp_hashes.inline_script_hashes(f"<html><script>{body}</script></html>") == [_hash(body)]
+
+
+def test_extractor_ignores_case_in_tag_and_attribute_names() -> None:
+    page = '<SCRIPT TYPE="module">a()</SCRIPT><Script>b()</Script ><script SRC="/x.js"></script>'
+    assert _csp_hashes.inline_script_hashes(page) == [_hash("a()"), _hash("b()")]
+
+
+def test_extractor_skips_external_scripts_even_with_an_empty_src() -> None:
+    page = '<script src="/a.js">ignored()</script><script src>ignored()</script><script>kept()</script>'
+    assert _csp_hashes.inline_script_hashes(page) == [_hash("kept()")]
+
+
+def test_extractor_survives_a_greater_than_inside_an_attribute_value() -> None:
+    page = '<script data-note="a>b">kept()</script>'
+    assert _csp_hashes.inline_script_hashes(page) == [_hash("kept()")]
+
+
+def test_extractor_keeps_page_order() -> None:
+    assert _csp_hashes.inline_script_hashes("<script>one()</script><p>x</p><script>two()</script>") == [
+        _hash("one()"),
+        _hash("two()"),
+    ]
