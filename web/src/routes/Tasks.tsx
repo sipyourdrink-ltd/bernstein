@@ -1221,7 +1221,7 @@ function ChipsRow({
         );
       })}
       <span className="flex-1" />
-      <SectionLabel className="ml-auto !text-[10.5px]">sort: updated ↓</SectionLabel>
+      <SectionLabel className="ml-auto">sort: updated ↓</SectionLabel>
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import postcss from 'postcss';
 import tailwindcss from 'tailwindcss';
 import autoprefixer from 'autoprefixer';
@@ -52,4 +53,17 @@ test('application stylesheet compiles with its semantic theme and local assets i
     if (['tailwind', 'apply'].includes(rule.name)) unexpanded.push(rule.name);
   });
   assert.deepEqual(unexpanded, [], 'emit usable CSS rather than unprocessed framework directives');
+});
+
+test('important font utilities cannot override the 12px studio floor', async () => {
+  const content = tailwindConfig.content.map((glob) => fileURLToPath(new URL('../' + glob, import.meta.url)));
+  const { root } = await postcss([tailwindcss({ ...tailwindConfig, content })])
+    .process('@tailwind utilities;', { from: undefined });
+  const violations = [];
+  root.walkDecls('font-size', (decl) => {
+    if (decl.important && decl.value.endsWith('px') && Number.parseFloat(decl.value) < 12) {
+      violations.push(decl.toString() + ' in ' + decl.parent.selector);
+    }
+  });
+  assert.deepEqual(violations, []);
 });
