@@ -198,6 +198,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
     const onKey = (e: KeyboardEvent) => {
       if ((e.key === 'k' || e.key === 'K') && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
+        // Detail drawers portal outside the app. An inert palette cannot receive focus.
+        if (document.getElementById('root')?.inert) return;
         setPaletteOpen((v) => !v);
       }
     };

@@ -76,6 +76,9 @@ def check_phone_drawer(page: Page, trigger: Locator, name: str) -> None:
         page.keyboard.press(key)
         expect(drawer.locator(":focus")).to_have_count(1)
     expect(page.locator("#root")).to_have_attribute("inert", "")
+    # The command palette lives inside the background and cannot accept input here.
+    page.keyboard.press("Control+k")
+    expect(page.get_by_role("dialog", include_hidden=True)).to_have_count(1)
     page.keyboard.press("Escape")
     expect(drawer).to_be_hidden()
     expect(trigger).to_be_focused()
@@ -121,6 +124,11 @@ def check_phone_layout(browser: Browser, base: str, state: StorageState, errors:
     page.route("**/api/v1/agents", lambda route: route.fulfill(json=agents))
     page.goto(f"{base}/ui/agents")
     check_phone_drawer(page, page.get_by_role("button", name="Phone agent 1"), "Phone agent 1")
+    second = page.get_by_role("button", name="Phone agent 2")
+    second.tap()
+    expect(page.get_by_role("dialog", name="Phone agent 2")).to_be_visible()
+    page.get_by_role("button", name="Close drawer").tap()
+    expect(second).to_be_focused()
 
     page.goto(f"{base}/ui/tasks")
     check_phone_drawer(page, page.get_by_role("row").filter(has_text=TASK_TITLE), TASK_TITLE)

@@ -1,12 +1,12 @@
 // Agents - grid of agent cards + drawer with token meter and live log tail.
 // Source: design_handoff_bernstein_phase1/design-source/screens/screen-agents.jsx + README §6.02 / §8.
 
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { X } from 'lucide-react';
 import { useDrawerFocus } from '@/lib/useDrawerFocus';
 import { DESKTOP_NAV_QUERY } from '@/lib/useMobileNav';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import { X } from 'lucide-react';
 import { apiGet, apiPost } from '@/lib/api';
 import { READ_ONLY_TITLE, useReadOnly } from '@/lib/readOnly';
 import { useEventStream } from '@/lib/sse';
@@ -527,7 +527,11 @@ function AgentCard({ agent, selected, onSelect }: AgentCardProps) {
   return (
     <button
       type="button"
-      onClick={onSelect}
+      onClick={(event) => {
+        // Safari does not always focus a tapped button. Remember the actual card for Escape.
+        event.currentTarget.focus({ preventScroll: true });
+        onSelect();
+      }}
       className={cn(
         'relative flex w-full flex-col rounded-md border p-3.5 text-left transition-colors',
         selected
