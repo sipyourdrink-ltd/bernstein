@@ -862,9 +862,7 @@ class EvolutionLoop:
             )
             # Close the GitHub issue now that a backlog task exists.
             closing_comment = (
-                "Bernstein has created a backlog task for this request. "
-                "Implementation will be tracked internally.\n\n"
-                "*Processed by `bernstein evolve run --community`*"
+                "Bernstein has created a backlog task for this request. Implementation will be tracked internally."
             )
             gh.close_issue(selected.number, comment=closing_comment)
         else:
