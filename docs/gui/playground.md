@@ -87,5 +87,6 @@ BERNSTEIN_MOCK_IDLE_MIN_S=2 BERNSTEIN_MOCK_IDLE_MAX_S=8 bernstein run --idle
 
 - Tasks page populated with rotating running / queued / done rows.
 - Agents page shows live token meters from the mock adapter's synthetic counters.
+- `GET /health` counts those running sessions in `agent_count` and `components.agents.active`. Agents that register themselves with `POST /agents/{id}/heartbeat` are counted instead when there are any.
 - Approvals page exercises the queue + diff layout (mock approval requests if the playground seed includes them).
 - Agent cards show an illustrative cost computed from the synthetic tokens. The run ledger ignores it (the mock model is unpriced), so the Costs page still reads zeros - mock adapter records no spend. To exercise the cost layout, switch one task off `--idle` and run a real adapter briefly.

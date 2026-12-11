@@ -28,10 +28,11 @@ provider key.
    works for `BERNSTEIN_MOCK_IDLE_MIN_S`-`BERNSTEIN_MOCK_IDLE_MAX_S` seconds,
    heartbeating, reporting synthetic token usage and writing activity lines to
    its log, so the Agents page lists running sessions with moving tokens and
-   cost and a log that opens. It then commits one note file per task, so
-   merges, diffs and the review board have real content. Nothing fails on
-   purpose (`BERNSTEIN_MOCK_FAIL_RATE=0`): one failed agent would put the
-   adapter into its five-minute spawn cooldown.
+   cost and a log that opens, and `/health` reports them in `agent_count`. It
+   then commits one note file per task, so merges, diffs and the review board
+   have real content. Nothing fails on purpose
+   (`BERNSTEIN_MOCK_FAIL_RATE=0`): one failed agent would put the adapter into
+   its five-minute spawn cooldown.
 4. Keeps one task queued (`DEMO_MIN_QUEUED`) so the run does not end when the
    plan drains.
 

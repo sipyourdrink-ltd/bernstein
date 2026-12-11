@@ -670,6 +670,33 @@ async def test_agent_grid_still_renders_the_callers_own_sessions(
     assert response.json()[0]["synthetic"] is False
 
 
+@pytest.mark.anyio()
+async def test_health_counts_only_the_sessions_of_the_scope_it_is_read_in(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """/health is public, so it reads in the default scope: with no registered agent it counts the
+    orchestrator's sessions placed there and none that belong to another tenant, like its task count."""
+    store: Any = fx.app.state.store
+    default_task = await store.create(TaskCreate(title="Default scope task", description="demo", role="backend"))
+    _seed_agents_snapshot(
+        sdd_dir,
+        [
+            _agent_entry("sess-default", "backend", default_task.id),
+            _agent_entry("sess-tenant-a", "backend", fx.task_a_id),
+            _agent_entry("sess-tenant-b", "security", fx.task_b_id),
+        ],
+    )
+
+    response = await client.get("/health")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["agent_count"] == 1, "a session of another tenant was counted (or the default scope's was not)"
+    assert body["components"]["agents"]["active"] == 1
+
+
 # ---------------------------------------------------------------------------
 # GET /export/agents
 # ---------------------------------------------------------------------------

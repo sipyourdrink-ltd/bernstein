@@ -5,7 +5,8 @@ CLI and mock adapters report liveness through heartbeat files and usage through 
 empty for them and the grid used to be drawn from claimed tasks alone: every card
 synthetic (spawning, zero tokens, no log to open). The orchestrator's per-tick
 snapshot (``runtime/agents.json``) names every session it spawned, under the id its
-log is filed by; the route now reads it before it falls back to tasks.
+log is filed by; the route now reads it before it falls back to tasks, and GET /health
+counts the same live sessions instead of reporting no agents next to a full grid.
 """
 
 from __future__ import annotations
@@ -359,6 +360,76 @@ async def test_rows_that_cannot_be_requested_back_or_are_half_written_are_skippe
     rows = await _list_agents(app)
 
     assert [row["id"] for row in rows] == [SESSION_ID]
+
+
+# ---------------------------------------------------------------------------
+# /health counts the same sessions
+# ---------------------------------------------------------------------------
+
+
+async def _health(app: FastAPI) -> dict[str, Any]:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/health")
+    assert response.status_code == 200
+    body: dict[str, Any] = response.json()
+    return body
+
+
+@pytest.mark.asyncio
+async def test_health_counts_the_sessions_the_orchestrator_is_running(app: FastAPI, tmp_runtime: Path) -> None:
+    """Nothing registers over HTTP for a CLI or mock adapter: /health read 0 agents next to a full grid."""
+    _write_snapshot(
+        tmp_runtime,
+        [
+            _session_row("backend-0000000a"),
+            _session_row("qa-0000000b", status="starting"),
+            _session_row("docs-0000000c", status="dead", exit_code=0),
+        ],
+    )
+
+    body = await _health(app)
+
+    assert body["agent_count"] == 2
+    assert body["components"]["agents"] == {"status": "ok", "active": 2, "detail": "2 active"}
+
+
+@pytest.mark.asyncio
+async def test_health_counts_no_agents_without_a_usable_snapshot(app: FastAPI, tmp_runtime: Path) -> None:
+    _stale_snapshot(tmp_runtime)
+
+    body = await _health(app)
+
+    assert body["agent_count"] == 0
+    assert body["components"]["agents"] == {"status": "ok", "active": 0, "detail": "no active agents"}
+
+
+@pytest.mark.asyncio
+async def test_health_counts_registered_agents_before_the_snapshot(app: FastAPI, tmp_runtime: Path) -> None:
+    """Same precedence as GET /agents: sessions that registered themselves are the ones counted."""
+    app.state.store.heartbeat("registered-agent", "backend", "working")
+    _write_snapshot(tmp_runtime, [_session_row("backend-0000000a"), _session_row("qa-0000000b")])
+
+    body = await _health(app)
+
+    assert body["agent_count"] == 1
+    assert body["components"]["agents"]["active"] == 1
+
+
+@pytest.mark.asyncio
+async def test_health_and_the_grid_agree_on_the_live_sessions(app: FastAPI, tmp_runtime: Path) -> None:
+    _write_snapshot(
+        tmp_runtime,
+        [
+            _session_row("backend-0000000a"),
+            _session_row("qa-0000000b", status="dead", exit_code=1),
+            _session_row("../not-a-session"),
+        ],
+    )
+
+    live = [row for row in await _list_agents(app) if row["status"] not in {"completed", "dead", "failed"}]
+    body = await _health(app)
+
+    assert body["agent_count"] == len(live) == 1
 
 
 # ---------------------------------------------------------------------------

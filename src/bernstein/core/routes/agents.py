@@ -358,6 +358,58 @@ def _serialize_session_row(
     }
 
 
+def _scoped_snapshot_rows(request: Request, runtime_dir: Path, now: float) -> list[tuple[str, dict[str, Any]]]:
+    """The snapshot's sessions this caller may see, as ``(session_id, row)`` pairs in snapshot order.
+
+    A row is dropped when its id could not be requested back (log, stream,
+    kill), when it repeats an earlier id, or when it names a task outside the
+    caller's tenant scope: the sessions carry no tenant of their own and are
+    placed by the tasks they name.
+    """
+    from bernstein.core.routes.task_crud import task_ids_outside_tenant_scope
+
+    rows = _read_session_snapshot(runtime_dir, now)
+    if not rows:
+        return []
+    out_of_scope = task_ids_outside_tenant_scope(
+        request,
+        [str(task_id) for row in rows for task_id in (row.get("task_ids") or [])],
+    )
+    picked: list[tuple[str, dict[str, Any]]] = []
+    seen: set[str] = set()
+    for row in rows:
+        sid = str(row.get("id") or "")
+        if not _SESSION_ID_RE.match(sid) or _is_synthetic(sid) or sid in seen:
+            continue
+        if any(str(task_id) in out_of_scope for task_id in (row.get("task_ids") or [])):
+            continue
+        picked.append((sid, row))
+        seen.add(sid)
+    return picked
+
+
+def _row_finished(row: dict[str, Any]) -> bool:
+    """Whether a snapshot row is a session that is over (what the grid draws as completed, dead or failed)."""
+    raw_status = str(row.get("status") or "idle")
+    return _SESSION_TO_AGENT_STATUS.get(raw_status, raw_status) in _FINISHED_STATUSES
+
+
+def orchestrator_session_counts(request: Request) -> tuple[int, int]:
+    """Count the orchestrator's sessions as ``(tracked, live)``.
+
+    The sessions :func:`list_agents` falls back to when nothing registered over
+    HTTP, narrowed the same way to the caller's tenant scope but only counted:
+    ``/health`` is probed often and has no use for each session's usage and
+    clocks. *live* is every tracked session that is not over. ``(0, 0)`` when
+    the orchestrator has written no usable snapshot.
+    """
+    runtime_dir = getattr(request.app.state, "runtime_dir", None)
+    if runtime_dir is None:
+        return 0, 0
+    rows = _scoped_snapshot_rows(request, runtime_dir, time.time())
+    return len(rows), sum(1 for _sid, row in rows if not _row_finished(row))
+
+
 def _agents_from_session_snapshot(request: Request, store: Any, now: float) -> list[dict[str, Any]]:
     """List the sessions the orchestrator tracks, as real (non-synthetic) agents.
 
@@ -371,31 +423,14 @@ def _agents_from_session_snapshot(request: Request, store: Any, now: float) -> l
     Narrowed to the caller's tenant scope like the store's own sessions: a row
     is placed by the tasks it names.
     """
-    from bernstein.core.routes.task_crud import task_ids_outside_tenant_scope
-
     runtime_dir = _runtime_dir(request)
-    rows = _read_session_snapshot(runtime_dir, now)
-    if not rows:
-        return []
-    out_of_scope = task_ids_outside_tenant_scope(
-        request,
-        [str(task_id) for row in rows for task_id in (row.get("task_ids") or [])],
-    )
     out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for row in rows:
-        sid = str(row.get("id") or "")
-        # An id that could not be requested back (log, stream, kill) is not a session to list.
-        if not _SESSION_ID_RE.match(sid) or _is_synthetic(sid) or sid in seen:
-            continue
-        if any(str(task_id) in out_of_scope for task_id in (row.get("task_ids") or [])):
-            continue
+    for sid, row in _scoped_snapshot_rows(request, runtime_dir, now):
         try:
             out.append(_serialize_session_row(store, runtime_dir, row, sid, now))
         except (TypeError, ValueError):
             # A row the orchestrator wrote half-way is not worth a failed page.
             continue
-        seen.add(sid)
     # The grid draws cards in payload order and opens the first one. The
     # orchestrator keeps a session in its snapshot for a while after it ends, so
     # in spawn order the cards on top would all be finished ones: live sessions
