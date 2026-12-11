@@ -697,8 +697,9 @@ a substitute for authentication, and does not override cordon/drain intent.
 `batch_assign(registry, tasks, *, preferred_labels=None, rng=None)` in
 `src/bernstein/core/protocols/cluster/cluster.py` assigns a sequence of task
 descriptors across `NodeInfo.is_schedulable` workers (`ONLINE`, `health == "ok"`,
-and `available_slots > 0`) in one pass without over-subscribing any node within
-the batch:
+and `available_slots > 0`). Each batch uses one snapshot of worker capacity
+and labels. The returned nodes reflect that snapshot, and heartbeats received
+during planning affect the next batch.
 
 - Each task dict may specify `required_model` (matched against
   `capacity.supported_models`) and `require_gpu` (matched against

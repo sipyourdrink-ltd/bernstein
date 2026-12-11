@@ -3,13 +3,9 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Iterator
 
 import pytest
-from bernstein.core.models import (
-    ClusterConfig,
-    NodeCapacity,
-    NodeInfo,
-)
 
 from bernstein.core.config.seed_parser import SeedError, _parse_cluster
 from bernstein.core.protocols.cluster.cluster import (
@@ -17,6 +13,11 @@ from bernstein.core.protocols.cluster.cluster import (
     NodeRegistry,
     batch_assign,
     health_verdict,
+)
+from bernstein.core.tasks.models import (
+    ClusterConfig,
+    NodeCapacity,
+    NodeInfo,
 )
 
 
@@ -136,6 +137,24 @@ class TestBatchAssign:
         assert first_node is not None
         assert first_node.id == "gpu-opus"
         assert results[1][1] is None
+
+    def test_heartbeat_during_batch_does_not_mix_capacity_readings(self) -> None:
+        node = NodeInfo(id="a", capacity=NodeCapacity(available_slots=1, gpu_available=False))
+        reg = self._make_registry([node])
+
+        class Tasks(list[dict[str, bool]]):
+            def __iter__(self) -> Iterator[dict[str, bool]]:
+                # Publish a new capacity after the planner counts slots, before it checks task requirements.
+                reg.heartbeat("a", NodeCapacity(available_slots=0, gpu_available=True))
+                return super().__iter__()
+
+        tasks = Tasks([{"require_gpu": True}, {"require_gpu": False}])
+        gpu_pick, cpu_pick = batch_assign(reg, tasks)
+        assert node.capacity.gpu_available and node.capacity.available_slots == 0
+        assert gpu_pick[1] is None  # Neither capacity reading had a free GPU slot.
+        assigned = cpu_pick[1]
+        assert assigned is not None and assigned.id == "a"
+        assert assigned.capacity.available_slots == 1 and not assigned.capacity.gpu_available
 
     def test_no_overassign_within_batch(self) -> None:
         nodes = [NodeInfo(id="a", capacity=NodeCapacity(available_slots=2))]

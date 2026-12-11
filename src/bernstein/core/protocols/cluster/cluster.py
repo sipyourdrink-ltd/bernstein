@@ -21,18 +21,13 @@ import sys
 import threading
 import time
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path  # noqa: TC003 - used at runtime in _load_persisted/_save
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from bernstein.core.models import (
-    ClusterConfig,
-    NodeCapacity,
-    NodeInfo,
-    NodeStatus,
-)
 from bernstein.core.observability import prometheus as _metrics
 from bernstein.core.persistence.atomic_write import write_atomic_json
 from bernstein.core.protocols.cluster import cluster_audit as _audit
@@ -41,6 +36,12 @@ from bernstein.core.protocols.cluster.cluster_tls import (
     build_httpx_client_kwargs,
 )
 from bernstein.core.protocols.cluster.shard_ring import NodeShardStorage
+from bernstein.core.tasks.models import (
+    ClusterConfig,
+    NodeCapacity,
+    NodeInfo,
+    NodeStatus,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, MutableMapping, Sequence
@@ -323,6 +324,11 @@ class NodeRegistry:
         if not name or not url:
             return None
         return next((n for n in self._nodes.values() if n.name == name and n.url == url), None)
+
+    def schedulable_snapshot(self) -> dict[str, NodeInfo]:
+        """Copy eligible workers under the same lock used by heartbeats."""
+        with self._mutation_lock:
+            return {node.id: deepcopy(node) for node in self._nodes.values() if node.is_schedulable}
 
     def list_nodes(self, status: NodeStatus | None = None) -> list[NodeInfo]:
         """List all nodes, optionally filtered by status."""
@@ -813,7 +819,8 @@ def batch_assign[TaskT: Mapping[str, Any]](
     """Assign a batch of tasks to available schedulable workers.
 
     Each task mapping may carry ``required_model`` and ``require_gpu``.
-    Returns ``(task, assigned_node_or_None)`` pairs. Slots are
+    Returns ``(task, assigned_node_or_None)`` pairs from a single snapshot
+    of eligible workers taken before iterating over the tasks. Slots are
     decremented in-memory between picks so the same node is not
     over-assigned within a single batch, while registry records remain
     unchanged until claims or heartbeats update them.
@@ -827,12 +834,11 @@ def batch_assign[TaskT: Mapping[str, Any]](
     if not tasks:
         return []
 
-    schedulable = [n for n in registry.list_nodes(NodeStatus.ONLINE) if n.is_schedulable]
-    if not schedulable:
+    node_map = registry.schedulable_snapshot()
+    if not node_map:
         return [(t, None) for t in tasks]
 
-    remaining: dict[str, int] = {n.id: n.capacity.available_slots for n in schedulable}
-    node_map: dict[str, NodeInfo] = {n.id: n for n in schedulable}
+    remaining = {nid: node.capacity.available_slots for nid, node in node_map.items()}
     sample: Callable[[Sequence[str], int], list[str]] = rng.sample if rng is not None else random.sample
 
     results: list[tuple[TaskT, NodeInfo | None]] = []
