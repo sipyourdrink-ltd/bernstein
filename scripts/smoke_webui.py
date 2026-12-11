@@ -1000,7 +1000,18 @@ def check_approvals(
     queue_url = f"{base}/api/v1/approvals/queue"
     nav = page.get_by_role("navigation")
     nav.get_by_role("link", name="Tasks", exact=True).click()
-    page.route(queue_url, lambda route: route.fulfill(status=503, json={"detail": "Queue unavailable"}))
+
+    # The first 503 simulates a gateway outage. While the rest of the server
+    # recovers, keep this endpoint in error. Repeating 503 would continually
+    # swap the local Retry button for the global Reconnecting panel.
+    def queue_unavailable(route: Route) -> None:
+        if page.evaluate("() => window.queueRetryClicked === true"):
+            route.continue_()
+        else:
+            route.fulfill(status=500, json={"detail": "Queue unavailable"})
+
+    page.route(queue_url, queue_unavailable)
+    page.route(queue_url, lambda route: route.fulfill(status=503, json={"detail": "Gateway unavailable"}), times=1)
     page.evaluate("() => { const now = Date.now; Date.now = () => now() + 6_000; }")
     with page.expect_response(queue_url) as queue_error:
         nav.get_by_role("link", name="Approvals").click()
@@ -1008,8 +1019,15 @@ def check_approvals(
     expect(page.get_by_text("Could not load approvals", exact=True)).to_be_visible(timeout=25_000)
     page.keyboard.press("a")
     assert len(attempts) == 2
-    page.unroute(queue_url)
-    page.get_by_role("button", name="Retry", exact=True).click()
+    # Background polling must not recover the queue before the operator clicks.
+    retry = page.get_by_role("button", name="Retry", exact=True)
+    retry.evaluate(
+        "button => button.addEventListener('click', () => { window.queueRetryClicked = true }, { once: true })"
+    )
+    with page.expect_response(lambda response: response.url == queue_url and response.ok) as recovered:
+        retry.click()
+    assert recovered.value.request.method == "GET"
+    page.unroute(queue_url, queue_unavailable)
     expect(approve).to_be_visible()
 
     url = f"{base}/api/v1/approvals/{stale.id}/resolve"
