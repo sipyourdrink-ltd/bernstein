@@ -18,6 +18,9 @@ changelog with read-only permissions. Select `dry_run` to receive the plan.
 A request to open a version bump PR from that branch fails after the checks.
 The release workflow uses its existing automation environment for authorized refs.
 
+The [analysis publication plan](carry-analysis-publication.md) lists the checks
+and reports that must remain available during the migration.
+
 ## Carry publication preflight
 
 `scripts/verify_carry_head.py WORKTREE MAIN ORIGINAL HEAD` checks exact

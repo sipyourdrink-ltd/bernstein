@@ -1,6 +1,6 @@
 # Publishing CI results for carry branches
 
-An upstream `fleet/carry-*` branch lives in the repository. GitHub's automatic permission reduction for fork pull requests does not establish a trust boundary for that branch. The five workflows below still use their existing analysis and publication paths. The tests in this change protect their coverage while a trusted result publisher is designed. The standalone carry-head verifier remains a separate preflight for any future upstream push. [Decision #8325](https://github.com/sipyourdrink-ltd/bernstein/issues/8325) · [Carry-head verifier](../../scripts/verify_carry_head.py)
+An upstream `fleet/carry-*` branch lives in the repository. GitHub's automatic permission reduction for fork pull requests does not establish a trust boundary for that branch. The five workflows below still use their existing analysis and publication paths. The tests in this change protect their coverage while a trusted result publisher is designed. The standalone carry-head verifier remains a separate preflight for any future upstream push. [Decision #8325](https://github.com/sipyourdrink-ltd/bernstein/issues/8325) · [Carry-head verifier](https://github.com/sipyourdrink-ltd/bernstein/blob/main/scripts/verify_carry_head.py)
 
 | Workflow | Existing behavior the migration must preserve | Evidence needed before changing it |
 | --- | --- | --- |
