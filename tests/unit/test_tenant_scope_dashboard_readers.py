@@ -621,6 +621,82 @@ async def test_agent_grid_still_renders_the_callers_own_tasks(
     assert [agent["current_task_id"] for agent in response.json()] == [fx.task_a_id]
 
 
+@pytest.mark.anyio()
+@pytest.mark.parametrize("credential_name", AGENTS_READ_CREDENTIALS)
+async def test_agent_grid_does_not_render_another_tenants_sessions(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+    credential_name: str,
+) -> None:
+    """With no live sessions the grid lists the orchestrator's: a row is the caller's only when its task is."""
+    _seed_agents_snapshot(
+        sdd_dir,
+        [
+            _agent_entry("sess-tenant-a", "backend", fx.task_a_id),
+            _agent_entry("sess-tenant-b", "security", fx.task_b_id),
+        ],
+    )
+    credential = _credential(fx, credential_name)
+
+    response = await client.get("/agents", headers=credential.headers)
+
+    assert response.status_code == 200, f"{credential_name} could not read its own agent grid"
+    body = response.text
+    assert fx.task_b_id not in body, f"{credential_name} saw an out-of-scope task id on the agent grid"
+    assert "sess-tenant-b" not in body, f"{credential_name} saw an out-of-scope session on the agent grid"
+
+
+@pytest.mark.anyio()
+async def test_agent_grid_still_renders_the_callers_own_sessions(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """Positive control: narrowing the orchestrator's sessions does not empty the grid."""
+    _seed_agents_snapshot(
+        sdd_dir,
+        [
+            _agent_entry("sess-tenant-a", "backend", fx.task_a_id),
+            _agent_entry("sess-tenant-b", "security", fx.task_b_id),
+        ],
+    )
+    credential = _credential(fx, "sso_viewer")
+
+    response = await client.get("/agents", headers=credential.headers)
+
+    assert response.status_code == 200
+    assert [agent["session_id"] for agent in response.json()] == ["sess-tenant-a"]
+    assert response.json()[0]["synthetic"] is False
+
+
+@pytest.mark.anyio()
+async def test_health_counts_only_the_sessions_of_the_scope_it_is_read_in(
+    fx: Fixture,
+    client: AsyncClient,
+    sdd_dir: Path,
+) -> None:
+    """/health is public, so it reads in the default scope: with no registered agent it counts the
+    orchestrator's sessions placed there and none that belong to another tenant, like its task count."""
+    store: Any = fx.app.state.store
+    default_task = await store.create(TaskCreate(title="Default scope task", description="demo", role="backend"))
+    _seed_agents_snapshot(
+        sdd_dir,
+        [
+            _agent_entry("sess-default", "backend", default_task.id),
+            _agent_entry("sess-tenant-a", "backend", fx.task_a_id),
+            _agent_entry("sess-tenant-b", "security", fx.task_b_id),
+        ],
+    )
+
+    response = await client.get("/health")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["agent_count"] == 1, "a session of another tenant was counted (or the default scope's was not)"
+    assert body["components"]["agents"]["active"] == 1
+
+
 # ---------------------------------------------------------------------------
 # GET /export/agents
 # ---------------------------------------------------------------------------

@@ -542,7 +542,15 @@ def _health_components(request: Request, store: TaskStore) -> dict[str, dict[str
         database_status = "down"
         database_detail = str(exc)
 
-    agent_count = sum(1 for a in store.agents.values() if is_agent_alive(a))
+    registered = store.agents
+    agent_count = sum(1 for a in registered.values() if is_agent_alive(a))
+    if not registered:
+        # CLI and mock adapters heartbeat through files, not POST /agents/{id}/heartbeat, so the
+        # store knows none of them. The orchestrator that spawned them does: count its live
+        # sessions, the same ones GET /agents falls back to, so /health and the grid agree.
+        from bernstein.core.routes.agents import orchestrator_session_counts
+
+        agent_count = orchestrator_session_counts(request)[1]
     agents_detail = f"{agent_count} active" if agent_count > 0 else "no active agents"
 
     return {

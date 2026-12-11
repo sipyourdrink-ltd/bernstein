@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import operator
 import random
 import time
@@ -122,6 +123,38 @@ def read_tokens_sidecar_totals(sidecar_path: Path) -> tuple[int, int]:
             )
             continue
     return total_in, total_out
+
+
+def read_tokens_sidecar_reported_cost_usd(sidecar_path: Path) -> float | None:
+    """Sum the ``cost_usd`` an agent put on its ``.tokens`` sidecar records.
+
+    A record is ``{"ts", "in", "out"}``. An agent that knows what its own usage
+    cost may add ``"cost_usd"`` to it; the zero-key mock adapter does, at
+    illustrative rates, so the agent list can show a figure for a run that
+    called no model. The run ledger never reads the field: it prices the tokens
+    from the model (see :func:`read_tokens_sidecar_totals`), so a simulated
+    figure cannot reach a budget.
+
+    Args:
+        sidecar_path: Path to the ``.tokens`` sidecar file.
+
+    Returns:
+        The sum of the reported costs, or ``None`` when no record reports one
+        (the usual case: the cost is then priced from the tokens and the model).
+    """
+    try:
+        raw = sidecar_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    reported: float | None = None
+    for line in raw.splitlines():
+        try:
+            cost = json.loads(line).get("cost_usd")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0:
+            reported = (reported or 0.0) + float(cost)
+    return reported
 
 
 # Approximate cost per 1k tokens (input+output blended average), USD.

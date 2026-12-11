@@ -15,9 +15,10 @@ tags:
 | `BERNSTEIN_AUTH_TOKEN`      | auto-gen    | Bearer token for `/api/v1/*`. SPA reads from `localStorage.bernstein_token`. On loopback `gui serve` (`127.0.0.1`/`localhost`/`::1`, including `--no-open` and `--dev`), reused from `.sdd/runtime/auth.token` when `.sdd/` exists or minted ephemerally for the session; never auto-minted on `--tunnel` or non-loopback binds. |
 | `BERNSTEIN_AUTH_DISABLED`   | unset       | Set to `1` / `true` / `yes` / `on` to bypass auth. Logs a loud warning. **Never on a network-reachable host.** |
 | `BERNSTEIN_HOOK_SECRET`     | unset       | HMAC secret for hook endpoints. Falls back to `BERNSTEIN_AUTH_TOKEN` if unset. |
-| `BERNSTEIN_MOCK_IDLE`       | unset       | When `1`, mock adapter sleeps each spawned agent. Set automatically by `bernstein run --idle`. |
-| `BERNSTEIN_MOCK_IDLE_MIN_S` | `15`        | Lower bound of per-spawn idle sleep, seconds.           |
-| `BERNSTEIN_MOCK_IDLE_MAX_S` | `120`       | Upper bound of per-spawn idle sleep, seconds.           |
+| `BERNSTEIN_MOCK_IDLE`       | unset       | When `1`, mock adapter keeps each spawned agent busy (heartbeat, synthetic token usage, log lines) instead of running its script. Set automatically by `bernstein run --idle`. |
+| `BERNSTEIN_MOCK_IDLE_MIN_S` | `15`        | Lower bound of per-spawn idle time, seconds.            |
+| `BERNSTEIN_MOCK_IDLE_MAX_S` | `120`       | Upper bound of per-spawn idle time, seconds.            |
+| `BERNSTEIN_MOCK_IDLE_STEP_S` | `3`        | Seconds between an idle agent's heartbeat, usage and log updates. |
 
 Auth source: `src/bernstein/core/security/auth_middleware.py`. Idle source: `src/bernstein/cli/run_bootstrap.py` and `src/bernstein/adapters/mock.py`.
 
