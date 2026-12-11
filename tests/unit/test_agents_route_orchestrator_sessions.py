@@ -127,6 +127,8 @@ async def test_orchestrator_session_is_listed_as_a_running_agent(app: FastAPI, t
     assert row["synthetic"] is False
     assert row["status"] == "running"
     assert (row["tokens_in"], row["tokens_out"], row["tokens_used"]) == (2300, 290, 2590)
+    # The drawer's token meter reads these two; without them it draws "0 tokens this run".
+    assert (row["tokens_total"], row["tokens_prompt"]) == (2590, 2300)
     assert row["cost_usd"] == pytest.approx(0.0087)
     assert row["current_task_id"] == task.id
     assert row["current_task_title"] == TASK_TITLE
@@ -336,29 +338,54 @@ async def test_rows_that_cannot_be_requested_back_or_are_half_written_are_skippe
 
 
 @pytest.mark.asyncio
-async def test_the_log_of_a_listed_session_opens(app: FastAPI, tmp_runtime: Path) -> None:
+async def test_the_log_of_a_listed_session_opens(
+    app: FastAPI, tmp_runtime: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The id the grid lists is the id the log routes serve: the log opens instead of 'unavailable'."""
+    from bernstein.core.routes import agents as agents_routes
+
+    # The test transport returns only once the stream has ended; end it after one quiet poll.
+    monkeypatch.setattr(agents_routes, "_POLL_INTERVAL", 0.001)
+    monkeypatch.setattr(agents_routes, "_MAX_QUIET_TICKS", 1)
     _write_snapshot(tmp_runtime, [_session_row()])
     (tmp_runtime / f"{SESSION_ID}.log").write_text(
         "mock agent · simulated work, no model is called\nPLAN · Add idempotency keys\n", encoding="utf-8"
     )
     listed = (await _list_agents(app))[0]["id"]
     streamed: list[str] = []
+    event_names: list[str] = []
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         logs = await client.get(f"/agents/{listed}/logs")
         async with client.stream("GET", f"/agents/{listed}/stream") as stream:
             assert stream.status_code == 200
             async for raw in stream.aiter_lines():
+                if raw.startswith("event: "):
+                    event_names.append(raw[7:])
                 if not raw.startswith("data: "):
                     continue
                 payload = json.loads(raw[6:])
                 assert payload.get("type") != "unavailable"
                 if "line" in payload:
                     streamed.append(payload["line"])
-                if len(streamed) >= 2:
-                    break
 
     assert logs.status_code == 200
     assert "simulated work, no model is called" in logs.json()["content"]
     assert streamed == ["mock agent · simulated work, no model is called", "PLAN · Add idempotency keys"]
+    # The Agents drawer's log pane only handles named ``log`` events.
+    assert event_names == ["log", "log"]
+
+
+def test_a_store_session_carries_the_same_token_meter_fields() -> None:
+    """Sessions that heartbeat over HTTP get the meter fields too (input tokens fall back to the total)."""
+    from types import SimpleNamespace
+
+    from bernstein.core.routes.agents import _serialize_agent
+
+    session = SimpleNamespace(
+        role="backend", status="working", tokens_used=1000, tokens_in=0, tokens_out=0, task_ids=[]
+    )
+
+    row = _serialize_agent(SimpleNamespace(), "backend-store001", session, time.time())
+
+    assert (row["tokens_in"], row["tokens_total"], row["tokens_prompt"]) == (1000, 1000, 1000)

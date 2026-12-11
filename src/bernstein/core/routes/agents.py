@@ -20,9 +20,18 @@ if TYPE_CHECKING:
 
 router = APIRouter()
 
-# Maximum idle poll ticks before the SSE stream closes (prevents infinite hang in tests).
+# Maximum idle poll ticks before the SSE stream closes when the session has no
+# log file (prevents an infinite hang on an id that never produces one).
 _MAX_IDLE_TICKS = 30
 _POLL_INTERVAL = 1.0
+# Once the log exists the stream stays open through quiet stretches: the web UI
+# reconnects whenever a stream ends and appends the replayed log to what it
+# already shows, so closing after half a minute of silence (a long model call,
+# a session that has finished) made every line appear again and again. A
+# comment line every ``_KEEPALIVE_TICKS`` polls keeps proxies from timing the
+# connection out; ``_MAX_QUIET_TICKS`` still bounds a stream nobody reads.
+_MAX_QUIET_TICKS = 3600
+_KEEPALIVE_TICKS = 15
 
 # Session-id sanitiser - only allow chars that can legitimately appear in an
 # agent session id (role, dashes, hex). Blocks path traversal payloads such as
@@ -109,6 +118,17 @@ def _first_task_title(store: Any, task_ids: list[str]) -> str | None:
     return None
 
 
+def _token_meter(tokens_in: int, tokens_out: int) -> dict[str, int]:
+    """The fields the web UI's per-session token meter is drawn from.
+
+    The drawer reads a total and its split into prompt, context and tools, and
+    shows zeros for a field that is missing. Input tokens are the prompt;
+    nothing here knows how they divide into context and tool output, so those
+    two stay absent rather than guessed.
+    """
+    return {"tokens_total": tokens_in + tokens_out, "tokens_prompt": tokens_in}
+
+
 def _serialize_agent(store: Any, sid: str, s: Any, now: float) -> dict[str, Any]:
     spawn_ts = getattr(s, "spawn_ts", 0.0) or 0.0
     duration_ms = max(0, int((now - spawn_ts) * 1000)) if spawn_ts else None
@@ -130,6 +150,7 @@ def _serialize_agent(store: Any, sid: str, s: Any, now: float) -> dict[str, Any]
         "tokens_used": tokens_used,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
+        **_token_meter(tokens_in, tokens_out),
         "context_utilization_pct": getattr(s, "context_utilization_pct", 0.0),
         "task_ids": task_ids,
         "current_task_id": task_ids[0] if task_ids else None,
@@ -320,6 +341,7 @@ def _serialize_session_row(
         "tokens_used": tokens_in + tokens_out,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
+        **_token_meter(tokens_in, tokens_out),
         "context_utilization_pct": float(row.get("context_utilization_pct") or 0.0),
         "task_ids": task_ids,
         "current_task_id": task_ids[0] if task_ids else None,
@@ -327,7 +349,7 @@ def _serialize_session_row(
         "current_task": title,
         "model": model,
         "provider": row.get("provider") if isinstance(row.get("provider"), str) else None,
-        "cost_usd": cost_usd,
+        "cost_usd": round(cost_usd, 6),
         "exit_code": exit_code if isinstance(exit_code, int) else None,
         "synthetic": False,
     }
@@ -538,8 +560,12 @@ def agent_stream(request: Request, session_id: str) -> StreamingResponse:
     """Server-Sent Events stream of agent output for the given session.
 
     Replays all existing log content first, then tails the file for new
-    lines.  Closes automatically after ``_MAX_IDLE_TICKS`` consecutive
-    polls with no new data (or no log file).
+    lines.  Log lines are ``log`` events, the name the web UI's log pane
+    listens for.  While the log exists the stream stays open through quiet
+    stretches (a comment line every ``_KEEPALIVE_TICKS`` polls keeps proxies
+    from timing it out) and closes after ``_MAX_QUIET_TICKS`` consecutive
+    polls with no new data.  With no log file it closes after
+    ``_MAX_IDLE_TICKS`` polls.
 
     For synthetic agents (no real log file) the stream emits a single
     ``unavailable`` event and closes immediately, avoiding an infinite
@@ -549,9 +575,13 @@ def agent_stream(request: Request, session_id: str) -> StreamingResponse:
 
         data: {"type": "connected", "session_id": "<id>"}
 
+        event: log
         data: {"line": "<log line>"}
 
-        data: {"type": "unavailable", "reason": "synthetic"}
+        : keepalive
+
+        event: unavailable
+        data: {"type": "unavailable", "reason": "synthetic", "session_id": "<id>"}
 
     Raises:
         HTTPException 400 when session_id contains illegal characters.
@@ -574,13 +604,15 @@ def agent_stream(request: Request, session_id: str) -> StreamingResponse:
         offset = 0
         idle_ticks = 0
 
-        while idle_ticks < _MAX_IDLE_TICKS:
+        while True:
             if await request.is_disconnected():
                 break
 
             if not log_path.exists():
-                await asyncio.sleep(_POLL_INTERVAL)
                 idle_ticks += 1
+                if idle_ticks >= _MAX_IDLE_TICKS:
+                    break
+                await asyncio.sleep(_POLL_INTERVAL)
                 continue
 
             content = read_log_tail(log_path, offset)
@@ -590,12 +622,16 @@ def agent_stream(request: Request, session_id: str) -> StreamingResponse:
 
             if not content:
                 idle_ticks += 1
+                if idle_ticks >= _MAX_QUIET_TICKS:
+                    break
+                if idle_ticks % _KEEPALIVE_TICKS == 0:
+                    yield ": keepalive\n\n"
                 await asyncio.sleep(_POLL_INTERVAL)
                 continue
 
             for line in content.splitlines():
                 if line:
-                    yield f"data: {json.dumps({'line': line})}\n\n"
+                    yield f"event: log\ndata: {json.dumps({'line': line})}\n\n"
             offset = new_offset
             idle_ticks = 0
 
