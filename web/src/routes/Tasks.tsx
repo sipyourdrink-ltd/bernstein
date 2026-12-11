@@ -554,6 +554,9 @@ export default function Tasks() {
   const lastSync = listQ.dataUpdatedAt ? new Date(listQ.dataUpdatedAt).toISOString() : null;
 
   const selected = items.find((t) => t.id === selectedId) ?? null;
+  const drawerTask = detailQ.data ?? selected;
+  const loadingDetail = detailQ.isLoading && !detailQ.data;
+  const detailFailed = detailQ.isError && (!detailQ.data || isGone(detailQ.error));
 
   const openCreate = (focus: 'title' | 'prompt', trigger: HTMLButtonElement, fromEmptyState = false) => {
     createTrigger.current = fromEmptyState ? headerCreateButton.current : trigger;
@@ -721,11 +724,21 @@ export default function Tasks() {
         returnFocusTo={drawerCreateTrigger.current}
         fallbackFocus={headerCreateButton}
       >
-        {selectedId === null ? null : detailQ.isLoading && !detailQ.data ? (
-          <DrawerLoading id={selectedId} fallback={selected} onClose={closeDrawer} />
-        ) : detailQ.isError && (!detailQ.data || isGone(detailQ.error)) ? (
-          <DrawerError
+        {/* Keep the focused close button mounted while the detail request settles. */}
+        {selectedId !== null && (
+          <DrawerHeader
             id={selectedId}
+            title={detailFailed ? undefined : drawerTask?.title ?? '-'}
+            task={loadingDetail || detailFailed ? null : drawerTask}
+            onClose={closeDrawer}
+          />
+        )}
+        {selectedId === null ? null : loadingDetail ? (
+          <div className="flex-1 overflow-auto px-[18px] py-[14px]">
+            <LoadingState rows={6} />
+          </div>
+        ) : detailFailed ? (
+          <DrawerError
             message={
               detailQ.error instanceof ApiError
                 ? detailQ.error.message
@@ -735,12 +748,11 @@ export default function Tasks() {
             gone={isGone(detailQ.error)}
             onClose={closeDrawer}
           />
-        ) : (
+        ) : drawerTask ? (
           <DetailDrawer
-            task={(detailQ.data ?? selected) as TaskDetail | TaskRow}
+            task={drawerTask}
             activeTab={activeTab}
             onTabChange={setActiveTab}
-            onClose={closeDrawer}
             onCancel={() => selectedId && cancelMut.mutate(selectedId)}
             onRerun={() => selectedId && rerunMut.mutate(selectedId)}
             onPrioritize={() => selectedId && prioritizeMut.mutate(selectedId)}
@@ -750,7 +762,7 @@ export default function Tasks() {
             isPrioritizing={prioritizeMut.isPending}
             isKilling={killMut.isPending}
           />
-        )}
+        ) : null}
       </DrawerShell>
     </div>
   );
@@ -1323,53 +1335,72 @@ function ProgressCell({ status, value }: { status: TaskStatus; value: number }) 
 
 // ── Drawer states ──────────────────────────────────────────────────────────
 
-function DrawerLoading({
+function DrawerHeader({
   id,
-  fallback,
+  title,
+  task,
   onClose,
 }: {
   id: string;
-  fallback: TaskRow | null;
+  title?: string;
+  task: TaskRow | null;
   onClose: () => void;
 }) {
   return (
-    <>
-      <div className="border-b border-border px-[18px] pb-[10px] pt-[14px]">
-        <div className="flex items-center justify-between gap-2">
-          <span className="truncate font-mono text-[11px] tracking-[0.1em] text-meta-foreground">
-            TASK · {id}
-          </span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="shrink-0 text-meta-foreground transition-colors hover:text-foreground"
-            aria-label="Close detail"
-          >
-            <X className="size-3" strokeWidth={1.5} />
-          </button>
-        </div>
+    <div className="border-b border-border px-[18px] pb-[10px] pt-[14px]">
+      <div className="flex items-center justify-between gap-2">
+        <span
+          id={title === undefined ? 'task-drawer-title' : undefined}
+          className="truncate font-mono text-[11px] tracking-[0.1em] text-meta-foreground"
+        >
+          TASK · {id}
+        </span>
+        <button
+          type="button"
+          onClick={onClose}
+          className="shrink-0 text-meta-foreground transition-colors hover:text-foreground"
+          aria-label="Close detail"
+        >
+          <X className="size-3" strokeWidth={1.5} />
+        </button>
+      </div>
+      {title !== undefined && (
         <div
           id="task-drawer-title"
           className="mt-1.5 text-[14px] font-medium leading-snug text-foreground"
         >
-          {fallback?.title ?? '-'}
+          {title}
         </div>
-      </div>
-      <div className="flex-1 overflow-auto px-[18px] py-[14px]">
-        <LoadingState rows={6} />
-      </div>
-    </>
+      )}
+      {task && <DrawerStatus task={task} />}
+    </div>
+  );
+}
+
+function DrawerStatus({ task }: { task: TaskRow }) {
+  const ui = toUiStatus(task.status);
+  const durMs = readDurationMs(task);
+  const durLabel = ui === 'queued' ? 'queued' : `${ui} · ${formatDuration(durMs)}`;
+  const agent = readAgent(task);
+
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+      <Pill kind={statusToPillKind(ui)}>
+        <StatusDot kind={ui} />
+        {durLabel}
+      </Pill>
+      {agent && <Pill>{agent}</Pill>}
+      <Pill kind="ghost">{task.role}</Pill>
+    </div>
   );
 }
 
 function DrawerError({
-  id,
   message,
   retry,
   gone = false,
   onClose,
 }: {
-  id: string;
   message: string;
   retry: () => void;
   /** The task returned 404: the board was reset under an open drawer. */
@@ -1377,31 +1408,13 @@ function DrawerError({
   onClose: () => void;
 }) {
   return (
-    <>
-      <div className="flex items-center justify-between border-b border-border px-[18px] pb-[10px] pt-[14px]">
-        <span
-          id="task-drawer-title"
-          className="font-mono text-[11px] tracking-[0.1em] text-meta-foreground"
-        >
-          TASK · {id}
-        </span>
-        <button
-          type="button"
-          onClick={onClose}
-          className="text-meta-foreground transition-colors hover:text-foreground"
-          aria-label="Close detail"
-        >
-          <X className="size-3" strokeWidth={1.5} />
-        </button>
-      </div>
-      <div className="flex-1 overflow-auto px-[18px] py-[14px]">
-        {gone ? (
-          <GoneState onBack={onClose} backLabel="Back to tasks" />
-        ) : (
-          <ErrorState message={message} retry={retry} />
-        )}
-      </div>
-    </>
+    <div className="flex-1 overflow-auto px-[18px] py-[14px]">
+      {gone ? (
+        <GoneState onBack={onClose} backLabel="Back to tasks" />
+      ) : (
+        <ErrorState message={message} retry={retry} />
+      )}
+    </div>
   );
 }
 
@@ -1411,7 +1424,6 @@ function DetailDrawer({
   task,
   activeTab,
   onTabChange,
-  onClose,
   onCancel,
   onRerun,
   onPrioritize,
@@ -1424,7 +1436,6 @@ function DetailDrawer({
   task: TaskDetail | TaskRow;
   activeTab: DetailTab;
   onTabChange: (t: DetailTab) => void;
-  onClose: () => void;
   onCancel: () => void;
   onRerun: () => void;
   onPrioritize: () => void;
@@ -1435,11 +1446,6 @@ function DetailDrawer({
   isKilling: boolean;
 }) {
   const detail = task as TaskDetail;
-  const ui = toUiStatus(task.status);
-  const durMs = readDurationMs(task);
-  const durLabel = ui === 'queued' ? 'queued' : `${ui} · ${formatDuration(durMs)}`;
-  const agent = readAgent(task);
-
   // KPI: tokens, cost, branch, approvals - all tolerate field-shape variance.
   // Tokens: prefer typed in/out (sum), fall back to the row's metadata.tokens.
   const tokensIn = readTokensIn(detail);
@@ -1465,37 +1471,6 @@ function DetailDrawer({
 
   return (
     <>
-      {/* Header */}
-      <div className="border-b border-border px-[18px] pb-[10px] pt-[14px]">
-        <div className="flex items-center justify-between gap-2">
-          <span className="truncate font-mono text-[11px] tracking-[0.1em] text-meta-foreground">
-            TASK · {task.id}
-          </span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="shrink-0 text-meta-foreground transition-colors hover:text-foreground"
-            aria-label="Close detail"
-          >
-            <X className="size-3" strokeWidth={1.5} />
-          </button>
-        </div>
-        <div
-          id="task-drawer-title"
-          className="mt-1.5 text-[14px] font-medium leading-snug text-foreground"
-        >
-          {task.title}
-        </div>
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          <Pill kind={statusToPillKind(ui)}>
-            <StatusDot kind={ui} />
-            {durLabel}
-          </Pill>
-          {agent && <Pill>{agent}</Pill>}
-          <Pill kind="ghost">{task.role}</Pill>
-        </div>
-      </div>
-
       {/* Tabs */}
       <div className="flex gap-0 border-b border-border px-3 text-[12px]">
         {DETAIL_TABS.map((tab) => {

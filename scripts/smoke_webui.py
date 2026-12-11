@@ -131,7 +131,27 @@ def check_phone_layout(browser: Browser, base: str, state: StorageState, errors:
     expect(second).to_be_focused()
 
     page.goto(f"{base}/ui/tasks")
-    check_phone_drawer(page, page.get_by_role("row").filter(has_text=TASK_TITLE), TASK_TITLE)
+    # Hold the cold-cache detail response so we can check both sides of the
+    # loading transition before the first Tab has a chance to recover focus.
+    row = page.get_by_role("row").filter(has_text=TASK_TITLE)
+    task = page.get_by_role("dialog", name=TASK_TITLE, exact=True)
+    close = task.get_by_role("button", name="Close detail")
+
+    def serve_detail(route: Route) -> None:
+        try:
+            expect(close).to_be_focused()
+        finally:
+            route.continue_()
+
+    detail_url = "**/api/v1/tasks/*"
+    page.route(detail_url, serve_detail, times=1)
+    with page.expect_response(detail_url):
+        row.press("Enter")
+    expect(task.get_by_role("button", name="Summary", exact=True)).to_be_visible()
+    expect(close).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(row).to_be_focused()
+    check_phone_drawer(page, row, TASK_TITLE)
     toggle = page.get_by_role("button", name="Open navigation menu", exact=True)
     sidebar = page.locator("#app-sidebar")
     expect(toggle).to_be_visible()
