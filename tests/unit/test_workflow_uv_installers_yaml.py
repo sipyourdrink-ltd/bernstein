@@ -84,6 +84,23 @@ def test_project_install_workflows_use_local_bootstrap_action(workflow_name: str
     assert "./.github/actions/bootstrap" in uses_values
 
 
+def test_pr_policy_inlines_the_bootstrap_pins_and_retry() -> None:
+    workflow_name = "pr-policy.yml"
+    bootstrap = _iter_steps(_load_workflow(BOOTSTRAP_ACTION))
+    expected = next(step for step in bootstrap if str(step.get("uses", "")).startswith("astral-sh/setup-uv@"))
+    setup, retry = [
+        step
+        for step in _iter_steps(_load_workflow(WORKFLOWS_DIR / workflow_name))
+        if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
+    ]
+    assert setup["uses"] == retry["uses"] == expected["uses"]
+    assert setup["with"] == retry["with"]
+    assert setup["with"]["version"] == expected["with"]["version"]
+    assert setup["with"]["enable-cache"] is False
+    assert setup["continue-on-error"] is True
+    assert retry["if"] == f"steps.{setup['id']}.outcome == 'failure'"
+
+
 def test_local_bootstrap_action_pins_setup_uv_version() -> None:
     """The shared bootstrap action must pin both setup-uv and the uv binary."""
     steps = _iter_steps(_load_workflow(BOOTSTRAP_ACTION))
@@ -106,6 +123,17 @@ def test_local_bootstrap_action_pins_setup_uv_version() -> None:
 
     pinned_versions = {cast(str, cast(dict[str, object], step["with"])["version"]) for step in setup_uv_steps}
     assert len(pinned_versions) == 1, "bootstrap setup-uv steps must install the same uv version"
+
+
+def test_pipx_wheel_smoke_disables_shared_uv_cache() -> None:
+    jobs = _load_workflow(WORKFLOWS_DIR / "ci.yml")["jobs"]
+    assert isinstance(jobs, dict)
+    steps = _iter_steps(jobs["install-smoke-pipx"])
+    setup_steps = [step for step in steps if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")]
+    assert len(setup_steps) == 1
+    settings = setup_steps[0]["with"]
+    assert isinstance(settings, dict)
+    assert settings.get("enable-cache") is False
 
 
 def test_local_bootstrap_action_retries_transient_setup_uv_failure() -> None:
@@ -149,3 +177,16 @@ def test_local_bootstrap_action_retries_transient_setup_uv_failure() -> None:
                 f"retry step for {step_id!r} must not itself be continue-on-error, "
                 "so a second consecutive setup-uv failure genuinely fails the job"
             )
+
+
+def test_pipx_wheel_smoke_uses_a_private_install_directory() -> None:
+    jobs = _load_workflow(WORKFLOWS_DIR / "ci.yml")["jobs"]
+    assert isinstance(jobs, dict)
+    steps = _iter_steps(jobs["install-smoke-pipx"])
+    install = next(step for step in steps if step.get("name") == "Install pipx via uv")
+    script = str(install["run"])
+    assert 'mktemp -d "$RUNNER_TEMP/bernstein-pipx.' in script
+    for path in ("PIPX_HOME=$smoke_dir/pipx-home", "PIPX_BIN_DIR=$smoke_dir/pipx-bin"):
+        assert f'echo "{path}" >> "$GITHUB_ENV"' in script
+    assert 'echo "$smoke_dir/pipx-bin" >> "$GITHUB_PATH"' in script
+    assert "ensurepath" not in script

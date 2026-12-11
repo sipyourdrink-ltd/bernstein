@@ -12,6 +12,7 @@ WorkflowStep = TypedDict(
     {
         "name": object,
         "run": object,
+        "env": dict[str, str],
         "continue-on-error": object,
         "with": object,
     },
@@ -62,7 +63,7 @@ def _run(step: WorkflowStep) -> str:
 
 
 def test_pre_merge_setup_and_format_fail_before_commit() -> None:
-    steps = _steps(PRE_MERGE, "pr-policy")
+    steps = _steps(PRE_MERGE, "autosync")
     install = _step(steps, "Install project (for the bernstein CLI)")
     formatter = _step(steps, "Run ruff fix and format")
 
@@ -73,27 +74,33 @@ def test_pre_merge_setup_and_format_fail_before_commit() -> None:
     assert "uv run ruff format ." in run
 
 
-def test_pre_merge_push_requires_named_autosync_token() -> None:
-    steps = _steps(PRE_MERGE, "pr-policy")
+def test_pre_merge_has_no_write_access_and_hands_drift_to_the_default_branch() -> None:
+    # The named-token push and its checks live in the default branch's
+    # pr-publish.yml. A maintenance PR must never have that credential.
+    workflow = yaml.safe_load(PRE_MERGE.read_text(encoding="utf-8"))
+    assert workflow["permissions"] == {"contents": "read"}
+    for job in workflow["jobs"].values():
+        assert set(job.get("permissions", workflow["permissions"]).values()) <= {"read"}
+        assert "secrets." not in str(job)
+        assert "git push" not in str(job)
+        for step in job["steps"]:
+            assert not step.get("uses", "").startswith(("./", "$/"))
+            if step.get("uses", "").startswith("actions/checkout@"):
+                assert step["with"].get("persist-credentials") is False
+                assert "token" not in step["with"]
+
+    steps = _steps(PRE_MERGE, "autosync")
     checkout = _step(steps, "Checkout PR head")
-    require_token = _step(steps, "Require named autosync token")
-    push = _step(steps, "Commit and push regen to PR head ref")
-
-    with_block = checkout.get("with", {})
-    assert isinstance(with_block, dict)
-    with_values = cast("dict[str, object]", with_block)
-    token = with_values.get("token", "")
-    assert isinstance(token, str)
-    assert "BERNSTEIN_AUTOSYNC_TOKEN" in token
-    assert "GITHUB_TOKEN" not in token
-
-    require_run = _run(require_token)
-    assert "BERNSTEIN_AUTOSYNC_TOKEN is required" in require_run
-    assert "exit 1" in require_run
-
-    push_run = _run(push)
-    assert "USING_NAMED_TOKEN" not in push_run
-    assert "GITHUB_TOKEN" not in push_run
+    assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
+    collect = _step(steps, "Collect autosync changes")
+    assert collect["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
+    assert "git diff --cached" in _run(collect)
+    assert "-le 65536" in _run(collect)
+    handoff = _step(steps, "Hand drift to the branch publisher")
+    assert str(handoff.get("uses", "")).startswith("actions/upload-artifact@")
+    assert handoff["with"]["name"] == "pr-autosync-${{ github.run_attempt }}"
+    assert handoff["with"]["path"] == "${{ runner.temp }}/autosync.patch"
+    assert handoff["with"]["if-no-files-found"] == "error"
 
 
 def test_nightly_setup_and_format_fail_before_opening_pr() -> None:
