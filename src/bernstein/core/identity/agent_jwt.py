@@ -38,6 +38,8 @@ import json
 import logging
 import os
 import re
+import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -708,7 +710,7 @@ _ALLOWED_JWT_ALGORITHMS: Final[frozenset[str]] = frozenset({"EdDSA", "HS256"})
 #: env var on first read so spawned agent subprocesses cannot inherit the
 #: private signing key; caching the loaded adapter lets subsequent
 #: ``AgentIdentityStore`` instances and JWKS lookups in the same process
-#: reuse the in-memory signer instead of failing on the scrubbed env var.
+#: reuse the in-memory signer. A fork without exec inherits this cache.
 _ENV_KMS_CACHE_LOCK = threading.Lock()
 _ENV_KMS_ADAPTER_CACHE: dict[tuple[str, str | None], KMSAdapter] = {}
 
@@ -838,13 +840,15 @@ def load_or_create_agent_jwt_signer(
     Enforces the same custody rules as the install audit key: private key files
     under ``.sdd/`` or with POSIX permissions wider than ``0600`` are refused,
     and operators may route signing through ``file``, ``env``, or ``hsm``
-    adapters via :func:`bernstein.core.security.key_custody.kms_adapter_from_config`.
+    adapters. Each store pins one verifying key. After rotation, stores
+    loaded with the replacement key reject tokens signed by its predecessor.
     """
     from bernstein.core.security.agent_card_signer import generate_ed25519_keypair
     from bernstein.core.security.key_custody import (
         FileBasedKMSAdapter,
         enforce_private_key_permissions,
         kms_adapter_from_config,
+        private_key_file_has_data,
     )
 
     kms_kind = os.environ.get(AGENT_JWT_KMS_ADAPTER_ENV, "").strip()
@@ -876,6 +880,8 @@ def load_or_create_agent_jwt_signer(
         configured_path = os.environ.get(AGENT_JWT_SIGNING_KEY_ENV, "").strip() or None
         if configured_path is not None:
             checked = _validate_signing_key_custody_path(Path(configured_path), base_dir)
+            if kms_kind.lower() == "file":
+                return FileBasedKMSAdapter(checked, kid=kms_kid, require_owner_only=True)
             if checked.exists():
                 enforce_private_key_permissions(checked)
             configured_path = str(checked)
@@ -890,9 +896,6 @@ def load_or_create_agent_jwt_signer(
         if adapter is None:
             msg = "agent JWT KMSAdapter resolved to None"
             raise IdentityKeyError(msg)
-        if isinstance(adapter, FileBasedKMSAdapter):
-            _validate_signing_key_custody_path(adapter.key_path, base_dir)
-            enforce_private_key_permissions(adapter.key_path)
         return adapter
 
     resolved = _validate_signing_key_custody_path(
@@ -905,28 +908,31 @@ def load_or_create_agent_jwt_signer(
         with contextlib.suppress(PermissionError, OSError):
             parent.chmod(0o700)
         private_pem, _public_pem = generate_ed25519_keypair()
+        fd, candidate = tempfile.mkstemp(dir=parent, prefix=f".{resolved.name}.")
         try:
-            fd = os.open(str(resolved), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            pass
-        else:
+            with os.fdopen(fd, "wb") as handle:
+                if sys.platform != "win32":
+                    os.fchmod(handle.fileno(), 0o600)
+                handle.write(private_pem)
+                handle.flush()
+                os.fsync(handle.fileno())
             try:
-                os.write(fd, private_pem)
-            except Exception:
-                os.close(fd)
-                resolved.unlink(missing_ok=True)
-                raise
-            os.close(fd)
-            resolved.chmod(0o600)
-            logger.info("Generated new Ed25519 agent JWT signing key")
+                if sys.platform == "win32":
+                    os.rename(candidate, resolved)  # Windows rename refuses an existing destination.
+                else:
+                    os.link(candidate, resolved)
+            except FileExistsError:
+                pass  # A concurrent initializer published its complete key first.
+            else:
+                logger.info("Generated new Ed25519 agent JWT signing key")
+        finally:
+            Path(candidate).unlink(missing_ok=True)
 
     for _ in range(_KEY_READ_ATTEMPTS):
-        if resolved.exists():
-            enforce_private_key_permissions(resolved)
-            if resolved.read_bytes().strip():
-                initial = FileBasedKMSAdapter(resolved, require_owner_only=True)
-                kid = f"{_AGENT_JWT_KID_PREFIX}{_jwk_thumbprint(initial.public_key_jwk())}"
-                return FileBasedKMSAdapter(resolved, kid=kid, require_owner_only=True)
+        if resolved.exists() and private_key_file_has_data(resolved):
+            signer = FileBasedKMSAdapter(resolved, require_owner_only=True)
+            signer.kid = f"{_AGENT_JWT_KID_PREFIX}{_jwk_thumbprint(signer.public_key_jwk())}"
+            return signer
         time.sleep(_KEY_READ_BACKOFF_S)
 
     msg = "install agent JWT signing key is empty; refusing to sign agent identity tokens"
@@ -937,15 +943,15 @@ def load_existing_agent_jwt_public_jwk() -> dict[str, str] | None:
     """Return the install's agent-JWT public JWK strictly read-only, or ``None``.
 
     Unlike :func:`load_or_create_agent_jwt_signer`, this never creates a
-    private key file on disk and never scrubs an environment variable, so an
-    unauthenticated ``GET /.well-known/agent.json/keys`` fallback without an
-    attached ``AgentIdentityStore`` has zero side effects.
+    private key file on disk and never scrubs an environment variable. A
+    configured HSM adapter may open a vendor session to obtain its public key
+    when the application has no attached identity store.
     """
     from bernstein.core.security.key_custody import (
         EnvBasedKMSAdapter,
         FileBasedKMSAdapter,
-        enforce_private_key_permissions,
         kms_adapter_from_config,
+        private_key_file_has_data,
     )
 
     kms_kind = os.environ.get(AGENT_JWT_KMS_ADAPTER_ENV, "").strip()
@@ -970,10 +976,7 @@ def load_existing_agent_jwt_public_jwk() -> dict[str, str] | None:
             if configured_path is None:
                 return None
             checked = _validate_signing_key_custody_path(Path(configured_path), None)
-            if not checked.exists():
-                return None
-            enforce_private_key_permissions(checked)
-            if not checked.read_bytes().strip():
+            if not checked.exists() or not private_key_file_has_data(checked):
                 return None
             file_adapter = FileBasedKMSAdapter(checked, kid=kms_kid, require_owner_only=True)
             return _resolve_signing_kid_and_public_key(file_adapter)[3]
@@ -988,14 +991,9 @@ def load_existing_agent_jwt_public_jwk() -> dict[str, str] | None:
         return _resolve_signing_kid_and_public_key(hsm_adapter)[3]
 
     resolved = _validate_signing_key_custody_path(_default_agent_jwt_signing_key_path(), None)
-    if not resolved.exists():
+    if not resolved.exists() or not private_key_file_has_data(resolved):
         return None
-    enforce_private_key_permissions(resolved)
-    if not resolved.read_bytes().strip():
-        return None
-    initial = FileBasedKMSAdapter(resolved, require_owner_only=True)
-    kid = f"{_AGENT_JWT_KID_PREFIX}{_jwk_thumbprint(initial.public_key_jwk())}"
-    return _resolve_signing_kid_and_public_key(FileBasedKMSAdapter(resolved, kid=kid, require_owner_only=True))[3]
+    return _resolve_signing_kid_and_public_key(FileBasedKMSAdapter(resolved, require_owner_only=True))[3]
 
 
 def _resolve_jwt_secret(master_key: bytes, *, warn_deprecated: bool = False) -> str:
@@ -1663,10 +1661,7 @@ class AgentIdentityStore:
             return None
 
         if recorded_alg == "EdDSA":
-            header_kid = header.get("kid")
-            if header_kid is not None and header_kid != self._signing_kid:
-                return None
-            claims = verify_jwt(token, self._public_key, algorithm="EdDSA")
+            claims = verify_jwt(token, self._public_key, algorithm="EdDSA", kid=self._signing_kid)
         else:
             claims = verify_jwt(token, self._resolve_legacy_hs256_secret(), algorithm="HS256")
 

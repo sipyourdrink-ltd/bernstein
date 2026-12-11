@@ -141,6 +141,9 @@ token is therefore kept in the workdir:
   (`$BERNSTEIN_AGENT_JWT_SIGNING_KEY_PATH`, else
   `agent_identity_jwt.ed25519` in the same state directory, mode `0600`
   enforced; `BERNSTEIN_AGENT_JWT_KMS_ADAPTER` selects `file`, `env`, or `hsm`).
+  On POSIX, use a regular key file owned by the process user. Initial key
+  generation needs a filesystem that supports hard links, or the operator can
+  provision the key file before startup.
   See [Audit log - key management](audit-log.md#key-management).
 - **Token signature**: new tokens are signed with `EdDSA` (Ed25519) and record
   `algorithm="EdDSA"` on the credential; verification dispatches strictly from
@@ -148,6 +151,12 @@ token is therefore kept in the workdir:
   unexpired `HS256` credentials verify until expiry; `BERNSTEIN_AUTH_JWT_SECRET`
   logs a deprecation warning during that window and is removed one minor release
   later.
+- **Signing-key rotation.** Each identity store loads one Ed25519 key. As
+  soon as a store loads a replacement, every token signed by its predecessor
+  fails verification there, even before its expiry. Running stores retain
+  their loaded key. Restart all issuing and verifying processes with the
+  replacement and reissue tokens for active agents. The default lifetimes
+  are 4 hours for task-scoped tokens and 24 hours for unscoped tokens.
 - **Identity record**: `.sdd/auth/agent_identities/{session_id}.json` carries
   a `record_mac` under the derived record key. The store ignores - and logs
   `Ignoring unauthenticated identity record` for - any record whose MAC is
@@ -237,16 +246,17 @@ and never repeats it.
 
 ### Symptom 3 - Token rotation between manager spawn and POST
 
-If the install audit key or `BERNSTEIN_AUTH_JWT_SECRET` changes (or
-`.sdd/runtime/agent_tokens/` is wiped) while a manager is mid-flight, that manager's cached token still
-points at the old file path - `cat` returns empty / file-not-found, and the
-resulting `Bearer ` header is rejected with 401.
+A manager can still read its token file after a signing-key rotation.
+A server that has loaded the replacement Ed25519 key rejects that token.
+Rotating the install audit key also invalidates existing identity record
+MACs. Removing `.sdd/runtime/agent_tokens/` leaves the manager without
+a readable bearer token.
 
 **Indicators:** mid-run `401 Unauthorized` on `POST /tasks` after the
 manager had previously succeeded.
 
-**Fix:** never change the audit key or the JWT secret override, or clear
-`agent_tokens/`, while a run is in flight. Use `bernstein stop` first.
+**Fix:** use `bernstein stop` before planned rotation. Restart all processes
+with the intended keys and start the run again to issue fresh manager tokens.
 
 ---
 
