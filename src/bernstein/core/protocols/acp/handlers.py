@@ -55,8 +55,8 @@ from bernstein.core.protocols.acp.schema import (
 from bernstein.core.protocols.acp.session import (
     ACPSession,
     ACPSessionStore,
-    load_persisted_session,
-    resolve_session_journal_path,
+    load_persisted_session_target,
+    resolve_session_journal_target,
     sanitize_session_run_id,
     save_persisted_session,
 )
@@ -633,34 +633,48 @@ class ACPHandlerRegistry:
                 return None, []
             if in_mem.run_id != sanitize_session_run_id(session_id):
                 return None, []
-            jpath, journal_ok = resolve_session_journal_path(req_cwd / ".sdd", in_mem.run_id)
+            jpath, expected_inode, journal_ok = resolve_session_journal_target(req_cwd / ".sdd", in_mem.run_id)
             if not journal_ok:
                 return None, []
+            try:
+                updates = (
+                    project_journal_to_acp_updates(
+                        jpath,
+                        include_user_messages=True,
+                        max_updates=MAX_SESSION_LOAD_UPDATES,
+                        max_bytes=MAX_SESSION_LOAD_BYTES,
+                        expected_inode=expected_inode,
+                        sdd_dir=req_cwd / ".sdd",
+                        run_id=in_mem.run_id,
+                    )
+                    if jpath is not None
+                    else []
+                )
+            except OSError as exc:
+                logger.warning("acp.session_load rejected journal %s for %s: %s", jpath, session_id, exc)
+                return None, []
+            return in_mem, updates
+
+        loaded, jpath, expected_inode = load_persisted_session_target(cwd, session_id)
+        if loaded is None:
+            return None, []
+        try:
             updates = (
                 project_journal_to_acp_updates(
                     jpath,
                     include_user_messages=True,
                     max_updates=MAX_SESSION_LOAD_UPDATES,
                     max_bytes=MAX_SESSION_LOAD_BYTES,
+                    expected_inode=expected_inode,
+                    sdd_dir=Path(loaded.cwd).resolve() / ".sdd",
+                    run_id=loaded.run_id,
                 )
                 if jpath is not None
                 else []
             )
-            return in_mem, updates
-
-        loaded, jpath = load_persisted_session(cwd, session_id)
-        if loaded is None:
+        except OSError as exc:
+            logger.warning("acp.session_load rejected journal %s for %s: %s", jpath, session_id, exc)
             return None, []
-        updates = (
-            project_journal_to_acp_updates(
-                jpath,
-                include_user_messages=True,
-                max_updates=MAX_SESSION_LOAD_UPDATES,
-                max_bytes=MAX_SESSION_LOAD_BYTES,
-            )
-            if jpath is not None
-            else []
-        )
         return loaded, updates
 
     async def _handle_session_load(

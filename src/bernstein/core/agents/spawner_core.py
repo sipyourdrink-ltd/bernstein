@@ -11,12 +11,15 @@ import logging
 import os
 import re
 import shutil
+import signal
+import subprocess
 import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 
@@ -146,6 +149,7 @@ from bernstein.core.security.executor_admission import (
     AdmissionSubject,
 )
 from bernstein.core.security.external_policy_hook import HookRequest, HookVerdict, PolicyHookRegistry
+from bernstein.core.security.role_adapter_policy import RoleAdapterDenied, enforce_for_workdir
 from bernstein.core.tasks.artifact_completion import needs_git_worktree
 from bernstein.core.team_state import TeamStateStore
 from bernstein.core.traces import AgentTrace, TraceStore, new_trace
@@ -155,7 +159,6 @@ from bernstein.plugins.manager import get_plugin_manager
 from bernstein.templates.renderer import TemplateError, render_role_prompt
 
 if TYPE_CHECKING:
-    import subprocess
     from collections.abc import Callable, Sequence
 
     from bernstein.adapters.base import CLIAdapter
@@ -165,6 +168,7 @@ if TYPE_CHECKING:
     from bernstein.core.agents.warm_pool import PoolSlot, WarmPool
     from bernstein.core.bulletin import BulletinBoard
     from bernstein.core.config.platform_compat import ProcessReapReceipt
+    from bernstein.core.cost.model_call_ledger import ModelCallRecord
     from bernstein.core.git_ops import MergeResult
     from bernstein.core.knowledge.task_graph import TaskGraph
     from bernstein.core.mcp_manager import MCPManager
@@ -268,6 +272,18 @@ def _list_subdirs_cached(path: Path) -> list[str]:
 
 
 logger = logging.getLogger(__name__)
+
+# Large provider payloads stay in their original file for recovery. Cleanup
+# must not read an arbitrary-size file or infer a status from a partial JSON row.
+_MAX_COMPLETION_MARKER_BYTES = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class _UnreadCompletionMarker:
+    observed_exit: int | None
+
+
+_CompletionMarkerOutcome = tuple[str, str] | _UnreadCompletionMarker
 
 #: The ``cli:`` value meaning "auto-detect an adapter" rather than naming
 #: one. It is not a registry name, so it must never be resolved against the
@@ -1660,6 +1676,151 @@ def _render_fallback(
     return f"You are a {role} specialist."
 
 
+_NUMERIC_SAMPLING_FIELDS = ("temperature", "top_p", "top_k", "max_tokens")
+
+
+def _numeric_sampling(config: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Select the four numeric fields consumed by adapter sampling transports."""
+    if not config:
+        return {}
+    values: dict[str, Any] = {}
+    for key in _NUMERIC_SAMPLING_FIELDS:
+        value = config.get(key)
+        numeric = isinstance(value, (int, float)) if key in ("temperature", "top_p") else isinstance(value, int)
+        if numeric and not isinstance(value, bool):
+            values[key] = value
+    return values
+
+
+def _dispatch_sampling(config: dict[str, Any] | None, parameters: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Overlay validated sampling without mutating this or a later attempt's configuration."""
+    sampling = _numeric_sampling(parameters)
+    if not sampling:
+        return config
+    return {**(config or {}), **sampling}
+
+
+def _task_turn_override(adapter: CLIAdapter, tasks: list[Task]) -> int | None:
+    """Return the explicit grouped cap only when the executing adapter accepts it."""
+    from bernstein.adapters.caching_adapter import CachingAdapter
+
+    cap = max((task.max_turns for task in tasks if task.max_turns is not None), default=None)
+    if cap is None:
+        return None
+    while isinstance(adapter, CachingAdapter):
+        adapter = adapter.__wrapped__
+    if "explicit_max_turns" in inspect.signature(adapter.spawn).parameters:
+        return cap
+    logger.warning(
+        "Adapter %s spawn() does not accept explicit_max_turns; task max_turns=%d ignored, "
+        "falling back to adapter-computed turns",
+        adapter.name(),
+        cap,
+    )
+    return None
+
+
+def _check_dispatch_options(
+    adapter: CLIAdapter, requested: Mapping[str, Any], normalized: dict[str, Any], *, accepts_sampling: bool = True
+) -> None:
+    """Reject normalized options that the selected spawn cannot actually dispatch."""
+    sampling = _numeric_sampling(normalized) if accepts_sampling else {}
+    missing = requested.keys() - normalized.keys()
+    unexpected = normalized.keys() - requested.keys() - sampling.keys()
+    invalid_sampling = (normalized.keys() & set(_NUMERIC_SAMPLING_FIELDS)) - sampling.keys()
+    if missing or unexpected or invalid_sampling:
+        raise ValueError(
+            f"Cannot dispatch normalized adapter parameters: missing={sorted(missing)}, "
+            f"unsupported={sorted(unexpected | invalid_sampling)}"
+        )
+    if not isinstance(normalized["effort"], str) or (
+        "task_scope" in requested and not isinstance(normalized["task_scope"], str)
+    ):
+        raise ValueError("Cannot dispatch normalized effort or task scope: expected a string")
+    for key in ("timeout_seconds", "budget_multiplier", "explicit_max_turns"):
+        if key not in normalized:
+            continue
+        value = normalized[key]
+        expects_integer = key in ("timeout_seconds", "explicit_max_turns")
+        numeric = isinstance(value, int) if expects_integer else isinstance(value, (int, float))
+        if not numeric or isinstance(value, bool) or value < 0:
+            expected_type = "integer" if expects_integer else "number"
+            raise ValueError(f"Cannot dispatch normalized {key}: expected a nonnegative {expected_type}")
+    if "explicit_max_turns" in normalized and normalized["explicit_max_turns"] > requested["explicit_max_turns"]:
+        raise ValueError("Cannot dispatch a normalized turn limit above the explicit task cap")
+    if sampling:
+        ensure_sampling_params_supported(adapter, sampling)
+
+
+def _check_fixed_dispatch(requested: Mapping[str, Any], normalized: dict[str, Any]) -> None:
+    """A fixed transport cannot apply further adapter-normalized settings."""
+    if requested != normalized:
+        raise ValueError("Cannot dispatch normalized parameters on this fixed transport")
+
+
+def _resolve_adapter_policy_name(spawner: Any, adapter: Any) -> str:
+    """Resolve the canonical policy identifier for *adapter* without borrowing a distinct primary's registry name."""
+    with suppress(Exception):
+        reg = registry_name_for(adapter)
+        if reg:
+            return reg
+    primary_adapter = getattr(spawner, "_adapter", None)
+    primary_reg = getattr(spawner, "_adapter_registry_name", None)
+    if adapter is primary_adapter and isinstance(primary_reg, str) and primary_reg:
+        return primary_reg
+    name_fn = getattr(adapter, "name", None)
+    if callable(name_fn):
+        raw_name = name_fn()
+        if isinstance(raw_name, str) and raw_name:
+            return raw_name
+    return str(adapter)
+
+
+def _adapter_policy_aliases(spawner: Any, adapter_name: str, adapter: Any = None) -> tuple[str, ...]:
+    """Return verified registry aliases for the same adapter instance."""
+    aliases: list[str] = []
+    primary_adapter = getattr(spawner, "_adapter", None)
+    primary_reg = getattr(spawner, "_adapter_registry_name", None)
+    if adapter is not None:
+        with suppress(Exception):
+            reg = registry_name_for(adapter)
+            if reg:
+                aliases.append(reg)
+        if adapter is primary_adapter and isinstance(primary_reg, str) and primary_reg:
+            aliases.append(primary_reg)
+        if not aliases:
+            name_fn = getattr(adapter, "name", None)
+            if callable(name_fn):
+                raw_name = name_fn()
+                if isinstance(raw_name, str) and raw_name:
+                    aliases.append(raw_name)
+    elif primary_adapter is not None and isinstance(primary_reg, str) and primary_reg:
+        name_fn = getattr(primary_adapter, "name", None)
+        primary_display = name_fn() if callable(name_fn) else None
+        if adapter_name == primary_display:
+            aliases.append(primary_reg)
+    return tuple(a for a in dict.fromkeys(aliases) if a != adapter_name)
+
+
+def _enforce_spawner_role_policy(
+    spawner: Any,
+    *,
+    role: str,
+    adapter_name: str,
+    adapter: Any = None,
+) -> None:
+    """Enforce workspace-persisted and in-process role-adapter policy for *spawner*."""
+    raw_workdir = getattr(spawner, "_workdir", None)
+    workdir = raw_workdir if isinstance(raw_workdir, Path) else Path(raw_workdir) if raw_workdir else None
+    aliases = _adapter_policy_aliases(spawner, adapter_name, adapter)
+    enforce_for_workdir(
+        role,
+        adapter_name,
+        workdir=workdir,
+        adapter_aliases=aliases,
+    )
+
+
 class AgentSpawner:
     """Spawns short-lived CLI agents for task batches.
 
@@ -2345,6 +2506,38 @@ class AgentSpawner:
 
         return retry_pending_pushes(self._workdir)
 
+    def _persist_initial_trace(self, session: AgentSession, tasks: list[Task]) -> None:
+        """Persist the accepted dispatch and its call ID for replay and cost recovery."""
+        import dataclasses
+
+        def task_snapshot(task: Task) -> dict[str, Any]:
+            snapshot: dict[str, Any] = {}
+            for fld in dataclasses.fields(task):
+                value: Any = getattr(task, fld.name)
+                if hasattr(value, "value"):
+                    value = value.value
+                elif isinstance(value, list):
+                    value = [item.value if hasattr(item, "value") else item for item in cast("list[Any]", value)]
+                snapshot[fld.name] = value
+            return snapshot
+
+        trace = new_trace(
+            session_id=session.id,
+            task_ids=session.task_ids,
+            role=session.role,
+            model=session.model_config.model,
+            effort=session.model_config.effort,
+            log_path=session.log_path,
+            task_snapshots=[task_snapshot(task) for task in tasks],
+        )
+        trace.context_receipt = session.context_receipt
+        trace.model_call_id = session.model_call_id
+        self._traces[session.id] = trace
+        try:
+            self._trace_store.write(trace)
+        except Exception as exc:
+            logger.warning("Failed to write initial trace for %s: %s", session.id, exc)
+
     def _finalize_trace(self, session: AgentSession) -> None:
         """Write the finalized trace for a reaped session."""
         finalize_agent_trace(session, self._traces, self._trace_store)
@@ -2369,6 +2562,95 @@ class AgentSpawner:
         stray = manager_stray_writes(self._workdir, baseline)
         return quarantine_manager_stray_writes(self._workdir, session.id, stray)
 
+    def _model_call_exit_before_cleanup(self, session: AgentSession) -> tuple[int | None, bool]:
+        """Observe the owned process before the reaper can change its exit status."""
+        prior = session.exit_code
+        proc = self._procs.get(session.id)
+        if proc is None or prior not in (None, 0):
+            return prior, False
+        try:
+            observed = proc.poll()
+        except (OSError, subprocess.SubprocessError):
+            logger.debug("Cannot observe execution before reaping %s", session.id, exc_info=True)
+            return prior, False
+        return (observed if isinstance(observed, int) else prior), observed is None
+
+    def completion_marker_outcome(self, session: AgentSession, marker: Path) -> _CompletionMarkerOutcome | None:
+        """Read bounded provider evidence before cleanup, retaining inconclusive files."""
+        if not session.model_call_id or not marker.is_file():
+            return None
+        exit_code, _ = self._model_call_exit_before_cleanup(session)
+        try:
+            with marker.open("rb") as stream:
+                raw = stream.read(_MAX_COMPLETION_MARKER_BYTES + 1)
+            if raw.strip() == b"hook:Stop":
+                return None
+            if len(raw) > _MAX_COMPLETION_MARKER_BYTES:
+                return _UnreadCompletionMarker(exit_code)
+            payload = json.loads(raw)
+        except (OSError, UnicodeError, ValueError, RecursionError):
+            return _UnreadCompletionMarker(exit_code)
+        if not isinstance(payload, dict):
+            return _UnreadCompletionMarker(exit_code)
+        subtype, output = payload.get("subtype"), payload.get("result")
+        if not isinstance(subtype, str) or not isinstance(output, str):
+            return _UnreadCompletionMarker(exit_code)
+        if subtype != "success" and subtype != "error" and not subtype.startswith("error_"):
+            return _UnreadCompletionMarker(exit_code)
+        cleanup_requested = (
+            session.abort_reason == AbortReason.SHUTDOWN_SIGNAL and session.finish_reason == "kill_requested"
+        )
+        if session.abort_reason and not cleanup_requested:
+            return output, session.abort_detail or str(session.abort_reason)
+        if cleanup_requested and exit_code in (-signal.SIGTERM, 128 + signal.SIGTERM):
+            exit_code = None
+        error = "" if subtype == "success" else subtype
+        if exit_code not in (None, 0):
+            error = f"{error} (exit_code={exit_code})" if error else f"exit_code={exit_code}"
+        return output, error
+
+    def _finalize_cleanup_call(
+        self,
+        session: AgentSession,
+        *,
+        outcome: _CompletionMarkerOutcome | None = None,
+        error: str = "",
+        execution_succeeded: bool = False,
+    ) -> bool:
+        """Finish cleanup and report whether an explicit provider result is durable."""
+        from bernstein.core.cost.model_call_ledger import ModelCallLedger, finalize_session_model_call_on_cleanup
+
+        if isinstance(outcome, _UnreadCompletionMarker):
+            if outcome.observed_exit is not None:
+                finalize_session_model_call_on_cleanup(
+                    self._workdir / ".sdd",
+                    session,
+                    error=f"exit_code={outcome.observed_exit}" if outcome.observed_exit else "",
+                    execution_succeeded=outcome.observed_exit == 0,
+                )
+            logger.warning(
+                "Retaining unread completion marker for model call %s on %s", session.model_call_id, session.id
+            )
+            return False
+        if outcome is None:
+            finalize_session_model_call_on_cleanup(
+                self._workdir / ".sdd", session, error=error, execution_succeeded=execution_succeeded
+            )
+            return False
+        output, provider_error = outcome
+        try:
+            stored = ModelCallLedger(self._workdir / ".sdd").finalize_call(
+                session.model_call_id, output_text=output, error=provider_error
+            )
+            return stored is not None and stored.status in ("succeeded", "failed")
+        except Exception:
+            logger.exception(
+                "Could not finalize provider result for model call %s on session %s; retry by ID",
+                session.model_call_id,
+                session.id,
+            )
+            return False
+
     def reap_completed_agent(
         self,
         session: AgentSession,
@@ -2376,10 +2658,15 @@ class AgentSpawner:
         defer_cleanup: bool = False,
     ) -> MergeResult | None:
         """Terminate and wait on the subprocess for a completed agent."""
+        retain_output = isinstance(session.model_call_id, str) and bool(session.model_call_id)
+        prior_exit, was_live = self._model_call_exit_before_cleanup(session) if retain_output else (None, False)
+        marker = self._workdir / ".sdd" / "runtime" / "completed" / session.id if retain_output else None
+        marker_present = marker is not None and marker.is_file()
+        outcome = self.completion_marker_outcome(session, marker) if marker is not None and marker_present else None
         result = _reap_completed_agent(
             session,
             skip_merge=skip_merge,
-            defer_cleanup=defer_cleanup,
+            defer_cleanup=defer_cleanup or retain_output,
             runtime_bridge=self._runtime_bridge,
             run_bridge_call_fn=self._run_bridge_call,
             container_mgr=self._container_mgr,
@@ -2400,15 +2687,41 @@ class AgentSpawner:
             merge_queue=self._merge_queue,
             quality_gate_config=self._quality_gate_config,
         )
-        # Artifact-mode session (issue #2996): no worktree, so the merge path
-        # above was a structural no-op; remove the plain workspace directory
-        # unless the caller asked to keep it for inspection.
-        if not defer_cleanup:
-            cleanup_artifact_workspace(session.id, artifact_workdirs=self._artifact_workdirs)
-        # Reap-time write-boundary sweep (#2793): keep the operator checkout
-        # clean after a planning agent exits. Best-effort; never fails a reap.
-        with suppress(Exception):
-            self._sweep_manager_write_boundary(session)
+        try:
+            if retain_output:
+                termination_codes = (-signal.SIGTERM, 128 + signal.SIGTERM)
+                if prior_exit not in (None, 0) or (
+                    prior_exit == 0 and (session.exit_code is None or session.exit_code in termination_codes)
+                ):
+                    session.exit_code = prior_exit
+                # A live process reaped after completed work may exit on our
+                # own SIGTERM. An untyped stop marker alone proves no result.
+                cleanup_signal = was_live and session.exit_code in termination_codes
+                confirmed_cleanup = cleanup_signal and not marker_present and session.status != "dead"
+                if (
+                    isinstance(outcome, _UnreadCompletionMarker)
+                    and not cleanup_signal
+                    and session.exit_code is not None
+                ):
+                    outcome = _UnreadCompletionMarker(session.exit_code)
+                if isinstance(outcome, tuple) and session.exit_code not in (None, 0) and not cleanup_signal:
+                    output, error = outcome
+                    outcome = (output, error or f"exit_code={session.exit_code}")
+                if outcome is not None or session.abort_reason:
+                    self._finalize_cleanup_call(session, outcome=outcome)
+                elif session.exit_code is None or (cleanup_signal and marker_present):
+                    logger.warning("Model call %s has no observed terminal outcome after reap", session.model_call_id)
+                else:
+                    self._finalize_cleanup_call(session, execution_succeeded=confirmed_cleanup)
+        finally:
+            if not defer_cleanup:
+                # Capture output before cleanup removes the source log. Workspace
+                # ownership must still be released when storage is unavailable.
+                if retain_output:
+                    self._merge_and_cleanup_worktree(session, skip_merge=True)
+                cleanup_artifact_workspace(session.id, artifact_workdirs=self._artifact_workdirs)
+            with suppress(Exception):
+                self._sweep_manager_write_boundary(session)
         return result
 
     def update_trace_outcome(self, session_id: str, outcome: str) -> None:
@@ -3156,15 +3469,7 @@ class AgentSpawner:
                 call sites that have no role still work.
         """
         if role is not None:
-            from bernstein.core.security.audit import AuditLog as _AuditLog
-            from bernstein.core.security.role_adapter_policy import enforce as _enforce_role_adapter
-
-            audit_log: _AuditLog | None = None
-            try:
-                audit_log = _AuditLog(audit_dir=self._workdir / ".sdd" / "audit")
-            except Exception as exc:
-                logger.debug("role_adapter_policy: audit ctor failed (%s); deny will not be logged", exc)
-            _enforce_role_adapter(role, adapter_name, audit_log=audit_log)
+            _enforce_spawner_role_policy(self, role=role, adapter_name=adapter_name)
 
         cached = self._adapter_cache.get(adapter_name)
         if cached is not None:
@@ -3598,10 +3903,55 @@ class AgentSpawner:
         )
         return merged
 
+    def _begin_spawn_model_call(
+        self,
+        session: AgentSession,
+        *,
+        adapter: Any,
+        adapter_id: str,
+        model: str,
+        parameters: Mapping[str, Any],
+        input_text: str,
+        journal_entry_id: str = "",
+        check_dispatch: Callable[[dict[str, Any]], None] | None = None,
+    ) -> ModelCallRecord:
+        """Admit a fresh local or bridge spawn before its adapter can run."""
+        from bernstein.core.cost.model_call_ledger import begin_adapter_call
+
+        try:
+            return begin_adapter_call(
+                self._workdir / ".sdd",
+                adapter=adapter,
+                capability_id=f"agent.{session.role}" if session.role else "agent.spawn",
+                adapter_id=adapter_id,
+                model=model,
+                parameters=parameters,
+                input_text=input_text,
+                journal_entry_id=journal_entry_id,
+                check_dispatch=check_dispatch,
+            )
+        except BaseException:
+            # Admission did not publish a session. Return a borrowed slot or
+            # release its newly allocated checkout. The outside leak guard
+            # already owns plain artifact workspace teardown.
+            try:
+                warm = session.id in self._warm_pool_entries
+                self._release_warm_pool_slot(session.id)
+                path = self._worktree_paths.get(session.id)
+                if warm or path in (self._workdir, self._worktree_roots.get(session.id)):
+                    self._worktree_paths.pop(session.id, None)
+                    self._worktree_roots.pop(session.id, None)
+                elif path is not None:
+                    self.cleanup_worktree(session.id)
+            except Exception:
+                logger.exception("Could not release workspace after model call admission failed for %s", session.id)
+            raise
+
     def _spawn_via_runtime_bridge(
         self,
         *,
         session: AgentSession,
+        tasks: list[Task],
         prompt: str,
         spawn_cwd: Path,
         model_config: ModelConfig,
@@ -3617,29 +3967,57 @@ class AgentSpawner:
         """
         if self._runtime_bridge is None:
             return False
-        bridge_status: AgentStatus = self._run_bridge_call(
-            self._runtime_bridge.spawn(
-                SpawnRequest(
-                    agent_id=session.id,
-                    image="openclaw-agent",
-                    command=[],
-                    prompt=prompt,
-                    workdir=str(spawn_cwd),
-                    timeout_seconds=session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
-                    log_path=str(preferred_log_path),
-                    role=session.role,
-                    model=model_config.model,
-                    effort=model_config.effort,
-                    labels={"session_id": session.id},
-                )
-            )
+        _enforce_spawner_role_policy(self, role=session.role, adapter_name=self._runtime_bridge.name())
+        from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
+
+        request = SpawnRequest(
+            agent_id=session.id,
+            image="openclaw-agent",
+            command=[],
+            prompt=prompt,
+            workdir=str(spawn_cwd),
+            timeout_seconds=session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
+            log_path=str(preferred_log_path),
+            role=session.role,
+            model=model_config.model,
+            effort=model_config.effort,
+            labels={"session_id": session.id},
         )
+        model, effort = self._runtime_bridge.resolve_model_settings(request)
+        effective_config = replace(model_config, model=model, effort=effort)
+        self._notify_cost_anomaly_spawn(tasks, effective_config)
+        bridge_options = {"effort": effort, "timeout_seconds": request.timeout_seconds}
+        record = self._begin_spawn_model_call(
+            session,
+            adapter=self._runtime_bridge,
+            adapter_id=self._runtime_bridge.name(),
+            model=model,
+            parameters=bridge_options,
+            check_dispatch=partial(_check_fixed_dispatch, bridge_options),
+            input_text=request.prompt,
+        )
+        session.model_call_id = record.id
+        try:
+            bridge_status: AgentStatus = self._run_bridge_call(self._runtime_bridge.spawn(request))
+        except BaseException as exc:
+            finalize_session_model_call_on_cleanup(
+                self._workdir / ".sdd", session, error=f"{type(exc).__name__}: {exc}"
+            )
+            raise
         if not isinstance(bridge_status, object):
+            finalize_session_model_call_on_cleanup(self._workdir / ".sdd", session, error="bridge did not accept spawn")
             return False
+        session.model_config = effective_config
         session.runtime_backend = self._runtime_bridge.name()
+        session.endpoint_adapter_name = session.runtime_backend
+        session.endpoint_model = model
+        # A bridge transport URL is not an inference endpoint or a model vendor.
+        session.endpoint_profile_name = ""
+        session.endpoint_base_url = ""
+        session.model_vendor = ""
+        session.provider = session.runtime_backend
         session.pid = None
         session.log_path = str(preferred_log_path)
-        session.provider = session.provider or self._runtime_bridge.name()
         session.bridge_session_key = bridge_status.metadata.get("session_key") or None
         session.bridge_run_id = bridge_status.metadata.get("run_id") or None
         transition_agent(session, "working", actor="spawner", reason="remote bridge run accepted")
@@ -4686,8 +5064,24 @@ class AgentSpawner:
             base_config.model,
         )
 
-        self._notify_cost_anomaly_spawn(tasks, model_config)
         effective_adapter_name = self._infer_adapter_name_for_provider(provider_name, model_config.model)
+        runtime_bridge = getattr(self, "_runtime_bridge", None)
+        if runtime_bridge is not None:
+            _enforce_spawner_role_policy(self, role=tasks[0].role, adapter_name=runtime_bridge.name())
+        else:
+            _enforce_spawner_role_policy(self, role=tasks[0].role, adapter_name=effective_adapter_name)
+            in_process_mgr = getattr(self, "_in_process", None)
+            if in_process_mgr is not None and getattr(self, "_backend", None) == AgentBackend.IN_PROCESS:
+                in_proc_adapter = getattr(in_process_mgr, "_adapter", self._adapter)
+                in_proc_name = _resolve_adapter_policy_name(self, in_proc_adapter)
+                _enforce_spawner_role_policy(
+                    self,
+                    role=tasks[0].role,
+                    adapter_name=in_proc_name,
+                    adapter=in_proc_adapter,
+                )
+        if runtime_bridge is None:
+            self._notify_cost_anomaly_spawn(tasks, model_config)
         provider_for_rate_limit = provider_name or effective_adapter_name
         # Local mock spawns simulate orchestration without calling external APIs;
         # only skip burst rate limiting when the resolved spawn target itself is mock.
@@ -5315,19 +5709,25 @@ class AgentSpawner:
                     if effective_mcp is not None and effective_mcp.get(key) is not None
                 )
                 if _bridge_sampling_keys:
+                    self._release_warm_pool_slot(session_id)
                     raise SamplingParamsRefusal(self._runtime_bridge.name(), _bridge_sampling_keys)
                 try:
-                    self._notify_cost_anomaly_spawn(tasks, model_config)
+                    _enforce_spawner_role_policy(self, role=session.role, adapter_name=self._runtime_bridge.name())
                     remote_spawned = self._spawn_via_runtime_bridge(
                         session=session,
+                        tasks=tasks,
                         prompt=prompt,
                         spawn_cwd=spawn_cwd,
                         model_config=model_config,
                         preferred_log_path=preferred_log_path,
                     )
+                except RoleAdapterDenied:
+                    self._release_warm_pool_slot(session_id)
+                    raise
                 except BridgeError as exc:
                     fallback_allowed = bool(self._runtime_bridge.config.extra.get("fallback_to_local", True))
                     if not fallback_allowed:
+                        self._release_warm_pool_slot(session_id)
                         raise SpawnError(f"OpenClaw bridge rejected spawn for {session_id}: {exc}") from exc
                     logger.warning(
                         "OpenClaw bridge failed before acceptance for %s, falling back to local adapter: %s",
@@ -5365,395 +5765,474 @@ class AgentSpawner:
                 disabled_providers: dict[str, bool] = {}
                 attempted: set[tuple[str | None, str, str]] = set()
                 max_attempts = max(1, len(self._router.state.providers) if self._router is not None else 1) + 2
-                while len(attempted) < max_attempts:
-                    adapter_name = self._infer_adapter_name_for_provider(provider_name, model_config.model)
-                    attempt_key = (provider_name, adapter_name, model_config.model)
-                    if attempt_key in attempted:
-                        break
-                    attempted.add(attempt_key)
+                try:
+                    while len(attempted) < max_attempts:
+                        adapter_name = self._infer_adapter_name_for_provider(provider_name, model_config.model)
+                        attempt_key = (provider_name, adapter_name, model_config.model)
+                        if attempt_key in attempted:
+                            break
+                        attempted.add(attempt_key)
 
-                    try:
-                        target_adapter = self._get_adapter_by_name(adapter_name, role=session.role)
-                    except Exception as exc:
-                        attempt_errors.append(f"{adapter_name}: {exc}")
-                        break
-
-                    # A failover that switched provider/model after the gate
-                    # above must pass the registry too: refuse rather than
-                    # start a model nobody admitted.
-                    _registry_key = (provider_name or self._adapter.name(), model_config.model)
-                    if _registry_key not in _registry_gated:
                         try:
-                            self._enforce_model_registry_gate(
-                                session_id=session_id,
-                                tasks=tasks,
-                                model_config=model_config,
-                                provider_name=provider_name,
+                            target_adapter = self._get_adapter_by_name(adapter_name, role=session.role)
+                            _enforce_spawner_role_policy(
+                                self,
+                                role=session.role,
+                                adapter_name=adapter_name,
                                 adapter=target_adapter,
-                                routing_path="spawner_failover",
                             )
-                        except SpawnError:
+                        except RoleAdapterDenied:
                             self._release_warm_pool_slot(session_id)
                             raise
-                        _registry_gated.add(_registry_key)
-
-                    # Fail loudly when sampling/endpoint overrides are
-                    # requested for an adapter that does not declare the
-                    # SUPPORTS_SAMPLING_PARAMS capability.  Silently
-                    # dropping them would run the task with parameters the
-                    # operator did not ask for, so this raises instead of
-                    # falling through to provider failover.
-                    openclaw_endpoint = None
-                    sampling_config = effective_mcp
-                    if target_adapter.name().lower() == "openclaw":
-                        sampling_config = dict(effective_mcp or {})
-                        configured_endpoint = sampling_config.pop("base_url", "")
-                        credential = sampling_config.pop("api_key_env", None)
-                        if not isinstance(configured_endpoint, str) or credential not in (None, OPENCLAW_API_KEY_ENV):
-                            raise SpawnError("OpenClaw requires its dedicated gateway credential and endpoint")
-                        openclaw_endpoint = self._openclaw_host_endpoint(model_config, configured_endpoint)
-                    ensure_sampling_params_supported(target_adapter, sampling_config)
-
-                    # Security-floor spawn preflight (#2515): refuse a
-                    # below-floor adapter binary before it receives task
-                    # context, sealing a chain-anchored receipt for the
-                    # verdict. Placed outside the inner spawn try/except so a
-                    # refusal raises out of the spawn (hard stop) instead of
-                    # falling through to alternate-provider failover.
-                    self._preflight_adapter_security_floor(adapter_name)
-
-                    # Receipt-gated admission (#2610): re-derive the adapter's
-                    # conformance evidence and refuse one that cannot present
-                    # a fresh, matching admission receipt, sealing a chain-
-                    # anchored receipt for the decision either way. Same
-                    # placement rationale as the floor preflight above.
-                    self._preflight_adapter_admission(self._adapter_admission_key(adapter_name, provider_name))
-
-                    # Capability-aware routing (#2663): anchor the profile hash
-                    # the resolved adapter presents at dispatch so replay detects
-                    # profile drift, and refuse with a signed receipt when the
-                    # task's declared capability requirements outrun that profile.
-                    # Same placement rationale as the floor preflight above: a
-                    # refusal is a hard stop, not an alternate-adapter failover.
-                    self._record_adapter_capability_selection(adapter_name, tasks)
-
-                    # Per-attempt config so a failover to a different
-                    # adapter never inherits another adapter's extras.
-                    attempt_mcp = self._mcp_config_for_adapter(target_adapter, effective_mcp)
-                    if openclaw_endpoint is not None:
-                        attempt_mcp = {**(attempt_mcp or {}), "base_url": openclaw_endpoint}
-
-                    # Wave 3 (per-agent instrumentation): tell the
-                    # openai_agents runner subprocess which task it is
-                    # working so its RunInstrumenter writes to
-                    # .sdd/runs/<run_id>/tasks/<task_id>/agents/<agent_id>/
-                    # instead of an "unknown" task bucket. Scoped to the
-                    # openai_agents adapter only: other adapters pass
-                    # mcp_config through to their own CLI flags verbatim,
-                    # and a stray top-level "task_id" key there is an
-                    # unnecessary risk for no benefit (those adapters are
-                    # not instrumented in this wave).
-                    if "openai_agents" in adapter_name and tasks:
-                        attempt_mcp = dict(attempt_mcp or {})
-                        attempt_mcp.setdefault("task_id", tasks[0].id)
-                        # Bug fix (instrumentation audit, bug 3 - "4 of 9
-                        # implement tasks have zero instrumentation"): this
-                        # spawn can carry MULTIPLE tasks in one agent
-                        # process (role-batched spawns / spawn_for_resume
-                        # with a multi-task batch). Only tagging tasks[0].id
-                        # meant every OTHER task in the batch got no
-                        # instrumentation directory at all - the runner's
-                        # singleton RunInstrumenter only ever knew about the
-                        # first task. Pass the FULL id list so the runner
-                        # can fan its JSONL writes out to every task's own
-                        # agents/<agent_id>/ directory, not just the first.
-                        all_task_ids = [t.id for t in tasks if getattr(t, "id", None)]
-                        if len(all_task_ids) > 1:
-                            attempt_mcp.setdefault("task_ids", all_task_ids)
-                        logger.info(
-                            "instrumentation task-id injection: adapter=%s primary_task_id=%s "
-                            "batch_size=%d all_task_ids=%s",
-                            adapter_name,
-                            tasks[0].id,
-                            len(tasks),
-                            all_task_ids,
-                        )
-
-                    # Inline per-role council block
-                    # (``role_model_policy.<role>.council``, parsed and
-                    # validated by ``seed_parser._parse_council``): forward
-                    # it so the runner manifest gets the same ``council``
-                    # payload the ``model: councils/<name>.yaml`` file
-                    # convention produces via ``_load_council_config``.
-                    # Scoped to the openai_agents adapter only - its runner
-                    # is the sole consumer of ``manifest.council``, and
-                    # other adapters treat unknown top-level mcp_config
-                    # keys as MCP server entries (see claude.py's
-                    # bare-servers fallback). An operator-set
-                    # ``mcp_config["council"]`` always wins (setdefault).
-                    if "openai_agents" in adapter_name:
-                        role_council = role_policy.get("council")
-                        if isinstance(role_council, dict) and role_council:
-                            attempt_mcp = dict(attempt_mcp or {})
-                            attempt_mcp.setdefault("council", role_council)
-                            logger.info(
-                                "spawn_for_tasks: role=%r inline role_model_policy council block "
-                                "forwarded into the runner manifest (candidates=%d)",
-                                tasks[0].role if tasks else None,
-                                len(role_council.get("candidates") or ()),
-                            )
-
-                    if self._policy_hook_registry is not None or openclaw_endpoint is not None:
-                        endpoint = (
-                            openclaw_endpoint
-                            if openclaw_endpoint is not None
-                            else (attempt_mcp or {}).get("base_url", "")
-                        )
-                        if not isinstance(endpoint, str):
-                            raise SpawnError("external admission cannot bind a non-string endpoint")
-                        try:
-                            self._enforce_admission_policy(
-                                session_id=session_id,
-                                subject=AdmissionSubject(
-                                    role=session.role,
-                                    adapter="openclaw" if openclaw_endpoint is not None else target_adapter.name(),
-                                    model=model_config.model,
-                                    endpoint=endpoint,
-                                    sandbox=self._admission_sandbox_tier(isolation_mode),
-                                    task_type=getattr(tasks[0].task_type, "value", str(tasks[0].task_type)),
-                                ),
-                            )
-                        except SpawnError:
-                            self._release_warm_pool_slot(session_id)
-                            raise
-
-                    # Policy refusal is outside every adapter retry handler:
-                    # failure to authorize or audit B cannot select C instead.
-                    try:
-                        # Apply OS-level resource limits to non-sandboxed spawns.
-                        self._notify_cost_anomaly_spawn(tasks, model_config)
-                        target_adapter.set_resource_limits(self._resource_limits)
-                        spawn_start = time.perf_counter()
-                        spawned_in_process = self._in_process is not None and self._backend == AgentBackend.IN_PROCESS
-                        if spawned_in_process:
-                            assert self._in_process is not None
-                            # In-process: run the adapter's subprocess via
-                            # a thread inside the current Python process
-                            fake_pid, actual_log_path = self._in_process.run(
-                                prompt=prompt,
-                                workdir=spawn_cwd,
-                                model_config=model_config,
-                                session_id=session_id,
-                                mcp_config=attempt_mcp,
-                                timeout_seconds=session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
-                            )
-                            result = SpawnResult(pid=fake_pid, log_path=actual_log_path)
-                        elif self._sandbox_session_routing_active():
-                            # oai-002 phase 2: route exec through a
-                            # SandboxSession (Docker, E2B, Modal,
-                            # plugin) - either the shared session
-                            # attached at construction or a per-spawn
-                            # session provisioned from the attached
-                            # backend (issue #2162).  The local-worktree
-                            # backend is intentionally excluded so the
-                            # existing direct-subprocess path keeps
-                            # worker-wrapper / PID semantics intact.
-                            result = self._spawn_via_sandbox_session(
-                                session_id=session_id,
-                                prompt=prompt,
-                                spawn_cwd=spawn_cwd,
-                                model_config=model_config,
-                                mcp_config=attempt_mcp,
-                                session=session,
-                                adapter=target_adapter,
-                                system_addendum=style_addendum,
-                            )
-                        elif self._sandbox is not None:
-                            result = self._spawn_in_sandbox(
-                                session_id=session_id,
-                                prompt=prompt,
-                                spawn_cwd=spawn_cwd,
-                                model_config=model_config,
-                                mcp_config=attempt_mcp,
-                                session=session,
-                                adapter=target_adapter,
-                                task_scope=max_scope,
-                                system_addendum=style_addendum,
-                            )
-                        elif self._container_mgr is not None:
-                            result = self._spawn_in_container(
-                                session_id=session_id,
-                                prompt=prompt,
-                                spawn_cwd=spawn_cwd,
-                                model_config=model_config,
-                                mcp_config=attempt_mcp,
-                                session=session,
-                                adapter=target_adapter,
-                                task_scope=max_scope,
-                                system_addendum=style_addendum,
-                            )
-                        else:
-                            # Extract budget_multiplier from task metadata
-                            # (set by retry logic when previous attempt hit budget cap).
-                            _budget_mult = max(float(t.metadata.get("budget_multiplier", 1.0)) for t in tasks)
-                            # Explicit per-task max_turns override (Task.max_turns):
-                            # thread it to the adapter as explicit_max_turns, but
-                            # only when its spawn() signature accepts the
-                            # parameter. Adapters without support keep their own
-                            # auto-computed turn budget; warn so the operator
-                            # knows the cap was not applied. When several grouped
-                            # tasks carry a value the largest wins, mirroring
-                            # budget_multiplier above.
-                            _extra_spawn_kwargs: dict[str, Any] = {}
-                            _spawn_params = inspect.signature(target_adapter.spawn).parameters
-                            _explicit_turns = max((t.max_turns for t in tasks if t.max_turns is not None), default=None)
-                            if _explicit_turns is not None:
-                                if "explicit_max_turns" in _spawn_params:
-                                    _extra_spawn_kwargs["explicit_max_turns"] = _explicit_turns
-                                else:
-                                    logger.warning(
-                                        "Adapter %s spawn() does not accept explicit_max_turns; "
-                                        "task max_turns=%d ignored, falling back to adapter-computed turns",
-                                        adapter_name,
-                                        _explicit_turns,
-                                    )
-                            # Task identity for adapters that brand their
-                            # output per task (log attribution, per-task
-                            # behaviour). Grouped spawns are led by their
-                            # first task, the same order the prompt lists
-                            # them in.
-                            if "task_id" in _spawn_params:
-                                _extra_spawn_kwargs["task_id"] = tasks[0].id
-                            if "task_title" in _spawn_params:
-                                _extra_spawn_kwargs["task_title"] = tasks[0].title
-                            if "task_titles" in _spawn_params:
-                                _extra_spawn_kwargs["task_titles"] = [t.title for t in tasks]
-                            # Issue #1797: hand the attested attachments to the
-                            # adapter. Only passed when something was declared,
-                            # so an unattached spawn calls exactly the argument
-                            # list it always did. A capable adapter inlines the
-                            # bytes; an incapable one raises CapabilityRefusal
-                            # from its own spawn() before launching a process.
-                            # An adapter whose spawn() predates the parameter
-                            # cannot carry them at all, and dropping them
-                            # silently is the failure this wiring exists to
-                            # remove - so that refuses here instead.
-                            if _attachments is not None:
-                                if "multimodal_context" not in _spawn_params:
-                                    raise AttachmentDispatchError(
-                                        f"adapter {adapter_name!r} cannot carry attachments: its spawn() "
-                                        "does not accept multimodal_context. Use a multimodal-capable "
-                                        "adapter (claude, gemini) or drop the attachments."
-                                    )
-                                _extra_spawn_kwargs["multimodal_context"] = _attachments.context
-                            # Cacheable prefix extraction is deferred to adapters
-                            # that support provider-specific caching.
-                            result = target_adapter.spawn(
-                                prompt=prompt,
-                                workdir=spawn_cwd,
-                                model_config=model_config,
-                                session_id=session_id,
-                                mcp_config=attempt_mcp,
-                                timeout_seconds=session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
-                                task_scope=max_scope,
-                                budget_multiplier=_budget_mult,
-                                system_addendum=style_addendum,
-                                **_extra_spawn_kwargs,
-                            )
-                        spawn_duration = time.perf_counter() - spawn_start
-                        agent_spawn_duration.labels(adapter=provider_name or adapter_name).observe(spawn_duration)
-                        self._adapter_health.record_success(adapter_name, latency_ms=spawn_duration * 1000)
-                        if provider_name is not None:
-                            session.provider = provider_name
-                        elif self._router and self._router.state.providers:
-                            session.provider = adapter_name
-                        else:
-                            session.provider = None
-                        session.model_vendor = getattr(target_adapter, "model_vendor", "") or ""
-                        session.model_config = model_config
-                        if openclaw_endpoint is not None:
-                            session.endpoint_adapter_name = "openclaw"
-                            session.endpoint_model = model_config.model
-                            session.endpoint_base_url = openclaw_endpoint
-                        break
-                    except RateLimitError as exc:
-                        attempt_errors.append(f"{adapter_name}: {exc}")
-                        self._adapter_health.record_failure(adapter_name)
-                        logger.warning(
-                            "Rate-limit detected for provider=%s adapter=%s; retrying with alternate provider",
-                            provider_name or adapter_name,
-                            adapter_name,
-                        )
-                        if self._router is None or provider_name is None:
-                            continue
-                        provider_cfg = self._router.state.providers.get(provider_name)
-                        if provider_cfg is not None:
-                            provider_cfg.health.status = ProviderHealthStatus.RATE_LIMITED
-                            if provider_name not in disabled_providers:
-                                disabled_providers[provider_name] = provider_cfg.available
-                            provider_cfg.available = False
-                        try:
-                            decision = self._router.select_provider_for_task(tasks[0], base_config=model_config)
-                            provider_name = decision.provider
-                            model_config = decision.model_config
-                        except RouterError:
-                            provider_name = None
-                    except Exception as exc:
-                        categorized = classify_spawn_error(exc, provider=provider_name)
-                        # Re-derive the failure reason from the runner's own
-                        # per-session log instead of trusting str(exc), which
-                        # for fast-exit-probe failures (adapters/base.py)
-                        # only ever embeds the log's LAST LINE - see
-                        # extract_error_aware_reason()'s module docstring
-                        # and work/bernstein/proofs/d2/minimax/FAIL-NOTE.md.
-                        diagnosed_reason = _diagnose_spawn_failure(session_id, spawn_cwd, adapter_name, exc)
-                        attempt_errors.append(f"{adapter_name}: {diagnosed_reason}")
-
-                        # Fail-fast for permanent and operator-fix errors - no
-                        # point trying alternate providers when the binary is
-                        # missing or credentials are invalid.
-                        if categorized.retry_strategy in (
-                            RetryStrategy.NO_RETRY,
-                            RetryStrategy.RETRY_AFTER_FIX,
-                        ):
-                            logger.warning(
-                                "Spawn failure is non-retryable (strategy=%s session=%s adapter=%s): %s",
-                                categorized.retry_strategy.value,
-                                session_id,
-                                adapter_name,
-                                diagnosed_reason,
-                            )
-                            self._adapter_health.record_failure(adapter_name)
+                        except Exception as exc:
+                            attempt_errors.append(f"{adapter_name}: {exc}")
                             break
 
-                        self._adapter_health.record_failure(adapter_name)
-                        logger.warning(
-                            "Agent spawn failed (session=%s provider=%s adapter=%s strategy=%s): %s",
-                            session_id,
-                            provider_name,
-                            adapter_name,
-                            categorized.retry_strategy.value,
-                            diagnosed_reason,
-                        )
-                        if self._router is None or provider_name is None:
-                            continue
-                        provider_cfg = self._router.state.providers.get(provider_name)
-                        if provider_cfg is not None:
-                            self._router.update_provider_health(provider_name, success=False)
-                            if provider_name not in disabled_providers:
-                                disabled_providers[provider_name] = provider_cfg.available
-                            provider_cfg.available = False
-                        try:
-                            decision = self._router.select_provider_for_task(tasks[0], base_config=model_config)
-                            provider_name = decision.provider
-                            model_config = decision.model_config
-                        except RouterError:
-                            provider_name = None
+                        # A failover that switched provider/model after the gate
+                        # above must pass the registry too: refuse rather than
+                        # start a model nobody admitted.
+                        _registry_key = (provider_name or self._adapter.name(), model_config.model)
+                        if _registry_key not in _registry_gated:
+                            try:
+                                self._enforce_model_registry_gate(
+                                    session_id=session_id,
+                                    tasks=tasks,
+                                    model_config=model_config,
+                                    provider_name=provider_name,
+                                    adapter=target_adapter,
+                                    routing_path="spawner_failover",
+                                )
+                            except SpawnError:
+                                self._release_warm_pool_slot(session_id)
+                                raise
+                            _registry_gated.add(_registry_key)
 
-                for prov, was_available in disabled_providers.items():
-                    provider_cfg = self._router.state.providers.get(prov) if self._router is not None else None
-                    if provider_cfg is not None:
-                        provider_cfg.available = was_available
+                        # Fail loudly when sampling/endpoint overrides are
+                        # requested for an adapter that does not declare the
+                        # SUPPORTS_SAMPLING_PARAMS capability.  Silently
+                        # dropping them would run the task with parameters the
+                        # operator did not ask for, so this raises instead of
+                        # falling through to provider failover.
+                        openclaw_endpoint = None
+                        sampling_config = effective_mcp
+                        if target_adapter.name().lower() == "openclaw":
+                            sampling_config = dict(effective_mcp or {})
+                            configured_endpoint = sampling_config.pop("base_url", "")
+                            credential = sampling_config.pop("api_key_env", None)
+                            if not isinstance(configured_endpoint, str) or credential not in (
+                                None,
+                                OPENCLAW_API_KEY_ENV,
+                            ):
+                                raise SpawnError("OpenClaw requires its dedicated gateway credential and endpoint")
+                            openclaw_endpoint = self._openclaw_host_endpoint(model_config, configured_endpoint)
+                        ensure_sampling_params_supported(target_adapter, sampling_config)
+
+                        # Security-floor spawn preflight (#2515): refuse a
+                        # below-floor adapter binary before it receives task
+                        # context, sealing a chain-anchored receipt for the
+                        # verdict. Placed outside the inner spawn try/except so a
+                        # refusal raises out of the spawn (hard stop) instead of
+                        # falling through to alternate-provider failover.
+                        self._preflight_adapter_security_floor(adapter_name)
+
+                        # Receipt-gated admission (#2610): re-derive the adapter's
+                        # conformance evidence and refuse one that cannot present
+                        # a fresh, matching admission receipt, sealing a chain-
+                        # anchored receipt for the decision either way. Same
+                        # placement rationale as the floor preflight above.
+                        self._preflight_adapter_admission(self._adapter_admission_key(adapter_name, provider_name))
+
+                        # Capability-aware routing (#2663): anchor the profile hash
+                        # the resolved adapter presents at dispatch so replay detects
+                        # profile drift, and refuse with a signed receipt when the
+                        # task's declared capability requirements outrun that profile.
+                        # Same placement rationale as the floor preflight above: a
+                        # refusal is a hard stop, not an alternate-adapter failover.
+                        self._record_adapter_capability_selection(adapter_name, tasks)
+
+                        # Per-attempt config so a failover to a different
+                        # adapter never inherits another adapter's extras.
+                        attempt_mcp = self._mcp_config_for_adapter(target_adapter, effective_mcp)
+                        if openclaw_endpoint is not None:
+                            attempt_mcp = {**(attempt_mcp or {}), "base_url": openclaw_endpoint}
+
+                        # Wave 3 (per-agent instrumentation): tell the
+                        # openai_agents runner subprocess which task it is
+                        # working so its RunInstrumenter writes to
+                        # .sdd/runs/<run_id>/tasks/<task_id>/agents/<agent_id>/
+                        # instead of an "unknown" task bucket. Scoped to the
+                        # openai_agents adapter only: other adapters pass
+                        # mcp_config through to their own CLI flags verbatim,
+                        # and a stray top-level "task_id" key there is an
+                        # unnecessary risk for no benefit (those adapters are
+                        # not instrumented in this wave).
+                        if "openai_agents" in adapter_name and tasks:
+                            attempt_mcp = dict(attempt_mcp or {})
+                            attempt_mcp.setdefault("task_id", tasks[0].id)
+                            # Bug fix (instrumentation audit, bug 3 - "4 of 9
+                            # implement tasks have zero instrumentation"): this
+                            # spawn can carry MULTIPLE tasks in one agent
+                            # process (role-batched spawns / spawn_for_resume
+                            # with a multi-task batch). Only tagging tasks[0].id
+                            # meant every OTHER task in the batch got no
+                            # instrumentation directory at all - the runner's
+                            # singleton RunInstrumenter only ever knew about the
+                            # first task. Pass the FULL id list so the runner
+                            # can fan its JSONL writes out to every task's own
+                            # agents/<agent_id>/ directory, not just the first.
+                            all_task_ids = [t.id for t in tasks if getattr(t, "id", None)]
+                            if len(all_task_ids) > 1:
+                                attempt_mcp.setdefault("task_ids", all_task_ids)
+                            logger.info(
+                                "instrumentation task-id injection: adapter=%s primary_task_id=%s "
+                                "batch_size=%d all_task_ids=%s",
+                                adapter_name,
+                                tasks[0].id,
+                                len(tasks),
+                                all_task_ids,
+                            )
+
+                        # Inline per-role council block
+                        # (``role_model_policy.<role>.council``, parsed and
+                        # validated by ``seed_parser._parse_council``): forward
+                        # it so the runner manifest gets the same ``council``
+                        # payload the ``model: councils/<name>.yaml`` file
+                        # convention produces via ``_load_council_config``.
+                        # Scoped to the openai_agents adapter only - its runner
+                        # is the sole consumer of ``manifest.council``, and
+                        # other adapters treat unknown top-level mcp_config
+                        # keys as MCP server entries (see claude.py's
+                        # bare-servers fallback). An operator-set
+                        # ``mcp_config["council"]`` always wins (setdefault).
+                        if "openai_agents" in adapter_name:
+                            role_council = role_policy.get("council")
+                            if isinstance(role_council, dict) and role_council:
+                                attempt_mcp = dict(attempt_mcp or {})
+                                attempt_mcp.setdefault("council", role_council)
+                                logger.info(
+                                    "spawn_for_tasks: role=%r inline role_model_policy council block "
+                                    "forwarded into the runner manifest (candidates=%d)",
+                                    tasks[0].role if tasks else None,
+                                    len(role_council.get("candidates") or ()),
+                                )
+
+                        if self._policy_hook_registry is not None or openclaw_endpoint is not None:
+                            endpoint = (
+                                openclaw_endpoint
+                                if openclaw_endpoint is not None
+                                else (attempt_mcp or {}).get("base_url", "")
+                            )
+                            if not isinstance(endpoint, str):
+                                raise SpawnError("external admission cannot bind a non-string endpoint")
+                            try:
+                                self._enforce_admission_policy(
+                                    session_id=session_id,
+                                    subject=AdmissionSubject(
+                                        role=session.role,
+                                        adapter="openclaw" if openclaw_endpoint is not None else target_adapter.name(),
+                                        model=model_config.model,
+                                        endpoint=endpoint,
+                                        sandbox=self._admission_sandbox_tier(isolation_mode),
+                                        task_type=getattr(tasks[0].task_type, "value", str(tasks[0].task_type)),
+                                    ),
+                                )
+                            except SpawnError:
+                                self._release_warm_pool_slot(session_id)
+                                raise
+
+                        # Policy refusal is outside every adapter retry handler:
+                        # failure to authorize or audit B cannot select C instead.
+                        from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
+
+                        spawned_in_process = self._in_process is not None and self._backend == AgentBackend.IN_PROCESS
+                        direct_spawn = not (
+                            spawned_in_process
+                            or self._sandbox_session_routing_active()
+                            or self._sandbox is not None
+                            or self._container_mgr is not None
+                        )
+                        # Only direct subprocess spawns currently consume retry budgets.
+                        _budget_mult = (
+                            max(float(t.metadata.get("budget_multiplier", 1.0)) for t in tasks) if direct_spawn else 1.0
+                        )
+                        recording_adapter = target_adapter
+                        recording_name = adapter_name
+                        local_options = direct_spawn or spawned_in_process
+                        _resolved_spawn_params: dict[str, Any] = {
+                            "effort": model_config.effort,
+                            "timeout_seconds": session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
+                        }
+                        if spawned_in_process:
+                            recording_adapter = getattr(self._in_process, "_adapter", self._adapter)
+                            recording_name = _resolve_adapter_policy_name(self, recording_adapter)
+                        elif direct_spawn:
+                            _resolved_spawn_params.update(task_scope=max_scope, budget_multiplier=_budget_mult)
+                        if local_options:
+                            _resolved_spawn_params.update(_numeric_sampling(attempt_mcp))
+                        if direct_spawn:
+                            cap = _task_turn_override(target_adapter, tasks)
+                            if cap is not None:
+                                _resolved_spawn_params["explicit_max_turns"] = cap
+                        _spawn_call_record = (
+                            self._begin_spawn_model_call(
+                                session,
+                                adapter=recording_adapter,
+                                adapter_id=recording_name,
+                                model=model_config.model,
+                                parameters=_resolved_spawn_params,
+                                input_text=prompt,
+                                check_dispatch=partial(
+                                    _check_dispatch_options, recording_adapter, _resolved_spawn_params
+                                )
+                                if local_options
+                                else partial(_check_fixed_dispatch, _resolved_spawn_params),
+                            )
+                            if isinstance(getattr(self, "_workdir", None), Path)
+                            else None
+                        )
+                        session.model_call_id = _spawn_call_record.id if _spawn_call_record is not None else ""
+                        execution_options = (
+                            _spawn_call_record.parameters
+                            if local_options and _spawn_call_record is not None
+                            else _resolved_spawn_params
+                        )
+                        attempt_model = (
+                            replace(model_config, effort=execution_options["effort"]) if local_options else model_config
+                        )
+                        try:
+                            # Apply OS-level resource limits to non-sandboxed spawns.
+                            spawned_in_process = (
+                                self._in_process is not None and self._backend == AgentBackend.IN_PROCESS
+                            )
+                            if spawned_in_process:
+                                assert self._in_process is not None
+                                in_proc_adapter = getattr(self._in_process, "_adapter", self._adapter)
+                                in_proc_name = _resolve_adapter_policy_name(self, in_proc_adapter)
+                                _enforce_spawner_role_policy(
+                                    self,
+                                    role=session.role,
+                                    adapter_name=in_proc_name,
+                                    adapter=in_proc_adapter,
+                                )
+                            self._notify_cost_anomaly_spawn(tasks, attempt_model)
+                            target_adapter.set_resource_limits(self._resource_limits)
+                            spawn_start = time.perf_counter()
+                            if spawned_in_process:
+                                assert self._in_process is not None
+                                # In-process: run the adapter's subprocess via
+                                # a thread inside the current Python process
+                                fake_pid, actual_log_path = self._in_process.run(
+                                    prompt=prompt,
+                                    workdir=spawn_cwd,
+                                    model_config=attempt_model,
+                                    session_id=session_id,
+                                    mcp_config=_dispatch_sampling(attempt_mcp, execution_options),
+                                    timeout_seconds=execution_options["timeout_seconds"],
+                                )
+                                result = SpawnResult(pid=fake_pid, log_path=actual_log_path)
+                            elif self._sandbox_session_routing_active():
+                                # oai-002 phase 2: route exec through a
+                                # SandboxSession (Docker, E2B, Modal,
+                                # plugin) - either the shared session
+                                # attached at construction or a per-spawn
+                                # session provisioned from the attached
+                                # backend (issue #2162).  The local-worktree
+                                # backend is intentionally excluded so the
+                                # existing direct-subprocess path keeps
+                                # worker-wrapper / PID semantics intact.
+                                result = self._spawn_via_sandbox_session(
+                                    session_id=session_id,
+                                    prompt=prompt,
+                                    spawn_cwd=spawn_cwd,
+                                    model_config=model_config,
+                                    mcp_config=attempt_mcp,
+                                    session=session,
+                                    adapter=target_adapter,
+                                    system_addendum=style_addendum,
+                                )
+                            elif self._sandbox is not None:
+                                result = self._spawn_in_sandbox(
+                                    session_id=session_id,
+                                    prompt=prompt,
+                                    spawn_cwd=spawn_cwd,
+                                    model_config=model_config,
+                                    mcp_config=attempt_mcp,
+                                    session=session,
+                                    adapter=target_adapter,
+                                    task_scope=max_scope,
+                                    system_addendum=style_addendum,
+                                )
+                            elif self._container_mgr is not None:
+                                result = self._spawn_in_container(
+                                    session_id=session_id,
+                                    prompt=prompt,
+                                    spawn_cwd=spawn_cwd,
+                                    model_config=model_config,
+                                    mcp_config=attempt_mcp,
+                                    session=session,
+                                    adapter=target_adapter,
+                                    task_scope=max_scope,
+                                    system_addendum=style_addendum,
+                                )
+                            else:
+                                _extra_spawn_kwargs: dict[str, Any] = {}
+                                _spawn_params = inspect.signature(target_adapter.spawn).parameters
+                                if "explicit_max_turns" in execution_options:
+                                    _extra_spawn_kwargs["explicit_max_turns"] = execution_options["explicit_max_turns"]
+                                # Task identity for adapters that brand their
+                                # output per task (log attribution, per-task
+                                # behaviour). Grouped spawns are led by their
+                                # first task, the same order the prompt lists
+                                # them in.
+                                if "task_id" in _spawn_params:
+                                    _extra_spawn_kwargs["task_id"] = tasks[0].id
+                                if "task_title" in _spawn_params:
+                                    _extra_spawn_kwargs["task_title"] = tasks[0].title
+                                if "task_titles" in _spawn_params:
+                                    _extra_spawn_kwargs["task_titles"] = [t.title for t in tasks]
+                                # Issue #1797: hand the attested attachments to the
+                                # adapter. Only passed when something was declared,
+                                # so an unattached spawn calls exactly the argument
+                                # list it always did. A capable adapter inlines the
+                                # bytes; an incapable one raises CapabilityRefusal
+                                # from its own spawn() before launching a process.
+                                # An adapter whose spawn() predates the parameter
+                                # cannot carry them at all, and dropping them
+                                # silently is the failure this wiring exists to
+                                # remove - so that refuses here instead.
+                                if _attachments is not None:
+                                    if "multimodal_context" not in _spawn_params:
+                                        raise AttachmentDispatchError(
+                                            f"adapter {adapter_name!r} cannot carry attachments: its spawn() "
+                                            "does not accept multimodal_context. Use a multimodal-capable "
+                                            "adapter (claude, gemini) or drop the attachments."
+                                        )
+                                    _extra_spawn_kwargs["multimodal_context"] = _attachments.context
+                                # Cacheable prefix extraction is deferred to adapters
+                                # that support provider-specific caching.
+                                result = target_adapter.spawn(
+                                    prompt=prompt,
+                                    workdir=spawn_cwd,
+                                    model_config=attempt_model,
+                                    session_id=session_id,
+                                    mcp_config=_dispatch_sampling(attempt_mcp, execution_options),
+                                    timeout_seconds=execution_options["timeout_seconds"],
+                                    task_scope=execution_options["task_scope"],
+                                    budget_multiplier=execution_options["budget_multiplier"],
+                                    system_addendum=style_addendum,
+                                    **_extra_spawn_kwargs,
+                                )
+                            spawn_duration = time.perf_counter() - spawn_start
+                            agent_spawn_duration.labels(adapter=provider_name or adapter_name).observe(spawn_duration)
+                            self._adapter_health.record_success(adapter_name, latency_ms=spawn_duration * 1000)
+                            if provider_name is not None:
+                                session.provider = provider_name
+                            elif self._router and self._router.state.providers:
+                                session.provider = adapter_name
+                            else:
+                                session.provider = None
+                            session.model_vendor = getattr(recording_adapter, "model_vendor", "") or ""
+                            session.model_config = attempt_model
+                            if local_options:
+                                session.timeout_s = execution_options["timeout_seconds"]
+                            if openclaw_endpoint is not None:
+                                session.endpoint_adapter_name = "openclaw"
+                                session.endpoint_model = model_config.model
+                                session.endpoint_base_url = openclaw_endpoint
+                            break
+                        except RateLimitError as exc:
+                            if _spawn_call_record is not None and isinstance(getattr(self, "_workdir", None), Path):
+                                finalize_session_model_call_on_cleanup(
+                                    self._workdir / ".sdd",
+                                    session,
+                                    error=f"{type(exc).__name__}: {exc}",
+                                )
+                            attempt_errors.append(f"{adapter_name}: {exc}")
+                            self._adapter_health.record_failure(adapter_name)
+                            logger.warning(
+                                "Rate-limit detected for provider=%s adapter=%s; retrying with alternate provider",
+                                provider_name or adapter_name,
+                                adapter_name,
+                            )
+                            if self._router is None or provider_name is None:
+                                continue
+                            provider_cfg = self._router.state.providers.get(provider_name)
+                            if provider_cfg is not None:
+                                provider_cfg.health.status = ProviderHealthStatus.RATE_LIMITED
+                                if provider_name not in disabled_providers:
+                                    disabled_providers[provider_name] = provider_cfg.available
+                                provider_cfg.available = False
+                            try:
+                                decision = self._router.select_provider_for_task(tasks[0], base_config=model_config)
+                                provider_name = decision.provider
+                                model_config = decision.model_config
+                            except RouterError:
+                                provider_name = None
+                        except RoleAdapterDenied:
+                            self._release_warm_pool_slot(session_id)
+                            raise
+                        except Exception as exc:
+                            if _spawn_call_record is not None and isinstance(getattr(self, "_workdir", None), Path):
+                                finalize_session_model_call_on_cleanup(
+                                    self._workdir / ".sdd",
+                                    session,
+                                    error=f"{type(exc).__name__}: {exc}",
+                                )
+                            categorized = classify_spawn_error(exc, provider=provider_name)
+                            # Re-derive the failure reason from the runner's own
+                            # per-session log instead of trusting str(exc), which
+                            # for fast-exit-probe failures (adapters/base.py)
+                            # only ever embeds the log's LAST LINE - see
+                            # extract_error_aware_reason()'s module docstring
+                            # and work/bernstein/proofs/d2/minimax/FAIL-NOTE.md.
+                            diagnosed_reason = _diagnose_spawn_failure(session_id, spawn_cwd, adapter_name, exc)
+                            attempt_errors.append(f"{adapter_name}: {diagnosed_reason}")
+
+                            # Fail-fast for permanent and operator-fix errors - no
+                            # point trying alternate providers when the binary is
+                            # missing or credentials are invalid.
+                            if categorized.retry_strategy in (
+                                RetryStrategy.NO_RETRY,
+                                RetryStrategy.RETRY_AFTER_FIX,
+                            ):
+                                logger.warning(
+                                    "Spawn failure is non-retryable (strategy=%s session=%s adapter=%s): %s",
+                                    categorized.retry_strategy.value,
+                                    session_id,
+                                    adapter_name,
+                                    diagnosed_reason,
+                                )
+                                self._adapter_health.record_failure(adapter_name)
+                                break
+
+                            self._adapter_health.record_failure(adapter_name)
+                            logger.warning(
+                                "Agent spawn failed (session=%s provider=%s adapter=%s strategy=%s): %s",
+                                session_id,
+                                provider_name,
+                                adapter_name,
+                                categorized.retry_strategy.value,
+                                diagnosed_reason,
+                            )
+                            if self._router is None or provider_name is None:
+                                continue
+                            provider_cfg = self._router.state.providers.get(provider_name)
+                            if provider_cfg is not None:
+                                self._router.update_provider_health(provider_name, success=False)
+                                if provider_name not in disabled_providers:
+                                    disabled_providers[provider_name] = provider_cfg.available
+                                provider_cfg.available = False
+                            try:
+                                decision = self._router.select_provider_for_task(tasks[0], base_config=model_config)
+                                provider_name = decision.provider
+                                model_config = decision.model_config
+                            except RouterError:
+                                provider_name = None
+                finally:
+                    for prov, was_available in disabled_providers.items():
+                        provider_cfg = self._router.state.providers.get(prov) if self._router is not None else None
+                        if provider_cfg is not None:
+                            provider_cfg.available = was_available
 
                 if result is None:
                     error_text = "; ".join(attempt_errors) or "no viable spawn attempts"
@@ -5829,39 +6308,7 @@ class AgentSpawner:
             if not remote_spawned and session.container_id is None and session.id not in self._sandbox_exec_handles:
                 self._capture_session_execution(session, in_process=spawned_in_process, adapter=target_adapter)
 
-            # Create and persist the initial trace
-            # Serialize task fields to JSON-safe types (convert Enums to their values)
-            import dataclasses
-
-            def _task_to_dict(t: Task) -> dict[str, Any]:
-                d: dict[str, Any] = {}
-                for fld in dataclasses.fields(t):
-                    val: Any = getattr(t, fld.name)
-                    if hasattr(val, "value"):  # Enum
-                        val = val.value
-                    elif isinstance(val, list):
-                        val = [v.value if hasattr(v, "value") else v for v in cast("list[Any]", val)]
-                    d[fld.name] = val
-                return d
-
-            task_snapshots: list[dict[str, Any]] = [_task_to_dict(t) for t in tasks]
-            trace = new_trace(
-                session_id=session_id,
-                task_ids=[t.id for t in tasks],
-                role=role,
-                model=model_config.model,
-                effort=model_config.effort,
-                log_path=session.log_path,
-                task_snapshots=task_snapshots,
-            )
-            # Stamp the per-section context receipt on the trace so the
-            # persisted record carries the same fingerprint as the session.
-            trace.context_receipt = session.context_receipt
-            self._traces[session_id] = trace
-            try:
-                self._trace_store.write(trace)
-            except Exception as exc:
-                logger.warning("Failed to write initial trace for %s: %s", session_id, exc)
+            self._persist_initial_trace(session, tasks)
 
             # Record persistent-agent step for each task if adapter is persistent
             for _t in tasks:
@@ -6054,7 +6501,7 @@ class AgentSpawner:
         """
         if not tasks:
             raise ValueError("Cannot resume with empty task list")
-        if self._policy_hook_registry is not None:
+        if getattr(self, "_policy_hook_registry", None) is not None:
             raise SpawnError("external admission cannot bind executor subject for crash resume")
 
         # Sovereign posture drift gate (#2518): the resume path goes straight to
@@ -6063,6 +6510,14 @@ class AgentSpawner:
         # drifted. A hard stop (``PostureDriftRefusal``), same as the main path.
         self._preflight_posture_drift()
         resume_adapter = self._adapter
+        resume_adapter_name = getattr(self, "_adapter_registry_name", None) or resume_adapter.name()
+        for resume_role in dict.fromkeys(t.role for t in tasks):
+            _enforce_spawner_role_policy(
+                self,
+                role=resume_role,
+                adapter_name=resume_adapter_name,
+                adapter=resume_adapter,
+            )
 
         # Build resume context prefix
         files_list = "\n".join(f"  - {f}" for f in changed_files) if changed_files else "  (none)"
@@ -6216,6 +6671,17 @@ class AgentSpawner:
         # agent must attribute its output to the task it continues.
         _resume_extra: dict[str, Any] = {}
         _resume_params = inspect.signature(resume_adapter.spawn).parameters
+        accepts_extra = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _resume_params.values())
+        resume_options: dict[str, Any] = {
+            "effort": model_config.effort,
+            "timeout_seconds": session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
+            "task_scope": resume_scope,
+        }
+        if accepts_extra or "budget_multiplier" in _resume_params:
+            resume_options["budget_multiplier"] = 1.0
+        cap = _task_turn_override(resume_adapter, tasks)
+        if cap is not None:
+            resume_options["explicit_max_turns"] = cap
         if "task_id" in _resume_params:
             _resume_extra["task_id"] = tasks[0].id
         if "task_title" in _resume_params:
@@ -6272,18 +6738,49 @@ class AgentSpawner:
                 raise SpawnError(
                     f"Cannot hand preserved worktree {preserved_path} to resume session {session_id}: {exc}"
                 ) from exc
+        from bernstein.core.cost.model_call_ledger import begin_adapter_call, finalize_session_model_call_on_cleanup
+
         try:
+            record = begin_adapter_call(
+                self._workdir / ".sdd",
+                adapter=resume_adapter,
+                capability_id=f"agent.{session.role}" if session.role else "agent.spawn",
+                adapter_id=resume_adapter.name(),
+                model=model_config.model,
+                parameters=resume_options,
+                check_dispatch=lambda normalized: _check_dispatch_options(
+                    resume_adapter,
+                    resume_options,
+                    normalized,
+                    accepts_sampling=accepts_extra or "mcp_config" in _resume_params,
+                ),
+                input_text=prompt,
+            )
+            session.model_call_id = record.id
+            execution_options = record.parameters
+            attempt_model = replace(model_config, effort=execution_options["effort"])
+            for key in ("budget_multiplier", "explicit_max_turns"):
+                if key in execution_options:
+                    _resume_extra[key] = execution_options[key]
+            sampling = _numeric_sampling(execution_options)
+            if sampling:
+                _resume_extra["mcp_config"] = sampling
             result = resume_adapter.spawn(
                 prompt=prompt,
                 workdir=worktree_path,
-                model_config=model_config,
+                model_config=attempt_model,
                 session_id=session_id,
-                timeout_seconds=session.timeout_s or DEFAULT_TIMEOUT_SECONDS,
-                task_scope=resume_scope,
+                timeout_seconds=execution_options["timeout_seconds"],
+                task_scope=execution_options["task_scope"],
                 system_addendum=_resume_addendum,
                 **_resume_extra,
             )
-        except BaseException:
+            session.model_config = attempt_model
+            session.timeout_s = execution_options["timeout_seconds"]
+        except BaseException as exc:
+            finalize_session_model_call_on_cleanup(
+                self._workdir / ".sdd", session, error=f"{type(exc).__name__}: {exc}"
+            )
             if owner is not None and worktree_path != preserved_path:
                 try:
                     owner.adopt(worktree_path, preserved_path.name)
@@ -6316,6 +6813,7 @@ class AgentSpawner:
             self._procs[session_id] = result.proc  # type: ignore[assignment]
 
         self._capture_session_execution(session, in_process=False, adapter=resume_adapter)
+        self._persist_initial_trace(session, tasks)
 
         # Track worktree so reap_completed_agent can merge+clean up
         self._worktree_paths[session_id] = worktree_path
@@ -6366,6 +6864,7 @@ class AgentSpawner:
             SpawnResult with PID and log path.
         """
         assert self._container_mgr is not None
+        _enforce_spawner_role_policy(self, role=session.role, adapter_name=adapter.name(), adapter=adapter)
 
         from bernstein.core.agents.spawner_env import build_spawner_env
 
@@ -6496,6 +6995,7 @@ class AgentSpawner:
                 the graceful, surfaced-and-audited downgrade instead.
         """
         assert self._sandbox is not None
+        _enforce_spawner_role_policy(self, role=session.role, adapter_name=adapter.name(), adapter=adapter)
 
         from bernstein.core.agents.spawner_env import build_spawner_env
 
@@ -6627,6 +7127,7 @@ class AgentSpawner:
             the :class:`SandboxExecHandle` stored in
             ``_sandbox_exec_handles``.
         """
+        _enforce_spawner_role_policy(self, role=session.role, adapter_name=adapter.name(), adapter=adapter)
         sbx_session: SandboxSession
         owned = False
         if self._sandbox_session is not None:
@@ -7417,7 +7918,12 @@ class AgentSpawner:
             if record.completed:
                 return False
             if in_process:
-                return handle.thread.is_alive() if handle is not None else True
+                if handle is None or handle.thread.is_alive():
+                    return True
+                if handle.exit_code is not None:
+                    session.exit_code = handle.exit_code
+                session.log_path = str(handle.log_path)
+                return False
             if proc is not None:
                 code = proc.poll()
                 if code is not None:
@@ -7431,7 +7937,6 @@ class AgentSpawner:
 
         def cleanup() -> None:
             if in_process and handle is not None and owner is not None:
-                session.exit_code = handle.exit_code
                 owner._cleanup_observed(session.id, handle)
             if proc is not None and self._procs.get(session.id) is proc:
                 self._procs.pop(session.id)
@@ -7548,23 +8053,40 @@ class AgentSpawner:
         Args:
             session: Agent session to kill.
         """
+        if session.status == "dead" and session.finish_reason == "kill_requested" and session.model_call_id:
+            # The previous stop completed even if its ledger write failed.
+            # Recover a retained result without signaling the old PID again.
+            marker = self._workdir / ".sdd" / "runtime" / "completed" / session.id
+            outcome = self.completion_marker_outcome(session, marker)
+            if outcome is not None:
+                if self._finalize_cleanup_call(session, outcome=outcome):
+                    with suppress(OSError):
+                        marker.unlink()
+                return
+        self.kill_with_model_call_outcome(session, None)
+
+    def kill_with_model_call_outcome(self, session: AgentSession, outcome: _CompletionMarkerOutcome | None) -> bool:
+        """Stop the session and report whether a supplied provider result was persisted."""
         if session.runtime_backend == "openclaw":
-            self._kill_openclaw(session)
-            return
+            return self._kill_openclaw(session, model_call_outcome=outcome)
+        return self._kill_local(session, model_call_outcome=outcome)
 
-        self._kill_local(session)
-
-    def _kill_openclaw(self, session: AgentSession) -> None:
+    def _kill_openclaw(
+        self, session: AgentSession, *, model_call_outcome: _CompletionMarkerOutcome | None = None
+    ) -> bool:
         """Kill an agent running on the OpenClaw remote bridge."""
         try:
             self._bridge_cancel(session)
         except BridgeError as exc:
             logger.warning("OpenClaw cancellation failed for %s: %s", session.id, exc)
-        self._transition_to_dead(
-            session, "remote bridge kill requested", "remote runtime cancellation requested by orchestrator"
+        return self._transition_to_dead(
+            session,
+            "remote bridge kill requested",
+            "remote runtime cancellation requested by orchestrator",
+            model_call_outcome=model_call_outcome,
         )
 
-    def _kill_local(self, session: AgentSession) -> None:
+    def _kill_local(self, session: AgentSession, *, model_call_outcome: _CompletionMarkerOutcome | None = None) -> bool:
         """Kill a locally-running agent (container, in-process, or PID)."""
         # Sandbox-session-routed agents have no local PID; cancel the
         # future on its owning loop instead.
@@ -7576,12 +8098,12 @@ class AgentSpawner:
             # cancelled agent never leaves its container behind. No-op
             # when the exec-done callback already destroyed it.
             self._destroy_sandbox_session(session.id)
-            self._transition_to_dead(
+            return self._transition_to_dead(
                 session,
                 "kill requested",
                 "sandbox session exec cancellation requested by orchestrator",
+                model_call_outcome=model_call_outcome,
             )
-            return
         container_mgr = self._container_manager_for_session(session.id)
         if session.container_id and container_mgr is not None:
             handle = container_mgr.get_handle(session.id)
@@ -7602,9 +8124,21 @@ class AgentSpawner:
                 receipt,
                 reason="kill_requested",
             )
-        self._transition_to_dead(session, "kill requested", "local process kill requested by orchestrator")
+        return self._transition_to_dead(
+            session,
+            "kill requested",
+            "local process kill requested by orchestrator",
+            model_call_outcome=model_call_outcome,
+        )
 
-    def _transition_to_dead(self, session: AgentSession, reason: str, detail: str) -> None:
+    def _transition_to_dead(
+        self,
+        session: AgentSession,
+        reason: str,
+        detail: str,
+        *,
+        model_call_outcome: _CompletionMarkerOutcome | None = None,
+    ) -> bool:
         """Transition session to dead and update team state."""
         if session.status != "dead":
             transition_agent(
@@ -7617,7 +8151,11 @@ class AgentSpawner:
                 abort_detail=detail,
                 finish_reason="kill_requested",
             )
+        recorded = self._finalize_cleanup_call(
+            session, outcome=model_call_outcome, error=session.abort_detail or detail
+        )
         try:
             TeamStateStore(self._workdir / ".sdd").on_kill(session.id)
         except Exception as _ts_exc:
             logger.debug("Team state on_kill failed: %s", _ts_exc)
+        return recorded

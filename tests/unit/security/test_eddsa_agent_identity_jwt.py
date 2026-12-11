@@ -33,6 +33,7 @@ import os
 import socket
 import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -49,6 +50,7 @@ from bernstein.core.identity.agent_jwt import (
     IdentityKeyError,
     _reset_env_kms_adapter_cache_for_tests,
     load_existing_agent_jwt_public_jwk,
+    load_or_create_agent_jwt_signer,
     permissions_for_role,
 )
 from bernstein.core.interop.a2a_conformance import check_agent_card_v1_conformance, resolve_jwk
@@ -70,13 +72,24 @@ from bernstein.core.security.key_custody import (
     EnvBasedKMSAdapter,
     FileBasedKMSAdapter,
     HSMKMSAdapter,
+    enforce_private_key_permissions,
     public_key_jwk_for,
 )
 from bernstein.core.security.key_derivation import DOMAIN_AGENT_IDENTITY_JWT, derive_store_key
 from tests.unit._identity_record_helpers import seal
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
+
+
+@pytest.fixture(autouse=True)
+def _reset_agent_jwt_env_kms_cache() -> Iterator[None]:
+    """Isolate the env signer cache for this module's configured KMS tests."""
+    _reset_env_kms_adapter_cache_for_tests()
+    try:
+        yield
+    finally:
+        _reset_env_kms_adapter_cache_for_tests()
 
 
 def _make_app(jsonl_path: Path, *, auth_token: str | None = None) -> FastAPI:
@@ -163,6 +176,27 @@ def _write_sealed_hs256_identity(
 
 
 class TestEdDSAJWTPrimitives:
+    @pytest.mark.parametrize("text", ["Zg==", "Zh", "+w", "/w", "Z g"])
+    def test_decoder_requires_canonical_base64url(self, text: str) -> None:
+        from bernstein.core.security.auth import _b64url_decode as decode
+
+        assert decode("_w") == b"\xff"
+        with pytest.raises(ValueError):
+            decode(text)
+
+    def test_eddsa_checks_algorithm_payload_and_signature_directly(self) -> None:
+        key = Ed25519PrivateKey.generate()
+        token = create_jwt({"sub": "format-check"}, key, algorithm="EdDSA")
+        header, payload, signature = token.split(".")
+        assert verify_jwt(token, key.public_key(), algorithm="EdDSA") is not None
+        assert verify_jwt(token, key.public_key(), algorithm="HS256") is None
+        claims = json.loads(_b64url_decode(payload))
+        claims["sub"] = "changed"
+        changed_payload = _b64url_encode(json.dumps(claims).encode())
+        assert verify_jwt(f"{header}.{changed_payload}.{signature}", key.public_key(), algorithm="EdDSA") is None
+        short_signature = _b64url_encode(_b64url_decode(signature)[:63])
+        assert verify_jwt(f"{header}.{payload}.{short_signature}", key.public_key(), algorithm="EdDSA") is None
+
     def test_eddsa_create_and_verify_with_public_key_only(self, tmp_path: Path) -> None:
         """EdDSA tokens verify with public key material alone (PEM, object, raw, JWK)."""
         private_pem, public_pem = generate_ed25519_keypair()
@@ -268,6 +302,16 @@ class TestEdDSAJWTPrimitives:
 
 
 class TestCredentialBoundAlgorithmDispatch:
+    @pytest.mark.parametrize("token_kid", [None, "other-key"])
+    def test_store_rejects_unbound_kid_before_claims(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token_kid: str | None
+    ) -> None:
+        store = AgentIdentityStore(tmp_path / "auth")
+        identity, _ = store.create_identity("kid-check", "backend", task_ids=["task"])
+        token = create_jwt({"sub": identity.id}, store._signer, algorithm="EdDSA", kid=token_kid)
+        monkeypatch.setattr(store, "_validate_jwt_claims", lambda *_: pytest.fail("kid must be checked first"))
+        assert store.authenticate(token) is None
+
     def test_create_identity_signs_eddsa_even_when_legacy_env_secret_is_set(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -529,6 +573,81 @@ class TestHS256MigrationWindow:
 
 
 class TestSigningKeyCustodyAndInvariants:
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file custody")
+    def test_key_custody_requires_regular_file_owned_by_current_user(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        key = tmp_path / "sample"
+        key.write_bytes(b"fixture")
+        key.chmod(0o600)
+        link = tmp_path / "link"
+        link.symlink_to(key)
+        enforce_private_key_permissions(key)
+        for invalid in (link, tmp_path):
+            with pytest.raises(AuditKeyPermissionError):
+                enforce_private_key_permissions(invalid)
+        # The opened descriptor is checked independently of the directory entry.
+        import stat
+
+        foreign_metadata = list(key.stat())
+        foreign_metadata[stat.ST_UID] += 1
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fstat", lambda _fd: os.stat_result(foreign_metadata))
+            with pytest.raises(AuditKeyPermissionError):
+                FileBasedKMSAdapter(key, require_owner_only=True)
+
+        other_uid = key.stat().st_uid + 1
+        monkeypatch.setattr(os, "getuid", lambda: other_uid)
+        with pytest.raises(AuditKeyPermissionError):
+            enforce_private_key_permissions(key)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file custody")
+    def test_file_kms_signer_and_jwks_share_protected_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        key = tmp_path / "fixture.key"
+        private_pem, _ = generate_ed25519_keypair()
+        key.write_bytes(private_pem)
+        key.chmod(0o600)
+        monkeypatch.setenv("BERNSTEIN_AGENT_JWT_KMS_ADAPTER", "file")
+        monkeypatch.setenv("BERNSTEIN_AGENT_JWT_SIGNING_KEY_PATH", str(key))
+        monkeypatch.setenv("BERNSTEIN_AGENT_JWT_KMS_KID", "file-key")
+        original_read = Path.read_bytes
+
+        def guarded_read(path: Path) -> bytes:
+            assert path != key, "read the private key through its checked descriptor"
+            return original_read(path)
+
+        monkeypatch.setattr(Path, "read_bytes", guarded_read)
+        signer = load_or_create_agent_jwt_signer()
+        jwk = load_existing_agent_jwt_public_jwk()
+        assert jwk is not None and jwk["x"] == signer.public_key_jwk()["x"]
+        key.chmod(0o640)
+        with pytest.raises(AuditKeyPermissionError):
+            load_or_create_agent_jwt_signer()
+        with pytest.raises(AuditKeyPermissionError):
+            load_existing_agent_jwt_public_jwk()
+
+    def test_first_boot_uses_concurrent_winner_and_removes_temp_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        key = tmp_path / "keys" / "agent.key"
+        winner_pem, winner_public = generate_ed25519_keypair()
+        publish_name = "rename" if sys.platform == "win32" else "link"
+        original_publish = getattr(os, publish_name)
+
+        def publish_after_winner(source: str, target: Path) -> None:
+            assert target == key and not key.exists()
+            assert Path(source).read_bytes().endswith(b"-----END PRIVATE KEY-----\n")
+            key.write_bytes(winner_pem)
+            key.chmod(0o600)
+            original_publish(source, target)
+
+        monkeypatch.setattr(os, publish_name, publish_after_winner)
+        signer = load_or_create_agent_jwt_signer(key_path=key)
+        assert signer.public_key_jwk()["x"] == ed25519_public_jwk(winner_public, kid="winner")["x"]
+        assert list(key.parent.iterdir()) == [key]
+
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file permission bits")
     def test_private_key_wider_than_0600_is_refused(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Private key outside .sdd/ with mode 0644 is refused on load."""
@@ -645,9 +764,11 @@ class TestSigningKeyCustodyAndInvariants:
         # Setting a new PEM in the env var loads the rotated key and scrubs it again.
         private_pem_2, _ = generate_ed25519_keypair()
         monkeypatch.setenv(env_var, private_pem_2.decode("ascii"))
-        store3 = AgentIdentityStore(tmp_path / "rotated-auth")
+        store3 = AgentIdentityStore(auth_dir)
         assert env_var not in os.environ
         assert store3.public_key_jwk()["x"] != store1.public_key_jwk()["x"]
+        assert store3.authenticate(tok1) is None
+        assert store1.authenticate(tok1) is not None
 
         # Without a cached adapter or env var, construction still fails closed.
         _reset_env_kms_adapter_cache_for_tests()

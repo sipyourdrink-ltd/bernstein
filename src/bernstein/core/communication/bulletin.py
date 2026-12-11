@@ -992,6 +992,7 @@ class ChannelQuery:
     timestamp: float = field(default_factory=time.time)
     expires_at: float = 0.0
     resolved: bool = False
+    tenant_id: str = "default"
 
     def is_expired(self) -> bool:
         """Check if the query has passed its expiry time."""
@@ -1009,6 +1010,7 @@ class ChannelQuery:
             "timestamp": self.timestamp,
             "expires_at": self.expires_at,
             "resolved": self.resolved,
+            "tenant_id": self.tenant_id,
         }
 
     @classmethod
@@ -1024,6 +1026,7 @@ class ChannelQuery:
             timestamp=float(cast(_CAST_NUMERIC, d.get("timestamp", 0.0)) or 0.0),
             expires_at=float(cast(_CAST_NUMERIC, d.get("expires_at", 0.0)) or 0.0),
             resolved=bool(d.get("resolved", False)),
+            tenant_id=str(d.get("tenant_id", "default") or "default"),
         )
 
 
@@ -1090,6 +1093,8 @@ class DirectChannel:
         target_agent: str | None = None,
         target_role: str | None = None,
         ttl_seconds: float = 300,
+        *,
+        tenant_id: str = "default",
     ) -> ChannelQuery:
         """Post a coordination query targeted at an agent or role.
 
@@ -1100,6 +1105,7 @@ class DirectChannel:
             target_agent: Specific agent ID to target (optional).
             target_role: Role to target (optional).
             ttl_seconds: Seconds until the query expires.
+            tenant_id: Owning tenant for scope isolation.
 
         Returns:
             The created ChannelQuery.
@@ -1113,17 +1119,25 @@ class DirectChannel:
             target_role=target_role,
             timestamp=now,
             expires_at=now + ttl_seconds,
+            tenant_id=tenant_id or "default",
         )
         with self._lock:
             self._queries[q.id] = q
             self._responses[q.id] = []
         return q
 
+    def get_query(self, query_id: str) -> ChannelQuery | None:
+        """Return the query with *query_id*, or None if not found."""
+        with self._lock:
+            return self._queries.get(query_id)
+
     def post_response(
         self,
         query_id: str,
         responder_agent: str,
         content: str,
+        *,
+        tenant_id: str | None = None,
     ) -> ChannelResponse | None:
         """Post a response to an existing query.
 
@@ -1133,6 +1147,7 @@ class DirectChannel:
             query_id: ID of the query being answered.
             responder_agent: ID of the responding agent.
             content: The answer text.
+            tenant_id: When provided, refuse responding to queries outside this tenant.
 
         Returns:
             The created ChannelResponse, or None if the query was not found.
@@ -1140,6 +1155,8 @@ class DirectChannel:
         with self._lock:
             q = self._queries.get(query_id)
             if q is None:
+                return None
+            if tenant_id is not None and q.tenant_id != tenant_id:
                 return None
             r = ChannelResponse(
                 query_id=query_id,
@@ -1154,6 +1171,8 @@ class DirectChannel:
         self,
         agent_id: str | None = None,
         role: str | None = None,
+        *,
+        tenant_id: str | None = None,
     ) -> list[ChannelQuery]:
         """Find unresolved, non-expired queries relevant to an agent or role.
 
@@ -1163,6 +1182,7 @@ class DirectChannel:
         Args:
             agent_id: Filter for queries targeting this agent.
             role: Filter for queries targeting this role.
+            tenant_id: When provided, return only queries owned by this tenant.
 
         Returns:
             List of matching pending queries.
@@ -1173,6 +1193,8 @@ class DirectChannel:
             for q in self._queries.values():
                 if q.resolved or q.is_expired():
                     continue
+                if tenant_id is not None and q.tenant_id != tenant_id:
+                    continue
                 matches_agent = agent_id and q.target_agent == agent_id
                 matches_role = role and q.target_role == role
                 matches_broadcast = q.target_agent is q.target_role is None
@@ -1180,16 +1202,21 @@ class DirectChannel:
                     results.append(q)
             return results
 
-    def get_responses(self, query_id: str) -> list[ChannelResponse]:
+    def get_responses(self, query_id: str, *, tenant_id: str | None = None) -> list[ChannelResponse]:
         """Get all responses for a query.
 
         Args:
             query_id: The query to look up responses for.
+            tenant_id: When provided, return responses only if the query belongs to this tenant.
 
         Returns:
             List of responses, in posting order.
         """
         with self._lock:
+            if tenant_id is not None:
+                q = self._queries.get(query_id)
+                if q is not None and q.tenant_id != tenant_id:
+                    return []
             return list(self._responses.get(query_id, []))
 
     def get_conversation(self, topic: str) -> list[ChannelQuery]:

@@ -181,6 +181,77 @@ class TestCostTrackerRecording:
         assert by_model["sonnet"] == pytest.approx(0.7)
         assert by_model["opus"] == pytest.approx(0.3)
 
+    def test_runner_sidecar_checkpoints_survive_reload_and_separate_sessions_and_task_metrics(
+        self, tmp_path: Path
+    ) -> None:
+        tracker = CostTracker(run_id="runner-account")
+        initial = estimate_cost("sonnet", 1000, 200)
+        increase = estimate_cost("sonnet", 500, 100)
+        assert tracker.record_cumulative(
+            "worker-a", "primary", "sonnet", 1000, 200, runner_sidecar=True
+        ) == pytest.approx(initial)
+        tracker.save(tmp_path)
+        restored = CostTracker.load(tmp_path, "runner-account")
+        assert restored is not None
+        assert restored.record_cumulative("worker-a", "secondary", "unknown", 1000, 200, runner_sidecar=True) == 0
+        assert restored.record_cumulative(
+            "worker-a", "primary", "sonnet", 1500, 300, total_cost_usd=initial + increase, runner_sidecar=True
+        ) == pytest.approx(increase)
+        # A second worker owns a distinct physical stream, even for the same task/model.
+        assert restored.record_cumulative(
+            "worker-b", "primary", "sonnet", 1000, 200, runner_sidecar=True
+        ) == pytest.approx(initial)
+        # Ordinary cumulative task metrics still receive their original independent key.
+        assert restored.record_cumulative("worker-a", "other-task", "sonnet", 500, 100) == pytest.approx(increase)
+        restored.save(tmp_path)
+        final = CostTracker.load(tmp_path, "runner-account")
+        assert final is not None
+        assert final.record_cumulative("worker-a", "changed", "unknown", 1500, 300, runner_sidecar=True) == 0
+        assert final.record_cumulative("worker-b", "changed", "unknown", 1000, 200, runner_sidecar=True) == 0
+        assert final.spent_usd == pytest.approx(2 * initial + 2 * increase)
+        assert [(r.input_tokens, r.output_tokens) for r in final.usages] == [
+            (1000, 200),
+            (500, 100),
+            (1000, 200),
+            (500, 100),
+        ]
+
+    def test_legacy_snapshot_adopts_an_observed_sidecar_on_its_existing_account(self, tmp_path: Path) -> None:
+        from types import SimpleNamespace
+
+        from bernstein.core.orchestrator import Orchestrator
+
+        tracker = CostTracker(run_id="legacy-account")
+        cost = tracker.record_cumulative("worker", "primary", "sonnet", 1000, 200)
+        sdd = tmp_path / ".sdd"
+        store = tracker.save(sdd)
+        assert "runner_sidecar_accounts" not in json.loads(store.read_text())
+        restored = CostTracker.load(sdd, "legacy-account")
+        assert restored is not None
+        session = SimpleNamespace(
+            id="worker",
+            status="working",
+            task_ids=["primary"],
+            model_config=SimpleNamespace(model="sonnet"),
+            role="backend",
+            model_call_id="",
+        )
+        (sdd / "runtime" / "worker.tokens").write_text('{"in":1000,"out":200}\n')
+        orch = SimpleNamespace(
+            _workdir=tmp_path,
+            _agents={"worker": session},
+            _cost_tracker=restored,
+            _config=SimpleNamespace(max_cost_per_agent=0),
+        )
+        # The scheduler sees no new dollars, but its first observation of this
+        # old record must survive another process reopening the tracker.
+        Orchestrator._record_live_costs(orch)
+        final = CostTracker.load(sdd, "legacy-account")
+        assert final is not None
+        assert final.record_cumulative("worker", "secondary", "unknown", 1000, 200, runner_sidecar=True) == 0
+        assert final.spent_usd == pytest.approx(cost)
+        assert len(final.usages) == 1
+
 
 # ---------------------------------------------------------------------------
 # CostTracker - unlimited budget
