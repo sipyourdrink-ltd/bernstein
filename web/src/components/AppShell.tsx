@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { apiGet } from '@/lib/api';
-import { formatGuiMetaLabel, useGuiMeta } from '@/lib/guiMeta';
+import { buildSourceUrl, formatGuiMetaLabel, useGuiMeta } from '@/lib/guiMeta';
 import { formatUSD } from '@/lib/format';
 import { useTheme } from './ThemeProvider';
 import { CommandPalette } from './CommandPalette';
@@ -264,8 +264,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
   return (
     <>
       <div className="min-h-screen flex bg-background text-foreground">
-        {/* Sidebar - 220 px, secondary background */}
-        <aside className="relative w-[220px] shrink-0 border-r border-border bg-secondary flex flex-col">
+        {/* Sidebar - 220 px, secondary background; pinned to the viewport so the build chip stays visible */}
+        <aside className="sticky top-0 h-screen self-start w-[220px] shrink-0 border-r border-border bg-secondary flex flex-col">
           <div className="px-[18px] pt-[18px] pb-[16px] border-b border-border-subtle">
             <Link to="/tasks" className="flex items-center gap-[10px]">
               <BrandMark size={26} className="shrink-0" />
@@ -276,7 +276,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
             </div>
           </div>
 
-          <nav className="flex-1 px-2 py-2.5 flex flex-col gap-px">
+          <nav className="flex-1 min-h-0 overflow-y-auto px-2 py-2.5 flex flex-col gap-px">
             {NAV.map((item) => {
               const Icon = item.icon;
               const active = location.pathname === item.to || location.pathname.startsWith(`${item.to}/`);
@@ -315,7 +315,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
           {/* Variant A signature: thin score-line stub */}
           <div className="absolute right-2 top-[92px] bottom-[60px] w-px bg-border-subtle" />
 
-          {/* Build chip with health status dot */}
+          {/* Build chip with health status dot; links to the source of the running build */}
           <div className="flex items-center gap-1.5 px-3.5 py-2.5 border-t border-border-subtle font-mono text-[10.5px] text-meta-foreground">
             <span
               className={cn(
@@ -324,7 +324,16 @@ export default function AppShell({ children }: { children: ReactNode }) {
               )}
               title={stats.apiHealthy ? 'API healthy' : 'API degraded'}
             />
-            {metaText}
+            <a
+              data-testid="sidebar-build-link"
+              href={buildSourceUrl(guiMetaQ.data)}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Source of this build on GitHub"
+              className="truncate hover:text-foreground hover:underline underline-offset-2"
+            >
+              GH · {metaText}
+            </a>
           </div>
         </aside>
 

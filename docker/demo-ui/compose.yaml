@@ -1,0 +1,61 @@
+# Read-only public demo of the Bernstein web UI (e.g. demo.bernstein.run).
+#
+# One container, built from this checkout with the repository Dockerfile and
+# stamped with the commit it was built from, so the sidebar chip reads
+# "GH · v<version> · <sha>" and links to that exact tree on GitHub.
+#
+# - Synthetic tasks only (seed_demo.py), reseeded on every start; no agent
+#   runs, no provider key is read.
+# - BERNSTEIN_READONLY=1: every write method returns 405.
+# - Loopback port only. Put a TLS edge in front (Caddy, Cloudflare tunnel); the
+#   edge can also join the `bernstein-demo-internal` network and proxy to
+#   bernstein-demo:8052 directly.
+#
+# Bring up / refresh from the current checkout:
+#   BERNSTEIN_BUILD_SHA=$(git rev-parse HEAD) \
+#     docker compose -f docker/demo-ui/compose.yaml up -d --build
+# Track a branch automatically: docker/demo-ui/update.sh (see README.md).
+
+name: bernstein-demo
+
+services:
+  bernstein-demo:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        BERNSTEIN_BUILD_SHA: ${BERNSTEIN_BUILD_SHA:-}
+    image: bernstein-demo-ui:${BERNSTEIN_BUILD_SHA:-local}
+    container_name: bernstein-demo
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/opt/bernstein-demo/entrypoint.sh"]
+    command: []
+    ports:
+      - "127.0.0.1:${BERNSTEIN_DEMO_PORT:-18093}:8052"
+    volumes:
+      - ./entrypoint.sh:/opt/bernstein-demo/entrypoint.sh:ro
+      - ./seed_demo.py:/opt/bernstein-demo/seed_demo.py:ro
+    # State lives in memory: every restart (and every new build) starts from a
+    # fresh synthetic seed, so nothing a visitor sees can drift or accumulate.
+    tmpfs:
+      - /workspace/.sdd:uid=1000,gid=1000,mode=0755
+      - /tmp
+      - /home/bernstein:uid=1000,gid=1000,mode=0755
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8052/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 40s
+      retries: 4
+    networks:
+      - internal
+
+networks:
+  internal:
+    name: bernstein-demo-internal

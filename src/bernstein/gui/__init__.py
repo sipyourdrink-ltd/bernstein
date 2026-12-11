@@ -21,6 +21,8 @@ home screen.
 
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -168,18 +170,36 @@ def _package_version() -> str:
         return "dev"
 
 
+_COMMIT_RE = re.compile(r"[0-9a-f]{7,40}")
+
+
 def _git_sha() -> str:
+    """Commit of the running build, or ``"unknown"``.
+
+    ``BERNSTEIN_BUILD_SHA`` wins: container images and wheels carry no ``.git``,
+    so the build stamps the commit there. Otherwise ask git, but only when this
+    package sits in a Bernstein source checkout (``<root>/src/bernstein``); an
+    installed wheel's ``parents[3]`` is a site-packages ancestor that may belong
+    to an unrelated repository, whose HEAD is not this build.
+    """
+    stamped = os.environ.get("BERNSTEIN_BUILD_SHA", "").strip().lower()
+    if _COMMIT_RE.fullmatch(stamped):
+        return stamped
+    root = Path(__file__).resolve().parents[3]
+    if not (root / "src" / "bernstein").is_dir():
+        return "unknown"
     try:
         import subprocess
 
-        return subprocess.check_output(
+        sha = subprocess.check_output(
             ["git", "rev-parse", "HEAD"],
-            cwd=Path(__file__).resolve().parents[3],
+            cwd=root,
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
     except Exception:
         return "unknown"
+    return sha if _COMMIT_RE.fullmatch(sha) else "unknown"
 
 
 def _build_time() -> str:
