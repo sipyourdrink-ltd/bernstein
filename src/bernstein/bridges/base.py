@@ -239,6 +239,10 @@ class RuntimeBridge(ABC):
         """The configuration this bridge was initialised with."""
         return self._config
 
+    def resolve_model_settings(self, request: SpawnRequest) -> tuple[str, str]:
+        """Return the model and effort this bridge will submit for the request."""
+        return request.model, request.effort
+
     async def remote_status(self, handle: RemoteRunHandle) -> RemoteRunStatus:
         """Optionally observe a remote run; unsupported bridges refuse.
 

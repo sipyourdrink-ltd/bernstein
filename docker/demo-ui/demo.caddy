@@ -1,0 +1,93 @@
+# Edge for the public live demo (Caddy 2.10). Replace demo.example.org and
+# keep the upstream name: the edge joins the bernstein-demo-internal network.
+#
+# - Only the paths the web UI and the review board read are proxied; the rest
+#   of the task server's API (/a2a, /cluster, /config, /metrics, /docs, ...)
+#   answers 404 here.
+# - Write methods are refused at the edge as well as in the container.
+# - SSE (/events, agent and task log streams) is never compressed and is
+#   flushed per event.
+# - CSP: two inline scripts are allowed by hash (the SPA theme bootstrap and
+#   the review board). Recompute them when either script changes:
+#     curl -s <url> | python3 docker/demo-ui/csp_hashes.py
+
+demo.example.org {
+	@sse path /events /events/* /api/v1/events /api/v1/events/* */stream */logs/stream
+	@compressible not path /events /events/* /api/v1/events /api/v1/events/* */stream */logs/stream
+	encode @compressible zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'sha256-lF3NBI5F6ThJ4kaqcVaRrbA52wQX6MiNag2jRKI3jIQ=' 'sha256-R+ot1ZPbAVdZRsUj7FDal0kUdgQ8uxafLLWEf0S+M/k='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+		-Server
+		-Via
+		defer
+	}
+
+	@write method POST PUT PATCH DELETE
+	handle @write {
+		header Content-Type "text/plain; charset=utf-8"
+		respond "Read-only demo. Run your own: https://github.com/sipyourdrink-ltd/bernstein" 405
+	}
+
+	handle / {
+		redir * /ui/ 302
+	}
+
+	# Everything the SPA and the review board read, bare and under /api/v1.
+	@ui path /ui /ui/* /sw.js /manifest.webmanifest /favicon.ico
+	@data path_regexp data ^/(api/v1/)?(tasks|agents|approvals|audit|costs|missions|fleet|governance|health|gui-meta|events|review-board)(/.*)?$
+	@board path /dashboard/review-board /dashboard/review-board/*
+
+	handle @sse {
+		reverse_proxy bernstein-demo:8052 {
+			flush_interval -1
+			transport http {
+				dial_timeout 5s
+			}
+		}
+	}
+
+	handle @ui {
+		reverse_proxy bernstein-demo:8052 {
+			transport http {
+				dial_timeout 5s
+			}
+		}
+	}
+	handle @data {
+		reverse_proxy bernstein-demo:8052 {
+			transport http {
+				dial_timeout 5s
+			}
+		}
+	}
+	handle @board {
+		reverse_proxy bernstein-demo:8052 {
+			transport http {
+				dial_timeout 5s
+			}
+		}
+	}
+
+	handle {
+		respond "Not found" 404
+	}
+
+	# While the container restarts (demo reset or redeploy) a page load gets a
+	# short self-refreshing notice instead of a bare 502.
+	handle_errors 502 503 504 {
+		@page header Accept *text/html*
+		handle @page {
+			header Content-Type "text/html; charset=utf-8"
+			header Retry-After "10"
+			respond `<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="8"><title>Demo restarting</title><body style="font:16px system-ui;margin:20vh auto;max-width:32rem;padding:0 1rem;color:#444">The demo board is resetting. This page reloads in a few seconds.</body>` 503
+		}
+		respond "Demo restarting" 503
+	}
+}

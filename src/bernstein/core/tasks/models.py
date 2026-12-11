@@ -1242,6 +1242,7 @@ class AgentSession:
     runtime_backend: Literal["local", "openclaw"] = "local"
     bridge_session_key: str | None = None
     bridge_run_id: str | None = None
+    tenant_id: str | None = None
     transition_reason: TransitionReason | None = None
     abort_reason: AbortReason | None = None
     abort_detail: str = ""
@@ -1275,6 +1276,8 @@ class AgentSession:
     # whether the human-readable activation log is enabled. Empty when
     # nothing was injected (not absent).
     injected_skills: list[dict[str, str]] = field(default_factory=list)
+    # Optional ID of the ModelCallLedger record created when this session spawned.
+    model_call_id: str = ""
     # Operator attachments resolved at spawn (issue #1797). Each entry is
     # ``{"sha256", "mime", "worktree_id", "source_path", "modality"}`` in
     # declared order. Stamped by the spawner from the same dispatch that

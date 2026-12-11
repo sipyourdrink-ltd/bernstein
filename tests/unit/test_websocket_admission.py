@@ -34,7 +34,7 @@ async def _handshake(
     queue: asyncio.Queue[str] = asyncio.Queue()
     queue.put_nowait(_EVENT)
     bus = Mock(spec=SSEBus)
-    bus.subscribe.return_value = queue
+    bus.subscribe_for_connection.return_value = queue
     app.state.sse_bus = bus
     scope: Scope = {
         "type": "websocket",
@@ -79,6 +79,7 @@ def _assert_denied(messages: list[Message], bus: Mock, status: int) -> None:
     assert messages[1]["type"] == "websocket.http.response.body"
     assert len(messages) == 2
     assert not any(message["type"] == "websocket.accept" for message in messages)
+    bus.subscribe_for_connection.assert_not_called()
     bus.subscribe.assert_not_called()
 
 
@@ -86,8 +87,8 @@ def _assert_accepted(messages: list[Message], bus: Mock) -> None:
     assert messages[0]["type"] == "websocket.accept"
     assert messages[1]["type"] == "websocket.send"
     assert json.loads(messages[1]["text"]) == {"event": "fixture", "data": {"synthetic": True}}
-    bus.subscribe.assert_called_once_with()
-    queue = bus.subscribe.return_value
+    bus.subscribe_for_connection.assert_called_once()
+    queue = bus.subscribe_for_connection.return_value
     bus.mark_read.assert_called_once_with(queue)
     bus.unsubscribe.assert_called_once_with(queue)
 
@@ -103,6 +104,7 @@ async def test_missing_credentials_are_denied(tmp_path: Path, path: str, extensi
         _assert_denied(messages, bus, 401)
     else:
         assert messages == [{"type": "websocket.close", "code": 1008}]
+        bus.subscribe_for_connection.assert_not_called()
         bus.subscribe.assert_not_called()
 
 

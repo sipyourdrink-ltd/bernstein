@@ -220,6 +220,130 @@ class TestRunFormalVerificationZ3:
         assert result.passed is False
         assert len(result.violations) == 1
 
+    def test_missing_native_libz3_on_import_falls_back_to_python_eval(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """sdist z3-solver without native libz3 raises Z3Exception at import time."""
+        import builtins
+        import sys
+        import types
+
+        class Z3Exception(Exception):
+            pass
+
+        z3types_mod = types.ModuleType("z3.z3types")
+        z3types_mod.Z3Exception = Z3Exception  # type: ignore[attr-defined]
+        real_import = builtins.__import__
+
+        def fake_import(
+            name: str,
+            globals_: dict[str, Any] | None = None,
+            locals_: dict[str, Any] | None = None,
+            fromlist: tuple[str, ...] = (),
+            level: int = 0,
+        ) -> Any:
+            if name == "z3" or name.startswith("z3."):
+                sys.modules["z3.z3types"] = z3types_mod
+                print("Could not find libz3.dylib; consider adding the directory containing it")
+                raise Z3Exception("libz3.dylib not found.")
+            return real_import(name, globals_, locals_, fromlist, level)
+
+        for mod_name in [k for k in sys.modules if k == "z3" or k.startswith("z3.")]:
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+
+        passing = run_formal_verification(
+            _fake_task(result_summary="Done"),
+            tmp_path,
+            self._config(["result_length > 0", "has_result"]),
+            files_modified=1,
+        )
+        assert passing.passed is True
+        assert passing.violations == []
+        assert capsys.readouterr().out == ""
+
+        failing = run_formal_verification(
+            _fake_task(result_summary=""),
+            tmp_path,
+            self._config(["result_length > 0"]),
+        )
+        assert failing.passed is False
+        assert len(failing.violations) == 1
+        assert failing.violations[0].checker == "python_eval"
+
+    def test_oserror_loading_z3_falls_back_to_python_eval(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import builtins
+        import sys
+
+        real_import = builtins.__import__
+
+        def fake_import(
+            name: str,
+            globals_: dict[str, Any] | None = None,
+            locals_: dict[str, Any] | None = None,
+            fromlist: tuple[str, ...] = (),
+            level: int = 0,
+        ) -> Any:
+            if name == "z3" or name.startswith("z3."):
+                raise OSError("dlopen(libz3.dylib): incompatible architecture")
+            return real_import(name, globals_, locals_, fromlist, level)
+
+        for mod_name in [k for k in sys.modules if k == "z3" or k.startswith("z3.")]:
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+
+        result = run_formal_verification(
+            _fake_task(result_summary="Done"),
+            tmp_path,
+            self._config(["result_length > 0"]),
+        )
+        assert result.passed is True
+        assert result.violations == []
+
+    def test_unexpected_z3_solver_error_still_fails_closed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import sys
+        import types
+
+        class Z3Exception(Exception):
+            pass
+
+        fake_z3 = types.ModuleType("z3")
+
+        class BrokenSolver:
+            def set(self, *_args: Any) -> None:
+                pass
+
+            def add(self, *_args: Any) -> None:
+                pass
+
+            def check(self) -> Any:
+                raise Z3Exception("internal solver failure")
+
+        fake_z3.Solver = BrokenSolver  # type: ignore[attr-defined]
+        fake_z3.Not = lambda x: x  # type: ignore[attr-defined]
+        fake_z3.BoolVal = lambda x: x  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "z3", fake_z3)
+
+        result = run_formal_verification(
+            _fake_task(result_summary="Done"),
+            tmp_path,
+            self._config(["result_length > 0"]),
+        )
+        assert result.passed is False
+        assert len(result.violations) == 1
+        assert result.violations[0].detail == "Verifier failed to check property"
+
 
 # ---------------------------------------------------------------------------
 # run_formal_verification - Lean4 path (subprocess mocked)

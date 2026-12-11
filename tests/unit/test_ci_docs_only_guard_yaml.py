@@ -62,6 +62,7 @@ except ModuleNotFoundError:  # pragma: no cover - dev env should have pyyaml
     pytest.skip("pyyaml not installed", allow_module_level=True)
 
 CI_WF = Path(".github/workflows/ci.yml")
+MACOS_NIGHTLY_WF = Path(".github/workflows/ci-macos-nightly.yml")
 
 # The heavy jobs that skip on a docs-only queue entry. Pinned as a
 # literal so adding or removing a guard is a deliberate, reviewed edit:
@@ -69,6 +70,7 @@ CI_WF = Path(".github/workflows/ci.yml")
 # a job gaining one must be added to DOCS_ONLY_SKIPPABLE in the same
 # change (property 3) or docs-only entries stop merging entirely.
 DOCS_ONLY_GUARDED_JOBS = (
+    "acp-conformance",
     "adapter-conformance-windows",
     "adapter-integration",
     "bandit",
@@ -86,6 +88,7 @@ DOCS_ONLY_GUARDED_JOBS = (
     "semgrep",
     "snapshot-tests",
     "test",
+    "verify-cli",
 )
 # install-smoke-rpm uses its own relevance flag on every event.
 
@@ -181,13 +184,14 @@ def test_every_guarded_job_is_tolerated_by_the_gate(ci_jobs: dict[str, Any]) -> 
 
 # (job, matrix axis) pairs whose full fan-out is reserved for
 # push-to-main and workflow_dispatch. The queue used to take the full
-# branch of each: 3.12 doubled the test job's ubuntu shard count, and
-# the install smokes each held a macOS runner per entry.
+# branch of each: 3.12 doubled the test job's ubuntu shard count.
+# Install-smoke OS axes stay ubuntu-only across all events so pure-Python
+# wheel checks do not contend for scarce hosted macOS arm64 runners on
+# every push and 45-minute cadence dispatch; macOS wheel install smoke runs
+# inside ci-macos-nightly.yml shard 1 without an extra VM acquisition.
 EVENT_SHAPED_AXES = (
     ("test", "python-version"),
-    ("install-smoke-pipx", "os"),
     ("install-smoke-pipx", "python-version"),
-    ("install-smoke-uv", "os"),
     ("install-smoke-rpm", "image"),
 )
 
@@ -205,3 +209,84 @@ def test_full_matrix_is_reserved_for_push_and_dispatch(ci_jobs: dict[str, Any], 
         "every queue entry and reshuffle re-runs it, and push-to-main "
         "covers the identical commits minutes later."
     )
+
+
+@pytest.mark.parametrize("job_key", ("install-smoke-pipx", "install-smoke-uv"))
+def test_wheel_install_smokes_do_not_acquire_macos_runners_in_ci(
+    ci_jobs: dict[str, Any],
+    job_key: str,
+) -> None:
+    """Pure-Python wheel smokes must stay off hosted macOS runners in ci.yml.
+
+    GitHub's hosted `macos-latest` (arm64) broker abandons queued jobs after
+    15 minutes (`result=abandoned`), turning `CI gate` red on trunk pushes and
+    45-minute cadence dispatches when three wheel-smoke cells pile onto the
+    pool alongside `adapter-integration-macos`.
+    """
+    os_axis = ci_jobs[job_key]["strategy"]["matrix"]["os"]
+    assert os_axis == ["ubuntu-latest"], (
+        f"{job_key}.strategy.matrix.os must stay ['ubuntu-latest'] so ci.yml "
+        f"does not fan out hosted macOS runners for pure-Python wheel smokes; got {os_axis!r}."
+    )
+
+
+def test_sharded_macos_matrices_cap_max_parallel_below_broker_timeout() -> None:
+    """4-shard macOS matrices must cap `max-parallel` at 2.
+
+    Enqueuing all four `macos-latest` shards at `t=0` starts GitHub's 15-minute
+    hosted-runner acquisition clock on every shard simultaneously; when only
+    two VMs are available (~24m/shard), the remaining two shards expire at
+    `t=15m` with `The job was not acquired by Runner of type hosted`.
+    """
+    ci_doc = yaml.safe_load(CI_WF.read_text(encoding="utf-8"))
+    nightly_doc = yaml.safe_load(MACOS_NIGHTLY_WF.read_text(encoding="utf-8"))
+
+    test_macos_strategy = ci_doc["jobs"]["test-macos"]["strategy"]
+    nightly_strategy = nightly_doc["jobs"]["test-macos-nightly"]["strategy"]
+    assert test_macos_strategy.get("max-parallel") == 2, (
+        f"ci.yml test-macos must cap strategy.max-parallel at 2; got {test_macos_strategy.get('max-parallel')!r}"
+    )
+    assert nightly_strategy.get("max-parallel") == 2, (
+        "ci-macos-nightly.yml test-macos-nightly must cap strategy.max-parallel at 2; "
+        f"got {nightly_strategy.get('max-parallel')!r}"
+    )
+
+
+def test_macos_nightly_does_not_duplicate_push_runs_and_covers_wheel_smokes() -> None:
+    """`ci-macos-nightly.yml` must not re-fire on push and must smoke the wheel on shard 1."""
+    nightly_doc = yaml.safe_load(MACOS_NIGHTLY_WF.read_text(encoding="utf-8"))
+    triggers = nightly_doc.get("on", nightly_doc.get(True, {}))
+    assert isinstance(triggers, dict)
+    assert "push" not in triggers, (
+        "ci-macos-nightly.yml must not trigger on `push`: ci.yml's `test-macos` already "
+        "runs all 4 macOS shards on macOS-sensitive pushes, so a second workflow firing on "
+        "the same push doubles peak macOS runner demand on the identical commit."
+    )
+
+    steps = nightly_doc["jobs"]["test-macos-nightly"]["steps"]
+    smoke_steps = [step for step in steps if isinstance(step, dict) and "wheel" in str(step.get("name", "")).lower()]
+    assert len(smoke_steps) == 1, "expected one built-wheel smoke step in ci-macos-nightly.yml"
+    smoke_step = smoke_steps[0]
+    assert smoke_step.get("if") == "matrix.shard == 1"
+    run_script = str(smoke_step.get("run", ""))
+    assert "uv build --wheel" in run_script
+    assert "pipx install" in run_script
+    assert "uv tool install" in run_script
+
+
+def test_macos_jobs_target_intel_pool_not_saturated_arm64_pool() -> None:
+    """Darwin jobs must target `macos-15-intel` rather than the starved `macos-latest` arm64 pool.
+
+    GitHub's hosted `macos-latest` (`arm64`) pool experiences >15-minute capacity
+    droughts (`Due to capacity constraints, jobs targeting macOS arm64 runners may
+    experience longer queue times`), abandoning even single-job `adapter-integration-macos`
+    runs with `result=abandoned`. Standard public-repo `macos-15-intel` (x64 Darwin,
+    4 cores / 14 GB RAM) exercises the same `sys.platform == 'darwin'` kernel/framework
+    surface from a separate hardware pool.
+    """
+    ci_doc = yaml.safe_load(CI_WF.read_text(encoding="utf-8"))
+    nightly_doc = yaml.safe_load(MACOS_NIGHTLY_WF.read_text(encoding="utf-8"))
+
+    assert ci_doc["jobs"]["adapter-integration-macos"]["runs-on"] == "macos-15-intel"
+    assert ci_doc["jobs"]["test-macos"]["runs-on"] == "macos-15-intel"
+    assert nightly_doc["jobs"]["test-macos-nightly"]["runs-on"] == "macos-15-intel"

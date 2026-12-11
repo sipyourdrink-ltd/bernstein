@@ -291,6 +291,13 @@ def _exit_nonzero_on_unhealthy_run(status_payload: object) -> None:
         run_healthy_from_status_counts,
     )
 
+    if status_payload.get("journal_finalized") is False:
+        console.print(
+            "[red]Run journal did not finalize[/red] -- the orchestrator exited or timed out "
+            "before completing journal finalization."
+        )
+        raise SystemExit(run_health_exit_code(healthy=False))
+
     counts: dict[str, object] = status_payload
     for key in ("task_counts", "summary"):
         candidate = status_payload.get(key)

@@ -165,11 +165,13 @@ def test_spawn_prompt_includes_bulletin_summary(tmp_path: Path):
     from bernstein.core.spawner import AgentSpawner
 
     from bernstein.adapters.base import CLIAdapter, SpawnResult
+    from bernstein.core.cost.model_call_ledger import ModelCallLedger
 
     board = BulletinBoard()
     board.post(BulletinMessage(agent_id="backend-abc", type="status", content="created src/auth.py"))
 
     adapter = MagicMock(spec=CLIAdapter)
+    adapter.name.return_value = "coordination-fixture"
     adapter.spawn.return_value = SpawnResult(pid=12345, log_path=tmp_path / "agent.log")
     adapter.is_rate_limited.return_value = False
 
@@ -185,7 +187,9 @@ def test_spawn_prompt_includes_bulletin_summary(tmp_path: Path):
     )
 
     task = _make_task()
-    spawner.spawn_for_tasks([task])
+    session = spawner.spawn_for_tasks([task])
+    row = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert row is not None and row.adapter_id == "coordination-fixture"
 
     captured_prompt = adapter.spawn.call_args[1]["prompt"]
     assert "Team awareness" in captured_prompt or "team awareness" in captured_prompt.lower()
@@ -200,6 +204,7 @@ def test_spawn_prompt_no_bulletin_section_without_board(tmp_path: Path):
     from bernstein.adapters.base import CLIAdapter, SpawnResult
 
     adapter = MagicMock(spec=CLIAdapter)
+    adapter.name.return_value = "coordination-fixture"
     adapter.spawn.return_value = SpawnResult(pid=12345, log_path=tmp_path / "agent.log")
     adapter.is_rate_limited.return_value = False
 
@@ -229,6 +234,7 @@ def test_spawn_prompt_no_bulletin_section_with_empty_board(tmp_path: Path):
     board = BulletinBoard()  # empty
 
     adapter = MagicMock(spec=CLIAdapter)
+    adapter.name.return_value = "coordination-fixture"
     adapter.spawn.return_value = SpawnResult(pid=12345, log_path=tmp_path / "agent.log")
     adapter.is_rate_limited.return_value = False
 

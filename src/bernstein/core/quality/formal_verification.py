@@ -32,12 +32,15 @@ Example bernstein.yaml:
 from __future__ import annotations
 
 import ast
+import contextlib
+import io
 import logging
 import math
 import operator
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -232,15 +235,39 @@ def _invalid_property(prop: FormalProperty, detail: str, *, checker: str | None 
     return PropertyViolation(prop.name, "", checker or prop.checker, detail)
 
 
+def _is_missing_z3_runtime(exc: Exception) -> bool:
+    if isinstance(exc, (ImportError, OSError)):
+        return True
+    z3types = sys.modules.get("z3.z3types")
+    z3_exc = getattr(z3types, "Z3Exception", None)
+    if isinstance(z3_exc, type) and issubclass(z3_exc, Exception) and isinstance(exc, z3_exc):
+        return "libz3." in str(exc) and "not found" in str(exc)
+    return type(exc).__name__ == "Z3Exception" and "libz3." in str(exc) and "not found" in str(exc)
+
+
+def _load_z3() -> Any | None:
+    """Return ``z3`` when both the Python wrapper and native ``libz3`` load."""
+    existing = sys.modules.get("z3")
+    if existing is not None:
+        return existing
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            import z3  # type: ignore[import-untyped]
+    except Exception as exc:
+        if _is_missing_z3_runtime(exc):
+            return None
+        raise
+    return z3
+
+
 def _verify_z3(
     prop: FormalProperty,
     context: dict[str, Any],
     timeout_s: int,
 ) -> PropertyViolation | None:
     """Check the parsed property over the concrete task facts."""
-    try:
-        import z3  # type: ignore[import-untyped]
-    except ImportError:
+    z3 = _load_z3()
+    if z3 is None:
         return _verify_python_eval(prop, context)
 
     try:
