@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ShieldCheck, Check, X } from '@/components/icons';
 import { ApiError, apiGet, apiPost } from '@/lib/api';
+import { readOnlyControlProps, useReadOnly } from '@/lib/readOnly';
 import { useEventStream } from '@/lib/sse';
 import { formatDuration } from '@/lib/format';
 import {
@@ -178,6 +179,7 @@ export default function Approvals() {
     () => (Array.isArray(queueQ.data?.pending) ? queueQ.data.pending : []),
     [queueQ.data?.pending],
   );
+  const readOnly = useReadOnly();
   const selected = pending.find((approval) => approval.id === selectedId);
 
   // Auto-select the first row whenever the queue changes and the current
@@ -289,13 +291,13 @@ export default function Approvals() {
   }, [isResolving, pending]);
 
   const submitDecision = useCallback((decision: Decision, row?: HTMLButtonElement) => {
-    if (queueQ.isError || isResolving || decisionInFlight.current || !selected?.nonce) {
+    if (readOnly || queueQ.isError || isResolving || decisionInFlight.current || !selected?.nonce) {
       return;
     }
     decisionInFlight.current = true;
     decisionFocus.current = row ? { row, restore: true } : null;
     resolve({ approval: selected, decision });
-  }, [queueQ.isError, isResolving, selected, resolve]);
+  }, [readOnly, queueQ.isError, isResolving, selected, resolve]);
 
   function handleQueueKey(event: KeyboardEvent<HTMLUListElement>) {
     const { target, key } = event;
@@ -542,7 +544,9 @@ function SelectedApproval({
   const target = approvalTarget(approval);
   const waitS = waitSeconds(approval.created_at, now);
 
-  const disabled = pending || !approval.nonce;
+  const readOnly = useReadOnly();
+  const disabled = pending || !approval.nonce || readOnly;
+  const roProps = readOnlyControlProps(readOnly);
 
   return (
     <>
@@ -654,6 +658,8 @@ function SelectedApproval({
           <button
             type="button"
             disabled={disabled}
+            aria-disabled={disabled}
+            title={roProps.title}
             onClick={() => onDecision('allow')}
             className={cn(
               'inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-body-md text-primary-foreground transition-colors',
@@ -667,6 +673,8 @@ function SelectedApproval({
           <button
             type="button"
             disabled={disabled}
+            aria-disabled={disabled}
+            title={roProps.title}
             onClick={() => onDecision('reject')}
             className={cn(
               'inline-flex items-center gap-1.5 rounded-md border border-destructive bg-transparent px-3 py-1.5 text-body-md text-destructive transition-colors',
@@ -678,6 +686,11 @@ function SelectedApproval({
             Deny
           </button>
         </div>
+        {readOnly && (
+          <p role="note" className="text-body text-muted-foreground">
+            Approving and denying are disabled in the read-only demo.
+          </p>
+        )}
         {!approval.nonce && (
           <p role="alert" className="text-body text-muted-foreground">
             This request has no approval nonce. Reload the queue before deciding.
