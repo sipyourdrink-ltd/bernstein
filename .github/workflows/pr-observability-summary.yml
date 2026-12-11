@@ -42,7 +42,7 @@ jobs:
       github.event_name == 'workflow_dispatch'
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2  # v2.22.2
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
         with:
           egress-policy: audit
           disable-sudo: true
@@ -57,7 +57,7 @@ jobs:
       - name: Set up uv
         id: setup_uv
         continue-on-error: true
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: &uv-inputs
           version: '0.13.9'
           enable-cache: false
@@ -65,7 +65,7 @@ jobs:
 
       - name: Retry uv setup after a transient failure
         if: steps.setup_uv.outcome == 'failure'
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: *uv-inputs
 
       - name: Install bernstein
