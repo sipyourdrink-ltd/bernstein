@@ -1313,7 +1313,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/bootstrap
+      - uses: $/.github/actions/bootstrap
         with:
           python-version: "3.13"
       - name: Run verify_cli test suite
@@ -2010,7 +2010,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/bootstrap
+      - uses: $/.github/actions/bootstrap
         with:
           python-version: "3.13"
       - name: Run ACP v1 conformance and SDK integration tests
