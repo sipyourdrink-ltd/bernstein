@@ -1214,7 +1214,11 @@ async def create_task(body: TaskCreate, request: Request) -> TaskResponse:
             request.app.state.sdd_dir,
             build_log_record(task.id, task, assessment),
         )
-        sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+        sse_bus.publish(
+            "task_update",
+            json.dumps({"id": task.id, "status": task.status.value}),
+            tenant_id=task.tenant_id,
+        )
         get_plugin_manager(_get_workdir(request)).fire_task_created(task_id=task.id, role=task.role, title=task.title)
         return task_to_response(task)
 
@@ -1289,7 +1293,11 @@ async def create_tasks_batch(body: BatchCreateRequest, request: Request) -> Batc
                 request.app.state.sdd_dir,
                 build_log_record(task.id, task, task_assessment),
             )
-        sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+        sse_bus.publish(
+            "task_update",
+            json.dumps({"id": task.id, "status": task.status.value}),
+            tenant_id=task.tenant_id,
+        )
         get_plugin_manager(_get_workdir(request)).fire_task_created(task_id=task.id, role=task.role, title=task.title)
 
     return BatchCreateResponse(
@@ -1353,7 +1361,11 @@ async def self_create_subtask(body: TaskSelfCreate, request: Request) -> TaskRes
 
     with start_span("task.self_create", {"parent_task_id": body.parent_task_id}):
         task = await store.create(full_body)
-        sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+        sse_bus.publish(
+            "task_update",
+            json.dumps({"id": task.id, "status": task.status.value}),
+            tenant_id=task.tenant_id,
+        )
 
         # Auto-transition parent to waiting if not already
         if parent.status.value not in ("waiting_for_subtasks", "done", "failed", "closed"):
@@ -1363,6 +1375,7 @@ async def self_create_subtask(body: TaskSelfCreate, request: Request) -> TaskRes
                 sse_bus.publish(
                     "task_update",
                     json.dumps({"id": parent.id, "status": "waiting_for_subtasks"}),
+                    tenant_id=parent.tenant_id,
                 )
 
         get_plugin_manager(_get_workdir(request)).fire_task_created(task_id=task.id, role=task.role, title=task.title)
@@ -1401,6 +1414,9 @@ async def next_task(
             status_code=403,
             detail=f"role mismatch: token is issued for role '{agent_role}', not '{role}'",
         )
+    from bernstein.core.security.tenant_gate import enforce_session_binding_for_request
+
+    enforce_session_binding_for_request(request, claimed_by_session)
     store = _get_store(request)
     # The caller names no task, so the path gate has nothing to check; a
     # task-scoped agent token is instead limited to its own tasks in the
@@ -1439,6 +1455,10 @@ async def claim_batch(body: BatchClaimRequest, request: Request) -> BatchClaimRe
         # ``POST /tasks/B/claim``.
         enforce_agent_task_scope_for_ids(request, body.task_ids)
         claim_session = _checked_claim_session(body.claimed_by_session)
+        from bernstein.core.security.tenant_gate import enforce_session_binding_for_request
+
+        enforce_session_binding_for_request(request, body.agent_id)
+        enforce_session_binding_for_request(request, claim_session)
         store = _get_store(request)
         tenant_id = _resolve_request_tenant_scope(request)
         # Tenant authorization is enforced inside store.claim_batch under
@@ -1494,6 +1514,9 @@ async def claim_task(
             detail=_DRAINING_DETAIL,
         )
     claimed_by_session = _checked_claim_session(claimed_by_session)
+    from bernstein.core.security.tenant_gate import enforce_session_binding_for_request
+
+    enforce_session_binding_for_request(request, claimed_by_session)
     with start_span("task.claim", {"task.id": task_id}):
         store = _get_store(request)
         sse_bus = _get_sse_bus(request)
@@ -1542,7 +1565,11 @@ async def claim_task(
                 sanitize_log(str(exc)),
             )
             raise HTTPException(status_code=409, detail=str(exc)) from None
-        sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "claimed"}))
+        sse_bus.publish(
+            "task_update",
+            json.dumps({"id": task.id, "status": "claimed"}),
+            tenant_id=task.tenant_id,
+        )
         logger.info(
             "task.claim ok: task_id=%s new_version=%s claimed_by_session=%s",
             sanitize_log(task.id),
@@ -1594,7 +1621,11 @@ async def _handle_contract_violation(
         for_log(task_id),
         sanitize_log(violation.path),
     )
-    sse_bus.publish("task_update", json.dumps({"id": failed_task.id, "status": failed_task.status.value}))
+    sse_bus.publish(
+        "task_update",
+        json.dumps({"id": failed_task.id, "status": failed_task.status.value}),
+        tenant_id=failed_task.tenant_id,
+    )
     get_plugin_manager(_get_workdir(request)).fire_task_failed(
         task_id=failed_task.id,
         role=failed_task.role,
@@ -1655,11 +1686,19 @@ async def _finalize_refusal(
     cannot duplicate the split) and ``awaiting_operator`` surfaces as an
     operator approval item.
     """
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+    sse_bus.publish(
+        "task_update",
+        json.dumps({"id": task.id, "status": task.status.value}),
+        tenant_id=task.tenant_id,
+    )
     if refusal.kind is RefusalKind.SCOPE_EXCEEDED:
         created = await store.create_refusal_follow_ups(task, refusal)
         for follow_up in created:
-            sse_bus.publish("task_update", json.dumps({"id": follow_up.id, "status": "open"}))
+            sse_bus.publish(
+                "task_update",
+                json.dumps({"id": follow_up.id, "status": "open"}),
+                tenant_id=follow_up.tenant_id,
+            )
     elif refusal.kind is RefusalKind.AWAITING_OPERATOR:
         _write_refusal_approval_item(request, task, refusal)
     # Evict session from the real-time monitor to free memory
@@ -1753,6 +1792,7 @@ async def complete_task(task_id: str, body: TaskCompleteRequest, request: Reques
                 sse_bus.publish(
                     "task_update",
                     json.dumps({"id": failed_task.id, "status": failed_task.status.value}),
+                    tenant_id=failed_task.tenant_id,
                 )
                 get_plugin_manager(_get_workdir(request)).fire_task_failed(
                     task_id=failed_task.id,
@@ -1771,7 +1811,7 @@ async def complete_task(task_id: str, body: TaskCompleteRequest, request: Reques
             raise HTTPException(status_code=409, detail=str(exc)) from None
         if refusal is not None:
             return await _finalize_refusal(request, task, refusal, store, sse_bus)
-        sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "done"}))
+        sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "done"}), tenant_id=task.tenant_id)
         get_plugin_manager(_get_workdir(request)).fire_task_completed(
             task_id=task.id, role=task.role, result_summary=result_summary
         )
@@ -1816,7 +1856,11 @@ async def wait_for_subtasks(task_id: str, body: TaskWaitForSubtasksRequest, requ
             sanitize_log(str(exc)),
         )
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+    sse_bus.publish(
+        "task_update",
+        json.dumps({"id": task.id, "status": task.status.value}),
+        tenant_id=task.tenant_id,
+    )
     return task_to_response(task)
 
 
@@ -1854,7 +1898,7 @@ async def fail_task(task_id: str, body: TaskFailRequest, request: Request) -> Ta
             sanitize_log(str(exc)),
         )
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "failed"}))
+    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "failed"}), tenant_id=task.tenant_id)
     get_plugin_manager(_get_workdir(request)).fire_task_failed(task_id=task.id, role=task.role, error=body.reason)
 
     # Update per-file health scores with failure outcome (fire-and-forget)
@@ -1896,7 +1940,11 @@ async def release_task(task_id: str, body: TaskReleaseRequest, request: Request)
             sanitize_log(str(exc)),
         )
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+    sse_bus.publish(
+        "task_update",
+        json.dumps({"id": task.id, "status": task.status.value}),
+        tenant_id=task.tenant_id,
+    )
     return task_to_response(task)
 
 
@@ -1935,7 +1983,7 @@ async def reopen_task(task_id: str, body: TaskReopenRequest, request: Request) -
         task.metadata.get("janitor_reopen_count"),
         for_log(str(body.reason)),
     )
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "open"}))
+    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "open"}), tenant_id=task.tenant_id)
     return task_to_response(task)
 
 
@@ -1963,7 +2011,7 @@ async def close_task(task_id: str, request: Request) -> TaskResponse:
             sanitize_log(str(exc)),
         )
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "closed"}))
+    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "closed"}), tenant_id=task.tenant_id)
     return task_to_response(task)
 
 
@@ -2000,6 +2048,7 @@ async def cancel_task(
             sse_bus.publish(
                 "task_update",
                 json.dumps({"id": confirmed_task.id, "status": confirmed_task.status.value}),
+                tenant_id=confirmed_task.tenant_id,
             )
             return task_to_response(confirmed_task)
         # Preserve the legacy 409 for a root task that is already terminal -
@@ -2039,6 +2088,7 @@ async def cancel_task(
         sse_bus.publish(
             "task_update",
             json.dumps({"id": cancelled.id, "status": cancelled.status.value}),
+            tenant_id=cancelled.tenant_id,
         )
     return task_to_response(root_task)
 
@@ -2067,7 +2117,7 @@ async def block_task(task_id: str, body: TaskBlockRequest, request: Request) -> 
             sanitize_log(str(exc)),
         )
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "blocked"}))
+    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "blocked"}), tenant_id=task.tenant_id)
     return task_to_response(task)
 
 
@@ -2129,6 +2179,7 @@ async def progress_task(task_id: str, body: TaskProgressRequest, request: Reques
     sse_bus.publish(
         "task_progress",
         json.dumps({"id": task.id, "message": body.message, "percent": body.percent}),
+        tenant_id=task.tenant_id,
     )
     return task_to_response(task)
 
@@ -2204,6 +2255,7 @@ async def partial_merge_task(
                     "commit_sha": result.commit_sha,
                 }
             ),
+            tenant_id=task.tenant_id,
         )
 
     return PartialMergeResponse(
@@ -2594,7 +2646,11 @@ async def patch_task(task_id: str, body: TaskPatchRequest, request: Request) -> 
         )
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found") from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+    sse_bus.publish(
+        "task_update",
+        json.dumps({"id": task.id, "status": task.status.value}),
+        tenant_id=task.tenant_id,
+    )
     return task_to_response(task)
 
 
@@ -2614,7 +2670,11 @@ async def prioritize_task(task_id: str, request: Request) -> TaskResponse:
         task = await store.prioritize(task_id)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found") from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}))
+    sse_bus.publish(
+        "task_update",
+        json.dumps({"id": task.id, "status": task.status.value}),
+        tenant_id=task.tenant_id,
+    )
     return task_to_response(task)
 
 
@@ -2641,7 +2701,7 @@ async def force_claim_task(task_id: str, request: Request) -> TaskResponse:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found") from None
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "open"}))
+    sse_bus.publish("task_update", json.dumps({"id": task.id, "status": "open"}), tenant_id=task.tenant_id)
     return task_to_response(task)
 
 
@@ -2653,10 +2713,30 @@ async def force_claim_task(task_id: str, request: Request) -> TaskResponse:
 @router.post("/agents/{agent_id}/heartbeat")
 def agent_heartbeat(agent_id: str, body: HeartbeatRequest, request: Request) -> HeartbeatResponse:
     """Register an agent heartbeat."""
+    from bernstein.core.security.tenant_gate import session_accessible_in_tenant
+
+    effective_tenant = _resolve_request_tenant_scope(request)
+    agent_identity = getattr(getattr(request, "state", None), "agent_identity", None)
+    if agent_identity is not None and agent_id not in {
+        getattr(agent_identity, "id", None),
+        getattr(agent_identity, "session_id", None),
+    }:
+        raise HTTPException(status_code=404, detail=f"Session '{agent_id}' not found")
+    if not session_accessible_in_tenant(
+        request.scope.get("app") or getattr(request, "app", None),
+        agent_id,
+        effective_tenant,
+        request=request,
+    ):
+        raise HTTPException(status_code=404, detail=f"Session '{agent_id}' not found")
     store = _get_store(request)
     sse_bus = _get_sse_bus(request)
-    ts = store.heartbeat(agent_id, body.role, body.status)
-    sse_bus.publish("agent_update", json.dumps({"agent_id": agent_id, "status": body.status}))
+    ts = store.heartbeat(agent_id, body.role, body.status, tenant_id=effective_tenant)
+    sse_bus.publish(
+        "agent_update",
+        json.dumps({"agent_id": agent_id, "status": body.status}),
+        tenant_id=effective_tenant,
+    )
     return HeartbeatResponse(agent_id=agent_id, acknowledged=True, server_ts=ts)
 
 
@@ -2688,6 +2768,7 @@ def agent_kill(session_id: str, request: Request) -> AgentKillResponse:
     Writes a ``.kill`` signal file that the orchestrator picks up on
     its next tick.
     """
+    tenant_id = _resolve_request_tenant_scope(request)
     runtime_dir = _get_runtime_dir(request)
     sse_bus = _get_sse_bus(request)
     runtime_dir.mkdir(parents=True, exist_ok=True)
@@ -2695,6 +2776,7 @@ def agent_kill(session_id: str, request: Request) -> AgentKillResponse:
     sse_bus.publish(
         "session_kill",
         json.dumps({"session_id": session_id}),
+        tenant_id=tenant_id,
     )
     return AgentKillResponse(session_id=session_id, kill_requested=True)
 
@@ -2770,6 +2852,7 @@ def post_bulletin(body: BulletinPostRequest, request: Request, response: Respons
     "stored and acted on" from "stored, action pending retry" (#2648).
     """
     bulletin = _get_bulletin(request)
+    tenant_id = _resolve_request_tenant_scope(request)
     msg = BulletinMessage(
         agent_id=body.agent_id,
         type=body.type,
@@ -2799,6 +2882,7 @@ def post_bulletin(body: BulletinPostRequest, request: Request, response: Respons
                 "cell_id": stored.cell_id,
             }
         ),
+        tenant_id=tenant_id,
     )
 
     return BulletinMessageResponse(
@@ -2834,6 +2918,7 @@ def get_bulletin(request: Request, since: float = 0.0) -> list[BulletinMessageRe
 @router.post("/channel/query", status_code=201)
 def post_channel_query(body: ChannelQueryRequest, request: Request) -> ChannelQueryResponse:
     """Post a coordination query targeted at an agent or role."""
+    tenant_id = _resolve_request_tenant_scope(request)
     q = _get_direct_channel(request).post_query(
         sender_agent=body.sender_agent,
         topic=body.topic,
@@ -2841,6 +2926,7 @@ def post_channel_query(body: ChannelQueryRequest, request: Request) -> ChannelQu
         target_agent=body.target_agent,
         target_role=body.target_role,
         ttl_seconds=body.ttl_seconds,
+        tenant_id=tenant_id,
     )
     return ChannelQueryResponse(
         id=q.id,
@@ -2862,10 +2948,12 @@ def post_channel_query(body: ChannelQueryRequest, request: Request) -> ChannelQu
 )
 def post_channel_response(query_id: str, body: ChannelResponseRequest, request: Request) -> ChannelResponseResponse:
     """Respond to a channel query."""
+    tenant_id = _resolve_request_tenant_scope(request)
     r = _get_direct_channel(request).post_response(
         query_id=query_id,
         responder_agent=body.responder_agent,
         content=body.content,
+        tenant_id=tenant_id,
     )
     if r is None:
         raise HTTPException(status_code=404, detail=f"Query '{query_id}' not found")
@@ -2883,7 +2971,8 @@ def get_channel_queries(
     request: Request, agent_id: str | None = None, role: str | None = None
 ) -> list[ChannelQueryResponse]:
     """Get pending queries, optionally filtered by agent_id or role."""
-    queries = _get_direct_channel(request).get_pending_queries(agent_id=agent_id, role=role)
+    tenant_id = _resolve_request_tenant_scope(request)
+    queries = _get_direct_channel(request).get_pending_queries(agent_id=agent_id, role=role, tenant_id=tenant_id)
     return [
         ChannelQueryResponse(
             id=q.id,
@@ -2905,7 +2994,8 @@ def get_channel_queries(
 )
 def get_channel_responses(query_id: str, request: Request) -> list[ChannelResponseResponse]:
     """Get all responses for a channel query."""
-    responses = _get_direct_channel(request).get_responses(query_id)
+    tenant_id = _resolve_request_tenant_scope(request)
+    responses = _get_direct_channel(request).get_responses(query_id, tenant_id=tenant_id)
     return [
         ChannelResponseResponse(
             id=r.id,

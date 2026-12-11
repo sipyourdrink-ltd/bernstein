@@ -486,6 +486,10 @@ class TaskStore:
         # ``_by_status`` and ``_by_role_status`` inside ``self._lock`` so route
         # callers can count subtasks without walking the full task list.
         self._by_parent: dict[str, set[str]] = {}
+        # session_id -> set of task_ids (claimed_by_session / assigned_agent)
+        # and synthetic session id -> set of task_ids for O(1) tenant-gate lookups.
+        self._by_session: dict[str, set[str]] = {}
+        self._by_synthetic_session: dict[str, set[str]] = {}
         # Min-heaps keyed by (role, status) - entries are (priority, task_id)
         # Uses lazy deletion: stale entries are discarded in claim_next()
         self._priority_queues: dict[tuple[str, TaskStatus], list[tuple[int, str]]] = {}
@@ -660,6 +664,13 @@ class TaskStore:
         if task.status == TaskStatus.OPEN:
             pq = self._priority_queues.setdefault(key, [])
             heapq.heappush(pq, (task.priority, task.id))
+        for sid in (task.claimed_by_session, task.assigned_agent):
+            if sid:
+                self._by_session.setdefault(sid, set()).add(task.id)
+        short = str(task.id).replace("-", "")[:8]
+        if short:
+            syn_key = f"synthetic-{task.role or 'agent'}-{short}"
+            self._by_synthetic_session.setdefault(syn_key, set()).add(task.id)
 
     def _index_remove(self, task: Task) -> None:
         """Remove *task* from secondary indices at its current status."""
@@ -668,6 +679,42 @@ class TaskStore:
         if ids is not None:
             with contextlib.suppress(ValueError):
                 ids.remove(task.id)
+        for sid in (task.claimed_by_session, task.assigned_agent):
+            if sid and (bucket := self._by_session.get(sid)) is not None:
+                bucket.discard(task.id)
+                if not bucket:
+                    self._by_session.pop(sid, None)
+        short = str(task.id).replace("-", "")[:8]
+        if short:
+            syn_key = f"synthetic-{task.role or 'agent'}-{short}"
+            if (syn_bucket := self._by_synthetic_session.get(syn_key)) is not None:
+                syn_bucket.discard(task.id)
+                if not syn_bucket:
+                    self._by_synthetic_session.pop(syn_key, None)
+
+    def session_task_ids(self, session_id: str) -> tuple[str, ...]:
+        """Return task IDs currently associated with *session_id* in O(1)."""
+        if not session_id:
+            return ()
+        out: list[str] = []
+        bucket = self._by_session.get(session_id)
+        if bucket:
+            for tid in tuple(bucket):
+                task = self._tasks.get(tid)
+                if task is not None and (task.claimed_by_session == session_id or task.assigned_agent == session_id):
+                    out.append(tid)
+        if session_id.startswith("synthetic-"):
+            syn_bucket = self._by_synthetic_session.get(session_id)
+            if syn_bucket:
+                for tid in tuple(syn_bucket):
+                    if tid in out:
+                        continue
+                    task = self._tasks.get(tid)
+                    if task is not None:
+                        short = str(task.id).replace("-", "")[:8]
+                        if short and f"synthetic-{task.role or 'agent'}-{short}" == session_id:
+                            out.append(tid)
+        return tuple(out)
 
     def _parent_index_add(self, task: Task) -> None:
         """Add *task* to the parent->children index.
@@ -3591,14 +3638,15 @@ class TaskStore:
                 self._index_remove(task)
                 transition_task(task, TaskStatus.OPEN, actor="task_store", reason="force_claim")
                 task.priority = 0
+                task.claimed_by_session = None  # Clear ownership before re-indexing
                 self._index_add(task)
-            elif task.priority != 0:
-                # Already OPEN - re-index to refresh heap with priority=0.
+            elif task.priority != 0 or task.claimed_by_session is not None:
+                # Already OPEN - re-index to refresh heap/session buckets.
                 self._index_remove(task)
                 task.priority = 0
+                task.claimed_by_session = None  # Clear ownership before re-indexing
                 self._index_add(task)
             task.claimed_at = None  # Clear claim timestamp on force-claim
-            task.claimed_by_session = None  # Clear ownership on force-claim
             task.version += 1
             await self._append_jsonl(self._task_to_record(task))
             self._record_release_receipt(task, snapshot, release_path="force_claim", reason="force_claim")
@@ -3781,13 +3829,21 @@ class TaskStore:
 
     # -- agents / heartbeats ------------------------------------------------
 
-    def heartbeat(self, agent_id: str, role: str, status: Literal["starting", "working", "idle", "dead"]) -> float:
+    def heartbeat(
+        self,
+        agent_id: str,
+        role: str,
+        status: Literal["starting", "working", "idle", "dead"],
+        *,
+        tenant_id: str | None = None,
+    ) -> float:
         """Record agent heartbeat.
 
         Args:
             agent_id: Unique agent identifier.
             role: Agent's role.
             status: Agent's self-reported status.
+            tenant_id: Optional owning tenant identifier to bind onto the session.
 
         Returns:
             Server timestamp of the heartbeat.
@@ -3812,6 +3868,7 @@ class TaskStore:
                 role=role,
                 heartbeat_ts=now,
                 status=status,
+                tenant_id=tenant_id,
             )
         return now
 

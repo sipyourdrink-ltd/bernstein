@@ -77,6 +77,7 @@ class ACPRun:
     status: ACPRunStatus = ACPRunStatus.CREATED
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    tenant_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialise to an ACP-compatible dict."""
@@ -186,7 +187,7 @@ class ACPHandler:
 
     # -- Run lifecycle -------------------------------------------------------
 
-    def create_run(self, input_text: str, role: str = "backend") -> ACPRun:
+    def create_run(self, input_text: str, role: str = "backend", *, tenant_id: str | None = None) -> ACPRun:
         """Create a new ACP run.
 
         The caller is responsible for creating the Bernstein task and
@@ -195,6 +196,7 @@ class ACPHandler:
         Args:
             input_text: The goal or task description from the editor.
             role: Bernstein role hint for task routing.
+            tenant_id: Optional tenant scope owning this run.
 
         Returns:
             The newly created :class:`ACPRun`.
@@ -203,6 +205,7 @@ class ACPHandler:
             id=uuid.uuid4().hex[:16],
             input_text=input_text,
             role=role,
+            tenant_id=tenant_id,
         )
         self._runs[run.id] = run
         return run

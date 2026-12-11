@@ -288,16 +288,23 @@ async def _handle_message_send(request: Request, params: dict[str, Any], *, call
     handler = _get_handler(request)
     store = _get_store(request)
 
-    a2a_task = handler.create_task(sender=caller_id or "a2a-caller", message=text, role=role)
+    from bernstein.core.security.tenant_gate import resolve_request_effective_tenant
     from bernstein.core.server import TaskCreate
-    from bernstein.core.tenanting import request_tenant_id
+
+    try:
+        tenant = resolve_request_effective_tenant(request)
+    except PermissionError as exc:
+        raise JSONRPCError(-32003, str(exc)) from None
+    except LookupError as exc:
+        raise JSONRPCError(-32001, str(exc)) from None
+    a2a_task = handler.create_task(sender=caller_id or "a2a-caller", message=text, role=role, tenant_id=tenant)
 
     bernstein_task = await store.create(
         TaskCreate(
             title=f"[A2A] {text[:80]}",
             description=text,
             role=role,
-            tenant_id=request_tenant_id(request),
+            tenant_id=tenant,
             estimated_minutes=minutes_for_level(estimate_difficulty(text).level),
         )
     )
@@ -356,6 +363,21 @@ def _handle_tasks_get(request: Request, params: dict[str, Any]) -> dict[str, Any
     if a2a_task is None:
         # A2A surfaces an unknown task as an error, not a 404 - the transport
         # stays JSON-RPC. -32001 is a server-defined "task not found".
+        raise JSONRPCError(-32001, f"task '{task_id}' not found")
+    from bernstein.core.security.tenant_gate import a2a_task_accessible_in_tenant, resolve_request_effective_tenant
+
+    try:
+        effective_tenant = resolve_request_effective_tenant(request)
+    except PermissionError as exc:
+        raise JSONRPCError(-32003, str(exc)) from None
+    except LookupError as exc:
+        raise JSONRPCError(-32001, str(exc)) from None
+
+    if not a2a_task_accessible_in_tenant(
+        request.scope.get("app") or getattr(request, "app", None),
+        a2a_task,
+        effective_tenant,
+    ):
         raise JSONRPCError(-32001, f"task '{task_id}' not found")
 
     bernstein_status = "open"

@@ -11,6 +11,10 @@ from fastapi import APIRouter, HTTPException, Request
 from bernstein.core.a2a import AgentCard
 from bernstein.core.difficulty_estimator import estimate_difficulty, minutes_for_level
 from bernstein.core.security.auth_middleware import enforce_agent_task_scope_for_ids
+from bernstein.core.security.tenant_gate import (
+    a2a_task_accessible_in_tenant,
+    resolve_request_effective_tenant,
+)
 from bernstein.core.server import (
     A2AAgentCardResponse,
     A2AArtifactRequest,
@@ -25,7 +29,6 @@ from bernstein.core.server import (
     a2a_message_to_response,
     a2a_task_to_response,
 )
-from bernstein.core.tenanting import request_tenant_id
 
 if TYPE_CHECKING:
     from bernstein.core.a2a import A2AHandler
@@ -163,8 +166,27 @@ async def a2a_message(body: A2AMessageRequest, request: Request) -> A2AMessageRe
                 "recipient": message.recipient,
             }
         ),
+        tenant_id=task.tenant_id,
     )
     return a2a_message_to_response(message)
+
+
+def _resolve_tenant(request: Request) -> str:
+    """Resolve the authorized effective tenant for *request*, mapping refusals."""
+    try:
+        return resolve_request_effective_tenant(request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _require_a2a_task_access(a2a_task: Any, request: Request) -> None:
+    """Reject access to an A2A task outside the caller's tenant scope."""
+    effective_tenant = _resolve_tenant(request)
+    app = request.scope.get("app") or getattr(request, "app", None)
+    if not a2a_task_accessible_in_tenant(app, a2a_task, effective_tenant):
+        raise HTTPException(status_code=404, detail=f"A2A task '{a2a_task.id}' not found")
 
 
 @router.post("/a2a/tasks/send", status_code=201)
@@ -174,12 +196,14 @@ async def a2a_send_task(body: A2ATaskSendRequest, request: Request) -> A2ATaskRe
     Creates both an A2A task record and a corresponding Bernstein task,
     linking them together for lifecycle synchronisation.
     """
+    effective_tenant = _resolve_tenant(request)
     store = _get_store(request)
     a2a_handler = _get_a2a_handler(request)
     a2a_task = a2a_handler.create_task(
         sender=body.sender,
         message=body.message,
         role=body.role,
+        tenant_id=effective_tenant,
     )
     # Create the corresponding Bernstein task.
     bernstein_task = await store.create(
@@ -187,7 +211,7 @@ async def a2a_send_task(body: A2ATaskSendRequest, request: Request) -> A2ATaskRe
             title=f"[A2A] {body.message[:80]}",
             description=body.message,
             role=body.role,
-            tenant_id=request_tenant_id(request),
+            tenant_id=effective_tenant,
             estimated_minutes=minutes_for_level(estimate_difficulty(body.message).level),
         )
     )
@@ -210,6 +234,7 @@ def a2a_get_task(a2a_task_id: str, request: Request) -> A2ATaskResponse:
     a2a_task = a2a_handler.get_task(a2a_task_id)
     if a2a_task is None:
         raise HTTPException(status_code=404, detail=f"A2A task '{a2a_task_id}' not found")
+    _require_a2a_task_access(a2a_task, request)
     # Sync status from the underlying Bernstein task.
     if a2a_task.bernstein_task_id is not None:
         bt = store.get_task(a2a_task.bernstein_task_id)
@@ -226,6 +251,12 @@ def a2a_get_task(a2a_task_id: str, request: Request) -> A2ATaskResponse:
 def a2a_add_artifact(a2a_task_id: str, body: A2AArtifactRequest, request: Request) -> A2AArtifactResponse:
     """Attach an artifact to an A2A task."""
     a2a_handler = _get_a2a_handler(request)
+    a2a_task = a2a_handler.get_task(a2a_task_id)
+    if a2a_task is None:
+        raise HTTPException(status_code=404, detail=f"A2A task '{a2a_task_id}' not found")
+    _require_a2a_task_access(a2a_task, request)
+    if a2a_task.bernstein_task_id is not None:
+        enforce_agent_task_scope_for_ids(request, [a2a_task.bernstein_task_id])
     try:
         artifact = a2a_handler.add_artifact(
             a2a_task_id=a2a_task_id,
