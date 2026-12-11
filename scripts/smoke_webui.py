@@ -1101,7 +1101,6 @@ def main() -> None:
             expect(page.get_by_role("row").filter(has_text=TASK_TITLE)).to_be_visible()
 
             check_routes(page, base, dashboard_password, headers)
-            check_phone_layout(browser, base, page.context.storage_state(), errors)
             check_task(page, base, created.json()["id"], headers)
             check_approvals(page, base, headers, approvals, queue_dir)
             check_task_creation_failures(page, base, headers)
@@ -1116,6 +1115,9 @@ def main() -> None:
             check_task_creation_empty_state_focus(page, base)
             check_monitor_only_empty_state(page, base)
             check_governance_receipt(page, base)
+            # Last on purpose: the approvals seeded above carry a 120 s lifetime, which the
+            # checks before this point are timed against, and a sweep of every screen is slow.
+            check_phone_layout(browser, base, page.context.storage_state(), errors)
             assert not errors, "Browser errors:\n" + "\n".join(errors)
             browser.close()
     print("Web UI route, drawer, auth, task, approval and receipt smoke passed", flush=True)
