@@ -431,8 +431,9 @@ def main() -> int:
         unhealthy_since = None
         try:
             next_index, total = feed(next_index)
-        except urllib.error.HTTPError as exc:
-            if exc.code != 429:
+        except (OSError, ValueError, KeyError) as exc:
+            if not isinstance(exc, urllib.error.HTTPError) or exc.code != 429:
+                refused = 0
                 log(f"feed skipped: {exc}")
                 continue
             refused += 1
@@ -440,9 +441,6 @@ def main() -> int:
             if refused >= QUOTA_RESET_AFTER:
                 log("task quota reached; resetting the board")
                 break
-            continue
-        except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
-            log(f"feed skipped: {exc}")
             continue
         refused = 0
         if time.monotonic() - started > RESET_AFTER_S or total > MAX_TASKS:

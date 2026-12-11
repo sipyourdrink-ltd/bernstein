@@ -115,6 +115,26 @@ def test_supervisor_resets_the_board_when_the_server_keeps_refusing_tasks(
     assert len(calls) == module.QUOTA_RESET_AFTER
 
 
+@pytest.mark.parametrize("interruption", [_http_error(500), OSError("connection lost"), None])
+def test_only_consecutive_quota_refusals_reset_the_board(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, interruption: OSError | None
+) -> None:
+    module = _load(monkeypatch, tmp_path / "demo")
+    _isolate_main(monkeypatch, module, _FakeRun(None, None, None, None, None, 1))
+    responses = iter([_http_error(429), interruption, _http_error(429), interruption, _http_error(429)])
+
+    def feed(index: int) -> tuple[int, int]:
+        error = next(responses)
+        if error is not None:
+            raise error
+        return index, 0
+
+    monkeypatch.setattr(module, "feed", feed)
+
+    # The child exits on the sixth tick. Three scattered 429s must not reset it first.
+    assert module.main() == 1
+
+
 def test_other_feed_errors_do_not_reset_the_board(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     module = _load(monkeypatch, tmp_path / "demo")
     # Alive for four ticks, then gone: a reset would end the loop with 0 first.
