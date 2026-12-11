@@ -363,6 +363,8 @@ def test_shipped_compose_commands_resolve_to_real_cli_subcommands(compose_file: 
 _EXPECTED_SERVICES_BY_FILE: dict[Path, set[str]] = {
     REPO_ROOT / "docker-compose.yaml": set(),
     REPO_ROOT / "docker" / "demo" / "docker-compose.yaml": set(),
+    # entrypoint is /bin/sh running docker/demo-ui/entrypoint.sh (uvicorn), not the bernstein CLI.
+    REPO_ROOT / "docker" / "demo-ui" / "compose.yaml": set(),
     REPO_ROOT / "docker" / "sandbox" / "docker-compose.yaml": {"bernstein-server"},
     REPO_ROOT / "docker" / "sandbox" / "docker-compose.researcher.yaml": {"bernstein-server"},
     REPO_ROOT / "docker" / "volunteer-rig" / "compose.yaml": set(),
