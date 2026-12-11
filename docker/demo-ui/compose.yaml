@@ -38,6 +38,12 @@ services:
       - ./entrypoint.sh:/opt/bernstein-demo/entrypoint.sh:ro
       - ./demo_supervisor.py:/opt/bernstein-demo/demo_supervisor.py:ro
     environment:
+      # `bernstein run` binds the task server to 127.0.0.1 unless told
+      # otherwise, and the edge reaches this container over the
+      # bernstein-demo-internal network, not over its loopback. Without this the
+      # container reports healthy (its check runs inside) while the edge gets
+      # "connection refused". The port is only published on the host's loopback.
+      BERNSTEIN_BIND_HOST: "0.0.0.0"
       # Mock agents sleep this long, then commit one note file each.
       BERNSTEIN_MOCK_IDLE_MIN_S: "40"
       BERNSTEIN_MOCK_IDLE_MAX_S: "110"
