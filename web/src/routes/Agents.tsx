@@ -711,8 +711,9 @@ function AgentDrawer({ agent, sheetOpen, reduceMotion, killing, onKill, onClose 
             type="button"
             onClick={onClose}
             // On a phone this is the only way out of the full-screen sheet, so it gets a thumb-sized
-            // target; the negative margin keeps the header the height it was.
-            className="rounded p-0.5 text-meta-foreground hover:text-foreground max-md:-m-2 max-md:grid max-md:size-8 max-md:place-items-center max-md:p-0"
+            // target; the negative margin keeps the header the height it was, and shrink-0 stops a
+            // long session id from squeezing it back down.
+            className="rounded p-0.5 text-meta-foreground hover:text-foreground max-md:-m-2 max-md:grid max-md:size-8 max-md:shrink-0 max-md:place-items-center max-md:p-0"
             aria-label="Close drawer"
           >
             <X className="size-3" strokeWidth={1.5} />
