@@ -138,6 +138,35 @@ async def test_orchestrator_session_is_listed_as_a_running_agent(app: FastAPI, t
 
 
 @pytest.mark.asyncio
+async def test_live_sessions_are_listed_before_finished_ones(app: FastAPI, tmp_runtime: Path) -> None:
+    """The grid opens the first card: it must be a session at work, not the oldest finished one."""
+    now = time.time()
+    _write_snapshot(
+        tmp_runtime,
+        [
+            _session_row("backend-done0001", status="dead", exit_code=0, spawn_ts=now - 400),
+            _session_row("backend-done0002", status="dead", exit_code=0, spawn_ts=now - 300),
+            _session_row("backend-live0001", status="working", spawn_ts=now - 90),
+            _session_row("backend-live0002", status="working", spawn_ts=now - 200),
+            _session_row("backend-new00001", status="starting", spawn_ts=now - 2),
+            _session_row("backend-done0003", status="dead", exit_code=1, spawn_ts=now - 100),
+        ],
+    )
+
+    rows = await _list_agents(app)
+
+    # Live first, furthest along leading; then finished, most recent first.
+    assert [row["id"] for row in rows] == [
+        "backend-live0002",
+        "backend-live0001",
+        "backend-new00001",
+        "backend-done0003",
+        "backend-done0002",
+        "backend-done0001",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_counters_move_between_polls(app: FastAPI, tmp_runtime: Path) -> None:
     _write_snapshot(tmp_runtime, [_session_row()])
     _append_usage(tmp_runtime, 1200, 150, 0.0045)

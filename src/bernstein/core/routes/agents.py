@@ -245,6 +245,9 @@ _SESSION_TO_AGENT_STATUS: dict[str, str] = {
     "working": "running",
 }
 
+# Grid statuses of a session that is over, as opposed to one still at work.
+_FINISHED_STATUSES = frozenset({"completed", "dead", "failed"})
+
 
 def _read_session_snapshot(runtime_dir: Path, now: float) -> list[dict[str, Any]]:
     """Return the session rows of the orchestrator's latest ``agents.json``.
@@ -393,7 +396,13 @@ def _agents_from_session_snapshot(request: Request, store: Any, now: float) -> l
             # A row the orchestrator wrote half-way is not worth a failed page.
             continue
         seen.add(sid)
-    return out
+    # The grid draws cards in payload order and opens the first one. The
+    # orchestrator keeps a session in its snapshot for a while after it ends, so
+    # in spawn order the cards on top would all be finished ones: live sessions
+    # go first (the one furthest along leading), then the finished, newest first.
+    live = sorted((a for a in out if a["status"] not in _FINISHED_STATUSES), key=lambda a: a["spawn_ts"])
+    finished = sorted((a for a in out if a["status"] in _FINISHED_STATUSES), key=lambda a: a["spawn_ts"], reverse=True)
+    return live + finished
 
 
 @router.get("/agents")
@@ -407,7 +416,8 @@ def list_agents(request: Request) -> list[dict[str, Any]]:
     2. The orchestrator's session snapshot (``runtime/agents.json``) - every
        session it spawned and still tracks, with its real id, status, model,
        tasks and token usage. This is how CLI and mock adapters, which
-       heartbeat through files, show up as live agents.
+       heartbeat through files, show up as live agents. Live sessions come
+       first, then finished ones (the grid opens the first card).
     3. One synthesised entry per claimed/in-progress task, marked with
        ``"synthetic": true``. That keeps the GUI grid populated when work is
        obviously in flight but nothing reports a session (no snapshot yet, or
