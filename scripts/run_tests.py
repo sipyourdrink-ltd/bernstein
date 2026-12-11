@@ -27,7 +27,7 @@ import os
 import re
 import shutil
 import signal
-import subprocess
+import subprocess as sp
 import sys
 import tempfile
 import time
@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
     from multiprocessing.sharedctypes import Synchronized
+    from typing import Any, Literal
 
 # Changed paths for which an empty affected set is a coverage hole rather than
 # a legitimate no-op, so the shards fail closed instead of reporting green.
@@ -461,6 +462,66 @@ def shard_files(
     return [f for j, f in enumerate(files) if j % shard_count == shard_index - 1]
 
 
+def _run_isolated(cmd: list[str], *, timeout: int, env: dict[str, str]) -> sp.CompletedProcess[str]:
+    """Capture a test file without waiting for inherited pipes to reach EOF."""
+    import psutil
+
+    from bernstein.core.config.platform_compat import (
+        WindowsJobObject,
+        process_group_popen_kwargs,
+        reap_owned_process_tree,
+    )
+
+    options = process_group_popen_kwargs()
+    if sys.platform == "win32":
+        # CREATE_SUSPENDED: a job covers only descendants born after assignment.
+        options["creationflags"] |= 0x00000004
+    with (
+        tempfile.TemporaryFile(mode="w+t") as stdout,
+        tempfile.TemporaryFile(mode="w+t") as stderr,
+        WindowsJobObject() as job,
+        sp.Popen(cmd, stdout=stdout, stderr=stderr, env=env, **options) as proc,
+    ):
+        try:
+            if sys.platform == "win32":
+                if not job.create() or not job.assign(proc.pid):
+                    proc.kill()
+                    raise RuntimeError("Could not supervise pytest with a Windows Job Object")
+                psutil.Process(proc.pid).resume()
+                proc.wait(timeout=timeout)
+            else:
+                # Keep the exited leader unreaped: its PID pins our process
+                # group until the first signal, even if pytest has crashed.
+                leader = psutil.Process(proc.pid)
+                deadline = time.monotonic() + timeout
+                while leader.status() != psutil.STATUS_ZOMBIE:
+                    if time.monotonic() >= deadline:
+                        raise sp.TimeoutExpired(cmd, timeout)
+                    time.sleep(0.01)
+        finally:
+            receipt = reap_owned_process_tree(proc, job=job, grace_seconds=0.2, poll_interval=0.01)
+            if not receipt.confirmed_dead:
+                print(f"WARNING: could not confirm pytest group {proc.pid} exited", file=sys.stderr)
+        stdout.seek(0)
+        stderr.seek(0)
+        return sp.CompletedProcess(cmd, proc.wait(), stdout.read(), stderr.read())
+
+
+class _Commands:
+    """One local entry point for captured text commands, with optional tree supervision."""
+
+    @staticmethod
+    def run(
+        cmd: list[str], *, isolated: bool = False, text: Literal[True] = True, **kwargs: Any
+    ) -> sp.CompletedProcess[str]:
+        if isolated:
+            return _run_isolated(cmd, **kwargs)
+        return sp.run(cmd, text=text, **kwargs)
+
+
+subprocess = _Commands()
+
+
 def run_file(
     path: Path,
     extra_args: list[str],
@@ -517,8 +578,7 @@ def run_file(
     start = time.monotonic()
     result = subprocess.run(
         cmd,
-        capture_output=True,
-        text=True,
+        isolated=True,
         timeout=test_file_timeout_seconds(),
         env=worker_env(temp_root if temp_root is not None else _WORKER_TEMP_ROOT),
     )
@@ -678,7 +738,7 @@ def run_sequential(
         label = f"[{i}/{len(files)}] {durations_key(path)}"
         try:
             _fpath, code, duration, output, stderr = run_file(path, extra_args, coverage=coverage)
-        except subprocess.TimeoutExpired as exc:
+        except sp.TimeoutExpired as exc:
             print(f"  TIMEOUT {label} (>{exc.timeout:g}s)")
             failed += 1
             if fail_fast:
@@ -841,7 +901,7 @@ def _describe_rev(rev: str) -> str:
             text=True,
             check=True,
         ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, sp.CalledProcessError):
         return rev
     return f"{rev} ({sha})" if sha else rev
 
@@ -992,7 +1052,7 @@ def discover_changed_files(base: str, diff_filter: str | None = None) -> list[st
                 text=True,
                 check=True,
             ).stdout.splitlines()
-        except subprocess.CalledProcessError as exc:
+        except sp.CalledProcessError as exc:
             if exc.returncode != 128:
                 raise
             return subprocess.run(
@@ -1002,7 +1062,7 @@ def discover_changed_files(base: str, diff_filter: str | None = None) -> list[st
                 text=True,
                 check=True,
             ).stdout.splitlines()
-    except subprocess.CalledProcessError as exc:
+    except sp.CalledProcessError as exc:
         print(exc.stderr.strip() or f"Unable to inspect changed files against {base}")
         sys.exit(exc.returncode)
 
@@ -1239,12 +1299,12 @@ def main() -> None:
 def _finalize_coverage() -> None:
     """Combine per-subprocess coverage data and emit coverage.json."""
     try:
-        subprocess.run(
+        sp.run(
             [sys.executable, "-m", "coverage", "combine"],
             check=False,
             capture_output=True,
         )
-        subprocess.run(
+        sp.run(
             [sys.executable, "-m", "coverage", "json", "-o", "coverage.json"],
             check=False,
             capture_output=True,
@@ -1264,7 +1324,7 @@ def _finalize_coverage() -> None:
                     print(f"\nCoverage: {float(pct):.2f}%")
             except (json.JSONDecodeError, OSError, ValueError):
                 pass
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, sp.SubprocessError) as exc:
         print(f"  WARNING: coverage finalization failed: {exc}")
 
 
