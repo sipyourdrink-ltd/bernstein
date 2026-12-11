@@ -20,6 +20,19 @@ export function useGuiMeta(enabled = true) {
   });
 }
 
+export const REPO_URL = 'https://github.com/sipyourdrink-ltd/bernstein';
+
+const COMMIT_RE = /^[0-9a-f]{7,40}$/i;
+
+/**
+ * Link for the sidebar build chip: the exact commit the server runs when it
+ * reports one, otherwise the repository root.
+ */
+export function buildSourceUrl(meta?: Pick<GuiMeta, 'commit'>): string {
+  const commit = meta?.commit?.trim() ?? '';
+  return COMMIT_RE.test(commit) ? `${REPO_URL}/tree/${commit}` : REPO_URL;
+}
+
 export function formatGuiMetaLabel(query: {
   data?: GuiMeta;
   isFetching: boolean;
@@ -27,7 +40,9 @@ export function formatGuiMetaLabel(query: {
   isError: boolean;
 }): string {
   if (query.data) {
-    const commit = query.data.commit ? ` · ${query.data.commit.slice(0, 7)}` : '';
+    // A server without git metadata reports "unknown"; only a real hash is shown.
+    const sha = query.data.commit?.trim() ?? '';
+    const commit = COMMIT_RE.test(sha) ? ` · ${sha.slice(0, 7)}` : '';
     return `v${query.data.version}${commit}`;
   }
   // While the very first fetch is still in flight show "connecting…"; once
