@@ -132,7 +132,7 @@ flowchart LR
 পুনঃচেষ্টায় `dispatch_tier` অক্ষুণ্ণ থাকে; কাজটি আবার খোলার সময় স্পষ্টভাবে স্তর বেছে নেওয়া যায়। দেখুন [ডিসপ্যাচ স্তরের চুক্তি](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen)।
 
 ### 30 সেকেন্ডে ইনস্টল
-<!-- l10n: en="install in 30 seconds" hash="sha256:b24c255f61fb" -->
+<!-- l10n: en="install in 30 seconds" hash="sha256:5c07d56ff232" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -165,6 +165,8 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
 | `BERNSTEIN_SERVER_URL="<task-server-url>"` `bernstein live` — টার্মিনাল ড্যাশবোর্ড (দূরবর্তী ওয়ার্কার নোড) | `<task-server-url>/ui/` — GUI ফাইল ইনস্টল থাকলে চলমান টাস্ক সার্ভারের ব্রাউজার ড্যাশবোর্ড. `bernstein gui serve` বর্তমান ওয়ার্কস্পেসে স্বতন্ত্র সার্ভার চালু করে. |
+
+[ফোনে](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/mobile.md#layout-on-a-phone) ভিউ বদলাতে মেনু খুলুন। কোনো কাজের অগ্রগতি, লগ বা ট্রেস দেখতে সেটিতে ট্যাপ করুন।
 
 সার্ভারে প্রমাণীকরণ চালু থাকলে টার্মিনালের জন্য `BERNSTEIN_AUTH_TOKEN` সেট করুন এবং ব্রাউজারের লগইন স্ক্রিনে অনুমোদিত টোকেন দিন। [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 

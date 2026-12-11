@@ -103,7 +103,7 @@ function PhaseLane({
         <span className="mt-1 w-px flex-1 bg-border-subtle" aria-hidden />
       </div>
 
-      <div className="mb-4 flex-1 rounded-md border border-border-subtle bg-surface-raised/40 p-3">
+      <div className="mb-4 min-w-0 flex-1 rounded-md border border-border-subtle bg-surface-raised/40 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <span className="font-mono text-[11px] text-meta-foreground">#{index + 1}</span>
@@ -215,11 +215,11 @@ function MissionDetail({ missionId, onGone }: { missionId: string; onGone: () =>
   const unverified = !projection.ledger_verified || !projection.evidence_verified || status.overall === 'unverified';
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 [overflow-wrap:anywhere]">
       {unverified && <UnverifiedBanner projection={projection} />}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-h3 text-foreground">{status.mission_id}</h2>
           <Pill kind={unverified ? 'warning' : status.overall === 'complete' ? 'success' : 'accent'} strong>
             {status.overall}
@@ -293,7 +293,7 @@ export default function Missions() {
           description="Define a multi-day mission with `bernstein mission define <spec.json>`. Its timeline appears here once the ledger has a mission.defined transition."
         />
       ) : (
-        <div className="grid gap-6 lg:grid-cols-[240px_1fr]">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[240px_minmax(0,1fr)]">
           {/* Mission list */}
           <nav aria-label="Missions" className="space-y-1">
             {missions.map((id) => (
@@ -301,8 +301,9 @@ export default function Missions() {
                 key={id}
                 type="button"
                 onClick={() => setSelected(id)}
+                aria-pressed={id === active}
                 className={cn(
-                  'flex w-full items-center gap-2 rounded-md border px-3 py-2 text-left text-body-md transition-colors',
+                  'flex w-full max-md:min-h-11 items-center gap-2 rounded-md border px-3 py-2 text-left text-body-md transition-colors',
                   id === active
                     ? 'border-primary bg-primary/10 text-foreground'
                     : 'border-border-subtle bg-card text-muted-foreground hover:bg-secondary',

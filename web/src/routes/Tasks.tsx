@@ -16,7 +16,7 @@ import {
 import { useDrawerFocus } from '@/lib/useDrawerFocus';
 import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query';
-import { Check, Copy, MoreHorizontal, Plus, Command as CommandIcon, Search, X } from 'lucide-react';
+import { Check, ChevronRight, Copy, MoreHorizontal, Plus, Command as CommandIcon, Search, X } from 'lucide-react';
 import { apiGet, apiPost, ApiError } from '@/lib/api';
 import { useGuiMeta } from '@/lib/guiMeta';
 import { READ_ONLY_TITLE, readOnlyControlProps, useReadOnly } from '@/lib/readOnly';
@@ -918,7 +918,7 @@ function DrawerShell({
         aria-modal="true"
         aria-labelledby="task-drawer-title"
         tabIndex={-1}
-        className="absolute right-0 top-0 flex h-full flex-col overflow-hidden border-l border-border bg-secondary shadow-2xl outline-none max-md:max-w-full"
+        className="absolute right-0 top-0 task-detail flex h-full max-w-full flex-col overflow-y-auto border-l border-border bg-secondary shadow-2xl outline-none"
         style={
           {
             width,
@@ -971,12 +971,13 @@ function Header({
   onCreateFromPrompt: MouseEventHandler<HTMLButtonElement>;
   createButtonRef: Ref<HTMLButtonElement>;
 }) {
-  const roProps = readOnlyControlProps(useReadOnly());
+  const readOnly = useReadOnly();
+  const roProps = readOnlyControlProps(readOnly);
   return (
-    <div className="mb-[14px] flex items-baseline justify-between gap-4 max-md:flex-wrap max-md:gap-y-3">
+    <div className="mb-[14px] flex items-baseline justify-between gap-4 flex-wrap gap-y-3">
       <div className="min-w-0">
-        <h1 className="text-h2 text-foreground">Tasks</h1>
-        <div className="mt-[3px] text-[12px] text-muted-foreground">
+        <h1 className="text-h2 text-foreground max-md:text-[24px]">Tasks</h1>
+        <div className="mt-[3px] text-[12px] text-muted-foreground max-md:text-[13px]">
           <span className="font-mono tabular-nums">
             {loading ? '-' : formatCount(totalCount)}
           </span>{' '}
@@ -988,13 +989,17 @@ function Header({
           <span className="font-mono tabular-nums">
             {loading ? '-' : formatCount(stalledCount)}
           </span>{' '}
-          stalled · last sync{' '}
-          <span className="font-mono">
-            {lastSync ? formatRelative(lastSync) : 'just now'}
+          stalled
+          <span className="whitespace-nowrap">
+            {' · last sync '}
+            <span className="font-mono">{lastSync ? formatRelative(lastSync) : 'just now'}</span>
           </span>
         </div>
       </div>
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className={cn(
+        'flex flex-wrap items-center gap-1.5 max-md:[&>button]:min-h-11',
+        readOnly && 'max-md:hidden',
+      )}>
         <button
           type="button"
           ref={createButtonRef}
@@ -1078,14 +1083,14 @@ function SearchBar({
   onChange: (v: string) => void;
 }) {
   return (
-    <div className="relative flex items-center gap-2 rounded-md border border-border bg-card px-2.5 py-2 font-mono text-[12.5px]">
-      <Search className="size-3 shrink-0 text-meta-foreground" strokeWidth={1.5} />
-      <span className="shrink-0 text-meta-foreground">filter:</span>
-      <div className="relative flex-1">
+    <div className="relative flex items-center gap-2 rounded-md border border-border bg-card px-2.5 py-2 font-mono text-[12.5px] focus-within:ring-2 focus-within:ring-ring max-md:min-h-11 max-md:py-0">
+      <Search className="size-3 shrink-0 text-meta-foreground max-md:size-4" strokeWidth={1.5} />
+      <span className="shrink-0 text-meta-foreground max-md:hidden">filter:</span>
+      <div className="relative min-w-0 flex-1">
         {/* Highlight overlay (visual layer) */}
         <div
           aria-hidden
-          className="pointer-events-none absolute inset-0 truncate whitespace-pre text-foreground"
+          className="pointer-events-none absolute inset-0 truncate whitespace-pre text-foreground max-md:hidden"
         >
           <HighlightedQuery value={value} />
         </div>
@@ -1093,12 +1098,23 @@ function SearchBar({
           type="text"
           value={value}
           onChange={(e) => onChange(e.target.value)}
-          className="relative w-full bg-transparent text-transparent caret-foreground outline-none [&::selection]:bg-accent/30 [&::selection]:text-foreground"
+          className="relative w-full bg-transparent md:text-transparent placeholder:text-muted-foreground md:placeholder:text-transparent max-md:h-11 max-md:font-sans max-md:text-base caret-foreground outline-none [&::selection]:bg-accent/30 [&::selection]:text-foreground"
           spellCheck={false}
+          placeholder="Filter tasks…"
           aria-label="Operator-syntax filter"
         />
       </div>
-      <span className="ml-auto shrink-0 rounded-sm border border-border-subtle px-1.5 py-px font-mono text-[10px] text-meta-foreground">
+      {value && (
+        <button
+          type="button"
+          className="grid size-11 -mr-2 shrink-0 place-items-center text-muted-foreground md:hidden"
+          onClick={() => onChange('')}
+          aria-label="Clear task filter"
+        >
+          <X className="size-4" />
+        </button>
+      )}
+      <span className="ml-auto shrink-0 max-md:hidden rounded-sm border border-border-subtle px-1.5 py-px font-mono text-[10px] text-meta-foreground">
         ↵
       </span>
     </div>
@@ -1129,7 +1145,7 @@ function ChipsRow({
   onSelect: (k: ChipKey) => void;
 }) {
   return (
-    <div className="mt-[10px] flex flex-wrap items-center gap-1.5">
+    <div className="mt-[10px] flex flex-wrap items-center gap-1.5 max-md:grid max-md:grid-cols-3">
       {CHIPS.map((c) => {
         const isActive = c.key === active;
         const lookups = CHIP_COUNT_KEYS[c.key];
@@ -1142,7 +1158,7 @@ function ChipsRow({
             key={c.key}
             onClick={() => onSelect(c.key)}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-[3px] text-[11.5px] transition-colors',
+              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-[3px] text-[11.5px] transition-colors max-md:min-h-11 max-md:justify-center max-md:rounded-md max-md:px-1 max-md:text-[13px] max-md:flex-wrap max-md:gap-x-1 max-md:gap-y-0',
               isActive
                 ? 'bg-foreground text-background border-foreground'
                 : 'border-border bg-card text-muted-foreground hover:text-foreground',
@@ -1150,19 +1166,19 @@ function ChipsRow({
             aria-pressed={isActive}
           >
             {c.label}
-            <span
-              className={cn(
+            {n != null && (
+              <span className={cn(
                 'font-mono tabular-nums text-[10.5px]',
                 isActive ? 'opacity-80' : 'text-meta-foreground',
-              )}
-            >
-              {n != null ? formatCount(n) : '-'}
-            </span>
+              )}>
+                {formatCount(n)}
+              </span>
+            )}
           </button>
         );
       })}
-      <span className="flex-1" />
-      <SectionLabel className="ml-auto !text-[10.5px]">sort: updated ↓</SectionLabel>
+      <span className="flex-1 max-md:hidden" />
+      <SectionLabel className="ml-auto !text-[10.5px] max-md:hidden">sort: updated ↓</SectionLabel>
     </div>
   );
 }
@@ -1180,28 +1196,28 @@ function TasksTable({
 }) {
   return (
     <div className="h-full overflow-auto">
-      <table className="w-full table-fixed border-collapse">
+      <table aria-label="Tasks by latest update" className="w-full table-fixed border-collapse">
         <colgroup>
-          <col className="w-[16px]" />
-          <col className="w-[86px] max-md:hidden" />
+          <col className="w-[16px] max-[1120px]:hidden" />
+          <col className="w-[86px] max-[1120px]:hidden" />
           <col />
-          <col className="w-[140px] max-md:hidden" />
-          <col className="w-[110px] max-md:hidden" />
-          <col className="w-[70px]" />
-          <col className="w-[110px] max-md:hidden" />
-          <col className="w-[80px] max-md:hidden" />
-          <col className="w-[36px]" />
+          <col className="w-[140px] max-[1120px]:hidden" />
+          <col className="w-[110px] max-[1120px]:hidden" />
+          <col className="w-[70px] max-[1120px]:hidden" />
+          <col className="w-[110px] max-[1120px]:hidden" />
+          <col className="w-[80px] max-[1120px]:hidden" />
+          <col className="w-[36px] max-[1120px]:hidden" />
         </colgroup>
-        <thead className="bg-muted/60">
+        <thead className="bg-muted/60 max-[1120px]:hidden">
           <tr className="text-left">
             <Th />
-            <Th className="max-md:hidden">ID</Th>
+            <Th className="max-[1120px]:hidden">ID</Th>
             <Th>Title</Th>
-            <Th className="max-md:hidden">Agent</Th>
-            <Th className="max-md:hidden">Role</Th>
+            <Th className="max-[1120px]:hidden">Agent</Th>
+            <Th className="max-[1120px]:hidden">Role</Th>
             <Th align="right">Dur</Th>
-            <Th className="max-md:hidden">Progress</Th>
-            <Th align="right" className="max-md:hidden">Cost</Th>
+            <Th className="max-[1120px]:hidden">Progress</Th>
+            <Th align="right" className="max-[1120px]:hidden">Cost</Th>
             <Th />
           </tr>
         </thead>
@@ -1235,18 +1251,32 @@ function TasksTable({
                 tabIndex={0}
                 aria-selected={sel}
               >
-                <Td className="pl-[14px]">
+                <Td className="pl-[14px] max-[1120px]:hidden">
                   <StatusDot kind={ui} />
                 </Td>
-                <Td className="font-mono text-[11.5px] text-muted-foreground max-md:hidden">
+                <Td className="font-mono text-[11.5px] text-muted-foreground max-[1120px]:hidden">
                   <span className="block truncate" title={tk.id}>{tk.id}</span>
                 </Td>
-                <Td className="min-w-0">
+                <Td className="min-w-0 max-[1120px]:p-3">
+                  {/* The desktop columns reserve 648px before the title. Fold their
+                      key data into the same focusable row on phones and tablets. */}
+                  <div className="mb-1 flex items-center gap-2 text-[12px] text-muted-foreground min-[1120px]:hidden">
+                    <span className="inline-flex shrink-0 items-center gap-1.5 font-medium capitalize">
+                      <StatusDot kind={ui} />
+                      {tk.status === 'refused' || tk.status === 'cancelled' ? tk.status : ui}
+                    </span>
+                    <span className="truncate">{tk.role}</span>
+                    <span className="ml-auto flex shrink-0 gap-2 tabular-nums">
+                      {ui !== 'queued' && dur != null && <span>{formatDuration(dur)}</span>}
+                      {cost != null && <span>{formatUSD(cost)}</span>}
+                    </span>
+                    <ChevronRight className="size-4 shrink-0" aria-hidden />
+                  </div>
                   <div
                     className={cn(
-                      // A phone gets two wrapped lines instead of one clipped one.
-                      'truncate text-[12.5px] max-md:line-clamp-2 max-md:whitespace-normal',
-                      sel ? 'font-medium text-foreground' : 'text-foreground',
+                      'truncate text-[12.5px] text-foreground',
+                      'max-[1120px]:line-clamp-3 max-[1120px]:whitespace-normal max-[1120px]:[overflow-wrap:anywhere] max-[1120px]:text-[15px] max-[1120px]:font-medium',
+                      sel && 'font-medium',
                     )}
                     title={tk.title}
                   >
@@ -1258,32 +1288,32 @@ function TasksTable({
                     </div>
                   )}
                 </Td>
-                <Td className="font-mono text-[11.5px] text-muted-foreground max-md:hidden">
+                <Td className="font-mono text-[11.5px] text-muted-foreground max-[1120px]:hidden">
                   <span className="block truncate" title={agent ?? undefined}>{agent ?? '-'}</span>
                 </Td>
-                <Td className="max-md:hidden">
+                <Td className="max-[1120px]:hidden">
                   <Pill kind="ghost">{tk.role}</Pill>
                 </Td>
                 <Td
                   align="right"
                   className={cn(
-                    'font-mono tabular-nums text-[11.5px]',
+                    'font-mono tabular-nums text-[11.5px] max-[1120px]:hidden',
                     ui === 'stalled' ? 'text-warning' : 'text-foreground',
                   )}
                 >
                   {ui === 'queued' ? '-' : formatDuration(dur)}
                 </Td>
-                <Td className="max-md:hidden">
+                <Td className="max-[1120px]:hidden">
                   {ui === 'queued' || progress === null ? (
                     <span className="font-mono text-[11px] text-meta-foreground">-</span>
                   ) : (
                     <ProgressCell status={ui} value={progress} />
                   )}
                 </Td>
-                <Td align="right" className="font-mono tabular-nums text-[11.5px] max-md:hidden">
+                <Td align="right" className="font-mono tabular-nums text-[11.5px] max-[1120px]:hidden">
                   {formatUSD(cost)}
                 </Td>
-                <Td align="right" className="pr-3 text-meta-foreground">
+                <Td align="right" className="pr-3 text-meta-foreground max-[1120px]:hidden">
                   <button
                     type="button"
                     className="grid size-6 place-items-center rounded-sm text-meta-foreground transition-colors hover:bg-muted hover:text-foreground"
@@ -1347,7 +1377,7 @@ function DrawerHeader({
   onClose: () => void;
 }) {
   return (
-    <div className="border-b border-border px-[18px] pb-[10px] pt-[14px]">
+    <div className="shrink-0 border-b border-border px-[18px] pb-[10px] pt-[14px] max-md:pt-1">
       <div className="flex items-center justify-between gap-2">
         <span
           id={title === undefined ? 'task-drawer-title' : undefined}
@@ -1358,16 +1388,16 @@ function DrawerHeader({
         <button
           type="button"
           onClick={onClose}
-          className="shrink-0 text-meta-foreground transition-colors hover:text-foreground"
+          className="grid size-11 -mr-2 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-card hover:text-foreground"
           aria-label="Close detail"
         >
-          <X className="size-3" strokeWidth={1.5} />
+          <X className="size-[18px]" strokeWidth={1.5} />
         </button>
       </div>
       {title !== undefined && (
         <div
           id="task-drawer-title"
-          className="mt-1.5 text-[14px] font-medium leading-snug text-foreground"
+          className="text-[16px] font-medium leading-snug text-foreground [overflow-wrap:anywhere]"
         >
           {title}
         </div>
@@ -1472,7 +1502,7 @@ function DetailDrawer({
   return (
     <>
       {/* Tabs */}
-      <div className="flex gap-0 border-b border-border px-3 text-[12px]">
+      <div className="task-detail-tabs grid shrink-0 grid-cols-4 border-b border-border px-1 text-[12px]">
         {DETAIL_TABS.map((tab) => {
           const isActive = tab === activeTab;
           return (
@@ -1481,7 +1511,7 @@ function DetailDrawer({
               key={tab}
               onClick={() => onTabChange(tab)}
               className={cn(
-                'border-b-2 px-2.5 py-2.5 transition-colors',
+                'min-h-11 border-b-2 transition-colors',
                 isActive
                   ? 'border-accent font-medium text-foreground'
                   : 'border-transparent text-muted-foreground hover:text-foreground',
@@ -1495,7 +1525,7 @@ function DetailDrawer({
       </div>
 
       {/* Body */}
-      <div className="flex-1 overflow-auto px-[18px] py-[14px] text-[12.5px]">
+      <div className="min-h-40 flex-1 overflow-auto px-[18px] py-[14px] text-[12.5px] [overflow-wrap:anywhere]">
         {activeTab === 'Summary' && (
           <>
             {/* KPI 2×2 */}

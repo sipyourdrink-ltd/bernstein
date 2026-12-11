@@ -231,3 +231,13 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* The operator can resize this drawer independently of the viewport. */
+.task-detail {
+  container-type: inline-size;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+@container (min-width: 544px) {
+  .task-detail-tabs { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+}

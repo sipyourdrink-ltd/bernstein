@@ -220,7 +220,7 @@ export default function Costs() {
         refetch={() => history.refetch()}
       />
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.4fr_1fr]">
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.4fr_1fr]">
         <AdapterCard
           rows={breakdown.data}
           loading={breakdown.isLoading}
@@ -657,11 +657,11 @@ function AdapterCard({
           <LoadingState rows={6} />
         </div>
       ) : (
-        // The wrapper only matters on a phone, where the six columns scroll inside the card
-        // instead of being clipped by it.
-        <div className="max-md:overflow-x-auto">
-          <table className="w-full border-collapse">
-            <thead className="bg-secondary">
+        // Pair values on phones. Keep exceptionally wide desktop rows scrollable
+        // inside the card, including in split view at tablet widths.
+        <div role="region" aria-label="Adapter costs over the last 24 hours" className="overflow-x-auto">
+          <table className="w-full border-collapse max-sm:table-fixed">
+            <thead className="bg-secondary max-sm:sr-only">
               <tr>
                 <Th align="left">Adapter</Th>
                 <Th align="right">Calls</Th>
@@ -701,24 +701,26 @@ function AdapterRow({ row }: { row: CostsAdapterRow }) {
           : 'text-meta-foreground';
 
   return (
-    <tr className="border-b border-border-subtle last:border-b-0">
-      <Td className="font-mono text-body text-foreground">{row.adapter}</Td>
-      <Td align="right" className="font-mono tabular-nums text-body text-foreground">
+    <tr className="border-b border-border-subtle last:border-b-0 max-sm:grid max-sm:grid-cols-2 max-sm:gap-x-3 max-sm:gap-y-2 max-sm:px-4 max-sm:py-3">
+      <Td label="Adapter" className="font-mono text-body text-foreground">{row.adapter}</Td>
+      <Td label="Calls" align="right" className="font-mono tabular-nums text-body text-foreground">
         {formatCount(row.calls)}
       </Td>
       <Td
+        label="Tokens"
         align="right"
         className="font-mono tabular-nums text-body text-muted-foreground"
       >
         {formatTokens(row.tokens)}
       </Td>
       <Td
+        label="Cost"
         align="right"
         className="font-mono tabular-nums text-body font-medium text-foreground"
       >
         {formatUSD(row.cost_usd)}
       </Td>
-      <Td>
+      <Td label="Share">
         <div className="flex items-center gap-2">
           <div className="h-1 flex-1 overflow-hidden rounded-sm bg-border-subtle">
             <div
@@ -732,6 +734,7 @@ function AdapterRow({ row }: { row: CostsAdapterRow }) {
         </div>
       </Td>
       <Td
+        label="Δ 7d"
         align="right"
         className={cn(
           'font-mono text-[11.5px] tabular-nums',
@@ -754,7 +757,7 @@ function Th({
   return (
     <th
       className={cn(
-        'border-b border-border px-4 py-2 font-mono text-[10.5px] uppercase tracking-widest text-meta-foreground',
+        'border-b border-border px-4 py-2 sm:max-lg:px-2 font-mono text-[10.5px] uppercase tracking-widest text-meta-foreground',
         align === 'right' ? 'text-right' : 'text-left',
       )}
     >
@@ -764,10 +767,12 @@ function Th({
 }
 
 function Td({
+  label,
   children,
   align = 'left',
   className,
 }: {
+  label: string;
   children: React.ReactNode;
   align?: 'left' | 'right';
   className?: string;
@@ -775,11 +780,14 @@ function Td({
   return (
     <td
       className={cn(
-        'px-4 py-2.5',
+        'px-4 py-2.5 sm:max-lg:px-2 max-sm:p-0 max-sm:odd:text-left max-sm:[overflow-wrap:anywhere]',
         align === 'right' ? 'text-right' : 'text-left',
         className,
       )}
     >
+      <span className="block text-[11px] text-meta-foreground sm:hidden" aria-hidden>
+        {label}
+      </span>
       {children}
     </td>
   );
@@ -840,8 +848,8 @@ function TopTasksCard({ rows, loading, fetched, error, refetch }: TopTasksCardPr
                 {String(i + 1).padStart(2, '0')}
               </span>
               <div className="min-w-0">
-                <div className="truncate text-body text-foreground">{t.title}</div>
-                <div className="mt-0.5 truncate font-mono text-[10.5px] tabular-nums text-meta-foreground">
+                <div className="sm:truncate text-body text-foreground max-sm:[overflow-wrap:anywhere]">{t.title}</div>
+                <div className="mt-0.5 sm:truncate max-sm:[overflow-wrap:anywhere] font-mono text-[10.5px] tabular-nums text-meta-foreground">
                   {t.id} · {t.agent}
                 </div>
               </div>
