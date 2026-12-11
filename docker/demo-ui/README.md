@@ -23,12 +23,24 @@ BERNSTEIN_BUILD_SHA=$(git rev-parse HEAD) \
 open http://127.0.0.1:18093/ui/
 ```
 
+On a host whose Docker default address pools are used up (`all predefined
+address pools have been fully subnetted`), create the network once with an
+explicit free subnet; compose then reuses it:
+
+```bash
+docker network create --subnet 10.254.253.208/28 \
+  --label com.docker.compose.project=bernstein-demo \
+  --label com.docker.compose.network=internal \
+  bernstein-demo-internal
+```
+
 ## Track a branch
 
 `update.sh` fetches the branch (default `main`), rebuilds when the tip moved,
 tags the image `bernstein-demo-ui:<sha>`, and swaps the container. If the new
 build does not pass `/health` within two minutes, the previous image is started
-again. Run it from a dedicated clone, for example from a systemd timer:
+again. A tip without `docker/demo-ui/` is skipped and the running build stays.
+Run it from a dedicated clone, for example from a systemd timer:
 
 ```ini
 # /etc/systemd/system/bernstein-demo-update.service
@@ -53,7 +65,11 @@ Terminate TLS in front of the container and pass only reads. With Caddy:
 demo.example.org {
   @write method POST PUT PATCH DELETE
   respond @write "Read-only demo" 405
-  redir / /ui/ 302
-  reverse_proxy bernstein-demo:8052   # edge joined to bernstein-demo-internal
+  handle / {
+    redir * /ui/ 302
+  }
+  handle {
+    reverse_proxy bernstein-demo:8052   # edge joined to bernstein-demo-internal
+  }
 }
 ```

@@ -44,6 +44,13 @@ if [[ "$target" == "$current" && "${1:-}" != "--force" ]]; then
     exit 0
 fi
 
+# A branch tip without this directory cannot be built here (for example a
+# branch that predates it); keep serving what runs now.
+if ! git cat-file -e "$target:docker/demo-ui/compose.yaml" 2>/dev/null; then
+    log "${target:0:12} has no docker/demo-ui; staying on ${current:0:12}"
+    exit 0
+fi
+
 log "deploying ${target:0:12} (running: ${current:0:12})"
 git checkout --quiet --detach "$target"
 
