@@ -47,6 +47,10 @@ services:
       # Mock agents sleep this long, then commit one note file each.
       BERNSTEIN_MOCK_IDLE_MIN_S: "40"
       BERNSTEIN_MOCK_IDLE_MAX_S: "110"
+      # ... and never fail. One failed agent puts the only adapter into the
+      # orchestrator's five-minute spawn cooldown, and the board then sits with
+      # no agents until it ends (seen live: 3 tasks open, 0 agents, 2 minutes).
+      BERNSTEIN_MOCK_FAIL_RATE: "0"
       # The supervisor exits after this long (or past DEMO_MAX_TASKS) and the
       # restart policy brings up a fresh board.
       DEMO_RESET_AFTER_S: "21600"

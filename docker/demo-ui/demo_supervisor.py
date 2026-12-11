@@ -277,7 +277,10 @@ def _env() -> dict[str, str]:
             "BERNSTEIN_MOCK_IDLE_MIN_S": env.get("BERNSTEIN_MOCK_IDLE_MIN_S", "40"),
             "BERNSTEIN_MOCK_IDLE_MAX_S": env.get("BERNSTEIN_MOCK_IDLE_MAX_S", "110"),
             "BERNSTEIN_MOCK_IDLE_COMMIT": "1",
-            "BERNSTEIN_MOCK_FAIL_RATE": env.get("BERNSTEIN_MOCK_FAIL_RATE", "0.08"),
+            # A failed agent starts the adapter's spawn cooldown (five minutes);
+            # with one adapter that leaves the board without agents for that
+            # long, so the demo's agents do not fail.
+            "BERNSTEIN_MOCK_FAIL_RATE": env.get("BERNSTEIN_MOCK_FAIL_RATE", "0"),
             "GIT_AUTHOR_NAME": "bernstein-demo",
             "GIT_AUTHOR_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com",
             "GIT_COMMITTER_NAME": "bernstein-demo",

@@ -56,6 +56,28 @@ def test_workspace_leaves_the_orchestrators_spawn_floor_free(service: dict[str, 
     assert size_gib >= SPAWN.disk_free_threshold_gb + 0.5, f"/workspace is {size_gib} GiB"
 
 
+def test_mock_agents_do_not_fail_so_the_board_never_idles(service: dict[str, Any]) -> None:
+    # The orchestrator stops spawning on an adapter for a cooldown after one of
+    # its agents fails. The demo runs a single adapter, so a simulated failure
+    # leaves tasks open and no agent running until the cooldown ends.
+    from bernstein.core.defaults import SPAWN
+
+    assert SPAWN.spawn_failure_cooldown_s >= 60, "if the cooldown is short now, this pin can go"
+    assert float(service["environment"]["BERNSTEIN_MOCK_FAIL_RATE"]) == 0.0
+
+
+def test_supervisor_defaults_to_agents_that_do_not_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib.util
+
+    monkeypatch.delenv("BERNSTEIN_MOCK_FAIL_RATE", raising=False)
+    path = _COMPOSE.parent / "demo_supervisor.py"
+    spec = importlib.util.spec_from_file_location("demo_supervisor_under_test", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._env()["BERNSTEIN_MOCK_FAIL_RATE"] == "0"
+
+
 def test_container_is_given_no_credential(service: dict[str, Any]) -> None:
     secret_like = [
         name
