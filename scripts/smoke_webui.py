@@ -66,6 +66,21 @@ def check_routes(page: Page, base: str, dashboard_password: str, headers: dict[s
     expect(page.get_by_role("heading", name="Route not found")).to_be_visible()
 
 
+def check_phone_drawer(page: Page, trigger: Locator, name: str) -> None:
+    """Keyboard navigation must stay in the sheet until Escape returns to the row or card."""
+    trigger.focus()
+    page.keyboard.press("Enter")
+    drawer = page.get_by_role("dialog", name=name, exact=True)
+    expect(drawer).to_be_visible()
+    for key in ("Tab", "Shift+Tab", "Shift+Tab", "Tab"):
+        page.keyboard.press(key)
+        expect(drawer.locator(":focus")).to_have_count(1)
+    expect(page.locator("#root")).to_have_attribute("inert", "")
+    page.keyboard.press("Escape")
+    expect(drawer).to_be_hidden()
+    expect(trigger).to_be_focused()
+
+
 def check_phone_layout(browser: Browser, base: str, state: StorageState, errors: list[str]) -> None:
     """At phone width the sidebar is a drawer and no screen scrolls sideways.
 
@@ -101,7 +116,14 @@ def check_phone_layout(browser: Browser, base: str, state: StorageState, errors:
     expect(page.get_by_text("governance coverage", exact=True)).to_be_visible()
     assert_fits("governance")
 
+    # Two cards expose a focus leak to the next agent behind the sheet.
+    agents = [{"session_id": f"phone-{i}", "name": f"Phone agent {i}", "synthetic": True} for i in (1, 2)]
+    page.route("**/api/v1/agents", lambda route: route.fulfill(json=agents))
+    page.goto(f"{base}/ui/agents")
+    check_phone_drawer(page, page.get_by_role("button", name="Phone agent 1"), "Phone agent 1")
+
     page.goto(f"{base}/ui/tasks")
+    check_phone_drawer(page, page.get_by_role("row").filter(has_text=TASK_TITLE), TASK_TITLE)
     toggle = page.get_by_role("button", name="Open navigation menu", exact=True)
     sidebar = page.locator("#app-sidebar")
     expect(toggle).to_be_visible()

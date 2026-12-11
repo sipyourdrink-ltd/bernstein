@@ -3,7 +3,10 @@
 
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
+import { useDrawerFocus } from '@/lib/useDrawerFocus';
+import { DESKTOP_NAV_QUERY } from '@/lib/useMobileNav';
 import { apiGet, apiPost } from '@/lib/api';
 import { READ_ONLY_TITLE, useReadOnly } from '@/lib/readOnly';
 import { useEventStream } from '@/lib/sse';
@@ -343,8 +346,19 @@ export default function Agents() {
   const handleSelect = useCallback((sid: string) => {
     setSelectedId(sid);
     setDrawerDismissed(false);
-    setSheetOpen(true);
+    setSheetOpen(!window.matchMedia(DESKTOP_NAV_QUERY).matches);
   }, []);
+
+  // Widening the viewport turns the modal back into a regular side column.
+  useEffect(() => {
+    if (!sheetOpen) return;
+    const desktop = window.matchMedia(DESKTOP_NAV_QUERY);
+    const onChange = () => {
+      if (desktop.matches) setSheetOpen(false);
+    };
+    desktop.addEventListener('change', onChange);
+    return () => desktop.removeEventListener('change', onChange);
+  }, [sheetOpen]);
 
   const selected = agents.find((a) => a.session_id === selectedId) ?? null;
 
@@ -609,6 +623,7 @@ function AgentDrawer({ agent, sheetOpen, reduceMotion, killing, onKill, onClose 
   const [recentTools, setRecentTools] = useState<ToolCall[]>([]);
   const [streamUnavailable, setStreamUnavailable] = useState(false);
   const logScrollRef = useRef<HTMLDivElement>(null);
+  const panelRef = useDrawerFocus(sheetOpen && Boolean(agent), onClose);
   const sessionId = agent?.session_id ?? null;
   const isSynthetic = Boolean(agent?.synthetic);
 
@@ -693,8 +708,13 @@ function AgentDrawer({ agent, sheetOpen, reduceMotion, killing, onKill, onClose 
   const history = liveLog.length === 0 ? HISTORY_FALLBACK : [];
   const tail = liveLog;
 
-  return (
+  const panel = (
     <aside
+      ref={panelRef}
+      role={sheetOpen ? 'dialog' : undefined}
+      aria-modal={sheetOpen || undefined}
+      aria-label={sheetOpen ? agent.name : undefined}
+      tabIndex={sheetOpen ? -1 : undefined}
       className={cn(
         'flex flex-col overflow-hidden border-l border-border bg-secondary',
         // Phone: a full-screen sheet over the list, shown only after a tap.
@@ -856,6 +876,7 @@ function AgentDrawer({ agent, sheetOpen, reduceMotion, killing, onKill, onClose 
       </div>
     </aside>
   );
+  return sheetOpen ? createPortal(panel, document.body) : panel;
 }
 
 function LogRow({ line }: { line: LogLine }) {

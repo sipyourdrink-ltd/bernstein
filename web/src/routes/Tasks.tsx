@@ -5,7 +5,6 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,6 +13,7 @@ import {
   type ReactNode,
   type Ref,
 } from 'react';
+import { useDrawerFocus } from '@/lib/useDrawerFocus';
 import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query';
 import { Check, Copy, MoreHorizontal, Plus, Command as CommandIcon, Search, X } from 'lucide-react';
@@ -806,80 +806,9 @@ function DrawerShell({
   fallbackFocus: { current: HTMLElement | null };
   children: ReactNode;
 }) {
-  const panelRef = useRef<HTMLDivElement | null>(null);
-  const triggerRef = useRef<Element | null>(null);
+  const panelRef = useDrawerFocus(open, onClose, returnFocusTo, fallbackFocus);
   const [width, setWidth] = useState<number>(() => loadDrawerWidth());
   const dragStateRef = useRef<{ startX: number; startW: number } | null>(null);
-
-  // Capture the element that had focus when the drawer opens so we can
-  // restore focus to it on close (modal-best-practice).
-  useLayoutEffect(() => {
-    if (!open) return;
-    triggerRef.current = returnFocusTo ?? document.activeElement;
-    // Move focus into the panel - the first focusable element wins.
-    const node = panelRef.current;
-    if (!node) return;
-    const firstFocusable = node.querySelector<HTMLElement>(
-      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-    );
-    if (firstFocusable) {
-      firstFocusable.focus();
-    } else {
-      node.focus();
-    }
-  }, [open, returnFocusTo]);
-
-  // ESC closes; Tab is trapped within the panel.
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-        return;
-      }
-      if (e.key !== 'Tab') return;
-      const node = panelRef.current;
-      if (!node) return;
-      const focusables = Array.from(
-        node.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((el) => !el.hasAttribute('aria-hidden') && el.offsetParent !== null);
-      if (focusables.length === 0) {
-        e.preventDefault();
-        node.focus();
-        return;
-      }
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement as HTMLElement | null;
-      if (e.shiftKey) {
-        if (active === first || !node.contains(active)) {
-          e.preventDefault();
-          last.focus();
-        }
-      } else if (active === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onClose]);
-
-  // Restore focus to the trigger on close (best-effort).
-  useEffect(() => {
-    if (open) return;
-    const trigger = triggerRef.current as HTMLElement | null;
-    triggerRef.current = null;
-    if (trigger?.isConnected && typeof trigger.focus === 'function') {
-      trigger.focus();
-    } else if (trigger) {
-      fallbackFocus.current?.focus();
-    }
-  }, [open, fallbackFocus]);
 
   // Drag-to-resize handle. Width is the distance from the right edge of the
   // viewport to the drawer's left edge, so dragging the handle leftward

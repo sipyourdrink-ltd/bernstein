@@ -71,6 +71,10 @@ Below 768 px the sidebar is a drawer. The menu button at the left of the top bar
 | Audit, Costs      | The table scrolls sideways inside its own card                                                               |
 | Every other screen | The same content with narrower padding                                                                      |
 
+When using a keyboard on a phone, press Enter on a task row or agent card to open its detail panel.
+Tab and Shift+Tab cycle through the panel controls. Escape closes the panel and returns focus to the
+row or card that opened it.
+
 ## Acceptance checklist
 
 | Behaviour                                                     | How to test                                       |
