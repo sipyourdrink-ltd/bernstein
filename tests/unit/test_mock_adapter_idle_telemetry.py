@@ -400,7 +400,9 @@ def test_runtime_dir_is_found_from_a_worktree_path(tmp_path: Path, monkeypatch: 
     assert orchestrator_runtime_dir(tmp_path / ".sdd" / "worktrees" / SESSION_ID) == tmp_path / ".sdd" / "runtime"
 
 
-def test_runtime_dir_falls_back_to_the_directorys_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_runtime_dir_falls_back_to_the_project_directory_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv(HEARTBEAT_DIR_ENV, raising=False)
 
     assert orchestrator_runtime_dir(tmp_path / "project") == tmp_path / "project" / ".sdd" / "runtime"
