@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import cast
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -30,6 +31,7 @@ from bernstein.core.routes.task_crud import (
     _require_task_access,
 )
 from bernstein.core.security.audit_chain import AuditChainStore, record_task_mailbox_message
+from bernstein.core.security.auth_middleware import auth_disabled_via_opt_out
 from bernstein.core.security.sanitize import sanitize_log
 from bernstein.core.server import (
     TaskAskRequest,
@@ -106,15 +108,70 @@ def _record_message_effects(request: Request, message: MailboxMessage, *, tenant
     )
 
 
+def _is_registered_agent_id(request: Request, candidate: str) -> bool:
+    if not candidate:
+        return False
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    store = getattr(app_state, "identity_store", None) if app_state is not None else None
+    get_fn = getattr(store, "get", None) if store is not None else None
+    if not callable(get_fn):
+        return False
+    try:
+        return get_fn(candidate) is not None
+    except Exception:  # intentional-broad-except: defensive store lookup
+        return False
+
+
 def _worker_mailbox_context(request: Request, task_id: str) -> tuple[str, list[str] | None]:
     """Return trusted sender and task scope for a worker-facing mailbox call."""
+    auth_claims: object = getattr(request.state, "auth_claims", None)
+    claims = cast("dict[str, object]", auth_claims) if isinstance(auth_claims, dict) else None
+    if claims is not None and claims.get("cluster") is True:
+        raise HTTPException(status_code=403, detail="Cluster credential cannot access task mailbox")
     identity = getattr(request.state, "agent_identity", None)
-    if identity is None:
+    if identity is not None:
+        if str(identity.id) == "operator":
+            raise HTTPException(status_code=403, detail="Reserved principal cannot act as agent identity")
+        authorized_task_ids = list(identity.task_ids)
+        if authorized_task_ids and task_id not in authorized_task_ids:
+            raise HTTPException(status_code=403, detail="acting task is not in this agent's task scope")
+        return str(identity.id), authorized_task_ids
+
+    user = getattr(request.state, "user", None)
+    if user is not None:
+        uid = str(user.id).strip()
+        if not uid or uid == "operator" or _is_registered_agent_id(request, uid):
+            raise HTTPException(status_code=403, detail="SSO principal collides with reserved or agent identity")
+        return uid, None
+
+    if claims is not None:
+        if claims.get("legacy") is True:
+            return "operator", None
+        claim_agent = claims.get("agent_id")
+        if isinstance(claim_agent, str) and claim_agent.strip():
+            resolved_agent = claim_agent.strip()
+            if resolved_agent == "operator":
+                raise HTTPException(status_code=403, detail="Reserved principal cannot act as agent identity")
+            raw_tids = claims.get("task_ids")
+            tids = [str(t) for t in raw_tids] if isinstance(raw_tids, list) else None
+            if tids and task_id not in tids:
+                raise HTTPException(status_code=403, detail="acting task is not in this agent's task scope")
+            return resolved_agent, tids
+        claim_sub = claims.get("sub")
+        if isinstance(claim_sub, str) and claim_sub.strip():
+            resolved_sub = claim_sub.strip()
+            if resolved_sub == "operator" or _is_registered_agent_id(request, resolved_sub):
+                raise HTTPException(status_code=403, detail="JWT subject collides with reserved or agent identity")
+            return resolved_sub, None
+        raise HTTPException(status_code=403, detail="Authenticated credential lacks a bound mailbox identity")
+
+    state_principal = getattr(request.state, "agent_id", None) or getattr(request.state, "principal", None)
+    if isinstance(state_principal, str) and state_principal.strip():
+        return state_principal.strip(), None
+
+    if bool(getattr(request.state, "auth_disabled", False)) or auth_disabled_via_opt_out():
         return "operator", None
-    authorized_task_ids = list(identity.task_ids)
-    if authorized_task_ids and task_id not in authorized_task_ids:
-        raise HTTPException(status_code=403, detail="acting task is not in this agent's task scope")
-    return str(identity.id), authorized_task_ids
+    raise HTTPException(status_code=403, detail="Authenticated mailbox identity is required")
 
 
 @router.post(
@@ -129,9 +186,12 @@ async def post_task_message(task_id: str, body: TaskMessagePost, request: Reques
     Ed25519-signed, and mirrored into the audit chain before the response
     is returned - the response IS the signed journal entry.
     """
+    auth_claims: object = getattr(request.state, "auth_claims", None)
+    claims = cast("dict[str, object]", auth_claims) if isinstance(auth_claims, dict) else None
+    if claims is not None and claims.get("cluster") is True:
+        raise HTTPException(status_code=403, detail="Cluster credential cannot post task mailbox messages")
     agent_identity = getattr(request.state, "agent_identity", None)
-    sender = body.sender
-    authorized_task_ids = None
+    authorized_task_ids: list[str] | None = None
     if agent_identity is not None:
         sender = str(agent_identity.id)
         if body.sender != sender:
@@ -147,6 +207,75 @@ async def post_task_message(task_id: str, body: TaskMessagePost, request: Reques
             }
         ):
             raise HTTPException(status_code=403, detail=f"cross-task message kind {body.kind!r} is not permitted")
+    elif (user := getattr(request.state, "user", None)) is not None:
+        allowed_user_senders = {
+            s.strip()
+            for s in (str(user.id), str(getattr(user, "email", "") or ""))
+            if s.strip() and s.strip() != "operator" and not _is_registered_agent_id(request, s.strip())
+        }
+        uid = str(user.id).strip()
+        if (
+            not uid
+            or uid == "operator"
+            or _is_registered_agent_id(request, uid)
+            or body.sender not in allowed_user_senders
+        ):
+            raise HTTPException(status_code=403, detail="mailbox sender must match the authenticated principal")
+        sender = uid
+    elif claims is not None:
+        if claims.get("legacy") is True:
+            if body.sender != "operator":
+                raise HTTPException(status_code=403, detail="mailbox sender must match the authenticated principal")
+            sender = "operator"
+        else:
+            claim_agent = claims.get("agent_id")
+            claim_sub = claims.get("sub")
+            if isinstance(claim_agent, str) and claim_agent.strip():
+                resolved_agent = claim_agent.strip()
+                if resolved_agent == "operator" or body.sender != resolved_agent:
+                    raise HTTPException(status_code=403, detail="mailbox sender must match the authenticated principal")
+                sender = resolved_agent
+            elif isinstance(claim_sub, str) and claim_sub.strip():
+                resolved_sub = claim_sub.strip()
+                if (
+                    resolved_sub == "operator"
+                    or _is_registered_agent_id(request, resolved_sub)
+                    or body.sender != resolved_sub
+                ):
+                    raise HTTPException(status_code=403, detail="mailbox sender must match the authenticated principal")
+                sender = resolved_sub
+            else:
+                raise HTTPException(status_code=403, detail="Authenticated credential lacks a bound mailbox identity")
+            raw_tids = claims.get("task_ids")
+            if isinstance(raw_tids, list):
+                authorized_task_ids = [str(t) for t in raw_tids]
+                if (
+                    authorized_task_ids
+                    and task_id not in authorized_task_ids
+                    and body.kind
+                    not in {
+                        RENDEZVOUS_OPEN_KIND,
+                        RENDEZVOUS_CLOSED_KIND,
+                    }
+                ):
+                    raise HTTPException(
+                        status_code=403, detail=f"cross-task message kind {body.kind!r} is not permitted"
+                    )
+    elif (
+        isinstance(
+            state_principal := (getattr(request.state, "agent_id", None) or getattr(request.state, "principal", None)),
+            str,
+        )
+        and state_principal.strip()
+    ):
+        resolved_principal = state_principal.strip()
+        if body.sender != resolved_principal:
+            raise HTTPException(status_code=403, detail="mailbox sender must match the authenticated principal")
+        sender = resolved_principal
+    elif bool(getattr(request.state, "auth_disabled", False)) or auth_disabled_via_opt_out():
+        sender = body.sender
+    else:
+        raise HTTPException(status_code=403, detail="Authenticated mailbox identity is required")
 
     task = _get_store(request).get_task(task_id)
     if task is None:

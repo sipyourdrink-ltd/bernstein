@@ -73,11 +73,14 @@ from mcp.server.fastmcp import Context, FastMCP
 
 # Patch FastMCP FuncMetadata to support CreateTaskResult without validation error
 from mcp.server.fastmcp.utilities.func_metadata import FuncMetadata
+from mcp.shared.exceptions import McpError
 from mcp.types import (
+    INVALID_PARAMS,
     CallToolResult,
     CancelTaskRequest,
     CancelTaskResult,
     CreateTaskResult,
+    ErrorData,
     GetTaskPayloadRequest,
     GetTaskRequest,
     GetTaskResult,
@@ -107,8 +110,12 @@ from bernstein.mcp.capability import package_repo_url, package_version
 from bernstein.mcp.cost_meter import measure_call, wrap_envelope
 from bernstein.mcp.input_validation import (
     ValidationError,
+    build_contained_server_url,
+    extract_mcp_task_id,
     get_registry,
+    validate_admin_run_id,
     validate_or_error,
+    validate_url_path_segment,
     validation_error_response,
 )
 
@@ -444,7 +451,8 @@ async def _run_impl(
         }
         endpoint = "/tasks"
         if parent_task_id is not None:
-            payload["parent_task_id"] = parent_task_id
+            safe_parent_id = validate_url_path_segment(parent_task_id, field_name="parent_task_id")
+            payload["parent_task_id"] = safe_parent_id
             endpoint = "/tasks/self-create"
 
         # Whether THIS call carried task metadata, not whether the client
@@ -903,8 +911,17 @@ async def _administrative_request(
     server_url: str, method: str, path: str, payload: dict[str, Any] | None = None
 ) -> str:
     try:
+        if path == "/administrative-runs":
+            target_url = build_contained_server_url(server_url, "administrative-runs")
+        elif path.startswith("/administrative-runs/"):
+            raw_id = path[len("/administrative-runs/") :]
+            safe_id = validate_admin_run_id(raw_id)
+            target_url = build_contained_server_url(server_url, "administrative-runs", safe_id)
+        else:
+            msg = f"Unsupported administrative endpoint path: {path!r}"
+            raise ValueError(msg)
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-            response = await client.request(method, f"{server_url}{path}", json=payload, headers=_auth_headers())
+            response = await client.request(method, target_url, json=payload, headers=_auth_headers())
             response.raise_for_status()
             return json.dumps(response.json(), indent=2)
     except Exception as exc:
@@ -956,7 +973,11 @@ def _register_run_status_tool(mcp: FastMCP[None], server_url: str) -> None:
         if err is not None:
             return _validation_error_response(err)
         if run_id.startswith("admin-"):
-            return await _administrative_request(server_url, "GET", f"/administrative-runs/{run_id}")
+            try:
+                safe_run_id = validate_admin_run_id(run_id)
+            except ValueError as exc:
+                return _error_response(exc, hint="run_id must be a valid administrative run identifier")
+            return await _administrative_request(server_url, "GET", f"/administrative-runs/{safe_run_id}")
         return await _run_status_impl(run_id, workdir, ctx)
 
 
@@ -971,15 +992,16 @@ async def _task_capsule_impl(task_id: str, workdir: str = ".", verify: bool = Fa
         from bernstein.core.security.audit import load_or_create_audit_key
         from bernstein.core.security.audit_chain import AuditChainStore
 
+        safe_task_id = validate_url_path_segment(task_id, field_name="task_id")
         base = Path(workdir).resolve()
         sdd_dir = base / ".sdd"
-        signed = read_capsule_record(sdd_dir, task_id)
+        signed = read_capsule_record(sdd_dir, safe_task_id)
         if signed is None:
-            return _error_response(ValueError(f"no context capsule for task {task_id}"), hint="Capsule not found")
+            return _error_response(ValueError(f"no context capsule for task {safe_task_id}"), hint="Capsule not found")
         body: dict[str, Any] = {"capsule": project_capsule(signed)}
         if verify:
             chain = AuditChainStore(sdd_dir / "audit", key=load_or_create_audit_key())
-            result = verify_context_capsule(sdd_dir=sdd_dir, chain=chain, task_id=task_id)
+            result = verify_context_capsule(sdd_dir=sdd_dir, chain=chain, task_id=safe_task_id)
             body["verify"] = {
                 "ok": result.ok,
                 "reason": result.reason,
@@ -1041,12 +1063,14 @@ async def _post_message_impl(
 ) -> str:
     """Append a signed mailbox entry (shared by the ``bernstein_update`` alias)."""
     try:
+        safe_task_id = validate_url_path_segment(task_id, field_name="task_id")
+        target_url = build_contained_server_url(server_url, "tasks", safe_task_id, "messages")
         payload: dict[str, Any] = {"sender": sender, "kind": kind, "body": body}
         if sender_card_fingerprint is not None:
             payload["sender_card_fingerprint"] = sender_card_fingerprint
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
             resp = await client.post(
-                f"{server_url}/tasks/{task_id}/messages",
+                target_url,
                 json=payload,
                 headers=_auth_headers(),
             )
@@ -1170,6 +1194,7 @@ def _register_action_tools(mcp: FastMCP[None], server_url: str) -> None:
         if err is not None:
             return _validation_error_response(err)
         try:
+            validate_url_path_segment(claimer_id, field_name="claimer_id")
             payload: dict[str, Any] = {"claimer_id": claimer_id, "completed_ids": completed}
             if role is not None:
                 payload["role"] = role
@@ -1405,14 +1430,18 @@ def _register_action_tools(mcp: FastMCP[None], server_url: str) -> None:
         if err is not None:
             return _validation_error_response(err)
         try:
+            safe_task_id = validate_url_path_segment(task_id, field_name="task_id")
+            target_url = build_contained_server_url(server_url, "tasks", safe_task_id, "artifacts")
             payload: dict[str, Any] = {k: v for k, v in args.items() if k != "task_id"}
-            # Carry the caller identity in the request header (the server's
-            # authorization principal), not only in the body. The server refuses
-            # posts against a task this identity does not hold the claim for.
-            headers = _auth_headers() | {"x-bernstein-agent-id": poster}
+            # Never synthesize x-bernstein-agent-id on authenticated requests:
+            # the task server resolves authorization and audit actors from the
+            # bearer credential. Forward poster via header only when no bearer
+            # token is configured (local auth-disabled development mode).
+            auth_hdrs = _auth_headers()
+            headers = auth_hdrs if "Authorization" in auth_hdrs else {**auth_hdrs, "x-bernstein-agent-id": poster}
             async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
                 resp = await client.post(
-                    f"{server_url}/tasks/{task_id}/artifacts",
+                    target_url,
                     json=payload,
                     headers=headers,
                 )
@@ -1455,11 +1484,14 @@ def _register_action_tools(mcp: FastMCP[None], server_url: str) -> None:
         if err is not None:
             return _validation_error_response(err)
         try:
+            safe_task_id = validate_url_path_segment(task_id, field_name="task_id")
+            task_url = build_contained_server_url(server_url, "tasks", safe_task_id)
+            cancel_url = build_contained_server_url(server_url, "tasks", safe_task_id, "cancel")
             async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
                 # Read before act, like every other terminal-route verb: an
                 # unknown id or a non-cancellable state is refused without a
                 # state-changing request being sent at all.
-                read = await client.get(f"{server_url}/tasks/{task_id}", headers=_auth_headers())
+                read = await client.get(task_url, headers=_auth_headers())
                 if read.status_code == 404:
                     return json.dumps(
                         {
@@ -1482,14 +1514,14 @@ def _register_action_tools(mcp: FastMCP[None], server_url: str) -> None:
                         indent=2,
                     )
                 resp = await client.post(
-                    f"{server_url}/tasks/{task_id}/cancel",
+                    cancel_url,
                     json={"reason": reason},
                     headers=_auth_headers(),
                 )
                 if resp.status_code == 409:
                     # The task moved between the read and the cancel: the
                     # server's answer is the reality, reported as a state.
-                    reread = await client.get(f"{server_url}/tasks/{task_id}", headers=_auth_headers())
+                    reread = await client.get(task_url, headers=_auth_headers())
                     moved = str(reread.json().get("status") or "unknown") if reread.is_success else "unknown"
                     return json.dumps(
                         {
@@ -1587,14 +1619,17 @@ def _register_action_tools(mcp: FastMCP[None], server_url: str) -> None:
         if err is not None:
             return _validation_error_response(err)
         try:
+            safe_task_id = validate_url_path_segment(task_id, field_name="task_id")
+            task_url = build_contained_server_url(server_url, "tasks", safe_task_id)
+            complete_url = build_contained_server_url(server_url, "tasks", safe_task_id, "complete")
             async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-                read = await client.get(f"{server_url}/tasks/{task_id}", headers=_auth_headers())
+                read = await client.get(task_url, headers=_auth_headers())
                 read.raise_for_status()
                 current_status = str(read.json().get("status") or "")
                 if not is_approvable(current_status):
                     return _approval_refusal_response(task_id, current_status)
                 resp = await client.post(
-                    f"{server_url}/tasks/{task_id}/complete",
+                    complete_url,
                     json={"result_summary": note},
                     headers=_auth_headers(),
                 )
@@ -1649,14 +1684,17 @@ def _register_action_tools(mcp: FastMCP[None], server_url: str) -> None:
         if err is not None:
             return _validation_error_response(err)
         try:
+            safe_task_id = validate_url_path_segment(task_id, field_name="task_id")
+            task_url = build_contained_server_url(server_url, "tasks", safe_task_id)
+            complete_url = build_contained_server_url(server_url, "tasks", safe_task_id, "complete")
             async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-                read = await client.get(f"{server_url}/tasks/{task_id}", headers=_auth_headers())
+                read = await client.get(task_url, headers=_auth_headers())
                 read.raise_for_status()
                 current_status = str(read.json().get("status") or "")
                 if not is_worker_completable(current_status):
                     return _completion_refusal_response(task_id, current_status)
                 resp = await client.post(
-                    f"{server_url}/tasks/{task_id}/complete",
+                    complete_url,
                     json={"result_summary": result_summary},
                     headers=_auth_headers(),
                 )
@@ -1746,6 +1784,7 @@ def _register_skill_tools(mcp: FastMCP[None]) -> None:
         try:
             if name is None:
                 return _skill_index_json()
+            safe_name = validate_url_path_segment(name, field_name="name")
 
             from bernstein.core.skills.load_skill_tool import (
                 load_skill as _load_skill_impl,
@@ -1755,7 +1794,7 @@ def _register_skill_tools(mcp: FastMCP[None]) -> None:
             )
 
             result = _load_skill_impl(
-                name=name,
+                name=safe_name,
                 reference=reference,
                 script=script,
                 loader=_skill_loader(),
@@ -2282,7 +2321,8 @@ def _register_deprecated_aliases(mcp: FastMCP[None], server_url: str) -> None:
             if err is not None:
                 return _validation_error_response(err)
             try:
-                result = await fetch_scenario_status(orchestration_id, server_url=server_url)
+                safe_orch_id = validate_url_path_segment(orchestration_id, field_name="orchestration_id")
+                result = await fetch_scenario_status(safe_orch_id, server_url=server_url)
                 payload = json.dumps(result, indent=2)
             except Exception as exc:
                 payload = _error_response(exc)
@@ -2404,12 +2444,18 @@ def _register_tasks_extension(mcp: FastMCP[None], server_url: str) -> None:
     """Register custom experimental handlers for the MCP Tasks extension."""
     import httpx
 
+    def _task_endpoint_url(raw_task_id: str, *extra_segments: str) -> str:
+        try:
+            safe_task_id = extract_mcp_task_id(raw_task_id)
+            return build_contained_server_url(server_url, "tasks", safe_task_id, *extra_segments)
+        except ValueError as exc:
+            raise McpError(ErrorData(code=INVALID_PARAMS, message=str(exc))) from exc
+
     @mcp._mcp_server.experimental.get_task()
     async def get_task(req: GetTaskRequest) -> GetTaskResult:
-        parts = req.params.taskId.split(":", 1)
-        task_id = parts[0]
+        target_url = _task_endpoint_url(req.params.taskId)
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-            resp = await client.get(f"{server_url}/tasks/{task_id}", headers=_auth_headers())
+            resp = await client.get(target_url, headers=_auth_headers())
             resp.raise_for_status()
             data = resp.json()
         task_obj = _project_task_helper(data)
@@ -2425,10 +2471,9 @@ def _register_tasks_extension(mcp: FastMCP[None], server_url: str) -> None:
 
     @mcp._mcp_server.experimental.get_task_result()  # type: ignore[arg-type]
     async def get_task_result(req: GetTaskPayloadRequest) -> CallToolResult:
-        parts = req.params.taskId.split(":", 1)
-        task_id = parts[0]
+        target_url = _task_endpoint_url(req.params.taskId)
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-            resp = await client.get(f"{server_url}/tasks/{task_id}", headers=_auth_headers())
+            resp = await client.get(target_url, headers=_auth_headers())
             resp.raise_for_status()
             data = resp.json()
         status = data.get("status")
@@ -2477,10 +2522,9 @@ def _register_tasks_extension(mcp: FastMCP[None], server_url: str) -> None:
 
     @mcp._mcp_server.experimental.cancel_task()
     async def cancel_task(req: CancelTaskRequest) -> CancelTaskResult:
-        parts = req.params.taskId.split(":", 1)
-        task_id = parts[0]
+        target_url = _task_endpoint_url(req.params.taskId, "cancel")
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-            resp = await client.post(f"{server_url}/tasks/{task_id}/cancel", headers=_auth_headers())
+            resp = await client.post(target_url, json={}, headers=_auth_headers())
             resp.raise_for_status()
             data = resp.json()
         task_obj = _project_task_helper(data)
