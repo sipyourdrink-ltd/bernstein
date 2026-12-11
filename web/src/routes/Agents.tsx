@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { X } from 'lucide-react';
 import { apiGet, apiPost } from '@/lib/api';
+import { READ_ONLY_TITLE, useReadOnly } from '@/lib/readOnly';
 import { useEventStream } from '@/lib/sse';
 import { formatUSD, formatTokens, formatDuration } from '@/lib/format';
 import { prefersReducedMotion } from '@/lib/motion';
@@ -593,6 +594,7 @@ interface AgentDrawerProps {
 }
 
 function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDrawerProps) {
+  const readOnly = useReadOnly();
   // Local log buffer - capped at LOG_BUFFER_MAX, fed by SSE.
   const [liveLog, setLiveLog] = useState<LogLine[]>([]);
   const [recentTools, setRecentTools] = useState<ToolCall[]>([]);
@@ -715,13 +717,15 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
             type="button"
             onClick={onKill}
             disabled={
+              readOnly ||
               killing ||
               isSynthetic ||
               agent.status === 'dead' ||
               agent.status === 'completed' ||
               agent.status === 'idle'
             }
-            title={isSynthetic ? 'Cannot kill a synthetic agent' : undefined}
+            aria-disabled={readOnly || undefined}
+            title={readOnly ? READ_ONLY_TITLE : isSynthetic ? 'Cannot kill a synthetic agent' : undefined}
             className={cn(
               'ml-auto rounded-md border border-destructive bg-transparent px-2.5 py-1.5 text-[11.5px] text-destructive hover:bg-destructive/10',
               'disabled:cursor-not-allowed disabled:opacity-50',

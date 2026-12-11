@@ -83,6 +83,7 @@ def mount(app: FastAPI) -> None:
                     "commit": _git_sha(),
                     "build_time": _build_time(),
                     "runner_active": _is_runner_active(app),
+                    "readonly": bool(getattr(app.state, "readonly", False)),
                 },
             )
 
@@ -241,8 +242,6 @@ def _is_pid_alive(pid: int | None) -> bool:
 
 def _is_runner_active(app: FastAPI) -> bool:
     """Return True when an active task runner is attached to *app*."""
-    if bool(getattr(app.state, "readonly", False)):
-        return False
     explicit = getattr(app.state, "runner_active", None)
     if isinstance(explicit, bool):
         return explicit

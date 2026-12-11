@@ -190,7 +190,7 @@ function UnverifiedBanner({ projection }: { projection: MissionProjection }) {
 
 // ── Mission detail (timeline) ────────────────────────────────────────────────
 
-function MissionDetail({ missionId }: { missionId: string }) {
+function MissionDetail({ missionId, onGone }: { missionId: string; onGone: () => void }) {
   const q = useQuery({
     queryKey: ['missions', 'projection', missionId],
     queryFn: () => getMission(missionId),
@@ -204,6 +204,8 @@ function MissionDetail({ missionId }: { missionId: string }) {
         title="Could not project mission"
         message={(q.error as Error).message}
         retry={() => void q.refetch()}
+        error={q.error}
+        onBack={onGone}
       />
     );
   }
@@ -267,7 +269,8 @@ export default function Missions() {
 
   const missions = useMemo(() => listQ.data ?? [], [listQ.data]);
   const [selected, setSelected] = useState<string | null>(null);
-  const active = selected ?? missions[0] ?? null;
+  // A selection that vanished (demo board reset) falls back to the first mission.
+  const active = selected && missions.includes(selected) ? selected : (missions[0] ?? null);
 
   return (
     <div className="p-4 md:p-6">
@@ -312,7 +315,7 @@ export default function Missions() {
           </nav>
 
           {/* Timeline */}
-          <section>{active && <MissionDetail missionId={active} />}</section>
+          <section>{active && <MissionDetail missionId={active} onGone={() => { setSelected(null); void listQ.refetch(); }} />}</section>
         </div>
       )}
     </div>

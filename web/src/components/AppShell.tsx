@@ -3,7 +3,7 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
   ChevronRight,
@@ -31,6 +31,8 @@ import { CommandPalette } from './CommandPalette';
 import { BrandMark } from './BrandMark';
 import { AuthTokenPrompt } from './AuthTokenPrompt';
 import { MonitorModeBanner } from './MonitorModeBanner';
+import { ReadOnlyBanner, ReconnectingBanner } from './ReadOnlyBanner';
+import { useConnectionLost } from '@/lib/connection';
 
 export const NAV = [
   { to: '/tasks', label: 'Tasks', icon: ListChecks, key: 'tasks' as const },
@@ -115,7 +117,8 @@ function useFooterStats(): FooterStats {
       apiGet<unknown>('/health/deps')
         .then((data) => data != null && typeof data === 'object')
         .catch(() => false),
-    refetchInterval: 60_000,
+    // Poll fast while the server is unreachable so recovery is noticed in seconds.
+    refetchInterval: (query) => (query.state.data === false ? 5_000 : 60_000),
   });
 
   const agents = coerceList<AgentLite>(agentsQ.data);
@@ -150,6 +153,15 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
   const guiMetaQ = useGuiMeta();
+  // After a server restart the board is new: once requests succeed again,
+  // refetch everything instead of waiting for each query's own timer.
+  const queryClient = useQueryClient();
+  const connectionLost = useConnectionLost();
+  const wasLost = useRef(false);
+  useEffect(() => {
+    if (wasLost.current && !connectionLost) void queryClient.invalidateQueries();
+    wasLost.current = connectionLost;
+  }, [connectionLost, queryClient]);
   const metaText = formatGuiMetaLabel(guiMetaQ);
   const [searchParams, setSearchParams] = useSearchParams();
   const [fleetMode, setFleetMode] = useState<boolean>(readInitialFleetMode);
@@ -466,7 +478,11 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
           {/* One prompt for a refused token, instead of a dead end per screen */}
           <AuthTokenPrompt />
-          <MonitorModeBanner runnerActive={guiMetaQ.data?.runner_active ?? null} />
+          <ReadOnlyBanner readOnly={guiMetaQ.data?.readonly === true} />
+          <ReconnectingBanner />
+          <MonitorModeBanner
+            runnerActive={guiMetaQ.data?.readonly === true ? null : (guiMetaQ.data?.runner_active ?? null)}
+          />
 
           {/* Page body */}
           <div className="flex-1 min-h-0 overflow-auto">{children}</div>

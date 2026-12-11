@@ -19,6 +19,7 @@ import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query';
 import { Check, Copy, MoreHorizontal, Plus, Command as CommandIcon, Search, X } from 'lucide-react';
 import { apiGet, apiPost, ApiError } from '@/lib/api';
 import { useGuiMeta } from '@/lib/guiMeta';
+import { READ_ONLY_TITLE, readOnlyControlProps, useReadOnly } from '@/lib/readOnly';
 import { useEventStream } from '@/lib/sse';
 import { MONITOR_COMMANDS } from '@/components/MonitorModeBanner';
 import { TaskLogsPanel } from '@/components/logs';
@@ -45,6 +46,8 @@ import {
   EmptyState,
   LoadingState,
   ErrorState,
+  GoneState,
+  isGone,
   StatusDot,
   Pill,
   SectionLabel,
@@ -440,6 +443,7 @@ export default function Tasks() {
   const qc = useQueryClient();
   const guiMetaQ = useGuiMeta();
   const runnerActive = guiMetaQ.data?.runner_active;
+  const readOnly = guiMetaQ.data?.readonly === true;
 
   const [queryStr, setQueryStr] = useState<string>('');
   const [activeChip, setActiveChip] = useState<ChipKey>('all');
@@ -481,6 +485,8 @@ export default function Tasks() {
     queryKey: ['tasks', 'detail', selectedId],
     queryFn: () => apiGet<TaskDetail>(`/tasks/${encodeURIComponent(selectedId ?? '')}`),
     enabled: !!selectedId,
+    // Notice a reset board (404) even when no SSE event names this task.
+    refetchInterval: 15_000,
   });
 
   // Live updates → invalidate the list (and detail if relevant).
@@ -652,7 +658,7 @@ export default function Tasks() {
                     },
                   }}
                 />
-              ) : runnerActive === false ? (
+              ) : runnerActive === false && !readOnly ? (
                 <EmptyState
                   title="No tasks recorded"
                   description="No active task runner is attached to this server. Start a run from the CLI in your project directory to populate this list:"
@@ -662,11 +668,19 @@ export default function Tasks() {
               ) : (
                 <EmptyState
                   title="No tasks yet"
-                  description="Spin up the first run to populate this list."
-                  action={{
-                    label: 'Create task',
-                    onClick: (event) => openCreate('title', event.currentTarget, true),
-                  }}
+                  description={
+                    readOnly
+                      ? 'The demo board is empty right now. New tasks appear here on their own.'
+                      : 'Spin up the first run to populate this list.'
+                  }
+                  action={
+                    readOnly
+                      ? undefined
+                      : {
+                          label: 'Create task',
+                          onClick: (event) => openCreate('title', event.currentTarget, true),
+                        }
+                  }
                 />
               )}
             </div>
@@ -683,7 +697,7 @@ export default function Tasks() {
       {createFocus && (
         <CreateTaskDialog
           initialFocus={createFocus}
-          runnerActive={runnerActive}
+          runnerActive={readOnly ? undefined : runnerActive}
           onRestoreFocus={() => {
             const trigger = createTrigger.current;
             if (trigger?.isConnected) {
@@ -709,7 +723,7 @@ export default function Tasks() {
       >
         {selectedId === null ? null : detailQ.isLoading && !detailQ.data ? (
           <DrawerLoading id={selectedId} fallback={selected} onClose={closeDrawer} />
-        ) : detailQ.isError && !detailQ.data ? (
+        ) : detailQ.isError && (!detailQ.data || isGone(detailQ.error)) ? (
           <DrawerError
             id={selectedId}
             message={
@@ -718,6 +732,7 @@ export default function Tasks() {
                 : 'Could not load task detail.'
             }
             retry={() => detailQ.refetch()}
+            gone={isGone(detailQ.error)}
             onClose={closeDrawer}
           />
         ) : (
@@ -1015,6 +1030,7 @@ function Header({
   onCreateFromPrompt: MouseEventHandler<HTMLButtonElement>;
   createButtonRef: Ref<HTMLButtonElement>;
 }) {
+  const roProps = readOnlyControlProps(useReadOnly());
   return (
     <div className="mb-[14px] flex items-baseline justify-between gap-4">
       <div className="min-w-0">
@@ -1042,7 +1058,8 @@ function Header({
           type="button"
           ref={createButtonRef}
           onClick={onCreate}
-          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-secondary"
+          {...roProps}
+          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-card"
         >
           <Plus className="size-3" strokeWidth={1.5} />
           Create task
@@ -1050,7 +1067,8 @@ function Header({
         <button
           type="button"
           onClick={onCreateFromPrompt}
-          className="inline-flex items-center gap-1.5 rounded-md border border-foreground bg-foreground px-2.5 py-1.5 text-[12px] font-medium text-background transition-colors hover:bg-foreground/90"
+          {...roProps}
+          className="inline-flex items-center gap-1.5 rounded-md border border-foreground bg-foreground px-2.5 py-1.5 text-[12px] font-medium text-background transition-colors hover:bg-foreground/90 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <CommandIcon className="size-3" strokeWidth={1.5} />
           New from prompt
@@ -1418,11 +1436,14 @@ function DrawerError({
   id,
   message,
   retry,
+  gone = false,
   onClose,
 }: {
   id: string;
   message: string;
   retry: () => void;
+  /** The task returned 404: the board was reset under an open drawer. */
+  gone?: boolean;
   onClose: () => void;
 }) {
   return (
@@ -1444,7 +1465,11 @@ function DrawerError({
         </button>
       </div>
       <div className="flex-1 overflow-auto px-[18px] py-[14px]">
-        <ErrorState message={message} retry={retry} />
+        {gone ? (
+          <GoneState onBack={onClose} backLabel="Back to tasks" />
+        ) : (
+          <ErrorState message={message} retry={retry} />
+        )}
       </div>
     </>
   );
@@ -1739,13 +1764,14 @@ function ActionButton({
   className?: string;
   disabledReason?: string;
 }) {
-  const disabled = pending || disabledReason != null;
+  const readOnly = useReadOnly();
+  const disabled = pending || disabledReason != null || readOnly;
   return (
     <button
       type="button"
       onClick={onClick}
       disabled={disabled}
-      title={disabledReason}
+      title={readOnly ? READ_ONLY_TITLE : disabledReason}
       aria-disabled={disabled}
       className={cn(
         'rounded-md border border-border bg-card px-2.5 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-60',

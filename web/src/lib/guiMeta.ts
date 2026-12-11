@@ -6,6 +6,8 @@ export type GuiMeta = {
   commit: string;
   build_time: string;
   runner_active?: boolean;
+  /** Server runs with BERNSTEIN_READONLY=1: every write answers 405. */
+  readonly?: boolean;
 };
 
 export function useGuiMeta(enabled = true) {
