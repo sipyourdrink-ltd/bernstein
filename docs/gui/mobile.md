@@ -60,10 +60,22 @@ https://<tunnel>.trycloudflare.com/ui/#t=<urlsafe-token>
 
 The token lives in the URL fragment so it never appears in webserver access logs. The SPA reads it once on first load, stashes it in `localStorage`, and scrubs the fragment from the URL.
 
+## Layout on a phone
+
+Below 768 px the sidebar is a drawer. The menu button at the left of the top bar opens it; a tap on a link, on the dimmed page behind it or on its close button, or the Escape key, closes it. At 375 px no screen scrolls sideways. From 768 px up the layout is the desktop one.
+
+| Screen            | On a phone                                                                                                   |
+|-------------------|--------------------------------------------------------------------------------------------------------------|
+| Tasks             | Status, title, duration and the row menu. ID, agent, role, progress and cost return from 768 px up; the task's detail drawer still shows the id, agent and cost |
+| Agents            | One column of cards; a tap on a card opens the session as a full-screen sheet                                |
+| Audit, Costs      | The table scrolls sideways inside its own card                                                               |
+| Every other screen | The same content with narrower padding                                                                      |
+
 ## Acceptance checklist
 
 | Behaviour                                                     | How to test                                       |
 |---------------------------------------------------------------|---------------------------------------------------|
+| No screen scrolls sideways at 375 px and the menu button opens the drawer | Browser device mode at 375 x 812, or the phone-layout step of `scripts/smoke_webui.py` |
 | QR scans and opens the SPA at the tunnel URL                  | `bernstein gui serve --tunnel`, scan with phone   |
 | iOS "Add to Home Screen" promotes the app                     | Safari -> share sheet -> Add to Home Screen       |
 | Android "Install app" prompt fires                            | Chrome -> menu -> Install app                     |
