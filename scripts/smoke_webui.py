@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 from capture_webui_renders import gui_server, resolve_bernstein
-from playwright.sync_api import Locator, Page, Request, Route, expect, sync_playwright
+from playwright.sync_api import Browser, Locator, Page, Request, Route, StorageState, expect, sync_playwright
 
 from bernstein.core.approval.models import PendingApproval
 from bernstein.core.approval.queue import ApprovalQueue
@@ -32,6 +32,13 @@ ROUTES = {
     "vocabulary": "Reference",
 }
 TASK_TITLE = "Check operator UI smoke task"
+PHONE_VIEWPORT = {"width": 375, "height": 812}
+PHONE_USER_AGENT = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Mobile Safari/537.36"
+)
+# How far the page can be dragged sideways; anything but 0 means something is wider than the screen.
+SIDEWAYS_SCROLL = "() => document.documentElement.scrollWidth - document.documentElement.clientWidth"
 
 
 def check_routes(page: Page, base: str, dashboard_password: str, headers: dict[str, str]) -> None:
@@ -57,6 +64,59 @@ def check_routes(page: Page, base: str, dashboard_password: str, headers: dict[s
 
     page.goto(f"{base}/ui/unknown-smoke-route")
     expect(page.get_by_role("heading", name="Route not found")).to_be_visible()
+
+
+def check_phone_layout(browser: Browser, base: str, state: StorageState, errors: list[str]) -> None:
+    """At phone width the sidebar is a drawer and no screen scrolls sideways.
+
+    The public demo is opened from phones. A fixed 220 px sidebar there widened the layout
+    viewport to 621 px and pushed nine screens 246 px sideways, which nothing else here would
+    notice because every other check runs at 1440 px.
+    """
+    context = browser.new_context(
+        viewport=PHONE_VIEWPORT,
+        is_mobile=True,
+        has_touch=True,
+        user_agent=PHONE_USER_AGENT,
+        service_workers="block",
+        storage_state=state,
+    )
+    page = context.new_page()
+    page.set_default_timeout(8_000)
+    page.on("pageerror", lambda error: errors.append(str(error)))
+
+    def assert_fits(route: str) -> None:
+        overflow = page.evaluate(SIDEWAYS_SCROLL)
+        assert overflow == 0, f"/ui/{route} scrolls {overflow}px sideways at {PHONE_VIEWPORT['width']}px wide"
+        print(f"/ui/{route} fits a phone", flush=True)
+
+    for route, heading in ROUTES.items():
+        page.goto(f"{base}/ui/{route}")
+        expect(page.get_by_role("heading", name=heading, exact=True)).to_be_visible()
+        if route == "tasks":
+            # The table is the widest thing on this screen: measure it with its rows in.
+            expect(page.get_by_role("row").filter(has_text=TASK_TITLE)).to_be_visible()
+        assert_fits(route)
+    page.goto(f"{base}/ui/governance")
+    expect(page.get_by_text("governance coverage", exact=True)).to_be_visible()
+    assert_fits("governance")
+
+    page.goto(f"{base}/ui/tasks")
+    toggle = page.get_by_role("button", name="Open navigation menu", exact=True)
+    sidebar = page.locator("#app-sidebar")
+    expect(toggle).to_be_visible()
+    expect(sidebar).to_be_hidden()
+    toggle.click()
+    expect(sidebar).to_be_visible()
+    expect(toggle).to_have_attribute("aria-expanded", "true")
+    page.keyboard.press("Escape")
+    expect(sidebar).to_be_hidden()
+    toggle.click()
+    sidebar.get_by_role("link", name="Costs", exact=True).click()
+    expect(page).to_have_url(f"{base}/ui/costs")
+    expect(sidebar).to_be_hidden()
+    print("phone navigation drawer opens, closes on Escape and on navigation", flush=True)
+    context.close()
 
 
 def check_governance_receipt(page: Page, base: str) -> None:
@@ -1041,6 +1101,7 @@ def main() -> None:
             expect(page.get_by_role("row").filter(has_text=TASK_TITLE)).to_be_visible()
 
             check_routes(page, base, dashboard_password, headers)
+            check_phone_layout(browser, base, page.context.storage_state(), errors)
             check_task(page, base, created.json()["id"], headers)
             check_approvals(page, base, headers, approvals, queue_dir)
             check_task_creation_failures(page, base, headers)

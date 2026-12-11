@@ -94,8 +94,10 @@ Run the Vitest and Testing Library component tests with
 `cd web && npm run test:components`.
 
 The Playwright smoke starts a real GUI server in a temporary project and
-exercises the shipped bundle, including token recovery and task cancellation
-with backend readback. From the repository root, install Chromium and run it:
+exercises the shipped bundle, including token recovery, task cancellation
+with backend readback and the phone layout (a 375 px viewport: the sidebar is a
+drawer and no screen scrolls sideways). From the repository root, install
+Chromium and run it:
 
 ```bash
 uv run --locked --extra gui python -m playwright install chromium
