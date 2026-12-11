@@ -54,7 +54,7 @@ example below applies a five-minute cooldown to pushes on `main`.
 ```yaml
 # .sdd/config/triggers.yaml
 defaults:
-  max_tasks_per_minute: 5     # global rate limit across all triggers
+  max_tasks_per_minute: 5     # checked during template evaluation
 
 triggers:
   - name: ci-failure-fix
@@ -71,13 +71,18 @@ triggers:
       description_template: "Investigate: {message}"
 ```
 
-`TriggerManager` (`core/orchestration/trigger_manager.py`) loads this file,
-matches an incoming `TriggerEvent` against each enabled rule's `source` and
-`filters` (glob matching on branch/file patterns), enforces the global
-`defaults.max_tasks_per_minute` rate limit, per-trigger `conditions`
-(`cooldown_s`, `max_retries`, dedup, and more), and a default excluded-sender
-list (`bernstein[bot]`, `github-actions[bot]`), then returns task payloads
-for the caller to submit.
+`TriggerManager.evaluate()` checks `defaults.max_tasks_per_minute` before
+processing template rules. The direct webhook path (`gate_direct_task`)
+records admitted events in the shared counter but does not check this
+limit when admitting a task.
+
+For `github_push`, list exact branch names in `filters.branches`. GitHub
+path filters and GitLab branch filters accept glob patterns. During
+template evaluation the manager matches enabled rules by source and
+filters, applies conditions such as cooldown, retry limits and
+deduplication, and excludes senders such as `bernstein[bot]` and
+`github-actions[bot]` by default. It returns task payloads for the caller
+to submit.
 
 ### GitLab task routing
 
