@@ -44,6 +44,15 @@ MAX_TASKS = int(os.environ.get("DEMO_MAX_TASKS", "400"))
 RESET_AFTER_S = int(os.environ.get("DEMO_RESET_AFTER_S", str(6 * 3600)))
 TICK_S = float(os.environ.get("DEMO_TICK_S", "4"))
 TOKEN = os.environ.get("DEMO_WRITER_TOKEN") or secrets.token_urlsafe(32)
+# The task server answers POST /tasks with 429 once a tenant holds
+# ``quota.max_tasks`` tasks in any state, done ones included, and the stock
+# quota is 100. A board is fed well past that, so the quota is lifted above
+# MAX_TASKS and this supervisor's own reset is what ends a board.
+DEFAULT_TENANT = "default"
+QUOTA_HEADROOM = 100
+# Refused feeds (HTTP 429) in a row after which the board is reset rather than
+# left to drain: the run ends once nothing is open and no agent is alive.
+QUOTA_RESET_AFTER = 3
 
 PLAN = """\
 name: "Payments service hardening"
@@ -166,6 +175,20 @@ def build_project() -> None:
     _git("commit", "-q", "-m", "payments-service: initial import")
     _git("checkout", "-q", "-b", "demo")
     (WORKDIR / "plan.yaml").write_text(PLAN, encoding="utf-8")
+
+
+def seed_task_quota() -> None:
+    """Lift the default tenant's task quota above this run's reset threshold.
+
+    With the stock quota (100) the board stopped taking tasks about half an hour
+    in: every POST /tasks got 429, the queue drained, the run ended, and the
+    public container was down until the 90 s health timeout restarted it. The
+    task server reads this file when it starts, so it is written before the run.
+    """
+    path = WORKDIR / ".sdd" / "config" / "tenant_isolation.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state = {"tenants": {DEFAULT_TENANT: {"quota": {"max_tasks": MAX_TASKS + QUOTA_HEADROOM}}}}
+    path.write_text(json.dumps(state), encoding="utf-8")
 
 
 def seed_approvals(now: float) -> None:
@@ -371,6 +394,7 @@ def main() -> int:
 
     now = time.time()
     build_project()
+    seed_task_quota()
     seed_approvals(now)
     seed_costs(now)
     seed_mission()
@@ -385,11 +409,18 @@ def main() -> int:
 
     started = time.monotonic()
     unhealthy_since: float | None = None
+    refused = 0
     next_index = 0
     while not stopping:
         time.sleep(TICK_S)
         if stopping:
             break
+        if run_proc.poll() is not None:
+            # The run ended on its own (a finished plan, a crash) and nothing
+            # serves the board any more: restart now instead of waiting out the
+            # unhealthy timeout below.
+            log(f"bernstein run exited with {run_proc.returncode}; exiting so the container restarts")
+            return 1
         if not healthy():
             unhealthy_since = unhealthy_since or time.monotonic()
             if time.monotonic() - unhealthy_since > 90:
@@ -400,9 +431,20 @@ def main() -> int:
         unhealthy_since = None
         try:
             next_index, total = feed(next_index)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429:
+                log(f"feed skipped: {exc}")
+                continue
+            refused += 1
+            log(f"feed refused (HTTP 429), {refused} in a row")
+            if refused >= QUOTA_RESET_AFTER:
+                log("task quota reached; resetting the board")
+                break
+            continue
         except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
             log(f"feed skipped: {exc}")
             continue
+        refused = 0
         if time.monotonic() - started > RESET_AFTER_S or total > MAX_TASKS:
             log(f"reset: uptime {int(time.monotonic() - started)} s, {total} tasks")
             break
