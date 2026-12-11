@@ -72,7 +72,7 @@ after workflow changes merge and opens a squash auto-merge PR when the committed
 | .github/workflows/quorum-rerun.yml | quorum rerun | pull_request_review, schedule, workflow_dispatch | {"cancel-in-progress": "false", "group": "quorum-rerun-${{ github.event.pull_request.number \|\| 'sweep' }}"} | 1 |
 | .github/workflows/quorum.yml | quorum | merge_group, pull_request, pull_request_review, workflow_dispatch | {"cancel-in-progress": "true", "group": "quorum-${{ github.event.pull_request.number \|\| inputs.pr \|\| github.event.merge_group.head_ref \|\| github.ref }}"} | 1 |
 | .github/workflows/reconcile-release.yml | Reconcile release drift | schedule, workflow_dispatch | {"cancel-in-progress": "false", "group": "reconcile-release"} | 2 |
-| .github/workflows/release-major-minor.yml | Major/Minor Release | workflow_dispatch | {"cancel-in-progress": "false", "group": "release-major-minor-${{ github.ref }}"} | 1 |
+| .github/workflows/release-major-minor.yml | Major/Minor Release | workflow_dispatch | {"cancel-in-progress": "false", "group": "release-major-minor-${{ github.ref }}"} | 2 |
 | .github/workflows/rendering-lane.yml | Rendering lane | pull_request, workflow_dispatch | {"cancel-in-progress": "true", "group": "rendering-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) \|\| format('branch-{0}-{1}', github.ref, github.sha) }}"} | 1 |
 | .github/workflows/required-check-canary.yml | Required-check name canary | pull_request, schedule, workflow_dispatch | {"cancel-in-progress": "true", "group": "required-check-canary-${{ github.event.pull_request.number \|\| github.ref }}"} | 1 |
 | .github/workflows/runner-canary.yml | Runner canary | schedule, workflow_dispatch | - | 1 |
@@ -160,7 +160,7 @@ after workflow changes merge and opens a squash auto-merge PR when the committed
 | .github/workflows/quorum-rerun.yml | rerun |
 | .github/workflows/quorum.yml | quorum: quorum |
 | .github/workflows/reconcile-release.yml | environment-waits: Report environment waits over 24 hours<br>reconcile: Compare pyproject.toml vs published channels |
-| .github/workflows/release-major-minor.yml | release: ${{ inputs.bump }} release |
+| .github/workflows/release-major-minor.yml | carry-preview: Check carried release candidate<br>release: ${{ inputs.bump }} release |
 | .github/workflows/rendering-lane.yml | rendering: Rendering fetcher (browser-backed) |
 | .github/workflows/required-check-canary.yml | verify: Required-check name canary |
 | .github/workflows/runner-canary.yml | canary: Runner canary |
@@ -248,7 +248,7 @@ after workflow changes merge and opens a squash auto-merge PR when the committed
 | .github/workflows/quorum-rerun.yml | workflow: {"contents": "read"}<br>rerun: {"actions": "write", "contents": "read", "pull-requests": "write"} | GITHUB_TOKEN |
 | .github/workflows/quorum.yml | workflow: {"contents": "read"}<br>quorum: {"contents": "read", "pull-requests": "read"} | GITHUB_TOKEN |
 | .github/workflows/reconcile-release.yml | environment-waits: {"actions": "read", "contents": "read", "deployments": "read", "issues": "write"}<br>reconcile: {"contents": "read", "issues": "write"} | - |
-| .github/workflows/release-major-minor.yml | workflow: {"contents": "read"}<br>release: {"actions": "read", "checks": "read", "contents": "write", "pull-requests": "write"} | BERNSTEIN_AUTOSYNC_TOKEN, GITHUB_TOKEN |
+| .github/workflows/release-major-minor.yml | workflow: {"contents": "read"}<br>carry-preview: {"actions": "read", "checks": "read", "contents": "read"}<br>release: {"actions": "read", "checks": "read", "contents": "write", "pull-requests": "write"} | BERNSTEIN_AUTOSYNC_TOKEN, GITHUB_TOKEN |
 | .github/workflows/rendering-lane.yml | workflow: {"contents": "read"} | - |
 | .github/workflows/required-check-canary.yml | verify: {"contents": "read"} | - |
 | .github/workflows/runner-canary.yml | - | - |
