@@ -4115,6 +4115,16 @@ def _reap_and_cleanup_session(
     resumed spawn (see ``_maybe_schedule_gate_repair``) has something to
     resume.
     """
+    # issue #2365: capture the task diff as a content-addressed review artifact
+    # (the bytes a reviewer inspects on the board), for merged and unmerged
+    # tasks alike. It runs before the reap because the reap merges the branch
+    # back: afterwards the main checkout already contains the work and the
+    # fork point can no longer be told apart from the task's tip. Chained into
+    # the run journal so the diff identity is a journal fact and the board can
+    # serve and verify it against a detached run. Fail-open: never blocks
+    # completion.
+    _capture_review_diff(orch, task, session)
+
     merge_result: MergeResult | None = orch._spawner.reap_completed_agent(
         session,
         skip_merge=skip_merge,
@@ -4160,13 +4170,6 @@ def _reap_and_cleanup_session(
     # output that is absent is a finding either way, and only the recorded outcome
     # differs. Fail-open; never blocks completion.
     _reconcile_declared_outputs(orch, task, session, delivered=bool(janitor_passed and not skip_merge and merge_ok))
-
-    # issue #2365: capture the task diff as a content-addressed review artifact
-    # (the bytes a reviewer inspects on the board) before the worktree is
-    # reclaimed, for merged and unmerged tasks alike. Chained into the run
-    # journal so the diff identity is a journal fact and the board can serve
-    # and verify it against a detached run. Fail-open: never blocks completion.
-    _capture_review_diff(orch, task, session)
 
     # issue #4603: write task resume checkpoint after successful task completion
     # (agent spawn -> task completion). This captures state so the task can be
@@ -5970,21 +5973,61 @@ def _get_git_diff_line_count_in_worktree(worktree_path: Path) -> int:
         return 0
 
 
+def _worktree_fork_point(worktree_path: Path) -> str:
+    """Return where a task worktree forked from the main checkout, or ``"HEAD"``.
+
+    The first entry of ``git worktree list --porcelain`` is always the main
+    working tree, whose HEAD is the branch task work merges back into. Its
+    merge-base with the worktree's HEAD is the task's fork point, so a diff
+    against it covers work the agent already committed as well as anything
+    left uncommitted. Falls back to ``HEAD`` (uncommitted changes only) when
+    the fork point cannot be resolved.
+    """
+    import subprocess
+
+    def _git(*args: str) -> str:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=worktree_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    try:
+        listing = _git("worktree", "list", "--porcelain")
+        main_head = next((line[5:] for line in listing.splitlines() if line.startswith("HEAD ")), "")
+        if main_head:
+            fork_point = _git("merge-base", "HEAD", main_head)
+            if fork_point:
+                return fork_point
+    except Exception as exc:
+        logger.debug("_worktree_fork_point failed for %s: %s", worktree_path, exc)
+    return "HEAD"
+
+
 def _get_git_diff_text_in_worktree(worktree_path: Path) -> str:
-    """Return the full ``git diff HEAD`` text for a worktree.
+    """Return the task's full diff for a worktree, committed work included.
+
+    Diffs the working tree against the task's fork point (see
+    :func:`_worktree_fork_point`), so an agent that commits its own work
+    still yields a reviewable diff.
 
     Args:
         worktree_path: Path to the git worktree.
 
     Returns:
-        The unified diff of tracked changes against HEAD, or ``""`` on any
-        error or when there are no tracked changes.
+        The unified diff of tracked changes since the fork point, or ``""``
+        on any error or when there are no tracked changes.
     """
     import subprocess
 
     try:
         result = subprocess.run(
-            ["git", "diff", "HEAD"],
+            ["git", "diff", _worktree_fork_point(worktree_path)],
             cwd=worktree_path,
             capture_output=True,
             text=True,
