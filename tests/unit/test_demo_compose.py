@@ -42,6 +42,20 @@ def test_host_port_is_published_on_loopback_only(service: dict[str, Any]) -> Non
         assert str(mapping).startswith("127.0.0.1:"), mapping
 
 
+def test_workspace_leaves_the_orchestrators_spawn_floor_free(service: dict[str, Any]) -> None:
+    # The orchestrator refuses to spawn an agent while less than the floor is
+    # free on the workspace filesystem; a tmpfs at or below it fails every task
+    # with "Disk space critical" while the server stays healthy.
+    from bernstein.core.defaults import SPAWN
+
+    entry = next(item for item in service["tmpfs"] if str(item).startswith("/workspace:"))
+    size = next(opt.split("=", 1)[1] for opt in str(entry).split(":", 1)[1].split(",") if opt.startswith("size="))
+    units = {"k": 1024, "m": 1024**2, "g": 1024**3}
+    size_gib = int(size[:-1]) * units[size[-1].lower()] / 1024**3
+    # Half a GiB of headroom above the floor for the project, worktrees and logs.
+    assert size_gib >= SPAWN.disk_free_threshold_gb + 0.5, f"/workspace is {size_gib} GiB"
+
+
 def test_container_is_given_no_credential(service: dict[str, Any]) -> None:
     secret_like = [
         name

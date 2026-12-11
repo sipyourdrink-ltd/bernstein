@@ -53,8 +53,13 @@ services:
       DEMO_MAX_TASKS: "400"
     # State lives in memory: the project, its worktrees and .sdd are rebuilt
     # on every start, so nothing a visitor sees can drift or accumulate.
+    # /workspace is sized for the orchestrator, not for the data: it refuses to
+    # spawn an agent while less than SPAWN.disk_free_threshold_gb (1 GiB) of the
+    # workspace filesystem is free, so a smaller tmpfs fails every task with
+    # "Disk space critical". A size is only a ceiling; the pages in use stay
+    # small (tens of MB), which is what counts against mem_limit.
     tmpfs:
-      - /workspace:uid=1000,gid=1000,mode=0755,size=512m
+      - /workspace:uid=1000,gid=1000,mode=0755,size=2g
       - /tmp:size=128m
       - /home/bernstein:uid=1000,gid=1000,mode=0755,size=64m
     read_only: true
