@@ -10,7 +10,7 @@ that commit on GitHub.
 | Data | Tasks, agents, merges, the review board and the audit chain come from the run itself; approvals, 24 h of cost history, one mission and one fleet project are seeded at start |
 | Writes | Refused with 405 (`BERNSTEIN_READONLY=1`); only the in-container orchestrator holds a writer token |
 | Agents / provider keys | Mock agents only; no provider key is read and no model is called |
-| Lifetime | State lives in tmpfs. The supervisor exits after `DEMO_RESET_AFTER_S` (6 h) or `DEMO_MAX_TASKS` (400) and the restart policy brings up a fresh board |
+| Lifetime | State lives in tmpfs. The supervisor exits after `DEMO_RESET_AFTER_S` (6 h) or `DEMO_MAX_TASKS` (400) and the restart policy brings up a fresh board. The task server's per-tenant quota (100 tasks of any state, then HTTP 429) is raised to `DEMO_MAX_TASKS` + 100 in the demo project, so the reset ends a board, not the quota |
 | Exposure | `127.0.0.1:${BERNSTEIN_DEMO_PORT:-18093}` and the `bernstein-demo-internal` network |
 | Container | Read-only root filesystem, all capabilities dropped, 1.5 GB, state in tmpfs |
 
