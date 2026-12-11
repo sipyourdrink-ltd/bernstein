@@ -14,6 +14,9 @@ and `mark_stale` updates timed-out nodes in one transaction. On startup,
 nodes start `OFFLINE` until their next heartbeat.
 
 When a legacy `nodes.json` exists alongside an empty `nodes.db`, startup imports
-all records (including worker health telemetry) in one transaction and renames
-the legacy file to `nodes.json.migrated`. See
+the records and a one-time migration marker in one transaction. Renaming the
+legacy file to `nodes.json.migrated` is best effort. For a configured database
+path containing legacy JSON, startup stages the snapshot beside the database
+before creating SQLite at the configured path. Unregister commits the deletion
+before removing the node from memory so a failed deletion can be retried. See
 [cluster operations](../operations/cluster-mode.md) for operator details.

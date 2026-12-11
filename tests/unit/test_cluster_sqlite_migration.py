@@ -6,7 +6,10 @@ import json
 import sqlite3
 from typing import TYPE_CHECKING
 
+import pytest
+
 from bernstein.core.protocols.cluster.cluster import NodeRegistry
+from bernstein.core.protocols.cluster.sqlite_node_store import SQLiteNodeStore
 from bernstein.core.tasks.models import ClusterConfig, NodeCapacity, NodeInfo, NodeStatus
 
 if TYPE_CHECKING:
@@ -96,6 +99,121 @@ def test_unregister_removes_row(tmp_path: Path) -> None:
     reg.register(_node(1))
     assert reg.unregister("n1")
     assert _rows(db) == {}
+
+
+def test_failed_delete_keeps_node_until_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "nodes.db"
+    reg = NodeRegistry(ClusterConfig(), persist_path=db)
+    first = reg.register(_node(1))
+    original = SQLiteNodeStore.delete
+    attempts = 0
+
+    def fail_once(store: SQLiteNodeStore, node_id: str) -> bool:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return original(store, node_id)
+
+    monkeypatch.setattr(SQLiteNodeStore, "delete", fail_once)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        reg.unregister("n1")
+    assert reg.get("n1") is first
+    assert "n1" in _rows(db)
+
+    reg.register(_node(2))
+    assert reg.unregister("n1")
+    reloaded = NodeRegistry(ClusterConfig(), persist_path=db)
+    assert reloaded.get("n1") is None
+    assert reloaded.get("n2") is not None
+
+
+def test_failed_archive_keeps_store_writable_and_does_not_reimport_deleted_nodes(tmp_path: Path) -> None:
+    legacy = tmp_path / "nodes.json"
+    legacy.write_text(json.dumps([{"id": "old"}]))
+    (tmp_path / "nodes.json.migrated").mkdir()
+    db = tmp_path / "nodes.db"
+
+    reg = NodeRegistry(ClusterConfig(), persist_path=db)
+    assert reg.get("old") is not None
+    assert legacy.exists()
+    reg.register(_node(1))
+    assert set(_rows(db)) == {"old", "n1"}
+
+    assert reg.unregister("old")
+    assert reg.unregister("n1")
+    assert _rows(db) == {}
+    assert NodeRegistry(ClusterConfig(), persist_path=db).list_nodes() == []
+
+
+def test_failed_import_rolls_back_nodes_and_migration_marker(tmp_path: Path) -> None:
+    db = tmp_path / "nodes.db"
+    store = SQLiteNodeStore(db)
+    legacy = tmp_path / "nodes.json"
+    legacy.write_text(json.dumps([{"id": "a"}, {"id": "b"}]))
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TRIGGER reject_b BEFORE INSERT ON nodes WHEN NEW.id = 'b' "
+            "BEGIN SELECT RAISE(ABORT, 'cannot import b'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="cannot import b"):
+            store.migrate_from_json(legacy)
+        assert store.count() == 0
+        assert legacy.exists()
+        conn.execute("DROP TRIGGER reject_b")
+
+    assert store.migrate_from_json(legacy) == 2
+    assert set(_rows(db)) == {"a", "b"}
+    store.close()
+
+
+def test_legacy_json_at_configured_extensionless_path_survives_restart(tmp_path: Path) -> None:
+    path = tmp_path / "workers"
+    path.write_text(json.dumps([{"id": "old", "status": "cordoned", "disk_free_mb": 128}]))
+    reg = NodeRegistry(ClusterConfig(), persist_path=path)
+    old = reg.get("old")
+    assert old is not None
+    assert old.status == NodeStatus.CORDONED
+    assert old.capacity.disk_free_mb == 128
+    reg.register(_node(1))
+
+    reloaded = NodeRegistry(ClusterConfig(), persist_path=path)
+    assert reloaded.get("old") is not None
+    assert reloaded.get("n1") is not None
+    assert set(_rows(path)) == {"old", "n1"}
+
+
+def test_staging_collision_preserves_both_snapshots(tmp_path: Path) -> None:
+    path = tmp_path / "workers"
+    staged = tmp_path / "workers.legacy.json"
+    path.write_text('[{"id": "current"}]')
+    staged.write_text('[{"id": "previous"}]')
+
+    NodeRegistry(ClusterConfig(), persist_path=path)
+    assert path.read_text() == '[{"id": "current"}]'
+    assert staged.read_text() == '[{"id": "previous"}]'
+
+
+def test_startup_resumes_staged_snapshot(tmp_path: Path) -> None:
+    path = tmp_path / "workers"
+    staged = tmp_path / "workers.legacy.json"
+    staged.write_text('[{"id": "old"}]')
+
+    assert NodeRegistry(ClusterConfig(), persist_path=path).get("old") is not None
+    assert (tmp_path / "workers.legacy.json.migrated").read_text() == '[{"id": "old"}]'
+    assert set(_rows(path)) == {"old"}
+
+
+def test_existing_extensionless_sqlite_store_is_reused(tmp_path: Path) -> None:
+    path = tmp_path / "workers"
+    store = SQLiteNodeStore(path)
+    store.upsert(_node(1))
+    store.close()
+
+    reg = NodeRegistry(ClusterConfig(), persist_path=path)
+    assert reg.get("n1") is not None
+    reg.register(_node(2))
+    assert set(_rows(path)) == {"n1", "n2"}
 
 
 def test_cordon_and_drain_survive_restart(tmp_path: Path) -> None:

@@ -55,9 +55,26 @@ CREATE TABLE IF NOT EXISTS nodes (
     health          TEXT NOT NULL DEFAULT 'ok',
     unhealthy_since REAL
 );
+CREATE TABLE IF NOT EXISTS node_store_migrations (name TEXT PRIMARY KEY);
 CREATE INDEX IF NOT EXISTS idx_nodes_status ON nodes(status);
 CREATE INDEX IF NOT EXISTS idx_nodes_name_url ON nodes(name, url);
 """
+
+
+def prepare_legacy_node_file(db_path: Path) -> Path:
+    """Make room for SQLite if a custom persistence path still holds a JSON snapshot."""
+    staged = db_path.with_name(db_path.name + ".legacy.json")
+    if db_path.is_file():
+        with db_path.open("rb") as source:
+            header = source.read(16)
+            source.seek(0)
+            is_snapshot = bool(header) and header != b"SQLite format 3\x00" and isinstance(json.load(source), list)
+        if is_snapshot:
+            if staged.exists():
+                raise FileExistsError(staged)
+            db_path.rename(staged)
+    # A restart between staging and the SQLite commit must resume the import.
+    return staged if staged.exists() else db_path.with_suffix(".json")
 
 
 def _row_to_node(row: sqlite3.Row) -> NodeInfo:
@@ -470,8 +487,19 @@ class SQLiteNodeStore:
                     cell_ids=list(entry.get("cell_ids", [])),
                 )
             )
-        self.upsert_many(migrated)
-        json_path.replace(json_path.with_suffix(".json.migrated"))
+        conn = self._conn()
+        with conn:
+            # Commit the marker and rows together. An unarchived snapshot must
+            # never resurrect nodes after the last one has been removed.
+            marker = conn.execute("INSERT OR IGNORE INTO node_store_migrations(name) VALUES ('legacy-json')")
+            if not marker.rowcount or self.count():
+                return 0
+            for node in migrated:
+                self._upsert_row(conn, node)
+        try:
+            json_path.replace(json_path.with_suffix(".json.migrated"))
+        except OSError as exc:
+            logger.warning("Imported nodes but could not archive %s: %s", json_path, exc)
         logger.info("Migrated %d nodes from JSON to SQLite", len(migrated))
         return len(migrated)
 

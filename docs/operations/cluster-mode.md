@@ -668,7 +668,14 @@ through `SQLiteNodeStore` in WAL mode:
 - Passing a `.json` `persist_path` maps to the sibling `.db` file, and if a
   legacy `nodes.json` sits next to an empty `nodes.db` on startup, its entries
   (including persisted health readings) are imported once and `nodes.json` is
-  atomically renamed to `nodes.json.migrated`.
+  renamed to `nodes.json.migrated`. Import completion is recorded in the same
+  transaction as the rows. If archiving fails, the database stays writable
+  and the leftover file is ignored on subsequent starts.
+- A legacy JSON snapshot at a custom path such as `workers` is staged as
+  `workers.legacy.json` before SQLite opens `workers`. On success the archive
+  is `workers.legacy.json.migrated`.
+- If SQLite cannot delete a node, it remains registered. Retry the removal
+  after resolving the database error.
 
 
 This partitions storage inside one process and makes no distributed-scaling

@@ -27,12 +27,12 @@ import httpx
 
 from bernstein.core.observability import prometheus as _metrics
 from bernstein.core.protocols.cluster import cluster_audit as _audit
+from bernstein.core.protocols.cluster import sqlite_node_store
 from bernstein.core.protocols.cluster.cluster_tls import (
     TLSConfig,
     build_httpx_client_kwargs,
 )
 from bernstein.core.protocols.cluster.shard_ring import NodeShardStorage
-from bernstein.core.protocols.cluster.sqlite_node_store import SQLiteNodeStore
 from bernstein.core.tasks.models import (
     ClusterConfig,
     NodeCapacity,
@@ -79,7 +79,7 @@ class NodeRegistry:
         )
         self._config = config
         self._persist_path = persist_path
-        self._store: SQLiteNodeStore | None = None
+        self._store: sqlite_node_store.SQLiteNodeStore | None = None
         self._last_persisted: dict[str, float] = {}
         self._mutation_lock = threading.RLock()
         if persist_path is not None:
@@ -92,9 +92,9 @@ class NodeRegistry:
 
     def _open_store(self, persist_path: Path) -> None:
         db_path = persist_path.with_suffix(".db") if persist_path.suffix == ".json" else persist_path
-        legacy = db_path.with_suffix(".json")
         try:
-            self._store = SQLiteNodeStore(db_path)
+            legacy = sqlite_node_store.prepare_legacy_node_file(db_path)
+            self._store = sqlite_node_store.SQLiteNodeStore(db_path)
             if legacy.exists() and self._store.count() == 0:
                 self._store.migrate_from_json(legacy)
         except Exception as exc:
@@ -136,15 +136,6 @@ class NodeRegistry:
                 self._last_persisted[node.id] = now
         except Exception as exc:
             logger.warning("Failed to persist %d nodes: %s", len(nodes), exc)
-
-    def _persist_delete(self, node_id: str) -> None:
-        if self._store is None:
-            return
-        try:
-            self._store.delete(node_id)
-            self._last_persisted.pop(node_id, None)
-        except Exception as exc:
-            logger.warning("Failed to delete node %s: %s", node_id, exc)
 
     def register(self, node: NodeInfo) -> NodeInfo:
         """Register or re-register a node.
@@ -269,9 +260,12 @@ class NodeRegistry:
     def unregister(self, node_id: str) -> bool:
         """Remove a node from the registry."""
         with self._mutation_lock:
+            if self._store is not None and node_id in self._nodes:
+                # Leave the node registered on failure so the caller can retry.
+                self._store.delete(node_id)
+                self._last_persisted.pop(node_id, None)
             removed = self._nodes.pop(node_id, None) is not None
             if removed:
-                self._persist_delete(node_id)
                 self._sync_node_count_metrics()
                 _audit.record_node_left(node_id, reason="unregistered")
             return removed
