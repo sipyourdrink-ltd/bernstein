@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   merge_group: {}
   push:
-    branches: [main]
+    branches: [main, "release/**"]
     paths-ignore:
       # NOTE: pyproject.toml IS NOT ignored. A bump merged through the
       # queue (auto-release.yml -> opens auto/bump-vX.Y.Z PR with
@@ -35,6 +35,9 @@ on:
       # RPM works at all, and `install-smoke-rpm` is its covering test
       # (#3558). A spec-only diff must run CI.
       - "!packaging/rpm/**"
+      # packaging/acp-registry is NOT ignored: `acp-conformance` validates
+      # agent.json and icon.svg against upstream registry rules.
+      - "!packaging/acp-registry/**"
       - "Formula/**"
       # Deployment & infra configs
       - "deploy/**"
@@ -89,6 +92,9 @@ on:
       # RPM works at all, and `install-smoke-rpm` is its covering test
       # (#3558). A spec-only diff must run CI.
       - "!packaging/rpm/**"
+      # packaging/acp-registry is NOT ignored: `acp-conformance` validates
+      # agent.json and icon.svg against upstream registry rules.
+      - "!packaging/acp-registry/**"
       - "Formula/**"
       # Deployment & infra configs
       - "deploy/**"
@@ -224,6 +230,8 @@ jobs:
           # Using --depth=1 here previously caused `...` (merge-base) diffs to
           # fail when the merge-base wasn't in the shallow window, especially
           # after parallel main merges. Fetch the base ref WITHOUT --depth.
+          # Treat a rename as a deletion and an addition so that both paths
+          # participate in every classification.
           CHANGED=""
           diff_failed=false
           if [ "$EVENT_NAME" = "pull_request" ]; then
@@ -240,7 +248,7 @@ jobs:
             echo "origin/${BASE_REF} -> $(git rev-parse "origin/${BASE_REF}" 2>&1 || echo UNRESOLVED)"
             echo "HEAD            -> $(git rev-parse HEAD 2>&1 || echo UNRESOLVED)"
             echo "::endgroup::"
-            if ! CHANGED=$(git diff --name-only "origin/${BASE_REF}...HEAD" 2>&1); then
+            if ! CHANGED=$(git diff --no-renames --name-only "origin/${BASE_REF}...HEAD" 2>&1); then
               echo "::warning::git diff failed against origin/${BASE_REF}; falling back to safe over-broad result"
               echo "diff stderr: $CHANGED"
               diff_failed=true
@@ -292,7 +300,7 @@ jobs:
             if [ -z "$ROOT" ]; then
               echo "::warning::could not resolve the merge_group batch root; falling back to safe over-broad result"
               diff_failed=true
-            elif ! CHANGED=$(git diff --name-only "${ROOT}...HEAD" 2>&1); then
+            elif ! CHANGED=$(git diff --no-renames --name-only "${ROOT}...HEAD" 2>&1); then
               echo "::warning::git diff failed against the merge_group batch root; falling back to safe over-broad result"
               echo "diff stderr: $CHANGED"
               diff_failed=true
@@ -301,10 +309,14 @@ jobs:
             # `before` may be 000... on first push of a branch; fall back to HEAD~1.
             BEFORE="$PUSH_BEFORE_SHA"
             if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
-              CHANGED=$(git diff --name-only "HEAD~1...HEAD" 2>/dev/null || git ls-files)
-            else
-              CHANGED=$(git diff --name-only "${BEFORE}...HEAD" 2>/dev/null || git ls-files)
+              BEFORE=HEAD~1
             fi
+            CHANGED=$(git diff --no-renames --name-only "${BEFORE}...HEAD") || diff_failed=true
+          fi
+          # Git quotes names with control characters or escapes. Prefix and
+          # suffix tests on their quoted representation cannot authorize skips.
+          if grep -q '^"' <<< "$CHANGED"; then
+            diff_failed=true
           fi
           # Fail-safe fallback: when diff fails for any reason, emit the safe
           # over-broad classification so downstream jobs run anyway. Correctness
@@ -720,7 +732,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b # v1
+      - uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
 
   actionlint:
     name: Workflow lint
@@ -737,7 +749,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: reviewdog/action-actionlint@48e36f54d8da326b83ab061aee2cc5e01b5ca46f # v1
+      - uses: reviewdog/action-actionlint@ae857e78c1b42b3d0a49637181b09d3d56d402b4 # v1
         with:
           reporter: github-check
           level: error
@@ -894,20 +906,7 @@ jobs:
       # make this gate red on an unrelated upstream release rather than on
       # a real drift between proto/ and the checked-in modules.
       - name: Regenerate and compare
-        run: |
-          uv run --with "grpcio-tools==1.83.0" python -m grpc_tools.protoc \
-            -Iproto \
-            --python_out=src/bernstein/core/grpc_gen \
-            --pyi_out=src/bernstein/core/grpc_gen \
-            --grpc_python_out=src/bernstein/core/grpc_gen \
-            proto/bernstein/v1/tasks.proto proto/bernstein/v1/cluster.proto
-          for f in src/bernstein/core/grpc_gen/*.py; do
-            sed -i 's/^from bernstein\.v1 import/from . import/' "$f"
-          done
-          git diff --exit-code -- src/bernstein/core/grpc_gen || {
-            echo "::error::checked-in gRPC modules differ from proto/. Run scripts/generate_proto.sh and commit the result."
-            exit 1
-          }
+        run: uv run --with "grpcio-tools==1.83.0" scripts/generate_proto.sh --check
 
   dead-code:
     # Skips only when a merge-queue group's combined diff is docs-only
@@ -1004,7 +1003,7 @@ jobs:
       - name: Upload built wheel for downstream install-smoke jobs
         # Shared artifact consumed by install-smoke-pipx and
         # install-smoke-uv. Building once and reusing avoids running
-        # `uv build` on every matrix cell (2 cells on PRs, 6 on push)
+        # `uv build` on every matrix cell (2 cells on PRs, 3 on push)
         # and ensures every smoke runs against bit-identical wheels.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1041,18 +1040,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PR and merge-queue lanes install one representative cell
-        # (ubuntu / 3.13): the packaging regression class this job
-        # catches (package-data, console_scripts, entry points) is OS-
-        # and interpreter-agnostic in practice, so one cell is enough
-        # pre-merge signal. The full 4-cell matrix runs on every push
-        # to main and on dispatch, which covers the same commits after
-        # they land without holding a queue slot on a macOS runner.
-        os: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
+        # Pure-Python (`py3-none-any.whl`) packaging checks (package-data,
+        # console_scripts, entry points) stay on ubuntu-latest across all
+        # events: hosted `macos-latest` (arm64) capacity saturation abandons
+        # queued jobs after 15 minutes (`result=abandoned`), turning `CI gate`
+        # red on trunk pushes and 45-minute cadence dispatches. Per-push macOS
+        # runtime execution runs via `adapter-integration-macos`, and macOS
+        # wheel install-smoke runs inside `ci-macos-nightly.yml` shard 1
+        # without acquiring an extra macOS VM.
+        os: ["ubuntu-latest"]
         # Matrix tracks `requires-python = ">=3.12"` in pyproject.toml.
-        # 3.11 is intentionally excluded: pipx / uv install would refuse
-        # the wheel for a Python the package does not support, which
-        # would just confirm the floor we already pin.
+        # PR and merge-queue lanes install 3.13; push and workflow_dispatch
+        # exercise both 3.12 and 3.13.
         python-version: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && fromJSON('["3.12", "3.13"]') || fromJSON('["3.13"]') }}
     steps:
       - name: Harden runner (audit mode)
@@ -1097,19 +1096,21 @@ jobs:
         # single bootstrap step without a maintained requirements file,
         # so we route the pipx install through SHA-pinned uv instead.
         # `uv tool install pipx` puts pipx on PATH via uv's tool dir.
-        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          enable-cache: true
+          # This job executes the downloaded wheel. Keep its cache local to the runner.
+          enable-cache: false
       - name: Install pipx via uv
         shell: bash
         run: |
           set -euo pipefail
           uv tool install pipx
-          # Expose uv-managed tool shims and pipx's own bin dir on PATH.
-          UV_TOOL_BIN_DIR="$(uv tool dir --bin)"
-          echo "$UV_TOOL_BIN_DIR" >> "$GITHUB_PATH"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$UV_TOOL_BIN_DIR/pipx" ensurepath
+          # The hosted image's shared /opt/pipx tree is not a private install location.
+          smoke_dir="$(mktemp -d "$RUNNER_TEMP/bernstein-pipx.XXXXXX")"
+          echo "PIPX_HOME=$smoke_dir/pipx-home" >> "$GITHUB_ENV"
+          echo "PIPX_BIN_DIR=$smoke_dir/pipx-bin" >> "$GITHUB_ENV"
+          echo "$(uv tool dir --bin)" >> "$GITHUB_PATH"
+          echo "$smoke_dir/pipx-bin" >> "$GITHUB_PATH"
       - name: pipx install the built wheel
         # Install from the wheel, never editable. Editable installs
         # bypass package-data inclusion and entry-point registration -
@@ -1158,6 +1159,8 @@ jobs:
 
           tpl_pkg = ir.files("bernstein._default_templates")
           assert any(tpl_pkg.iterdir()), "no default templates shipped in wheel"
+          demo_test = ir.files("bernstein._demo_template") / "tests" / "test_app.py"
+          assert demo_test.is_file(), "demo template tests/test_app.py missing from wheel"
           print(f"packaged resources OK: {len(schemas)} MCP schemas")
           '
 
@@ -1186,9 +1189,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PR lane: ubuntu only; both OS cells run on push to main and on
-        # dispatch (see the install-smoke-pipx matrix note above).
-        os: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
+        # Ubuntu-only across all events; macOS `uv tool install` wheel smoke
+        # runs inside `ci-macos-nightly.yml` shard 1 (see install-smoke-pipx).
+        os: ["ubuntu-latest"]
     steps:
       - name: Harden runner (audit mode)
         if: runner.os == 'Linux'
@@ -1275,8 +1278,105 @@ jobs:
 
           tpl_pkg = ir.files("bernstein._default_templates")
           assert any(tpl_pkg.iterdir()), "no default templates shipped in wheel"
+          demo_test = ir.files("bernstein._demo_template") / "tests" / "test_app.py"
+          assert demo_test.is_file(), "demo template tests/test_app.py missing from wheel"
           print(f"packaged resources OK: {len(schemas)} MCP schemas")
           '
+      - name: bernstein demo --timeout 120 (exit zero)
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEMO_CWD="$(mktemp -d)"
+          trap 'rm -rf "$DEMO_CWD"' EXIT
+          (cd "$DEMO_CWD" && bernstein demo --timeout 120)
+
+  verify-cli:
+    # Standalone offline verifier suite (`verify_cli/tests`) plus wheel-build
+    # and clean-venv smoke checks for `bernstein_verify_receipt`,
+    # `bernstein_verify_envelope`, and `bernstein_verify`.
+    # Skips only on docs-only merge-queue entries (same pattern as
+    # install-smoke-uv / dist-size); runs on every code PR, merge_group, push,
+    # and dispatch so lineage/compliance schema changes cannot silently break
+    # verify_cli fixtures or ship empty standalone wheels.
+    if: ${{ !(github.event_name == 'merge_group' && needs.determine-changes.outputs.docs_only == 'true') }}
+    name: Verify CLI suite & standalone wheels
+    needs: [determine-changes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (audit mode)
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/bootstrap
+        with:
+          python-version: "3.13"
+      - name: Run verify_cli test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --locked --group dev --python 3.13
+          uv pip install --python .venv/bin/python --no-deps \
+            -e verify_cli \
+            verify_cli/bernstein_verify_receipt \
+            verify_cli/bernstein_verify_envelope
+          (cd verify_cli && ../.venv/bin/pytest -q tests/)
+      - name: Build and smoke-test standalone verifier wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHEEL_DIR="${RUNNER_TEMP}/verify-cli-wheels"
+          SMOKE_VENV="${RUNNER_TEMP}/verify-cli-wheel-smoke"
+          mkdir -p "${WHEEL_DIR}"
+          uv build --wheel --out-dir "${WHEEL_DIR}" verify_cli/bernstein_verify_receipt
+          uv build --wheel --out-dir "${WHEEL_DIR}" verify_cli/bernstein_verify_envelope
+          uv build --wheel --out-dir "${WHEEL_DIR}" verify_cli
+          python3 - "${WHEEL_DIR}" <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          wheel_dir = Path(sys.argv[1])
+          expected = {
+              "bernstein_verify_receipt": (
+                  "bernstein_verify_receipt/__init__.py",
+                  "bernstein_verify_receipt/__main__.py",
+                  "bernstein_verify_receipt/verify.py",
+              ),
+              "bernstein_verify_envelope": (
+                  "bernstein_verify_envelope/__init__.py",
+                  "bernstein_verify_envelope/__main__.py",
+                  "bernstein_verify_envelope/verify.py",
+              ),
+              "bernstein_verify": (
+                  "bernstein_verify/__init__.py",
+                  "bernstein_verify/__main__.py",
+                  "bernstein_verify/verify.py",
+              ),
+          }
+          for pkg, required in expected.items():
+              matches = sorted(wheel_dir.glob(f"{pkg}-*.whl"))
+              assert len(matches) == 1, f"expected 1 wheel for {pkg}, got {matches}"
+              with zipfile.ZipFile(matches[0]) as zf:
+                  names = set(zf.namelist())
+              missing = [entry for entry in required if entry not in names]
+              assert not missing, f"{matches[0].name} missing packaged modules: {missing}"
+              print(f"OK {matches[0].name}: {len(required)} modules verified")
+          PY
+          uv venv --python 3.13 "${SMOKE_VENV}"
+          uv pip install --python "${SMOKE_VENV}/bin/python" "${WHEEL_DIR}"/*.whl
+          (
+            cd "${RUNNER_TEMP}"
+            "${SMOKE_VENV}/bin/python" -c "import bernstein_verify, bernstein_verify_receipt.verify, bernstein_verify_envelope.verify"
+            "${SMOKE_VENV}/bin/bernstein-verify" --help >/dev/null
+            "${SMOKE_VENV}/bin/bernstein-verify-receipt" --help >/dev/null
+            "${SMOKE_VENV}/bin/bernstein-verify-envelope" --help >/dev/null
+          )
 
   install-smoke-rpm:
     # RPM-channel counterpart of the pipx / uv smokes above (#3558, #3559).
@@ -1884,6 +1984,38 @@ jobs:
       - name: Run fake-CLI adapter integration tests
         run: uv run pytest tests/integration/test_adapter_e2e.py -x -q --timeout=60
 
+  acp-conformance:
+    # ACP v1 conformance gate: runs the registry run_auth_check mirror,
+    # strict stdio stdout-purity checks, registry asset validation, and the
+    # official agent-client-protocol SDK integration suite against live
+    # ``bernstein acp serve --stdio`` subprocesses.
+    # Skips only when a merge-queue group's combined diff is docs-only
+    # (determine-changes computes it from the group's base; its failure
+    # mode is over-broad, never over-narrow). The roll-up tolerates the
+    # skip via DOCS_ONLY_SKIPPABLE. pull_request never takes this branch
+    # (paths-ignore keeps docs-only PRs out of this workflow entirely)
+    # and push runs everything, so main keeps the full suite.
+    if: ${{ !(github.event_name == 'merge_group' && needs.determine-changes.outputs.docs_only == 'true') }}
+    name: ACP v1 conformance
+    needs: [determine-changes, lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (audit mode)
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/bootstrap
+        with:
+          python-version: "3.13"
+      - name: Run ACP v1 conformance and SDK integration tests
+        run: uv run pytest tests/integration/acp/test_acp_v1_conformance.py tests/integration/acp/test_acp_v1_sdk.py tests/integration/acp/test_acp_v1_pr2_runner.py -x -q --timeout=60
+
   adapter-integration-macos:
     # macOS half of adapter-integration. Gated on three conditions (see
     # #1468):
@@ -1910,7 +2042,10 @@ jobs:
       (github.event_name == 'push' ||
        needs.determine-changes.outputs.macos_sensitive == 'true' ||
        contains(github.event.pull_request.labels.*.name, 'macos-needed'))
-    runs-on: macos-latest
+    # Target standard hosted Intel macOS (`macos-15-intel`, 4 cores / 14 GB RAM)
+    # rather than `macos-latest` (`arm64`), whose capacity-starved broker queue
+    # abandons jobs after 15 minutes with `result=abandoned`.
+    runs-on: macos-15-intel
     timeout-minutes: 15
     permissions:
       contents: read
@@ -2317,7 +2452,11 @@ jobs:
   coverage-report:
     name: Coverage report
     needs: [test]
+    # Full runs skip the PR-only planner upstream of test. Override the
+    # implicit success() check so that skip does not hide a successful matrix.
     if: >-
+      !cancelled() &&
+      needs.test.result == 'success' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'push' &&
@@ -2342,17 +2481,39 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: coverage-data-*
-          path: coverage-shards
-          merge-multiple: true
+          path: ${{ runner.temp }}/coverage-shards
       - name: Merge coverage shards
         run: |
-          shard_count=$(find coverage-shards -name '.coverage.*' -type f | wc -l | tr -d ' ')
-          if [ "$shard_count" -lt 4 ]; then
-            echo "::error::expected 4 coverage shard files, found $shard_count"
-            find coverage-shards -maxdepth 2 -type f -print
-            exit 1
-          fi
-          uv run python -m coverage combine coverage-shards/.coverage.*
+          shopt -s nullglob
+          shards=("$RUNNER_TEMP"/coverage-shards/coverage-data-*/.coverage.*)
+          uv run python - "${shards[@]}" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          from coverage import CoverageData
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "coverage-shards"
+          expected = {root / f"coverage-data-{i}/.coverage.{i}" for i in range(1, 9)}
+          found = {Path(name) for name in sys.argv[1:]}
+          if found != expected:
+              sys.exit(f"::error::missing shards: {sorted(expected - found)}, extra shards: {sorted(found - expected)}")
+          for shard in sorted(expected):
+              if not shard.is_file() or not shard.stat().st_size:
+                  sys.exit(f"::error::empty or invalid coverage shard: {shard}")
+              data = CoverageData(basename=str(shard))
+              data.read()
+              if not any(data.lines(path) for path in data.measured_files()):
+                  sys.exit(f"::error::coverage shard contains no executed lines: {shard}")
+          PY
+          uv run python -m coverage combine "${shards[@]}"
+          # coverage can warn and continue on an unreadable shard. It removes
+          # inputs it consumed, so a remaining input means a partial report.
+          for shard in "${shards[@]}"; do
+            if [[ -e "$shard" ]]; then
+              echo "::error::coverage did not consume $shard"
+              exit 1
+            fi
+          done
           uv run python -m coverage xml --ignore-errors -o coverage.xml
           test -s coverage.xml
       - name: Upload coverage report artifact
@@ -2418,7 +2579,7 @@ jobs:
     # (`ci-gate.name == "CI gate"`). Per-push macOS coverage now shards
     # the full file list across all 4 cells instead of running a fixed
     # quarter of it.
-    name: Test (macos-latest, Python 3.13, shard ${{ matrix.shard }})
+    name: Test (macos-15-intel, Python 3.13, shard ${{ matrix.shard }})
     needs: [lint, determine-changes, plan-affected-tests]
     if: >-
       ${{ !cancelled() &&
@@ -2429,7 +2590,9 @@ jobs:
           github.event_name != 'merge_group' &&
           (needs.determine-changes.outputs.macos_sensitive == 'true' ||
            contains(github.event.pull_request.labels.*.name, 'macos-needed')) }}
-    runs-on: macos-latest
+    # Target standard hosted Intel macOS (`macos-15-intel`, 4 cores / 14 GB RAM)
+    # rather than `macos-latest` (`arm64`) to avoid >15m arm64 broker abandonment.
+    runs-on: macos-15-intel
     timeout-minutes: 90
     permissions:
       contents: read
@@ -2440,6 +2603,10 @@ jobs:
       BERNSTEIN_TEST_FILE_TIMEOUT_SECONDS: "600"
     strategy:
       fail-fast: false
+      # Cap concurrent hosted `macos-latest` (arm64) shards at 2 so shards 3-4
+      # do not sit queued past GitHub's 15-minute broker acquisition timeout
+      # while shards 1-2 (~25m full suite) occupy the available VMs.
+      max-parallel: 2
       matrix:
         python-version: ["3.13"]
         shard: [1, 2, 3, 4]
@@ -2626,11 +2793,13 @@ jobs:
       - spelling
       - actionlint
       - lineage-gate
+      - proto-drift
       - dead-code
       - gate-evasion
       - dist-size
       - install-smoke-pipx
       - install-smoke-uv
+      - verify-cli
       - install-smoke-rpm
       - property-tests
       - snapshot-tests
@@ -2642,6 +2811,7 @@ jobs:
       - pyright-strict-zone
       - mypy-strict-zone
       - adapter-integration
+      - acp-conformance
       - adapter-integration-macos
       - adapter-conformance-windows
       - test
@@ -2677,8 +2847,7 @@ jobs:
           ref = os.environ.get("REF_NAME", "")
           head_commit_message = os.environ.get("HEAD_COMMIT_MESSAGE", "")
 
-          # Jobs that intentionally skip on docs-only changes (no python
-          # / tests / workflows touched). Mirrors paths-ignore at the top.
+          # Jobs whose if: excludes docs-only merge groups.
           DOCS_ONLY_SKIPPABLE = {
               "test",
               # integration-tests and adapter-conformance-windows carry the
@@ -2693,6 +2862,7 @@ jobs:
               "property-tests",
               "beartype",
               "adapter-integration",
+              "acp-conformance",
               "pyright-strict-zone",
               "mypy-strict-zone",
               "semgrep",
@@ -2702,7 +2872,7 @@ jobs:
               "dist-size",
               "install-smoke-pipx",
               "install-smoke-uv",
-              "install-smoke-rpm",
+              "verify-cli",
           }
           # macOS-gated jobs (see #1468): on PRs these are skipped unless
           # the diff is macos_sensitive or the PR carries the
@@ -2751,6 +2921,9 @@ jobs:
           # safety net for the rest.
           MACOS_UNCONDITIONAL_SKIP_EVENTS = ("merge_group",)
 
+          for flag in ("docs_only", "macos_sensitive", "rpm_relevant_changed", "gate_evasion_relevant"):
+              if plan.get(flag) not in ("true", "false"):
+                  sys.exit(f"::error::Missing or invalid planner output: {flag}")
           docs_only = plan.get("docs_only") == "true"
           macos_sensitive = plan.get("macos_sensitive") == "true"
           rpm_relevant_changed = plan.get("rpm_relevant_changed") == "true"
@@ -2767,15 +2940,13 @@ jobs:
           # array used by the job `if:` is available here too. The
           # GITHUB_EVENT_PATH file is the canonical source.
           macos_labelled = False
-          try:
+          if event == "pull_request":
               with open(os.environ["GITHUB_EVENT_PATH"]) as fh:
-                  payload = json.load(fh)
-              labels = (payload.get("pull_request") or {}).get("labels") or []
-              macos_labelled = any(
-                  (lbl.get("name") == "macos-needed") for lbl in labels
-              )
-          except Exception:
-              macos_labelled = False
+                  labels = json.load(fh)["pull_request"]["labels"]
+              if not isinstance(labels, list):
+                  sys.exit("::error::Missing or invalid pull request labels")
+              # GitHub Actions contains() compares strings case-insensitively.
+              macos_labelled = any(label["name"].casefold() == "macos-needed" for label in labels)
 
           bad = []
           for name, info in data.items():
@@ -2794,7 +2965,7 @@ jobs:
                       continue
                   if name == "coverage-report" and not coverage_required:
                       continue
-                  if docs_only and name in DOCS_ONLY_SKIPPABLE:
+                  if event == "merge_group" and docs_only and name in DOCS_ONLY_SKIPPABLE:
                       continue
                   if name in RPM_SMOKE_SKIPPABLE and not rpm_relevant_changed:
                       continue

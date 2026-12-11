@@ -60,7 +60,6 @@ bernstein.core.cost.cost_per_line: #4526 audit in flight
 bernstein.core.cost.cost_root_cause: #4526 audit in flight
 bernstein.core.cost.education_tier: #4526 audit in flight
 bernstein.core.cost.free_tier: #4526 audit in flight
-bernstein.core.cost.model_call_ledger: #4526 audit in flight
 bernstein.core.cost.outcome_pricing: #4526 audit in flight
 bernstein.core.cost.planned.cheaper_retry: #4526 audit in flight
 bernstein.core.cost.planned.retry_budget: #4526 audit in flight
@@ -74,7 +73,6 @@ bernstein.core.events.receipts: #4526 audit in flight
 bernstein.core.events.state: #4526 audit in flight
 bernstein.core.events.triggers: #4526 audit in flight
 bernstein.core.events.webhook_template: #4526 audit in flight
-bernstein.core.evidence.render_receipt: #4526 audit in flight
 bernstein.core.finding_verify: #4526 audit in flight
 bernstein.core.git.commit_provenance: #4526 audit in flight
 bernstein.core.git.git_hooks: #4526 audit in flight

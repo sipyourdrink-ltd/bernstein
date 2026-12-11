@@ -77,6 +77,7 @@ class ACPRun:
     status: ACPRunStatus = ACPRunStatus.CREATED
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    tenant_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialise to an ACP-compatible dict."""
@@ -158,7 +159,7 @@ class ACPHandler:
             "agents": [
                 {
                     "name": "bernstein",
-                    "description": "The open-source governance layer for AI agents, one git worktree per task",
+                    "description": "An open-source governance layer for AI agents, one git worktree per task",
                     "endpoint": f"{self._server_url}/acp/v0",
                 }
             ],
@@ -173,7 +174,7 @@ class ACPHandler:
         """
         return {
             "name": "bernstein",
-            "description": "The open-source governance layer for AI agents. "
+            "description": "An open-source governance layer for AI agents. "
             "Bernstein hires a team of specialised sub-agents (backend, qa, security) "
             "to implement goals end-to-end with cost governance and verification. "
             "No model sits in its coordination loop, so parallel runs in per-task "
@@ -186,7 +187,7 @@ class ACPHandler:
 
     # -- Run lifecycle -------------------------------------------------------
 
-    def create_run(self, input_text: str, role: str = "backend") -> ACPRun:
+    def create_run(self, input_text: str, role: str = "backend", *, tenant_id: str | None = None) -> ACPRun:
         """Create a new ACP run.
 
         The caller is responsible for creating the Bernstein task and
@@ -195,6 +196,7 @@ class ACPHandler:
         Args:
             input_text: The goal or task description from the editor.
             role: Bernstein role hint for task routing.
+            tenant_id: Optional tenant scope owning this run.
 
         Returns:
             The newly created :class:`ACPRun`.
@@ -203,6 +205,7 @@ class ACPHandler:
             id=uuid.uuid4().hex[:16],
             input_text=input_text,
             role=role,
+            tenant_id=tenant_id,
         )
         self._runs[run.id] = run
         return run

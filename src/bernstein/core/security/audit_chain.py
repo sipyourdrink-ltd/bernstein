@@ -2871,6 +2871,7 @@ def record_mcp_capability_drift(
     server_name: str,
     current_tools: tuple[str, ...],
     previous_tools: tuple[str, ...] | None = None,
+    definition_drift: dict[str, Any] | None = None,
 ) -> AuditEvent:
     """Append an ``mcp.capability_drift`` event into *chain* (#7937).
 
@@ -2887,6 +2888,8 @@ def record_mcp_capability_drift(
         current_tools: The tool names the server declared on this call.
         previous_tools: The tool names the server declared previously;
             ``None`` for first contact (no prior digest to record).
+        definition_drift: Optional profile-tagged full-definition observation;
+            additive metadata, without changing the legacy name digest fields.
 
     Returns:
         The recorded :class:`AuditEvent` with ``prev_chain_digest`` embedded
@@ -2906,6 +2909,8 @@ def record_mcp_capability_drift(
         removed_tools=removed_tools,
         tool_count=len(current_tools),
     ).to_dict()
+    if definition_drift is not None:
+        payload["tool_definitions"] = definition_drift
     return chain.log_with_prev_digest(
         event_type=EVENT_MCP_CAPABILITY_DRIFT,
         actor=server_name,
@@ -9832,6 +9837,7 @@ def record_external_policy_decision(
     action: str,
     resource: str,
     request_digest: str,
+    authzen_request_digest: str = "",
     agent_id: str = "",
     role: str = "",
     scope: str = "",
@@ -9849,10 +9855,11 @@ def record_external_policy_decision(
     otherwise leaves nothing behind that distinguishes it from a run stopped by
     a policy that deliberately said no, or from one that was never checked.
 
-    Digests are bare lower-case SHA-256 hex, matching ``HookResponse.policy_digest``.
+    The AuthZEN digest uses the ``sha256:`` prefix from ``AuthZenRequest.digest()``.
+    The internal request, policy and error digests use bare lower-case SHA-256 hex.
     The request's identifying fields are recorded in the clear because a refusal
     receipt that does not say what was refused cannot be acted on; the caller's
-    free-form ``metadata`` is bound only through *request_digest*, never copied.
+    free-form ``metadata`` is bound through the request digests, never copied.
 
     Args:
         chain: The audit chain store accepting the entry.
@@ -9862,9 +9869,11 @@ def record_external_policy_decision(
         reason: The engine's human-readable explanation.
         action: The requested action.
         resource: The resource acted upon.
-        request_digest: SHA-256 over the RFC 8785 canonical form of the whole
-            request, ``metadata`` included, so a holder of the request can
-            recompute it.
+        request_digest: SHA-256 over the RFC 8785 canonical internal hook
+            request, including ``metadata``. Also used as the event resource ID.
+        authzen_request_digest: Digest of the canonical AuthZEN request at
+            registry entry, as returned by ``AuthZenRequest.digest()``.
+            Omitted from the event when unavailable.
         agent_id: Requesting agent identifier, when known.
         role: Requesting agent's role, when known.
         scope: Task scope, when known.
@@ -9895,6 +9904,7 @@ def record_external_policy_decision(
             "role": role,
             "scope": scope,
             "request_digest": request_digest,
+            **({"authzen_request_digest": authzen_request_digest} if authzen_request_digest else {}),
             "policy_digest": policy_digest,
             "error_digest": error_digest,
             "latency_ms": latency_ms,
