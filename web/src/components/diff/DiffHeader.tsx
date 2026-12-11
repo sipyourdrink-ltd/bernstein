@@ -11,7 +11,7 @@ import {
   Rows3,
   RefreshCcw,
   WrapText,
-} from 'lucide-react';
+} from '@/components/icons';
 import { useEffect, useState } from 'react';
 
 import { cn } from '@/lib/utils';

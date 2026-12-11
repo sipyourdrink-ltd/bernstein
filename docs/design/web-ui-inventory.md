@@ -78,20 +78,20 @@ gap existed — solid contrast is not a proxy for a 15%-opacity tint.
 
 ## Type scale
 
-Two vendored variable fonts, no outbound request: `Inter Tight` (300–700) for
+Two vendored variable fonts, no outbound request: `Inter` (100–900) for
 text, `JetBrains Mono` (400–600) for identifiers, hashes, and log output.
 Provenance and hashes in `web/src/fonts/README.md`.
 
 | Name | Size / line-height | Used for |
 |---|---|---|
-| `meta` | 11px / 1.2, tracking 0.12em | uppercase labels, column heads |
-| `log` | 11.5px / 1.55 | log and trace output |
-| `body` | 13px / 1.4 | default text |
+| `meta` | 12px / 1.25, tracking 0.06em | uppercase labels, column heads |
+| `log` | 12px / 1.5 | log and trace output |
+| `body` | 14px / 1.4 | default text |
 | `body-md` | 14px / 1.35, 500 | emphasised row text |
 | `h3` | 16px / 1.3, 600 | panel titles |
 | `h2` | 20px / 1.2, 600 | section titles |
-| `h1` | 30px / 1.05, 500 | page titles |
-| `stat-md` | 18px / 1.15, 500 | inline figures |
+| `h1` | 30px / 1.15, 500 | page titles |
+| `stat-md` | 20px / 1.15, 500 | inline figures |
 | `stat-lg` | 24px / 1.1, 500 | headline figures |
 
 Nine steps is already the full budget. A screen needing a tenth is usually a
@@ -101,8 +101,8 @@ screen using the wrong one of the nine.
 
 | Name | Definition | Used for |
 |---|---|---|
-| `fade-in` | 90ms `cubic-bezier(0.16, 1, 0.3, 1)` | content appearing in place |
-| `drawer-in` | 250ms, 8px translate + fade | the task drawer |
+| `fade-in` | 120ms `cubic-bezier(0.2, 0, 0, 1)` | content appearing in place |
+| `drawer-in` | 200ms, 8px translate + fade | the task drawer |
 
 Shared easing, two durations. `web/src/lib/motion.ts` holds the helpers.
 

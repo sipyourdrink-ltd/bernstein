@@ -6,7 +6,7 @@ import {
   useRef,
   type ChangeEvent,
 } from 'react';
-import { ChevronDown, ChevronUp, Regex, Search, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Regex, Search, X } from '@/components/icons';
 
 import { cn } from '@/lib/utils';
 

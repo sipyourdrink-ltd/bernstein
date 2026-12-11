@@ -2,7 +2,7 @@
 # name: test_manifest_snapshot
   '''
   {
-    "background_color": "#111111",
+    "background_color": "#0D1117",
     "categories": [
       "developer",
       "productivity"
@@ -12,15 +12,21 @@
     "icons": [
       {
         "purpose": "any maskable",
-        "sizes": "192x192",
-        "src": "/ui/icon-192.png",
+        "sizes": "180x180",
+        "src": "/ui/favicon-180.png",
         "type": "image/png"
       },
       {
         "purpose": "any maskable",
         "sizes": "512x512",
-        "src": "/ui/icon-512.png",
+        "src": "/ui/favicon-512.png",
         "type": "image/png"
+      },
+      {
+        "purpose": "any",
+        "sizes": "any",
+        "src": "/ui/favicon.svg",
+        "type": "image/svg+xml"
       }
     ],
     "lang": "en",
@@ -29,7 +35,7 @@
     "scope": "/ui/",
     "short_name": "Bernstein",
     "start_url": "/ui/",
-    "theme_color": "#111111"
+    "theme_color": "#0D1117"
   }
   '''
 # ---

@@ -1,6 +1,13 @@
-/* Bernstein · Variant A · Decision-Grade Quiet Command
-   Tokens from design_handoff_bernstein_phase1/design-source/tokens.css.
-   HSL space-separated to match shadcn convention. */
+/* Bernstein operator dashboard - studio design tokens.
+
+   Source of truth: sipyourdrink-ltd/design, vendored at ./styles/syd-tokens.css
+   and pinned in /design.lock.json (refresh with `python3 tools/sync_design.py
+   --sync`, verify offline with `--check`). The dashboard keeps the shadcn
+   convention of space-separated HSL triples because components compose them
+   as `hsl(var(--token) / alpha)`; every neutral and accent triple below is an
+   exact conversion of the --syd-* hex value named next to it, and
+   tests/unit/test_webui_syd_tokens.py fails if the two drift apart. */
+@import './styles/syd-tokens.css';
 
 /* Font loading: both families are vendored under ./fonts and declared below,
    so the dashboard renders with no outbound request at view time.
@@ -20,25 +27,16 @@
    would otherwise announce themselves to a third party.
 
    One variable font per family covers every weight the UI asks for
-   (300-700 sans, 400-600 mono), so this is 4 files rather than 8 static
-   instances. Provenance, upstream URLs and hashes: ./fonts/README.md. */
+   (300-700 sans, 400-600 mono), so this is 3 files rather than 8 static
+   instances. Provenance and hashes: ./fonts/README.md. */
 @font-face {
-  font-family: 'Inter Tight';
+  font-family: 'Inter';
   font-style: normal;
-  font-weight: 300 700;
+  font-weight: 100 900;
   font-display: swap;
-  src: url('./fonts/inter-tight-v9-latin.woff2') format('woff2');
+  src: url('./fonts/inter-latin-wght-normal.woff2') format('woff2');
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308,
     U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
-}
-@font-face {
-  font-family: 'Inter Tight';
-  font-style: normal;
-  font-weight: 300 700;
-  font-display: swap;
-  src: url('./fonts/inter-tight-v9-latin-ext.woff2') format('woff2');
-  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
-    U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
 }
 @font-face {
   font-family: 'JetBrains Mono';
@@ -69,87 +67,78 @@
        autofill, system dialog selection). */
     color-scheme: light;
 
-    /* shadcn core (light) */
-    --background:              40 37.5% 96.9%;
-    --foreground:              40 13% 9%;
-    --card:                    0 0% 100%;
-    --card-foreground:         40 13% 9%;
-    --popover:                 0 0% 100%;
-    --popover-foreground:      40 13% 9%;
-    --primary:                 40 13% 9%;
-    --primary-foreground:      40 37.5% 96.9%;
-    --secondary:               42 27.8% 92.9%;
-    --secondary-foreground:    40 13% 9%;
-    --muted:                   48 38.5% 97.5%;
-    --muted-foreground:        38.8 10.2% 32.7%;
-    --accent:                  12 38.6% 42.0%;
-    --accent-foreground:       40 37.5% 96.9%;
+    /* Surfaces: one ground, one component surface, separated by edges rather
+       than elevation (STYLE-GUIDE 6.1). */
+    --background:              0 0% 100%;            /* --syd-page    #FFFFFF */
+    --foreground:              215 16.2% 14.5%;      /* --syd-ink     #1F242B */
+    --card:                    0 0% 100%;            /* --syd-page    #FFFFFF */
+    --card-foreground:         215 16.2% 14.5%;      /* --syd-ink     #1F242B */
+    --popover:                 0 0% 100%;            /* --syd-page    #FFFFFF */
+    --popover-foreground:      215 16.2% 14.5%;      /* --syd-ink     #1F242B */
+    --primary:                 215 16.2% 14.5%;      /* --syd-ink     #1F242B */
+    --primary-foreground:      0 0% 100%;            /* --syd-page    #FFFFFF */
+    --secondary:               210 25% 96.9%;        /* --syd-surface #F5F7F9 */
+    --secondary-foreground:    215 16.2% 14.5%;      /* --syd-ink     #1F242B */
+    --muted:                   210 25% 96.9%;        /* --syd-surface #F5F7F9 */
+    --muted-foreground:        212.3 6.5% 39.4%;     /* --syd-muted   #5E646B */
+    /* Bernstein accent, text strength: >= 4.5:1 on the page and surface. */
+    --accent:                  16.3 60% 37.3%;       /* --syd-bernstein-text-light #984526 */
+    --accent-foreground:       0 0% 100%;            /* --syd-on-accent #FFFFFF */
     --destructive:             4.5 59.6% 34.9%;
-    --destructive-foreground:  40 37.5% 96.9%;
-    --border:                  41.7 24.7% 81.8%;
-    --input:                   41.7 24.7% 81.8%;
-    --ring:                    40 13% 9%;
-    --radius:                  0.375rem;
+    --destructive-foreground:  0 0% 100%;
+    /* Component edges carry >= 3:1 non-text contrast; hairline dividers use
+       the quieter rule (STYLE-GUIDE 2.1). */
+    --border:                  210 4.2% 52.9%;       /* --syd-edge    #82878C */
+    --input:                   210 4.2% 52.9%;       /* --syd-edge    #82878C */
+    --ring:                    215 16.2% 14.5%;      /* --syd-focus   #1F242B */
+    --radius:                  0.375rem;             /* --syd-radius-control 6px */
 
     /* Bernstein additions */
-    --surface-raised:          48 38.5% 97.5%;
-    --border-subtle:           40 27.3% 89.2%;
-    --border-strong:           40.6 17.9% 66.1%;
-    /* meta-foreground: was 40 9.6% 51% (#8E8676) - failed WCAG AA on light
-       background (3.40:1). Bumped lightness to 38% (#6E6759 → 5.5:1). */
-    --meta-foreground:         40 9.6% 38%;
+    --surface-raised:          210 25% 96.9%;        /* --syd-surface #F5F7F9 */
+    --border-subtle:           210 7.7% 84.7%;       /* --syd-rule    #D5D8DB */
+    --border-strong:           212.3 6.5% 39.4%;     /* --syd-muted   #5E646B */
+    --meta-foreground:         212.3 6.5% 39.4%;     /* --syd-muted   #5E646B */
+    /* Status hues are not part of the studio palette; they keep the values
+       tuned for WCAG AA in #3589, re-measured against the surfaces above. */
     --success:                 130 28.9% 32.5%;
-    --success-foreground:      40 37.5% 96.9%;
-    /* warning: was 42.6 63.3% 33.1% - the solid warning-foreground/warning
-       pairing passed WCAG AA (4.72:1), but Pill (states.tsx) renders the
-       warning variant as text-warning on a 15%-opacity warning tint
-       (bg-warning/15) composited over --card / --surface-raised, which
-       measured 4.12:1 / 3.97:1 - below 4.5:1. Dropped lightness to 29% ->
-       composited 4.98:1 / 4.78:1, solid pairing improves to 5.81:1. */
+    --success-foreground:      0 0% 100%;
+    /* warning: the Pill renders text-warning on a 15% tint of itself, so the
+       composited pairing, not the solid one, sets the floor (#3589). */
     --warning:                 42.6 63.3% 29%;
-    --warning-foreground:      40 37.5% 96.9%;
+    --warning-foreground:      0 0% 100%;
   }
 
   .dark {
     color-scheme: dark;
 
-    --background:              60 11.8% 6.7%;
-    --foreground:              45 31.6% 92.5%;
-    --card:                    60 10.6% 9.2%;
-    --card-foreground:         45 31.6% 92.5%;
-    --popover:                 60 10.7% 11%;
-    --popover-foreground:      45 31.6% 92.5%;
-    --primary:                 45 31.6% 92.5%;
-    --primary-foreground:      60 11.8% 6.7%;
-    --secondary:               60 14.3% 4.1%;
-    --secondary-foreground:    45 31.6% 92.5%;
-    --muted:                   60 3% 12.9%;
-    --muted-foreground:        44.3 11.1% 59.4%;
-    /* Note: dark --accent (oklch(72% 0.10 35) / #DB8E7A) passes WCAG AA on dark
-       --background (7.22:1), --card (6.78:1), and --surface-raised (6.19:1). */
-    --accent:                  12 38.6% 72%;
-    --accent-foreground:       60 14.3% 4.1%;
-    /* destructive: was 6.5 65.9% 64.3% - solid pairings all passed WCAG AA,
-       but the danger Pill's 15%-opacity tint (bg-destructive/15, states.tsx)
-       composited over --surface-raised measured 4.22:1 - below 4.5:1.
-       Bumped lightness to 70% -> composited 4.90:1 on --surface-raised,
-       5.41:1 on --card, solid pairings improve too. */
+    --background:              216 27.8% 7.1%;       /* --syd-page    #0D1117 */
+    --foreground:              213.3 20% 91.2%;      /* --syd-ink     #E4E8ED */
+    --card:                    216 27.8% 7.1%;       /* --syd-page    #0D1117 */
+    --card-foreground:         213.3 20% 91.2%;      /* --syd-ink     #E4E8ED */
+    --popover:                 216 27.8% 7.1%;       /* --syd-page    #0D1117 */
+    --popover-foreground:      213.3 20% 91.2%;      /* --syd-ink     #E4E8ED */
+    --primary:                 213.3 20% 91.2%;      /* --syd-ink     #E4E8ED */
+    --primary-foreground:      216 27.8% 7.1%;       /* --syd-page    #0D1117 */
+    --secondary:               212.7 20.8% 10.4%;    /* --syd-surface #151A20 */
+    --secondary-foreground:    213.3 20% 91.2%;      /* --syd-ink     #E4E8ED */
+    --muted:                   212.7 20.8% 10.4%;    /* --syd-surface #151A20 */
+    --muted-foreground:        216 9.1% 67.6%;       /* --syd-muted   #A5ABB4 */
+    --accent:                  15.7 59.4% 63.3%;     /* --syd-bernstein-text-dark #D9876A */
+    --accent-foreground:       216 27.8% 7.1%;       /* --syd-page    #0D1117 */
     --destructive:             6.5 65.9% 70%;
-    --destructive-foreground:  60 11.8% 6.7%;
-    --border:                  60 8.5% 18.4%;
-    --input:                   60 8.5% 18.4%;
-    --ring:                    45 31.6% 92.5%;
+    --destructive-foreground:  216 27.8% 7.1%;
+    --border:                  215 5.7% 41.6%;       /* --syd-edge    #646970 */
+    --input:                   215 5.7% 41.6%;       /* --syd-edge    #646970 */
+    --ring:                    213.3 20% 91.2%;      /* --syd-focus   #E4E8ED */
 
-    --surface-raised:          60 3% 12.9%;
-    --border-subtle:           60 8.6% 13.7%;
-    --border-strong:           60 6.3% 31%;
-    /* meta-foreground: was 45 10.3% 38% (#6B6657) - failed WCAG AA on dark
-       card (3.05:1). Bumped lightness to 55% (#92897A → 5.6:1). */
-    --meta-foreground:         45 10.3% 55%;
+    --surface-raised:          212.7 20.8% 10.4%;    /* --syd-surface #151A20 */
+    --border-subtle:           215 10.5% 22.4%;      /* --syd-rule    #33383F */
+    --border-strong:           216 9.1% 67.6%;       /* --syd-muted   #A5ABB4 */
+    --meta-foreground:         216 9.1% 67.6%;       /* --syd-muted   #A5ABB4 */
     --success:                 129.4 37.6% 63.5%;
-    --success-foreground:      60 14.3% 4.1%;
+    --success-foreground:      216 27.8% 7.1%;
     --warning:                 38.7 59.1% 63.5%;
-    --warning-foreground:      60 14.3% 4.1%;
+    --warning-foreground:      216 27.8% 7.1%;
   }
 }
 
@@ -159,29 +148,27 @@
   }
   body {
     @apply bg-background text-foreground;
-    font-family: 'Inter Tight', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: var(--syd-font-sans);
     letter-spacing: -0.005em;
-    /* 'rlig' + 'calt' are universal OpenType features (req. ligatures, contextual
-       alts). 'cv11'/'ss01' are Inter-specific stylistic alternates that don't exist
-       in Inter Tight; the previous declaration was a no-op there and could conflict
-       with future font swaps. Keep only the universal features. */
+    /* 'rlig' + 'calt' are universal OpenType features (req. ligatures,
+       contextual alts); keep only those so a future face swap cannot trip on
+       family-specific stylistic sets. */
     font-feature-settings: 'rlig' 1, 'calt' 1;
   }
 
-  /* Global selection color - uses accent token so it's theme-aware.
-     Without this, browsers fall back to default OS blue, which clashes
-     with the warm-bone palette. */
+  /* Global selection color - uses accent token so it's theme-aware. */
   ::selection {
     background-color: hsl(var(--accent) / 0.25);
     color: hsl(var(--foreground));
   }
 
   /* Default focus-visible ring for any interactive element that doesn't
-     declare its own. Components that opt in to focus-visible:ring-* still
-     win because they target :focus-visible directly with higher specificity
-     via Tailwind's `ring` utilities. */
+     declare its own: 2px solid ink, 2px offset (--syd-focus-width). Components
+     that opt in to focus-visible:ring-* still win because they target
+     :focus-visible directly with higher specificity via Tailwind's `ring`
+     utilities. */
   :focus-visible {
-    outline: 2px solid hsl(var(--ring));
+    outline: var(--syd-focus-width) solid hsl(var(--ring));
     outline-offset: 2px;
   }
 
@@ -189,7 +176,7 @@
      Firefox uses scrollbar-color/scrollbar-width; WebKit uses ::-webkit-scrollbar. */
   * {
     scrollbar-width: thin;
-    scrollbar-color: hsl(var(--border-strong)) transparent;
+    scrollbar-color: hsl(var(--border)) transparent;
   }
   *::-webkit-scrollbar {
     width: 10px;
@@ -199,22 +186,56 @@
     background: transparent;
   }
   *::-webkit-scrollbar-thumb {
-    background-color: hsl(var(--border-strong));
+    background-color: hsl(var(--border));
     border-radius: 9999px;
     border: 2px solid transparent;
     background-clip: padding-box;
   }
   *::-webkit-scrollbar-thumb:hover {
-    background-color: hsl(var(--meta-foreground));
+    background-color: hsl(var(--border-strong));
     background-clip: padding-box;
   }
 
   .font-num,
   .num,
   .tabular {
-    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--syd-font-mono);
     font-variant-numeric: tabular-nums;
   }
+
+  /* Remaining lucide glyphs (those the studio Phosphor manifest does not carry
+     yet, see components/icons.tsx) are drawn at Phosphor's regular weight:
+     16 units on a 256 grid is 1.5 on lucide's 24 grid. */
+  svg.lucide {
+    stroke-width: 1.5;
+  }
+}
+
+/* Studio type floor (STYLE-GUIDE 3): nothing renders below 12px. The named
+   steps in lib/type-scale.js already respect it; this lifts the remaining
+   one-off sizes components set inline. */
+.text-\[9px\],
+.text-\[9\.5px\],
+.text-\[10px\],
+.text-\[10\.5px\],
+.text-\[11px\],
+.text-\[11\.5px\] {
+  font-size: var(--syd-size-caption);
+}
+
+/* Disabled controls (STYLE-GUIDE 6.2): legible rather than faded - the
+   component surface, muted ink and a dashed edge. A disabled control must not
+   pick up a hover or variant colour either, so these win over utilities. Only
+   elements that already draw a border get the dashed edge; nothing gains a
+   box it did not have. */
+:is(button, input, select, textarea):disabled,
+:is(button, [role='button'])[aria-disabled='true'] {
+  opacity: 1 !important;
+  background-color: hsl(var(--muted)) !important;
+  color: hsl(var(--muted-foreground)) !important;
+  border-style: dashed !important;
+  border-color: hsl(var(--border)) !important;
+  cursor: not-allowed;
 }
 
 /* Respect prefers-reduced-motion globally - disables Tailwind's animate-*,

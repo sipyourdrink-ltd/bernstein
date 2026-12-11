@@ -20,7 +20,7 @@ import {
   Network,
   Search,
   XCircle,
-} from 'lucide-react';
+} from '@/components/icons';
 
 import { apiGet, ApiError } from '@/lib/api';
 import { formatUSD, formatRelative } from '@/lib/format';

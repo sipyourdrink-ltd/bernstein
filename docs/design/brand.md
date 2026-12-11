@@ -74,8 +74,7 @@ Where the identity is wired in:
 | README header | `README.md` and `docs/i18n/README.*.md`: one `<picture>` uses `docs/assets/readme-banner-{light,dark}.webp` |
 | Docs site logo + favicon | `mkdocs.yml` (`theme.logo`, `theme.favicon` → `assets/brand/bernstein-mark.svg`) |
 | Docs `og:image` | `docs/overrides/main.html`, `docs/benchmarks/leaderboard.html` |
-| Operator GUI favicon | `web/index.html` (inline SVG data URI of the mark) |
-| PWA icons 192 / 512 | `src/bernstein/gui/pwa.py::render_icon_png` - the same geometry rasterised in pure Python, maskable-safe |
+| Operator GUI favicon, PWA icons, sidebar mark | `web/public/favicon{.svg,.ico,-16,-32,-180,-512.png}` vendored from the studio design system (`sipyourdrink-ltd/design`, `v1/banners/bernstein/`) and pinned in `design.lock.json`; `web/src/components/BrandMark.tsx` draws the same small-master geometry inline. Refresh with `python3 tools/sync_design.py --sync`, verify with `--check` |
 | VS Code extension | `packages/vscode/media/bernstein-icon.svg` (mono, activity bar) and `bernstein-icon.png` (128 px, marketplace) |
 | Terminal | `docs/assets/ascii_logo.md` - the text-only wordmark for the CLI splash |
 

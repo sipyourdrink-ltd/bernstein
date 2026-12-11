@@ -1,7 +1,7 @@
 // Renders the in-list placeholder when the buffer is empty. The copy varies
 // by lifecycle phase so the operator always knows what state we're in.
 
-import { Loader2, Plug, Sparkles } from 'lucide-react';
+import { Loader2, Plug, Sparkles } from '@/components/icons';
 
 import { cn } from '@/lib/utils';
 

@@ -75,6 +75,8 @@ export function ThemeProvider({
       const root = window.document.documentElement;
       root.classList.remove('light', 'dark');
       root.classList.add(resolvedTheme);
+      // The vendored studio tokens (--syd-*) follow data-theme.
+      root.setAttribute('data-theme', resolvedTheme);
     } catch {
       // The head bootstrap and provider are best effort; rendering must continue without them.
     }

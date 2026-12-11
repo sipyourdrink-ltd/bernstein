@@ -2,7 +2,7 @@
 // path, status badge, change counts and collapse toggle, followed by the
 // hunks in either unified or split layout.
 
-import { ChevronDown, ChevronRight, FileBox } from 'lucide-react';
+import { ChevronDown, ChevronRight, FileBox } from '@/components/icons';
 import { useMemo } from 'react';
 
 import { cn } from '@/lib/utils';

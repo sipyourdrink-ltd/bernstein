@@ -606,6 +606,9 @@ extend-exclude = [
     # Cookiecutter source templates with Jinja-interpolated identifiers
     # ({{cookiecutter.X}}) that ruff cannot parse as Python.
     "templates/**",
+    # Vendored from sipyourdrink-ltd/design and pinned by hash in
+    # design.lock.json; `tools/sync_design.py --check` fails on any edit.
+    "tools/sync_design.py",
 ]
 
 [tool.ruff.format]

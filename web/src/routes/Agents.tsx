@@ -3,7 +3,7 @@
 
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { X } from 'lucide-react';
+import { X } from '@/components/icons';
 import { apiGet, apiPost } from '@/lib/api';
 import { useEventStream } from '@/lib/sse';
 import { formatUSD, formatTokens, formatDuration } from '@/lib/format';

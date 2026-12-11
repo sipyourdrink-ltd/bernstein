@@ -38,7 +38,7 @@ test('application stylesheet compiles with its semantic theme and local assets i
   assert.ok(declarations('.dark', '--background').length > 0);
   const fontFaces = [];
   root.walkAtRules('font-face', (rule) => rule.walkDecls('src', ({ value }) => fontFaces.push(value)));
-  assert.equal(fontFaces.length, 4);
+  assert.equal(fontFaces.length, 3);
   assert.ok(fontFaces.every((value) => value.startsWith("url('./fonts/")));
   let reducedMotion = false;
   root.walkAtRules('media', (rule) => {

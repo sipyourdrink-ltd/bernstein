@@ -7,7 +7,7 @@
 // key, version, journal position, and a short content hash so the record is
 // bound to the exact run position that produced it.
 
-import { AlertTriangle, ExternalLink, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, ExternalLink, ShieldCheck } from '@/components/icons';
 
 import { cn } from '@/lib/utils';
 

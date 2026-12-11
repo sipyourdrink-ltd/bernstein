@@ -13,7 +13,7 @@ from bernstein.core.orchestration.browser_driver import PlaywrightBrowserDriver
 @pytest.mark.parametrize("font_succeeds", [True, False])
 def test_failed_font_cannot_produce_comparable_render_evidence(tmp_path: Path, font_succeeds: bool) -> None:
     playwright = pytest.importorskip("playwright.sync_api")
-    font = (Path(__file__).parents[2] / "web/src/fonts/inter-tight-v9-latin.woff2").read_bytes()
+    font = (Path(__file__).parents[2] / "web/src/fonts/inter-latin-wght-normal.woff2").read_bytes()
     with playwright.sync_playwright() as runtime:
         try:
             browser = runtime.chromium.launch(headless=True)

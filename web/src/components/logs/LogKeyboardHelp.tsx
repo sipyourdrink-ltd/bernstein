@@ -1,7 +1,7 @@
 // `?`-triggered overlay listing every keyboard shortcut the panel responds
 // to. Rendered as a stacked card that floats over the log body when open.
 
-import { X } from 'lucide-react';
+import { X } from '@/components/icons';
 
 import { cn } from '@/lib/utils';
 
@@ -30,7 +30,7 @@ export function LogKeyboardHelp({ open, onClose }: Props) {
   if (!open) return null;
   return (
     <div
-      className="absolute inset-0 z-10 flex items-start justify-center bg-background/70 p-4 backdrop-blur-[2px]"
+      className="absolute inset-0 z-10 flex items-start justify-center bg-background/70 p-4"
       onClick={onClose}
       role="dialog"
       aria-modal="true"

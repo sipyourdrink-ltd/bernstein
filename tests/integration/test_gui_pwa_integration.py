@@ -19,7 +19,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from bernstein.gui import mount, pwa
+from bernstein.gui import STATIC_DIR, mount, pwa
 
 
 @pytest.fixture
@@ -117,23 +117,26 @@ def test_offline_html_body(client: TestClient) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_icon_192_is_png(client: TestClient) -> None:
-    r = client.get("/ui/icon-192.png")
+@pytest.mark.parametrize(("name", "media_type"), sorted(pwa.ICON_FILES.items()))
+def test_icon_is_served_from_the_bundle(client: TestClient, name: str, media_type: str) -> None:
+    """Each icon answers as itself, not as the SPA's index.html fallback."""
+    r = client.get(f"/ui/{name}")
     assert r.status_code == 200
-    assert r.content.startswith(b"\x89PNG")
-    assert r.headers["content-type"] == "image/png"
+    assert r.headers["content-type"].split(";")[0] == media_type
+    assert r.content == (STATIC_DIR / name).read_bytes()
 
 
-def test_icon_512_is_png(client: TestClient) -> None:
-    r = client.get("/ui/icon-512.png")
+def test_root_favicon_probe_gets_the_icon(client: TestClient) -> None:
+    r = client.get("/favicon.ico")
     assert r.status_code == 200
-    assert r.content.startswith(b"\x89PNG")
+    assert r.content == (STATIC_DIR / "favicon.ico").read_bytes()
 
 
-def test_icons_have_distinct_payloads(client: TestClient) -> None:
-    a = client.get("/ui/icon-192.png").content
-    b = client.get("/ui/icon-512.png").content
-    assert a != b
+def test_manifest_icons_resolve(client: TestClient) -> None:
+    for icon in client.get("/ui/manifest.webmanifest").json()["icons"]:
+        r = client.get(icon["src"])
+        assert r.status_code == 200, icon["src"]
+        assert r.headers["content-type"].split(";")[0] == icon["type"]
 
 
 # ---------------------------------------------------------------------------
@@ -180,8 +183,9 @@ def test_full_pwa_assets_available_concurrently(client: TestClient) -> None:
         "/ui/manifest.webmanifest",
         "/sw.js",
         "/ui/offline.html",
-        "/ui/icon-192.png",
-        "/ui/icon-512.png",
+        "/ui/favicon.svg",
+        "/ui/favicon-180.png",
+        "/ui/favicon-512.png",
         "/ui/",
     ]
     for p in paths:

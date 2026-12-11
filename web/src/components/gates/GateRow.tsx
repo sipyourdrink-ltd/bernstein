@@ -3,7 +3,7 @@
 // row hairline, name, and chip all come from the same bucket projection so
 // the row reads as one cohesive unit.
 
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronDown, ChevronRight } from '@/components/icons';
 import { useId } from 'react';
 
 import { cn } from '@/lib/utils';

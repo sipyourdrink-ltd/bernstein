@@ -21,7 +21,7 @@ import {
   Sun,
   Target,
   User,
-} from 'lucide-react';
+} from '@/components/icons';
 import { cn } from '@/lib/utils';
 import { apiGet } from '@/lib/api';
 import { formatGuiMetaLabel, useGuiMeta } from '@/lib/guiMeta';
