@@ -151,6 +151,11 @@ def mount(app: FastAPI) -> None:
         icon_file = STATIC_DIR / icon_name
         if icon_file.is_file():
             _icon_route(f"/ui/{icon_name}", icon_file, icon_media_type)
+
+    # Cached manifests still name the original sizes. Keep the former
+    # 192px icon because the new 180px touch icon is too small.
+    _icon_route("/ui/icon-192.png", STATIC_DIR / "icon-192.png", "image/png")
+    _icon_route("/ui/icon-512.png", STATIC_DIR / "favicon-512.png", "image/png")
     if (STATIC_DIR / "favicon.ico").is_file():
         _icon_route("/favicon.ico", STATIC_DIR / "favicon.ico", pwa.ICON_FILES["favicon.ico"])
 

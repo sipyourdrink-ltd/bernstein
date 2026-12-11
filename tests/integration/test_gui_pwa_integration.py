@@ -126,6 +126,17 @@ def test_icon_is_served_from_the_bundle(client: TestClient, name: str, media_typ
     assert r.content == (STATIC_DIR / name).read_bytes()
 
 
+@pytest.mark.parametrize("size", [192, 512])
+def test_legacy_manifest_icon_is_png(client: TestClient, size: int) -> None:
+    """Previously installed apps still request the old manifest URLs."""
+    response = client.get(f"/ui/icon-{size}.png", follow_redirects=False)
+    assert response.status_code == 200
+    assert response.headers["content-type"].split(";")[0] == "image/png"
+    assert response.content.startswith(b"\x89PNG\r\n\x1a\n")
+    # The PNG IHDR stores width and height as consecutive big-endian integers.
+    assert response.content[16:24] == size.to_bytes(4, "big") * 2
+
+
 def test_root_favicon_probe_gets_the_icon(client: TestClient) -> None:
     r = client.get("/favicon.ico")
     assert r.status_code == 200
