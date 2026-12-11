@@ -176,3 +176,13 @@ def test_local_bootstrap_action_retries_transient_setup_uv_failure() -> None:
                 f"retry step for {step_id!r} must not itself be continue-on-error, "
                 "so a second consecutive setup-uv failure genuinely fails the job"
             )
+
+
+@pytest.mark.parametrize("job_name", ("verify-cli", "acp-conformance"))
+def test_verifier_jobs_resolve_bootstrap_from_the_workflow_revision(job_name: str) -> None:
+    """Keep the bootstrap action bound to the workflow revision in both verifier jobs."""
+    jobs = _load_workflow(WORKFLOWS_DIR / "ci.yml")["jobs"]
+    assert isinstance(jobs, dict)
+    steps = _iter_steps(jobs[job_name])
+    bootstrap = [step.get("uses") for step in steps if str(step.get("uses", "")).endswith("/.github/actions/bootstrap")]
+    assert bootstrap == ["$/.github/actions/bootstrap"]

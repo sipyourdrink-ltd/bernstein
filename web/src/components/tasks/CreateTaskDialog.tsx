@@ -2,6 +2,7 @@ import * as Dialog from '@radix-ui/react-dialog';
 import { useIsMutating, useMutation } from '@tanstack/react-query';
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { ApiError, apiGet, apiPost } from '@/lib/api';
+import { useReadOnly } from '@/lib/readOnly';
 
 const fieldClass = 'w-full rounded-md border border-meta-foreground bg-background px-3 py-2 text-body text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card';
 const buttonClass = 'rounded-md border px-3 py-2 text-body-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:cursor-not-allowed disabled:bg-secondary disabled:text-muted-foreground aria-disabled:cursor-not-allowed aria-disabled:bg-secondary aria-disabled:text-muted-foreground';
@@ -80,6 +81,7 @@ export function CreateTaskDialog({
   onClose: (outcomeUnknown: boolean) => void;
   onCreated: (taskId: string) => void;
 }) {
+  const readOnly = useReadOnly();
   const formRef = useRef<HTMLFormElement>(null);
   const titleInput = useRef<HTMLInputElement>(null);
   const promptInput = useRef<HTMLTextAreaElement>(null);
@@ -231,7 +233,7 @@ export function CreateTaskDialog({
           <Dialog.Description className="mt-1 text-body text-muted-foreground">
             Add a task to this project's queue.
           </Dialog.Description>
-          {runnerActive === false && (
+          {runnerActive === false && !readOnly && (
             <p className="mt-2 rounded-md border border-border-subtle bg-secondary/60 px-3 py-2 text-[12px] text-muted-foreground">
               Monitor-only mode: no active task runner is attached, so a created task stays queued until a runner starts.
             </p>

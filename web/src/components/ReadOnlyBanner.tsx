@@ -1,0 +1,92 @@
+import { useState } from 'react';
+import { ChevronDown, Eye, LoaderCircle } from 'lucide-react';
+import { REPO_URL } from '@/lib/guiMeta';
+import { useConnectionLost } from '@/lib/connection';
+import { cn } from '@/lib/utils';
+
+export const READ_ONLY_BANNER_TITLE = 'Live demo · read-only';
+export const READ_ONLY_BANNER_TEXT =
+  "Agents run on Bernstein's mock adapter. No model is called, and actions are disabled.";
+const COLLAPSE_KEY = 'bernstein.readonlyBanner.collapsed';
+
+function readCollapsed(): boolean {
+  try {
+    return window.sessionStorage.getItem(COLLAPSE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Persistent shell banner for the public read-only demo. It collapses to a
+ * single line for the current session but is never removed.
+ */
+export function ReadOnlyBanner({ readOnly }: { readOnly: boolean }) {
+  const [collapsed, setCollapsed] = useState<boolean>(readCollapsed);
+  if (!readOnly) return null;
+
+  const toggle = () => {
+    setCollapsed((cur) => {
+      try {
+        window.sessionStorage.setItem(COLLAPSE_KEY, cur ? '0' : '1');
+      } catch {
+        /* private mode - collapse state is session-local anyway */
+      }
+      return !cur;
+    });
+  };
+
+  return (
+    <aside
+      aria-label={READ_ONLY_BANNER_TITLE}
+      className="shrink-0 border-b border-border bg-secondary/70 px-3 py-2 sm:px-5"
+    >
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-foreground">
+        <span className="inline-flex items-center gap-1.5 font-medium">
+          <Eye className="size-3.5 text-muted-foreground" strokeWidth={1.5} aria-hidden />
+          {READ_ONLY_BANNER_TITLE}
+        </span>
+        {!collapsed && <span className="min-w-0 text-muted-foreground">{READ_ONLY_BANNER_TEXT}</span>}
+        <span className="ml-auto inline-flex items-center gap-3">
+          <a
+            href={REPO_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-foreground underline underline-offset-2 hover:text-primary"
+          >
+            Run your own
+          </a>
+          <button
+            type="button"
+            onClick={toggle}
+            aria-expanded={!collapsed}
+            aria-label={collapsed ? 'Show demo details' : 'Hide demo details'}
+            className="rounded-sm p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <ChevronDown
+              className={cn('size-3.5 transition-transform', !collapsed && 'rotate-180')}
+              strokeWidth={1.5}
+              aria-hidden
+            />
+          </button>
+        </span>
+      </div>
+    </aside>
+  );
+}
+
+/** Non-blocking strip shown while API requests fail at the transport level. */
+export function ReconnectingBanner() {
+  const lost = useConnectionLost();
+  if (!lost) return null;
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex shrink-0 items-center gap-2 border-b border-border bg-warning/10 px-3 py-1.5 text-[12px] text-foreground sm:px-5"
+    >
+      <LoaderCircle className="size-3.5 animate-spin text-muted-foreground" strokeWidth={1.5} aria-hidden />
+      Reconnecting… the server may be restarting. This page recovers on its own.
+    </div>
+  );
+}
