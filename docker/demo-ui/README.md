@@ -27,7 +27,8 @@ provider key.
 3. Starts `bernstein run --idle` with the read-only guard on. The mock adapter
    sleeps for `BERNSTEIN_MOCK_IDLE_MIN_S`-`BERNSTEIN_MOCK_IDLE_MAX_S` seconds
    and commits one note file per task, so merges, diffs and the review board
-   have real content.
+   have real content. The CLI wait is `DEMO_RESET_AFTER_S` plus five minutes
+   for startup and shutdown, so the supervisor controls the timed reset.
 4. Keeps one task queued (`DEMO_MIN_QUEUED`) so the run does not end when the
    plan drains. Three consecutive HTTP 429 responses during feeding trigger
    a fresh board. A successful feed or any other feed error clears the count.
