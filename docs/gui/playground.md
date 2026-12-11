@@ -84,6 +84,6 @@ BERNSTEIN_MOCK_IDLE_MIN_S=2 BERNSTEIN_MOCK_IDLE_MAX_S=8 bernstein run --idle
 ## What you get
 
 - Tasks page populated with rotating running / queued / done rows.
-- Agents page shows live token meters from the mock adapter's synthetic counters.
+- Agents page shows live token meters from the mock adapter's synthetic counters. Select a session and use **Open log full** in its drawer to view or copy its saved log when available.
 - Approvals page exercises the queue + diff layout (mock approval requests if the playground seed includes them).
 - Costs page reads zeros - mock adapter records no spend. To exercise the cost layout, switch one task off `--idle` and run a real adapter briefly.

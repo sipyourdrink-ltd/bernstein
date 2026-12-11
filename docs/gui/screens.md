@@ -53,7 +53,8 @@ Ten screen routes under `/ui`: nine dashboard screens plus the standalone Vocabu
 - **Layout:** 2-column grid `1fr 420px`. Left = 2-up card grid. Right = selected-agent drawer.
 - **Card content:** mono 2-letter avatar, name, session id + role, status pill, current task, 4-metric strip (duration, tokens in, tokens out, cost).
 - **Drawer:** stacked token meter (prompt / context / tools), live log with INFO / PLAN / PASS / WARN / WAIT / LIVE coloring, historical-vs-live separator rule.
-- **Actions:** kill session, compare two agents (overlay with shared time axis).
+- **Actions:** choose **Open log full** to view or copy a session's saved log. Synthetic agents have no saved log. Other actions include killing a session and comparing two agents on a shared time axis.
+- **Full log endpoint:** `GET /api/v1/agents/{session_id}/logs`.
 - **Endpoints:** `GET /api/v1/agents`, `GET /api/v1/agents/comparison`, `POST /api/v1/agents/{session_id}/kill`. Live tail: `GET /api/v1/agents/{session_id}/stream` (SSE, ANSI-coloured).
 - **Replaces TUI widget:** `agent_log.py` + `tokens.py` + `agent_duration.py` + `worker_badges.py`.
 
