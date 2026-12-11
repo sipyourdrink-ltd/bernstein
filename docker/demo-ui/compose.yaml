@@ -45,7 +45,7 @@ services:
       # "connection refused". The port is only published on the host's loopback.
       BERNSTEIN_BIND_HOST: "0.0.0.0"
       # Mock agents sleep this long, then commit one note file each.
-      BERNSTEIN_MOCK_IDLE_MIN_S: "40"
+      BERNSTEIN_MOCK_IDLE_MIN_S: "65"
       BERNSTEIN_MOCK_IDLE_MAX_S: "110"
       # ... and never fail. One failed agent puts the only adapter into the
       # orchestrator's five-minute spawn cooldown, and the board then sits with

@@ -25,7 +25,7 @@ provider key.
 2. Seeds what a mock run cannot produce by itself: pending tool-call
    approvals, cost history, a mission and a fleet config.
 3. Starts `bernstein run --idle` with the read-only guard on. The mock adapter
-   works for `BERNSTEIN_MOCK_IDLE_MIN_S`-`BERNSTEIN_MOCK_IDLE_MAX_S` seconds,
+   works for 65–110 seconds (`BERNSTEIN_MOCK_IDLE_MIN_S` to `BERNSTEIN_MOCK_IDLE_MAX_S`),
    heartbeating, reporting synthetic token usage and writing activity lines to
    its log, so the Agents page lists running sessions with moving tokens and
    cost and a log that opens, and `/health` reports them in `agent_count`. It

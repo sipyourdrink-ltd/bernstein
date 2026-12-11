@@ -274,7 +274,7 @@ def _env() -> dict[str, str]:
             "BERNSTEIN_READONLY": "1",
             "BERNSTEIN_READONLY_WRITER_TOKEN": TOKEN,
             "BERNSTEIN_ALLOW_MERGE_TO_DEFAULT_BRANCH": "1",
-            "BERNSTEIN_MOCK_IDLE_MIN_S": env.get("BERNSTEIN_MOCK_IDLE_MIN_S", "40"),
+            "BERNSTEIN_MOCK_IDLE_MIN_S": env.get("BERNSTEIN_MOCK_IDLE_MIN_S", "65"),
             "BERNSTEIN_MOCK_IDLE_MAX_S": env.get("BERNSTEIN_MOCK_IDLE_MAX_S", "110"),
             "BERNSTEIN_MOCK_IDLE_COMMIT": "1",
             # A failed agent starts the adapter's spawn cooldown (five minutes);

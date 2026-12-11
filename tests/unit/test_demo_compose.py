@@ -78,6 +78,22 @@ def test_supervisor_defaults_to_agents_that_do_not_fail(monkeypatch: pytest.Monk
     assert module._env()["BERNSTEIN_MOCK_FAIL_RATE"] == "0"
 
 
+@pytest.mark.parametrize("source", ["compose", "supervisor"])
+def test_demo_tasks_span_two_agent_refreshes(
+    source: str, service: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Leave time for two 30-second refreshes even if the first one arrives late.
+    if source == "compose":
+        env = service["environment"]
+    else:
+        import runpy
+
+        monkeypatch.delenv("BERNSTEIN_MOCK_IDLE_MIN_S", raising=False)
+        monkeypatch.delenv("BERNSTEIN_MOCK_IDLE_MAX_S", raising=False)
+        env = runpy.run_path(str(_COMPOSE.parent / "demo_supervisor.py"))["_env"]()
+    assert 65 <= int(env["BERNSTEIN_MOCK_IDLE_MIN_S"]) <= int(env["BERNSTEIN_MOCK_IDLE_MAX_S"])
+
+
 def test_container_is_given_no_credential(service: dict[str, Any]) -> None:
     secret_like = [
         name
