@@ -149,8 +149,7 @@ See [`docs/security/bug-bounty.md`](docs/security/bug-bounty.md) for the full sa
 
 | Version            | Supported           |
 |--------------------|---------------------|
-| 4.0.x              | Yes                 |
-| 3.24.x             | 3.24.2 backport only |
+| 4.1.x              | Yes                 |
 | All other versions | No                  |
 
-Regular fixes ship on 4.0.x. The only planned 3.24.x backport is 3.24.2.
+Regular fixes ship on 4.1.x.
