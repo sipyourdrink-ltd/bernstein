@@ -405,6 +405,58 @@ def test_content_length_one_over_limit_rejected() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+async def test_streaming_cap_rejects_before_application_runs() -> None:
+    messages = iter(
+        [
+            {"type": "http.request", "body": b"12", "more_body": True},
+            {"type": "http.request", "body": b"34", "more_body": True},
+        ]
+    )
+    sent = []
+
+    async def receive():
+        return next(messages)
+
+    async def send(message):
+        sent.append(message)
+
+    async def application(scope, receive, send):
+        pytest.fail("the application ran before the write body was validated")
+
+    middleware = ContentLengthMiddleware(application, max_body_bytes=3)
+    await middleware({"type": "http", "method": "POST", "headers": []}, receive, send)
+    assert [message["type"] for message in sent] == ["http.response.start", "http.response.body"]
+    assert sent[0]["status"] == 413
+
+
+@pytest.mark.asyncio
+async def test_streaming_cap_replays_complete_body_at_limit() -> None:
+    messages = iter(
+        [
+            {"type": "http.request", "body": b"12", "more_body": True},
+            {"type": "http.request", "body": b"34", "more_body": False},
+            {"type": "http.disconnect"},
+        ]
+    )
+    observed = []
+
+    async def receive():
+        return next(messages)
+
+    async def application(scope, receive, send):
+        while True:
+            message = await receive()
+            observed.append(message)
+            if not message.get("more_body"):
+                break
+        assert await receive() == {"type": "http.disconnect"}
+
+    middleware = ContentLengthMiddleware(application, max_body_bytes=4)
+    await middleware({"type": "http", "method": "POST", "headers": []}, receive, None)
+    assert b"".join(message["body"] for message in observed) == b"1234"
+
+
 def test_content_length_streaming_body_over_cap_rejected() -> None:
     """When Content-Length is omitted, streaming limiter still enforces cap."""
     import asyncio

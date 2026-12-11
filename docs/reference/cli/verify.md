@@ -266,8 +266,10 @@ properties defined (nothing to check); exits 0 on a pass and 1 on any
 violation, printing each violated property and its counterexample (if one
 was found before the checker timed out).
 
-The CLI surface ships with Bernstein; the Z3 and Lean4 binaries themselves
-must be installed separately and on `PATH` — they are not bundled.
+Scalar properties support boolean and numeric literals, the documented task
+facts, comparisons, boolean operators, and addition, subtraction and
+multiplication. Bernstein can check these facts without Z3. Lean4 checks require
+the Lean4 CLI on `PATH` as before.
 
 ## Unified Verification Exit-Code Reference
 
