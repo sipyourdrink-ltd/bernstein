@@ -1,7 +1,9 @@
 // ⌘K palette - fuzzy across routes + recent tasks. Static for now;
 // task screens can extend by hooking into a shared store later.
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { createPortal } from 'react-dom';
+import { useDrawerFocus } from '@/lib/useDrawerFocus';
 import { Search, ListChecks, Activity, ShieldCheck, ScrollText, DollarSign, Settings as SettingsIcon, Command, GitPullRequest } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -35,6 +37,7 @@ const ICON_FOR_LABEL: Record<string, typeof Search> = {
 };
 
 export function CommandPalette({ open, onClose, onNavigate, nav, externalNav }: Props) {
+  const panelRef = useDrawerFocus(open, onClose);
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
@@ -56,17 +59,10 @@ export function CommandPalette({ open, onClose, onNavigate, nav, externalNav }: 
         icon: GitPullRequest,
       })),
     );
-    rows.push({
-      id: 'nav-settings',
-      label: 'Settings',
-      hint: 'Go to',
-      to: '/settings',
-      icon: SettingsIcon,
-    });
     if (!query.trim()) return rows;
     const q = query.toLowerCase();
     return rows.filter((r) => r.label.toLowerCase().includes(q));
-  }, [nav, query]);
+  }, [nav, externalNav, query]);
 
   useEffect(() => {
     if (!open) return;
@@ -75,40 +71,34 @@ export function CommandPalette({ open, onClose, onNavigate, nav, externalNav }: 
     setActiveIdx(0);
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-        return;
-      }
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setActiveIdx((i) => Math.min(i + 1, items.length - 1));
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setActiveIdx((i) => Math.max(i - 1, 0));
-        return;
-      }
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        const item = items[activeIdx];
-        if (item?.to) onNavigate(item.to);
-        if (item?.href) window.location.assign(item.href);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, items, activeIdx, onNavigate, onClose]);
+  // A focused result or Cancel button must keep its own Enter behaviour.
+  const onSearchKey = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || items.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIdx((i) => Math.min(i + 1, items.length - 1));
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIdx((i) => Math.max(i - 1, 0));
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const item = items[activeIdx];
+      if (item?.to) onNavigate(item.to);
+      if (item?.href) window.location.assign(item.href);
+    }
+  };
 
   if (!open) return null;
 
-  return (
-    <div
-      className="fixed inset-0 z-50 grid place-items-start pt-[12vh] bg-foreground/30 animate-fade-in"
+  return createPortal(
+    <section
+      ref={panelRef}
+      tabIndex={-1}
+      className="fixed inset-0 z-50 grid place-items-start pt-[12vh] max-md:pt-2 max-md:px-2 bg-foreground/30 animate-fade-in"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
@@ -122,19 +112,24 @@ export function CommandPalette({ open, onClose, onNavigate, nav, externalNav }: 
           <Search className="size-3.5 text-meta-foreground" strokeWidth={1.5} />
           <input
             ref={inputRef}
+            aria-label="Find a view"
+            onKeyDown={onSearchKey}
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
               setActiveIdx(0);
             }}
             placeholder="Type to search…"
-            className="flex-1 bg-transparent border-0 outline-none text-[13px] placeholder:text-meta-foreground"
+            className="min-w-0 flex-1 max-md:text-base bg-transparent border-0 outline-none text-[13px] placeholder:text-meta-foreground"
           />
-          <span className="font-mono text-[10px] text-meta-foreground border border-border-subtle rounded px-1.5 py-px">
+          <button className="min-h-11 px-2 text-[14px] md:hidden" type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <span className="max-md:hidden font-mono text-[10px] text-meta-foreground border border-border-subtle rounded px-1.5 py-px">
             ESC
           </span>
         </div>
-        <ul className="max-h-[320px] overflow-y-auto py-1">
+        <ul className="max-h-[320px] max-md:max-h-[min(48dvh,320px)] overflow-y-auto overscroll-contain py-1">
           {items.length === 0 && (
             <li className="px-3 py-3 text-[12.5px] text-meta-foreground">No results</li>
           )}
@@ -150,7 +145,7 @@ export function CommandPalette({ open, onClose, onNavigate, nav, externalNav }: 
                     if (it.href) window.location.assign(it.href);
                   }}
                   className={cn(
-                    'w-full flex items-center gap-3 px-3 py-2 text-left text-[13px]',
+                    'w-full flex items-center gap-3 px-3 py-2 max-md:min-h-11 text-left text-[13px]',
                     i === activeIdx ? 'bg-secondary text-foreground' : 'text-muted-foreground',
                   )}
                 >
@@ -164,7 +159,7 @@ export function CommandPalette({ open, onClose, onNavigate, nav, externalNav }: 
             );
           })}
         </ul>
-        <div className="flex items-center gap-3 px-3 py-2 border-t border-border-subtle text-[10px] font-mono text-meta-foreground uppercase tracking-[0.08em]">
+        <div className="max-md:hidden flex items-center gap-3 px-3 py-2 border-t border-border-subtle text-[10px] font-mono text-meta-foreground uppercase tracking-[0.08em]">
           <span className="flex items-center gap-1">
             <Command className="size-3" strokeWidth={1.5} /> K · open
           </span>
@@ -173,6 +168,7 @@ export function CommandPalette({ open, onClose, onNavigate, nav, externalNav }: 
           <span>esc · close</span>
         </div>
       </div>
-    </div>
+    </section>,
+    document.body,
   );
 }

@@ -198,14 +198,15 @@ export default function AppShell({ children }: { children: ReactNode }) {
     const onKey = (e: KeyboardEvent) => {
       if ((e.key === 'k' || e.key === 'K') && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
-        // Detail drawers portal outside the app. An inert palette cannot receive focus.
-        if (document.getElementById('root')?.inert) return;
-        setPaletteOpen((v) => !v);
+        // Keep one modal at a time. The palette itself makes the root inert.
+        if (nav.open || (!paletteOpen && document.getElementById('root')?.inert)) return;
+        setMenuOpen(false);
+        setPaletteOpen(!paletteOpen);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [nav.open, paletteOpen]);
 
   // Close the palette on any route change so it doesn't stay overlaying the
   // new screen if navigation happened from outside the palette callback.
@@ -304,12 +305,12 @@ export default function AppShell({ children }: { children: ReactNode }) {
           className={cn(
             'sticky top-0 h-screen self-start w-[220px] shrink-0 border-r border-border bg-secondary flex flex-col',
             // Explicit height: `self-start` would otherwise shrink-wrap a fixed box to its content.
-            'max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:h-dvh max-md:w-[272px] max-md:max-w-[85vw]',
+            'max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:h-dvh max-md:w-[320px] max-md:max-w-[85vw]',
             'max-md:transition-[transform,visibility] max-md:duration-200',
             nav.open ? 'max-md:visible max-md:translate-x-0' : 'max-md:invisible max-md:-translate-x-full',
           )}
         >
-          <div className="max-md:relative px-[18px] pt-[18px] pb-[16px] border-b border-border-subtle">
+          <div className="max-md:relative max-md:shrink-0 px-[18px] pt-[18px] pb-[16px] border-b border-border-subtle">
             <Link to="/tasks" className="flex items-center gap-[10px]" onClick={nav.closeNav}>
               <BrandMark size={26} className="shrink-0" />
               <span className="text-[15px] font-semibold tracking-[-0.01em]">Bernstein</span>
@@ -322,13 +323,13 @@ export default function AppShell({ children }: { children: ReactNode }) {
               ref={nav.closeRef}
               onClick={nav.closeNav}
               aria-label="Close navigation menu"
-              className="md:hidden absolute right-2.5 top-2.5 size-8 grid place-items-center rounded-md text-muted-foreground hover:text-foreground hover:bg-card/60"
+              className="md:hidden absolute right-2.5 top-2.5 size-11 grid place-items-center rounded-md text-muted-foreground hover:text-foreground hover:bg-card/60"
             >
-              <CloseGlyph className="size-3.5" />
+              <CloseGlyph className="size-5" />
             </button>
           </div>
 
-          <nav className="flex-1 min-h-0 overflow-y-auto max-md:overscroll-contain px-2 py-2.5 flex flex-col gap-px">
+          <nav className="flex-1 min-h-0 overflow-y-auto max-md:overscroll-contain max-md:[&>a]:min-h-12 max-md:[&>a]:text-[15px] max-md:[&>a>svg]:size-[18px] px-2 py-2.5 flex flex-col gap-px">
             {NAV.map((item) => {
               const Icon = item.icon;
               const active = location.pathname === item.to || location.pathname.startsWith(`${item.to}/`);
@@ -342,7 +343,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
                   className={cn(
                     'flex items-center gap-[10px] px-3 py-[9px] rounded-md text-[13px] -tracking-[0.005em]',
                     active
-                      ? 'bg-card text-foreground font-medium'
+                      ? 'bg-card text-foreground font-medium max-md:bg-accent/10 max-md:text-accent'
                       : 'text-muted-foreground hover:text-foreground hover:bg-card/60',
                   )}
                   aria-current={active ? 'page' : undefined}
@@ -364,13 +365,25 @@ export default function AppShell({ children }: { children: ReactNode }) {
               <GitPullRequest className="size-3.5 shrink-0" strokeWidth={1.5} />
               <span className="flex-1">Review board</span>
             </a>
+            <button
+              type="button"
+              className="mx-3 mt-2 flex min-h-12 shrink-0 items-center justify-between border-t border-border text-[14px] md:hidden"
+              aria-pressed={fleetMode}
+              onClick={() => {
+                toggleFleet();
+                nav.closeNav();
+              }}
+            >
+              Fleet mode
+              <span className="font-medium">{fleetMode ? 'On' : 'Off'}</span>
+            </button>
           </nav>
 
           {/* Variant A signature: thin score-line stub */}
-          <div className="absolute right-2 top-[92px] bottom-[60px] w-px bg-border-subtle" />
+          <div className="max-md:hidden absolute right-2 top-[92px] bottom-[60px] w-px bg-border-subtle" />
 
           {/* Build chip with health status dot; links to the source of the running build */}
-          <div className="flex items-center gap-1.5 px-3.5 py-2.5 border-t border-border-subtle font-mono text-[10.5px] text-meta-foreground">
+          <div className="flex items-center gap-1.5 px-3.5 py-2.5 max-md:min-h-11 border-t border-border-subtle font-mono text-[10.5px] text-meta-foreground">
             <span
               className={cn(
                 'inline-block size-1.5 rounded-full',
@@ -395,7 +408,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
             assistive tech, so the drawer behaves as the modal it looks like. */}
         <main className="flex-1 min-w-0 flex flex-col" inert={nav.open}>
           {/* Topbar - 52 px */}
-          <header className="h-[52px] shrink-0 flex items-center justify-between max-md:gap-2 px-5 max-md:px-3 bg-background border-b border-border">
+          <header className="h-[52px] shrink-0 flex items-center justify-between max-md:sticky max-md:top-0 max-md:z-20 max-md:h-[58px] max-md:gap-2 px-5 max-md:px-3 bg-background border-b border-border">
             <div className="flex items-center gap-3 min-w-0">
               {/* Phone only: opens the navigation drawer */}
               <button
@@ -408,18 +421,22 @@ export default function AppShell({ children }: { children: ReactNode }) {
                 aria-label="Open navigation menu"
                 aria-expanded={nav.open}
                 aria-controls={SIDEBAR_ID}
-                className="md:hidden -ml-1 size-8 shrink-0 grid place-items-center rounded-md bg-card border border-border text-muted-foreground hover:text-foreground"
+                className="md:hidden -ml-1 size-11 shrink-0 grid place-items-center rounded-md bg-card border border-border text-muted-foreground hover:text-foreground"
               >
-                <MenuGlyph className="size-3.5" />
+                <MenuGlyph className="size-5" />
               </button>
+              <span className="flex min-w-0 items-center gap-1.5 md:hidden">
+                <BrandMark size={22} className="shrink-0" />
+                <span className="truncate text-[17px] font-semibold tracking-tight">Bernstein</span>
+              </span>
               {breadcrumb ? (
-                <div className="flex items-center gap-2 text-[12.5px] text-muted-foreground max-md:min-w-0">
+                <div className="flex items-center gap-2 text-[12.5px] text-muted-foreground max-md:hidden min-w-0">
                   <span className="max-md:shrink-0">{breadcrumb[0]}</span>
                   <ChevronRight className="size-2.5 text-meta-foreground max-md:shrink-0" strokeWidth={1.5} />
                   <span className="text-foreground font-medium max-md:truncate">{breadcrumb[1]}</span>
                 </div>
               ) : (
-                <div className="text-[15px] font-semibold -tracking-[0.005em] max-md:truncate">{topbarLabel}</div>
+                <div className="text-[15px] font-semibold -tracking-[0.005em] truncate max-md:hidden">{topbarLabel}</div>
               )}
             </div>
 
@@ -428,10 +445,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
               <button
                 type="button"
                 onClick={() => setPaletteOpen(true)}
-                className="flex items-center justify-between gap-2 min-w-[220px] px-2.5 py-1.5 rounded-md bg-card border border-border text-[12px] text-muted-foreground hover:text-foreground transition-colors max-md:min-w-0 max-md:size-8 max-md:justify-center max-md:p-0"
+                className="flex items-center justify-between gap-2 min-w-[220px] px-2.5 py-1.5 rounded-md bg-card border border-border text-[12px] text-muted-foreground hover:text-foreground transition-colors max-md:min-w-0 max-md:size-11 max-md:justify-center max-md:p-0"
               >
                 <span className="flex items-center gap-2">
-                  <Search className="size-3 text-meta-foreground" strokeWidth={1.5} />
+                  <Search className="size-3 text-meta-foreground max-md:size-[18px]" strokeWidth={1.5} />
                   <span className="max-md:sr-only">Jump to…</span>
                 </span>
                 <span className="font-mono text-[10px] text-meta-foreground border border-border-subtle rounded px-1.5 py-px max-md:hidden">
@@ -440,7 +457,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
               </button>
 
               {/* Single / Fleet segmented control (no inner border) */}
-              <div className="flex border border-border rounded-md overflow-hidden text-[11.5px]">
+              <div className="flex border border-border rounded-md overflow-hidden text-[11.5px] max-md:hidden">
                 <button
                   type="button"
                   onClick={() => fleetMode && toggleFleet()}
@@ -475,17 +492,17 @@ export default function AppShell({ children }: { children: ReactNode }) {
                 <button
                   type="button"
                   onClick={() => setMenuOpen((v) => !v)}
-                  className="size-8 grid place-items-center rounded-md bg-card border border-border text-muted-foreground hover:text-foreground"
+                  className="size-8 max-md:size-11 grid place-items-center rounded-md bg-card border border-border text-muted-foreground hover:text-foreground"
                   aria-label="User menu"
                   aria-expanded={menuOpen}
                   aria-haspopup="menu"
                 >
-                  <User className="size-3.5" strokeWidth={1.5} />
+                  <User className="size-3.5 max-md:size-[18px]" strokeWidth={1.5} />
                 </button>
                 {menuOpen && (
                   <div
                     role="menu"
-                    className="absolute right-0 top-10 w-56 bg-popover border border-border rounded-md shadow-md py-1 z-50"
+                    className="absolute right-0 top-10 max-md:top-12 max-md:[&>[role=menuitem]]:min-h-11 w-56 bg-popover border border-border rounded-md shadow-md py-1 z-50"
                   >
                     <button
                       type="button"
@@ -567,8 +584,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
 function FooterBar({ stats }: { stats: FooterStats }) {
   return (
     // A phone has no room for both stat groups on one 26 px line, so below md the bar grows and wraps.
-    <footer className="h-[26px] shrink-0 flex items-center justify-between px-4 bg-secondary border-t border-border font-mono text-[10.5px] text-meta-foreground uppercase tracking-[0.08em] max-md:h-auto max-md:min-h-[26px] max-md:flex-wrap max-md:gap-x-3.5 max-md:gap-y-0.5 max-md:px-3 max-md:py-1.5">
-      <div className="flex items-center gap-3.5 max-md:flex-wrap max-md:gap-y-0.5">
+    <footer className="h-[26px] shrink-0 flex items-center justify-between px-4 bg-secondary border-t border-border font-mono text-[10.5px] text-meta-foreground uppercase tracking-[0.08em] max-md:h-auto max-md:min-h-[26px] max-md:flex-wrap max-md:gap-x-3.5 max-md:gap-y-1 max-md:px-3 max-md:pt-2 max-md:pb-[max(8px,env(safe-area-inset-bottom))] max-md:tracking-normal">
+      <div className="flex items-center gap-3.5 max-md:flex-wrap max-md:gap-y-1 max-md:gap-x-3">
         <span className="flex items-center gap-1.5">
           <span
             className={cn(
@@ -584,7 +601,7 @@ function FooterBar({ stats }: { stats: FooterStats }) {
           <span className="tabular-nums">{stats.agentsRunning}</span> running
         </span>
       </div>
-      <div className="flex items-center gap-3.5 max-md:flex-wrap max-md:gap-y-0.5">
+      <div className="flex items-center gap-3.5 max-md:flex-wrap max-md:gap-y-1 max-md:gap-x-3">
         <span>
           today{' '}
           <span className="text-foreground tabular-nums">

@@ -76,12 +76,55 @@ def check_phone_drawer(page: Page, trigger: Locator, name: str) -> None:
         page.keyboard.press(key)
         expect(drawer.locator(":focus")).to_have_count(1)
     expect(page.locator("#root")).to_have_attribute("inert", "")
-    # The command palette lives inside the background and cannot accept input here.
+    # The palette shortcut must never stack another modal on this drawer.
     page.keyboard.press("Control+k")
     expect(page.get_by_role("dialog", include_hidden=True)).to_have_count(1)
     page.keyboard.press("Escape")
     expect(drawer).to_be_hidden()
     expect(trigger).to_be_focused()
+
+
+def check_task_layout(page: Page, base: str) -> None:
+    """Check the contents of the table and drawer even when the document itself fits."""
+    row = page.get_by_role("row").filter(has_text=TASK_TITLE)
+    # The third DOM cell can also contain visible metadata while its title has zero width.
+    title = row.locator("td:nth-child(3)").get_by_text(TASK_TITLE, exact=True)
+    drawer = page.get_by_role("dialog", name=TASK_TITLE, exact=True)
+    close = drawer.get_by_role("button", name="Close detail", exact=True)
+
+    for width in (320, 390, 768):
+        page.set_viewport_size({"width": width, "height": PHONE_VIEWPORT["height"]})
+        # Start at the top even if the previous check scrolled to a task below the fold.
+        page.goto(f"{base}/ui/tasks")
+        expect(title).to_be_visible()
+        for label in ("Create task", "New from prompt"):
+            action = page.get_by_role("button", name=label, exact=True)
+            expect(action).to_be_enabled()
+            expect(action).to_be_in_viewport(ratio=0.99)
+        box = title.bounding_box()
+        assert box and box["width"] > 0, f"Task title collapsed at {width}px"
+        row.scroll_into_view_if_needed()
+        expect(title).to_be_in_viewport()
+        assert page.evaluate(SIDEWAYS_SCROLL) == 0, f"Tasks overflow at {width}px"
+
+        title.tap()
+        expect(drawer).to_be_visible()
+        expect(drawer.get_by_role("button", name="Summary", exact=True)).to_be_visible()
+        assert page.evaluate(SIDEWAYS_SCROLL) == 0, f"Task summary overflows at {width}px"
+        expect(close).to_be_in_viewport(ratio=0.99)
+        if width < 768:
+            target = close.bounding_box()
+            assert target and min(target["width"], target["height"]) >= 40, f"Small Close detail target at {width}px"
+        for label in ("Trace", "Steer"):
+            tab = drawer.get_by_role("button", name=label, exact=True)
+            # Check before tap: Playwright can scroll even an overflow-hidden parent.
+            expect(tab).to_be_in_viewport(ratio=0.99)
+            tab.tap()
+            expect(tab).to_have_attribute("aria-pressed", "true")
+            assert page.evaluate(SIDEWAYS_SCROLL) == 0, f"Task {label} overflows at {width}px"
+        close.tap()
+        expect(drawer).to_be_hidden()
+        print(f"Task title, actions and detail tabs fit at {width}px", flush=True)
 
 
 def check_phone_layout(browser: Browser, base: str, state: StorageState, errors: list[str]) -> None:
@@ -159,13 +202,27 @@ def check_phone_layout(browser: Browser, base: str, state: StorageState, errors:
     toggle.click()
     expect(sidebar).to_be_visible()
     expect(toggle).to_have_attribute("aria-expanded", "true")
+    palette = page.get_by_role("dialog", name="Command palette")
+    page.keyboard.press("Control+k")
+    expect(palette).to_have_count(0)
     page.keyboard.press("Escape")
     expect(sidebar).to_be_hidden()
+    jump = page.get_by_role("button", name="Jump to…")
+    jump.press("Enter")
+    expect(palette.get_by_role("textbox")).to_be_focused()
+    palette.get_by_role("textbox").fill("Costs")
+    page.keyboard.press("Tab")
+    expect(palette.get_by_role("button", name="Cancel")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(palette).to_have_count(0)
+    expect(page).to_have_url(f"{base}/ui/tasks")
+    expect(jump).to_be_focused()
     toggle.click()
     sidebar.get_by_role("link", name="Costs", exact=True).click()
     expect(page).to_have_url(f"{base}/ui/costs")
     expect(sidebar).to_be_hidden()
     print("phone navigation drawer opens, closes on Escape and on navigation", flush=True)
+    check_task_layout(page, base)
     context.close()
 
 
@@ -1088,6 +1145,9 @@ def check_approvals(
     url = f"{base}/api/v1/approvals/{last_row.id}/resolve"
     request = defer_decision(row, "d", url)
     expect(approve).to_be_disabled()
+    # The scrollable payload remains keyboard-readable while a decision is pending.
+    page.keyboard.press("Tab")
+    expect(page.get_by_label("Approval tool args", exact=True)).to_be_focused()
     page.keyboard.press("Tab")
     assert page.evaluate("() => !document.hasFocus() && document.activeElement === document.body")
     with page.expect_response(url) as tab_reply:

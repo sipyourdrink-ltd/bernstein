@@ -39,20 +39,20 @@ export function ReadOnlyBanner({ readOnly }: { readOnly: boolean }) {
   return (
     <aside
       aria-label={READ_ONLY_BANNER_TITLE}
-      className="shrink-0 border-b border-border bg-secondary/70 px-3 py-2 sm:px-5"
+      className="shrink-0 border-b border-border bg-secondary/70 px-3 py-2 sm:px-5 max-md:py-0"
     >
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-foreground">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] max-md:gap-x-1 max-md:gap-y-0 text-foreground">
         <span className="inline-flex items-center gap-1.5 font-medium">
           <Eye className="size-3.5 text-muted-foreground" strokeWidth={1.5} aria-hidden />
           {READ_ONLY_BANNER_TITLE}
         </span>
-        {!collapsed && <span className="min-w-0 text-muted-foreground">{READ_ONLY_BANNER_TEXT}</span>}
-        <span className="ml-auto inline-flex items-center gap-3">
+        {!collapsed && <span className="min-w-0 text-muted-foreground max-md:order-last max-md:w-full max-md:pb-2">{READ_ONLY_BANNER_TEXT}</span>}
+        <span className="ml-auto inline-flex items-center gap-3 max-md:-mr-2 max-md:gap-0">
           <a
             href={REPO_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-foreground underline underline-offset-2 hover:text-primary"
+            className="max-md:inline-flex max-md:min-h-11 max-md:items-center text-foreground underline underline-offset-2 hover:text-primary"
           >
             Run your own
           </a>
@@ -61,7 +61,7 @@ export function ReadOnlyBanner({ readOnly }: { readOnly: boolean }) {
             onClick={toggle}
             aria-expanded={!collapsed}
             aria-label={collapsed ? 'Show demo details' : 'Hide demo details'}
-            className="rounded-sm p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="max-md:grid max-md:size-11 max-md:place-items-center rounded-sm p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <ChevronDown
               className={cn('size-3.5 transition-transform', !collapsed && 'rotate-180')}

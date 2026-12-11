@@ -95,8 +95,9 @@ Run the Vitest and Testing Library component tests with
 
 The Playwright smoke starts a real GUI server in a temporary project and
 exercises the shipped bundle, including token recovery, task cancellation
-with backend readback and the phone layout (a 375 px viewport: the sidebar is a
-drawer and no screen scrolls sideways). From the repository root, install
+with backend readback and the phone layout. It checks all routes at 375 px,
+then checks task titles and drawer controls at 320, 390 and 768 px.
+From the repository root, install
 Chromium and run it:
 
 ```bash
