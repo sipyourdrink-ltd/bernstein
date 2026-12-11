@@ -47,6 +47,9 @@ _INFRASTRUCTURE_PATHS: frozenset[str] = frozenset(
         "/ui/manifest.webmanifest",
         "/ui/offline.html",
         "/ui/sw.js",
+        # Bot-added: drift autofix (regen_contract_drift.py)
+        "/ui/icon-192.png",
+        "/ui/icon-512.png",
     }
 )
 
