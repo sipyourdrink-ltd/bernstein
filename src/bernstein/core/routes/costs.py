@@ -146,7 +146,12 @@ def cost_events(request: Request) -> StreamingResponse:
     Also provides periodic heartbeats.
     """
     sse_bus = _get_sse_bus(request)
-    queue = sse_bus.subscribe()
+    try:
+        queue = sse_bus.subscribe_for_connection(request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # Timeout for individual queue.get() calls - if no message arrives
     # within this window (including heartbeats), the connection is dead.
@@ -1274,9 +1279,11 @@ def _find_session_breakdown(
     load_session_breakdown: Any,
     *,
     tenant_id: str,
+    request: Request | None = None,
 ) -> Any:
     """Find token breakdown for a single session by scanning cost files."""
     from bernstein.core.cost_tracker import CostTracker
+    from bernstein.core.security.tenant_gate import session_accessible_in_tenant
 
     costs_dir = sdd_dir / "runtime" / "costs"
     if costs_dir.exists():
@@ -1298,7 +1305,11 @@ def _find_session_breakdown(
                         cost_usd=usage.cost_usd,
                         task_id=usage.task_id,
                     )
-    # Build from prompt analysis alone (no billing data)
+    # Build from prompt analysis alone (no billing data), only if the session
+    # is accessible within the caller's tenant scope.
+    app = request.scope.get("app") or getattr(request, "app", None) if request is not None else None
+    if app is not None and not session_accessible_in_tenant(app, session_id, tenant_id, request=request):
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
     return load_session_breakdown(sdd_dir=sdd_dir, session_id=session_id)
 
 
@@ -1326,10 +1337,12 @@ def get_token_breakdown(request: Request, session_id: str | None = None) -> JSON
     tenant_id = _resolve_request_tenant_scope(request)
 
     if session_id is not None:
-        breakdown = _find_session_breakdown(sdd_dir, session_id, load_session_breakdown, tenant_id=tenant_id)
+        breakdown = _find_session_breakdown(
+            sdd_dir, session_id, load_session_breakdown, tenant_id=tenant_id, request=request
+        )
         return JSONResponse(content={"sessions": [breakdown.to_dict()], "summary": None})
 
-    breakdowns = load_all_session_breakdowns(sdd_dir)
+    breakdowns = load_all_session_breakdowns(sdd_dir, tenant_id=tenant_id)
 
     # Aggregate summary
     total_sessions = len(breakdowns)

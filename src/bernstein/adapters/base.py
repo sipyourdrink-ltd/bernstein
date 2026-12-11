@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -14,8 +15,9 @@ import sys
 import threading
 import time
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from bernstein.adapters.http_429_classifier import HTTP429Classification, classify_429
 from bernstein.core.lineage.artifact_events import emit_production_event
@@ -28,7 +30,7 @@ from bernstein.core.platform_compat import (
 from bernstein.core.resource_limits import ResourceLimits, make_preexec_fn
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator, Iterator
     from pathlib import Path
 
     from bernstein.core.config.platform_compat import ProcessReapReceipt
@@ -248,6 +250,12 @@ _METERS: dict[str, RateLimitMeter] = {}
 _RATE_LIMIT_EMIT: Callable[[RateLimitMeter, str], None] | None = None
 
 
+def supports_direct_invoke(adapter: Any) -> bool:
+    """Whether the supplied adapter has a real direct invocation implementation."""
+    method = getattr(adapter, "invoke", None)
+    return callable(method) and getattr(method, "__func__", method) is not CLIAdapter.invoke
+
+
 def register_rate_limit_meter(meter: RateLimitMeter) -> None:
     """Make ``meter`` visible to ``bernstein status`` and trace consumers.
 
@@ -386,6 +394,22 @@ class WaitableProcess(Protocol):
 
     def wait(self, timeout: float | None = None) -> object:
         """Wait for process completion and return its exit status."""
+
+
+_FAST_EXIT_PROBE_OBSERVER: ContextVar[Callable[[WaitableProcess], None] | None] = ContextVar(
+    "bernstein_fast_exit_probe_observer",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def observe_fast_exit_probe(callback: Callable[[WaitableProcess], None]) -> Generator[None]:
+    """Register a per-context observer called at the start of :meth:`CLIAdapter._probe_fast_exit`."""
+    token = _FAST_EXIT_PROBE_OBSERVER.set(callback)
+    try:
+        yield
+    finally:
+        _FAST_EXIT_PROBE_OBSERVER.reset(token)
 
 
 #: Process-environment channel carrying the orchestrator root's heartbeat
@@ -586,6 +610,25 @@ class CLIAdapter(ABC):
     #: override :meth:`session_log_path_for`. The default is ``False`` so
     #: the dispatch loop falls back to plain process-exit detection.
     supports_session_log_watch: bool = False
+
+    #: Declared parameter schema version and JSON Schema for parameters passed
+    #: to :meth:`invoke` or resolved during agent spawning. Subclasses may
+    #: override to tighten accepted keys, types, or bounds.
+    parameter_schema_version: str = "1.0"
+    parameter_schema: ClassVar[dict[str, Any]] = {
+        "type": "object",
+        "properties": {
+            "effort": {"type": "string"},
+            "timeout_seconds": {"type": ["integer", "number"], "minimum": 0},
+            "temperature": {"type": "number", "minimum": 0.0, "maximum": 2.0},
+            "max_tokens": {"type": "integer", "minimum": 1},
+            "task_scope": {"type": "string"},
+            "budget_multiplier": {"type": "number", "minimum": 0.0},
+        },
+        "additionalProperties": True,
+    }
+    #: Optional provider version string for the active model.
+    model_version: str = ""
 
     #: Per-adapter strategy declaration across the four axes defined in
     #: :mod:`bernstein.adapters._contract` - resume, dangerous-mode,
@@ -1017,6 +1060,9 @@ class CLIAdapter(ABC):
             StandingCapError: Provider immediately exited due to a standing cap.
             SpawnError: Provider immediately exited for another reason.
         """
+        observer = _FAST_EXIT_PROBE_OBSERVER.get()
+        if observer is not None:
+            observer(proc)
         try:
             exit_code = proc.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
@@ -1120,6 +1166,46 @@ class CLIAdapter(ABC):
         # Default no-op implementation. Adapters that support direct
         # model invocation should override this method.
         return ""
+
+    def model_version_for(self, model: str) -> str:
+        """Return the resolved provider version string for *model*, if known."""
+        del model
+        return self.model_version
+
+    def validate_parameters(self, parameters: dict[str, Any] | None) -> dict[str, Any]:
+        """Validate *parameters* against :attr:`parameter_schema` and return a copy."""
+        import jsonschema
+
+        normalized = dict(parameters or {})
+        try:
+            jsonschema.validate(instance=normalized, schema=self.parameter_schema)
+        except jsonschema.ValidationError as exc:
+            raise ValueError(f"Invalid parameters for adapter {self.name()!r}: {exc.message}") from exc
+        return normalized
+
+    def invoke_recorded(
+        self,
+        *,
+        ledger: Any,
+        capability_id: str,
+        model: str,
+        input_text: str,
+        parameters: dict[str, Any] | None = None,
+        model_version: str | None = None,
+        journal_entry_id: str = "",
+        reuse_identical: bool = False,
+    ) -> Any:
+        """Validate parameters, call :meth:`invoke`, and record in *ledger*."""
+        return ledger.invoke_adapter(
+            adapter=self,
+            capability_id=capability_id,
+            model=model,
+            input_text=input_text,
+            parameters=parameters,
+            model_version=model_version,
+            journal_entry_id=journal_entry_id,
+            reuse_identical=reuse_identical,
+        )
 
     def detect_tier(self) -> ApiTierInfo | None:
         """Detect the current API tier and remaining quota.

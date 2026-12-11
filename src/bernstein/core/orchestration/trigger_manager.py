@@ -226,18 +226,28 @@ def _glob_match_any(patterns: list[str], values: list[str]) -> bool:
     return any(_glob_match(p, v) for p in patterns for v in values)
 
 
-def _matches_filter(event: TriggerEvent, trigger: TriggerConfig) -> bool:
-    """Evaluate whether a TriggerEvent passes a trigger's filters."""
-    filters = trigger.filters
+def _str_list_filter(filters: dict[str, Any], key: str, default: list[str] | None = None) -> list[str]:
+    """Return a validated ``list[str]`` filter entry or raise ``ValueError``."""
+    raw = filters.get(key, default if default is not None else [])
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError(f"Trigger filter {key!r} must be a list of strings")
+    return raw
 
-    # Sender exclusion (applies to all sources)
-    exclude_senders = filters.get("exclude_senders", []) + _DEFAULT_EXCLUDE_SENDERS
-    if event.sender and event.sender in exclude_senders:
-        logger.debug("Trigger %s: sender %r excluded", trigger.name, event.sender)
-        return False
 
+def _matches_source_filter(
+    event: TriggerEvent,
+    trigger: TriggerConfig,
+    *,
+    include_default_exclusions: bool = True,
+) -> bool:
+    """Evaluate source-specific scope filters without sender exclusion."""
+    if trigger.source == "github_push":
+        return _matches_github_push(
+            event,
+            trigger,
+            include_default_exclusions=include_default_exclusions,
+        )
     _SOURCE_MATCHERS: dict[str, Callable[[TriggerEvent, TriggerConfig], bool]] = {
-        "github_push": _matches_github_push,
         "github_workflow_run": _matches_github_workflow_run,
         "gitlab_webhook": _matches_gitlab_webhook,
         "slack": _matches_slack,
@@ -250,6 +260,31 @@ def _matches_filter(event: TriggerEvent, trigger: TriggerConfig) -> bool:
     return True
 
 
+def _matches_filter(
+    event: TriggerEvent,
+    trigger: TriggerConfig,
+    *,
+    include_default_exclusions: bool = True,
+) -> bool:
+    """Evaluate whether a TriggerEvent passes a trigger's filters."""
+    filters = trigger.filters
+
+    # Sender exclusion (applies to all sources)
+    configured_excluded = _str_list_filter(filters, "exclude_senders")
+    exclude_senders = (
+        configured_excluded + _DEFAULT_EXCLUDE_SENDERS if include_default_exclusions else configured_excluded
+    )
+    if event.sender and event.sender in exclude_senders:
+        logger.debug("Trigger %s: sender %r excluded", trigger.name, event.sender)
+        return False
+
+    return _matches_source_filter(
+        event,
+        trigger,
+        include_default_exclusions=include_default_exclusions,
+    )
+
+
 def _exclude_all_paths(changed_files: frozenset[str], exclude_paths: list[str]) -> bool:
     """Return True when every changed file matches an exclude pattern."""
     from pathlib import PurePath
@@ -258,19 +293,25 @@ def _exclude_all_paths(changed_files: frozenset[str], exclude_paths: list[str]) 
     return not remaining
 
 
-def _matches_github_push(event: TriggerEvent, trigger: TriggerConfig) -> bool:
+def _matches_github_push(
+    event: TriggerEvent,
+    trigger: TriggerConfig,
+    *,
+    include_default_exclusions: bool = True,
+) -> bool:
     """Filter logic for github_push triggers."""
     filters = trigger.filters
-    branches = filters.get("branches", [])
+    branches = _str_list_filter(filters, "branches")
     if branches and event.branch not in branches:
         return False
-    paths = filters.get("paths", [])
+    paths = _str_list_filter(filters, "paths")
     if paths and not _glob_match_any(paths, list(event.changed_files)):
         return False
-    exclude_paths = filters.get("exclude_paths", [])
+    exclude_paths = _str_list_filter(filters, "exclude_paths")
     if exclude_paths and event.changed_files and _exclude_all_paths(event.changed_files, exclude_paths):
         return False
-    exclude_commit_patterns = filters.get("exclude_commit_patterns", _DEFAULT_EXCLUDE_COMMIT_PATTERNS)
+    default_patterns = _DEFAULT_EXCLUDE_COMMIT_PATTERNS if include_default_exclusions else []
+    exclude_commit_patterns = _str_list_filter(filters, "exclude_commit_patterns", default=default_patterns)
     if event.message:
         for pattern in exclude_commit_patterns:
             if re.search(pattern, event.message):
@@ -283,45 +324,65 @@ def _matches_github_workflow_run(event: TriggerEvent, trigger: TriggerConfig) ->
     """Filter logic for github_workflow_run triggers."""
     filters = trigger.filters
     conclusion = filters.get("conclusion")
+    if conclusion is not None and not isinstance(conclusion, str):
+        raise ValueError("Trigger filter 'conclusion' must be a string")
     if conclusion and event.metadata.get("conclusion") != conclusion:
         return False
-    workflow_names = filters.get("workflow_names", [])
+    workflow_names = _str_list_filter(filters, "workflow_names")
     if workflow_names and event.metadata.get("workflow_name") not in workflow_names:
         return False
-    exclude_workflow_names = filters.get("exclude_workflow_names", [])
+    exclude_workflow_names = _str_list_filter(filters, "exclude_workflow_names")
     return event.metadata.get("workflow_name") not in exclude_workflow_names
+
+
+_SLACK_MENTION_RE = re.compile(r"<@[UW][A-Z0-9]+(?:\|[^>]*)?>")
+
+
+def _has_slack_mention(event: TriggerEvent) -> bool:
+    """Return True if *event* mentions the configured Slack bot or ``@bernstein``."""
+    message = event.message or ""
+    if not message:
+        return False
+    if "@bernstein" in message:
+        return True
+    bot_user_id = event.metadata.get("bot_user_id")
+    if isinstance(bot_user_id, str) and bot_user_id:
+        return f"<@{bot_user_id}>" in message
+    return bool(_SLACK_MENTION_RE.search(message))
 
 
 def _matches_slack(event: TriggerEvent, trigger: TriggerConfig) -> bool:
     """Filter logic for slack triggers."""
     filters = trigger.filters
-    channels = filters.get("channels", [])
+    channels = _str_list_filter(filters, "channels")
     if channels and event.metadata.get("channel") not in channels:
         return False
-    if filters.get("mention_required") and event.message and "@bernstein" not in event.message:
+    if filters.get("mention_required") and not _has_slack_mention(event):
         return False
     msg_pattern = filters.get("message_pattern")
+    if msg_pattern is not None and not isinstance(msg_pattern, str):
+        raise ValueError("Trigger filter 'message_pattern' must be a string")
     return not (msg_pattern and event.message and not re.search(msg_pattern, event.message))
 
 
 def _matches_file_watch(event: TriggerEvent, trigger: TriggerConfig) -> bool:
     """Filter logic for file_watch triggers."""
     filters = trigger.filters
-    patterns = filters.get("patterns", [])
+    patterns = _str_list_filter(filters, "patterns")
     if patterns and not _glob_match_any(patterns, list(event.changed_files)):
         return False
-    exclude_patterns = filters.get("exclude_patterns", [])
+    exclude_patterns = _str_list_filter(filters, "exclude_patterns")
     if exclude_patterns and event.changed_files and _exclude_all_paths(event.changed_files, exclude_patterns):
         return False
-    allowed_events = filters.get("events", [])
+    allowed_events = _str_list_filter(filters, "events")
     return not (allowed_events and event.metadata.get("event_type") not in allowed_events)
 
 
 def _matches_gitlab_webhook(event: TriggerEvent, trigger: TriggerConfig) -> bool:
-    event_types = trigger.filters.get("events", [])
+    event_types = _str_list_filter(trigger.filters, "events")
     if event_types and event.metadata.get("event_type") not in event_types:
         return False
-    branches = trigger.filters.get("branches", [])
+    branches = _str_list_filter(trigger.filters, "branches")
     return not branches or _glob_match_any(branches, [event.branch])
 
 
@@ -360,6 +421,39 @@ def compute_dedup_key(trigger_name: str, event: TriggerEvent) -> str:
         parts.append(event.metadata["request_path"])
     if event.source == "gitlab_webhook" and event.metadata.get("delivery_identity"):
         parts.append(event.metadata["delivery_identity"])
+    if event.source == "slack":
+        tenant_scope = event.metadata.get("cooldown_scope") or event.metadata.get("tenant_id")
+        if isinstance(tenant_scope, str) and tenant_scope:
+            parts.append(tenant_scope)
+        team_id = event.metadata.get("team_id")
+        if isinstance(team_id, str) and team_id:
+            parts.append(team_id)
+        event_id = event.metadata.get("event_id")
+        slack_ts = event.metadata.get("slack_ts")
+        if isinstance(event_id, str) and event_id:
+            parts.append(f"event_id:{event_id}")
+        elif isinstance(slack_ts, str) and slack_ts:
+            parts.append(f"ts:{slack_ts}")
+    if event.source == "github_workflow_run":
+        tenant_scope = event.metadata.get("cooldown_scope") or event.metadata.get("tenant_id")
+        if isinstance(tenant_scope, str) and tenant_scope:
+            parts.append(tenant_scope)
+        if event.repo:
+            parts.append(event.repo)
+        run_id = event.metadata.get("workflow_run_id")
+        if isinstance(run_id, (int, str)) and not isinstance(run_id, bool) and str(run_id):
+            parts.append(f"run:{run_id}")
+            run_attempt = event.metadata.get("run_attempt")
+            attempt_str = (
+                str(run_attempt)
+                if isinstance(run_attempt, (int, str)) and not isinstance(run_attempt, bool) and str(run_attempt)
+                else "1"
+            )
+            parts.append(f"attempt:{attempt_str}")
+        else:
+            workflow_name = event.metadata.get("workflow_name")
+            if isinstance(workflow_name, str) and workflow_name:
+                parts.append(f"workflow:{workflow_name}")
     # For sources without a unique key (cron, file_watch), use a 60s bucket
     if event.source in ("cron", "file_watch"):
         bucket = str(int(event.timestamp) // 60)
@@ -720,6 +814,16 @@ class TriggerManager:
             self._save_dedup_cache()
             return True, expiry
 
+    def release_dedup_reservation(self, dedup_key: str, expected_expiry: float) -> bool:
+        """Release *dedup_key* only when the ledger still holds *expected_expiry*."""
+        with self._dedup_lock():
+            self._load_dedup_cache()
+            if self._dedup_cache.get(dedup_key) != expected_expiry:
+                return False
+            del self._dedup_cache[dedup_key]
+            self._save_dedup_cache()
+            return True
+
     # -- Cron state ---------------------------------------------------------
 
     def _load_cron_state(self) -> None:
@@ -869,7 +973,11 @@ class TriggerManager:
         ):
             return "header filters require authenticated headers"
 
-        scope = event.metadata.get("cooldown_scope") if event.source in {"gitlab_webhook", "webhook"} else None
+        scope = (
+            event.metadata.get("cooldown_scope")
+            if event.source in {"gitlab_webhook", "webhook", "slack", "github_workflow_run"}
+            else None
+        )
         reason = self._check_cooldown(
             trigger.name, conditions, scope=scope, strict=bool(event.metadata.get("webhook_headers_unverified"))
         )
@@ -895,7 +1003,7 @@ class TriggerManager:
     ) -> str | None:
         """Return suppression reason if cooldown has not elapsed."""
         cooldown_s = conditions.get("cooldown_s", 0)
-        if strict and (type(cooldown_s) not in (int, float) or not math.isfinite(cooldown_s)):
+        if type(cooldown_s) not in (int, float) or not math.isfinite(cooldown_s):
             raise ValueError("Invalid webhook cooldown")
         if cooldown_s <= 0:
             return None
@@ -910,6 +1018,8 @@ class TriggerManager:
         min_commits = conditions.get("min_commits")
         if min_commits is None:
             return None
+        if type(min_commits) is not int:
+            raise ValueError("Invalid trigger min_commits")
         commits = event.raw_payload.get("commits", [])
         if len(commits) < min_commits:
             return f"min_commits ({len(commits)} < {min_commits})"
@@ -918,7 +1028,11 @@ class TriggerManager:
     def _check_max_retries(self, conditions: dict[str, Any], trigger: TriggerConfig) -> str | None:
         """Return suppression reason if retry limit reached."""
         max_retries = conditions.get("max_retries")
-        if max_retries is None or self._store is None:
+        if max_retries is None:
+            return None
+        if type(max_retries) is not int:
+            raise ValueError("Invalid trigger max_retries")
+        if self._store is None:
             return None
         from bernstein.core.models import TaskStatus
 
@@ -1106,14 +1220,23 @@ class TriggerManager:
         for trigger in self._configs:
             if not trigger.enabled or trigger.source != event.source:
                 continue
-            if not _matches_filter(event, trigger):
+            # Evaluate positive source scope filters WITHOUT _DEFAULT_EXCLUDE_SENDERS
+            # ("bernstein[bot]", "github-actions[bot]") or _DEFAULT_EXCLUDE_COMMIT_PATTERNS.
+            # On direct routes, a filter non-match is an ungoverned pass-through, so
+            # applying evaluate()'s loop-prevention defaults here inverted them and let
+            # bot-triggered pushes and workflow_run failures bypass cooldown and dedup.
+            if not _matches_source_filter(event, trigger, include_default_exclusions=False):
                 continue
+            explicit_exclude_senders = _str_list_filter(trigger.filters, "exclude_senders")
+            if event.sender and event.sender in explicit_exclude_senders:
+                logger.info("Trigger %s suppressed a direct %s task: sender excluded", trigger.name, event.source)
+                return TriggerGateResult(trigger.name, True, "sender excluded", None)
 
             # An enabled trigger for this source has matching filters -
             # governance now applies to this event.
             dedup_key = compute_dedup_key(trigger.name, event)
             dedup_expires_at = None
-            if event.source in {"gitlab_webhook", "webhook"}:
+            if event.source in {"gitlab_webhook", "webhook", "slack", "github_workflow_run"}:
                 # A reserved delivery is reconciled even when cooldown history is unavailable.
                 with self._dedup_lock():
                     self._load_dedup_cache()
@@ -1130,7 +1253,9 @@ class TriggerManager:
                 return TriggerGateResult(trigger.name, True, reason, None, dedup_expires_at)
 
             cooldown_s = trigger.conditions.get("cooldown_s", 300)
-            claimed, dedup_expires_at = self._claim_dedup_reservation(dedup_key, max(cooldown_s, 300))
+            if type(cooldown_s) not in (int, float) or not math.isfinite(cooldown_s):
+                raise ValueError("Invalid webhook cooldown")
+            claimed, dedup_expires_at = self._claim_dedup_reservation(dedup_key, int(max(cooldown_s, 300)))
             if not claimed:
                 logger.info("Trigger %s suppressed a direct %s task: deduplicated", trigger.name, event.source)
                 return TriggerGateResult(trigger.name, True, "deduplicated", None, dedup_expires_at)

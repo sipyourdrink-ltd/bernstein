@@ -21,11 +21,19 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  trusted-source:
     if: >-
       !startsWith(github.head_ref, 'fleet/carry-') &&
       !startsWith(github.event.pull_request.head.ref, 'fleet/carry-') &&
       !startsWith(github.ref, 'refs/heads/fleet/carry-')
+    permissions:
+      contents: read
+    uses: $/.github/workflows/verify-trusted-main-ref.yml
+    with:
+      ref: ${{ github.sha }}
+
+  publish:
+    needs: trusted-source
     runs-on: ubuntu-latest
     environment: pypi
     timeout-minutes: 30
@@ -44,6 +52,7 @@ jobs:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ needs.trusted-source.outputs.sha }}
           persist-credentials: false
 
       # zizmor cache-poisoning: cache is disabled (no `cache:` key); only
@@ -51,7 +60,7 @@ jobs:
       # the residual default-cache risk is acceptable here.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7 # zizmor: ignore[cache-poisoning]
         with:
-          node-version: '24'
+          node-version: '26'
 
       - name: Validate extension icon (>= 128x128)
         run: |

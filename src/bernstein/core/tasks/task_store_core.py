@@ -29,6 +29,12 @@ from bernstein.core.persistence.runtime_state import rotate_log_file
 from bernstein.core.persistence.store import role_mismatch_error
 from bernstein.core.security.sanitize import sanitize_log
 from bernstein.core.tasks.artifacts import ArtifactSpec
+from bernstein.core.tasks.claim_admission import (
+    ClaimAction,
+    ClaimAdmissionController,
+    ClaimAdmissionStatus,
+    ClaimControlError,
+)
 from bernstein.core.tasks.errors import TaskDomainError
 from bernstein.core.tasks.lifecycle import (
     UNSUCCESSFUL_TERMINAL_STATUSES,
@@ -39,6 +45,7 @@ from bernstein.core.tasks.lifecycle import (
 )
 from bernstein.core.tasks.models import (
     AgentSession,
+    ApprovalSpec,
     CompletionSignal,
     DispatchTier,
     ProgressSnapshot,
@@ -137,6 +144,10 @@ class TaskRecord(TypedDict):
     role: str
     priority: int
     dispatch_tier: NotRequired[str]
+    model: NotRequired[str | None]
+    effort: NotRequired[str | None]
+    cli: NotRequired[str | None]
+    requires: NotRequired[list[str]]
     scope: str
     complexity: str
     estimated_minutes: int | None
@@ -155,6 +166,7 @@ class TaskRecord(TypedDict):
     batch_eligible: bool
     eu_ai_act_risk: str
     approval_required: bool
+    approval_spec: NotRequired[dict[str, Any] | None]
     risk_level: str
     slack_context: dict[str, Any] | None
     version: int
@@ -254,6 +266,10 @@ class TaskCreateRequest(Protocol):
     model: str | None
     effort: str | None
     cli: str | None
+
+    @property
+    def requires(self) -> Sequence[str]: ...
+
     batch_eligible: bool
     approval_required: bool
     eu_ai_act_risk: str
@@ -486,7 +502,17 @@ class TaskStore:
         jsonl_path: Path,
         archive_path: Path = DEFAULT_ARCHIVE_PATH,
         metrics_jsonl_path: Path | None = None,
+        *,
+        claim_control_path: Path | None = None,
+        claim_controller_id: str | None = None,
     ) -> None:
+        if (claim_control_path is None) != (claim_controller_id is None):
+            raise ValueError("Claim control path and controller id must be configured together")
+        self._claim_controller = (
+            ClaimAdmissionController(claim_control_path, claim_controller_id, jsonl_path)
+            if claim_control_path is not None and claim_controller_id is not None
+            else None
+        )
         self._task_listeners: list[Callable[[Task], None]] = []
         self._task_created_listeners: list[Callable[[Task], None]] = []
         self._tasks: dict[str, Task] = {}
@@ -498,6 +524,10 @@ class TaskStore:
         # ``_by_status`` and ``_by_role_status`` inside ``self._lock`` so route
         # callers can count subtasks without walking the full task list.
         self._by_parent: dict[str, set[str]] = {}
+        # session_id -> set of task_ids (claimed_by_session / assigned_agent)
+        # and synthetic session id -> set of task_ids for O(1) tenant-gate lookups.
+        self._by_session: dict[str, set[str]] = {}
+        self._by_synthetic_session: dict[str, set[str]] = {}
         # Min-heaps keyed by (role, status) - entries are (priority, task_id)
         # Uses lazy deletion: stale entries are discarded in claim_next()
         self._priority_queues: dict[tuple[str, TaskStatus], list[tuple[int, str]]] = {}
@@ -722,6 +752,13 @@ class TaskStore:
         if task.status == TaskStatus.OPEN:
             pq = self._priority_queues.setdefault(key, [])
             heapq.heappush(pq, (task.priority, task.id))
+        for sid in (task.claimed_by_session, task.assigned_agent):
+            if sid:
+                self._by_session.setdefault(sid, set()).add(task.id)
+        short = str(task.id).replace("-", "")[:8]
+        if short:
+            syn_key = f"synthetic-{task.role or 'agent'}-{short}"
+            self._by_synthetic_session.setdefault(syn_key, set()).add(task.id)
 
     def _index_remove(self, task: Task) -> None:
         """Remove *task* from secondary indices at its current status."""
@@ -730,6 +767,42 @@ class TaskStore:
         if ids is not None:
             with contextlib.suppress(ValueError):
                 ids.remove(task.id)
+        for sid in (task.claimed_by_session, task.assigned_agent):
+            if sid and (bucket := self._by_session.get(sid)) is not None:
+                bucket.discard(task.id)
+                if not bucket:
+                    self._by_session.pop(sid, None)
+        short = str(task.id).replace("-", "")[:8]
+        if short:
+            syn_key = f"synthetic-{task.role or 'agent'}-{short}"
+            if (syn_bucket := self._by_synthetic_session.get(syn_key)) is not None:
+                syn_bucket.discard(task.id)
+                if not syn_bucket:
+                    self._by_synthetic_session.pop(syn_key, None)
+
+    def session_task_ids(self, session_id: str) -> tuple[str, ...]:
+        """Return task IDs currently associated with *session_id* in O(1)."""
+        if not session_id:
+            return ()
+        out: list[str] = []
+        bucket = self._by_session.get(session_id)
+        if bucket:
+            for tid in tuple(bucket):
+                task = self._tasks.get(tid)
+                if task is not None and (task.claimed_by_session == session_id or task.assigned_agent == session_id):
+                    out.append(tid)
+        if session_id.startswith("synthetic-"):
+            syn_bucket = self._by_synthetic_session.get(session_id)
+            if syn_bucket:
+                for tid in tuple(syn_bucket):
+                    if tid in out:
+                        continue
+                    task = self._tasks.get(tid)
+                    if task is not None:
+                        short = str(task.id).replace("-", "")[:8]
+                        if short and f"synthetic-{task.role or 'agent'}-{short}" == session_id:
+                            out.append(tid)
+        return tuple(out)
 
     def _parent_index_add(self, task: Task) -> None:
         """Add *task* to the parent->children index.
@@ -839,7 +912,46 @@ class TaskStore:
                     task.status = TaskStatus(record.get("status", task.status.value))
                     if "dispatch_tier" in record:
                         task.dispatch_tier = DispatchTier(record["dispatch_tier"])
+                    if "model" in record:
+                        task.model = record["model"]
+                    if "effort" in record:
+                        task.effort = record["effort"]
+                    if "cli" in record:
+                        task.cli = record["cli"]
+                    if "requires" in record:
+                        task.requires = list(record["requires"])
+                    if "approval_spec" in record:
+                        # Keep this whole field atomic: never clear a gate just
+                        # because the new value is unusable. A task that was
+                        # meant to wait for human sign-off must not quietly
+                        # become ungated after a corrupt journal line.
+                        raw_spec: object = record["approval_spec"]
+                        if raw_spec is None:
+                            task.approval_spec = None
+                        elif isinstance(raw_spec, dict):
+                            try:
+                                task.approval_spec = ApprovalSpec.from_dict(raw_spec)
+                            except (KeyError, TypeError, ValueError) as exc:
+                                logger.warning(
+                                    "Ignoring malformed approval_spec for task %s at %s:%d; "
+                                    "keeping the last valid policy: %s",
+                                    task_id,
+                                    self._jsonl_path,
+                                    line_num,
+                                    exc,
+                                )
+                        else:
+                            logger.warning(
+                                "Ignoring invalid approval_spec for task %s at %s:%d; "
+                                "expected a mapping or null, got %s: keeping the last valid policy",
+                                task_id,
+                                self._jsonl_path,
+                                line_num,
+                                type(raw_spec).__name__,
+                            )
                     task.assigned_agent = record.get("assigned_agent", task.assigned_agent)
+                    task.claimed_at = record.get("claimed_at", task.claimed_at)
+                    task.claimed_by_session = record.get("claimed_by_session", task.claimed_by_session)
                     task.result_summary = record.get("result_summary", task.result_summary)
                     if isinstance(version := record.get("version"), int):
                         task.version = version
@@ -849,6 +961,34 @@ class TaskStore:
                     task.tenant_id = normalize_tenant_id(str(record.get("tenant_id", task.tenant_id) or task.tenant_id))
                     self._index_add(task)
                 else:
+                    # First-seen record is a task creation. Fail closed on a
+                    # malformed gate: skipping the line leaves no task with a
+                    # silently dropped approval requirement. A later valid
+                    # creation line for the same id can still replay normally.
+                    raw_spec: object = record.get("approval_spec")
+                    if raw_spec is not None:
+                        if isinstance(raw_spec, dict):
+                            try:
+                                ApprovalSpec.from_dict(raw_spec)
+                            except (KeyError, TypeError, ValueError) as exc:
+                                logger.warning(
+                                    "Skipping task creation with malformed approval_spec for task %s at %s:%d: %s",
+                                    task_id,
+                                    self._jsonl_path,
+                                    line_num,
+                                    exc,
+                                )
+                                continue
+                        else:
+                            logger.warning(
+                                "Skipping task creation with invalid approval_spec for task %s at %s:%d; "
+                                "expected a mapping or null, got %s",
+                                task_id,
+                                self._jsonl_path,
+                                line_num,
+                                type(raw_spec).__name__,
+                            )
+                            continue
                     task = Task.from_dict(cast("dict[str, Any]", record))
                     self._tasks[task_id] = task
                     self._index_add(task)
@@ -1259,6 +1399,10 @@ class TaskStore:
             "role": task.role,
             "priority": task.priority,
             "dispatch_tier": task.dispatch_tier.value,
+            "model": task.model,
+            "effort": task.effort,
+            "cli": task.cli,
+            "requires": list(task.requires),
             "scope": task.scope.value,
             "complexity": task.complexity.value,
             "estimated_minutes": task.estimated_minutes,
@@ -1277,6 +1421,7 @@ class TaskStore:
             "batch_eligible": task.batch_eligible is True,
             "eu_ai_act_risk": task.eu_ai_act_risk,
             "approval_required": task.approval_required,
+            "approval_spec": task.approval_spec.to_dict() if task.approval_spec is not None else None,
             "risk_level": task.risk_level,
             "slack_context": task.slack_context,
             "version": task.version,
@@ -1622,6 +1767,7 @@ class TaskStore:
             model=req.model,
             effort=req.effort,
             cli=getattr(req, "cli", None),
+            requires=list(getattr(req, "requires", ())),
             batch_eligible=batch_eligible,
             eu_ai_act_risk=getattr(req, "eu_ai_act_risk", "minimal"),
             approval_required=bool(getattr(req, "approval_required", False)),
@@ -2065,6 +2211,7 @@ class TaskStore:
                     model=req.model,
                     effort=req.effort,
                     cli=getattr(req, "cli", None),
+                    requires=list(getattr(req, "requires", ())),
                     batch_eligible=batch_eligible,
                     eu_ai_act_risk=getattr(req, "eu_ai_act_risk", "minimal"),
                     approval_required=bool(getattr(req, "approval_required", False)),
@@ -2134,6 +2281,71 @@ class TaskStore:
 
         return created_tasks, skipped_titles
 
+    async def _claim_control_io(self, operation: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Keep the store lock until durable control I/O finishes, even on cancellation."""
+        operation_task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+        cancelled: asyncio.CancelledError | None = None
+        while True:
+            try:
+                result = await asyncio.shield(operation_task)
+                break
+            except asyncio.CancelledError as exc:
+                if operation_task.cancelled():
+                    raise
+                cancelled = exc
+        if cancelled is not None:
+            raise cancelled
+        return result
+
+    @property
+    def claim_admission_controlled(self) -> bool:
+        """Whether this store has explicitly configured claim admission control."""
+        return self._claim_controller is not None
+
+    async def _require_claim_admission(self) -> None:
+        """Called only while holding the claim/transition lock, before effects."""
+        if self._claim_controller is None:
+            return
+        try:
+            status = await self._claim_control_io(self._claim_controller.snapshot)
+        except ClaimControlError as exc:
+            raise HTTPException(
+                status_code=503, detail="Claim admission unavailable; operator action required"
+            ) from exc
+        if status["halted"]:
+            raise HTTPException(status_code=503, detail="Task claim admission is halted")
+
+    async def claim_admission_status(self) -> ClaimAdmissionStatus:
+        if self._claim_controller is None:
+            raise HTTPException(status_code=409, detail="Claim admission controller is not configured")
+        async with self._lock:
+            try:
+                return await self._claim_control_io(self._claim_controller.snapshot)
+            except ClaimControlError as exc:
+                raise HTTPException(
+                    status_code=503, detail="Claim admission unavailable; operator action required"
+                ) from exc
+
+    async def change_claim_admission(
+        self, action: ClaimAction, *, actor: str, reason: str, expected_revision: int
+    ) -> ClaimAdmissionStatus:
+        """Operator boundary; HTTP callers must authenticate before invoking it."""
+        if self._claim_controller is None:
+            raise HTTPException(status_code=409, detail="Claim admission controller is not configured")
+        async with self._lock:
+            try:
+                return await self._claim_control_io(
+                    self._claim_controller.transition,
+                    action,
+                    actor=actor,
+                    reason=reason,
+                    expected_revision=expected_revision,
+                )
+            except ClaimControlError as exc:
+                raise HTTPException(
+                    status_code=503, detail="Claim control transition refused; preserve state for operator recovery"
+                ) from exc
+
     async def claim_next(
         self,
         role: str,
@@ -2165,6 +2377,7 @@ class TaskStore:
             The claimed Task, or None if nothing is available.
         """
         async with self._lock:
+            await self._require_claim_admission()
             pq = self._priority_queues.get((role, TaskStatus.OPEN))
             if not pq:
                 return None
@@ -2261,6 +2474,7 @@ class TaskStore:
                 not in an OPEN state (already claimed / in progress / terminal).
         """
         async with self._lock:
+            await self._require_claim_admission()
             task = self._tasks.get(task_id)
             if task is None:
                 raise KeyError(task_id)
@@ -2327,6 +2541,7 @@ class TaskStore:
         failed: list[str] = []
         normalized_tenant = normalize_tenant_id(tenant_id) if tenant_id is not None else None
         async with self._lock:
+            await self._require_claim_admission()
             for task_id in task_ids:
                 task = self._tasks.get(task_id)
                 if task is None or task.status != TaskStatus.OPEN or not self._dependencies_satisfied(task):
@@ -2760,7 +2975,7 @@ class TaskStore:
         except OSError as exc:
             logger.warning("Contract audit event write failed for %s: %s", for_log(task_id), exc)
 
-    async def reopen(self, task_id: str, reason: str) -> Task:
+    async def reopen(self, task_id: str, reason: str, *, dispatch_tier: DispatchTier | None = None) -> Task:
         """Reopen a done task that failed janitor verification.
 
         Transitions DONE -> OPEN so the SAME task (same id) is re-claimed and
@@ -2771,6 +2986,7 @@ class TaskStore:
         Args:
             task_id: Task identifier.
             reason: Why the task is being reopened (e.g. failed janitor signals).
+            dispatch_tier: Explicit backend tier; omission preserves the current value.
 
         Returns:
             The updated Task.
@@ -2779,6 +2995,8 @@ class TaskStore:
             KeyError: If task_id does not exist.
             IllegalTransitionError: If the task is not in DONE status.
         """
+        if dispatch_tier is not None:
+            dispatch_tier = DispatchTier(dispatch_tier)
         async with self._lock:
             task = self._tasks.get(task_id)
             if task is None:
@@ -2789,6 +3007,13 @@ class TaskStore:
             transition_task(task, TaskStatus.OPEN, actor="task_store", reason=reason)
             reopen_count = int(task.metadata.get("janitor_reopen_count", 0) or 0) + 1
             task.metadata["janitor_reopen_count"] = reopen_count
+            if dispatch_tier is not None:
+                task.metadata["dispatch_tier_transition"] = {
+                    "old": task.dispatch_tier.value,
+                    "new": dispatch_tier.value,
+                    "reason": reason,
+                }
+                task.dispatch_tier = dispatch_tier
             task.claimed_at = None
             task.claimed_by_session = None
             task.assigned_agent = None
@@ -3638,14 +3863,15 @@ class TaskStore:
                 self._index_remove(task)
                 transition_task(task, TaskStatus.OPEN, actor="task_store", reason="force_claim")
                 task.priority = 0
+                task.claimed_by_session = None  # Clear ownership before re-indexing
                 self._index_add(task)
-            elif task.priority != 0:
-                # Already OPEN - re-index to refresh heap with priority=0.
+            elif task.priority != 0 or task.claimed_by_session is not None:
+                # Already OPEN - re-index to refresh heap/session buckets.
                 self._index_remove(task)
                 task.priority = 0
+                task.claimed_by_session = None  # Clear ownership before re-indexing
                 self._index_add(task)
             task.claimed_at = None  # Clear claim timestamp on force-claim
-            task.claimed_by_session = None  # Clear ownership on force-claim
             task.version += 1
             await self._append_jsonl(self._task_to_record(task))
             self._record_release_receipt(task, snapshot, release_path="force_claim", reason="force_claim")
@@ -3828,13 +4054,21 @@ class TaskStore:
 
     # -- agents / heartbeats ------------------------------------------------
 
-    def heartbeat(self, agent_id: str, role: str, status: Literal["starting", "working", "idle", "dead"]) -> float:
+    def heartbeat(
+        self,
+        agent_id: str,
+        role: str,
+        status: Literal["starting", "working", "idle", "dead"],
+        *,
+        tenant_id: str | None = None,
+    ) -> float:
         """Record agent heartbeat.
 
         Args:
             agent_id: Unique agent identifier.
             role: Agent's role.
             status: Agent's self-reported status.
+            tenant_id: Optional owning tenant identifier to bind onto the session.
 
         Returns:
             Server timestamp of the heartbeat.
@@ -3859,6 +4093,7 @@ class TaskStore:
                 role=role,
                 heartbeat_ts=now,
                 status=status,
+                tenant_id=tenant_id,
             )
         return now
 

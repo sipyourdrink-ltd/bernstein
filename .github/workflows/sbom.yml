@@ -36,11 +36,19 @@ permissions:
   contents: read
 
 jobs:
-  sbom:
+  trusted-source:
     if: >-
       !startsWith(github.head_ref, 'fleet/carry-') &&
       !startsWith(github.event.pull_request.head.ref, 'fleet/carry-') &&
       !startsWith(github.ref, 'refs/heads/fleet/carry-')
+    permissions:
+      contents: read
+    uses: $/.github/workflows/verify-trusted-main-ref.yml
+    with:
+      ref: ${{ inputs.ref || github.sha }}
+
+  sbom:
+    needs: trusted-source
     name: Generate SBOM
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -55,7 +63,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ needs.trusted-source.outputs.sha }}
           persist-credentials: false
 
       - name: Resolve release for ref
@@ -101,7 +109,7 @@ jobs:
           fi
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
         with:
           # SBOMs ship as release assets - the cache is shared across the
           # repo, so an attacker who can write to PR caches could poison

@@ -25,20 +25,20 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
+import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    import builtins
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from bernstein.core.preview.command_discovery import (
     DiscoveredCommand,
@@ -57,6 +57,7 @@ from bernstein.core.preview.port_capture import (
 )
 from bernstein.core.preview.token_issuer import IssuedAuth, PreviewTokenIssuer
 from bernstein.core.preview.tunnel_bridge import TunnelBridge, TunnelBridgeError
+from bernstein.core.sandbox.isolated_process import IsolationUnavailable, readonly_bind, runtime_executable
 from bernstein.core.security.audit import AuditLog
 
 if TYPE_CHECKING:
@@ -70,6 +71,20 @@ PREVIEW_STATE_FILE = PREVIEW_STATE_DIR / "state.json"
 DEFAULT_AUDIT_DIR = Path(".sdd/audit")
 
 DEFAULT_EXPIRE_SECONDS = 4 * 3600  # 4 hours, per the ticket.
+
+#: Maximum difference allowed between the spawn-time and teardown-time
+#: ``psutil.Process.create_time()`` readings for the same process on non-Linux
+#: platforms (or legacy Linux state lacking ``process_start_ticks``).
+#: Deliberately tight and fail-closed: long-lived in-process callers on macOS
+#: may see a larger shift after host sleep adjusts ``kern.boottime`` and will
+#: skip signaling rather than risk signaling a recycled PID. On Linux,
+#: :attr:`PreviewState.process_start_ticks` binds directly to immutable
+#: ``/proc/<pid>/stat`` field 22 ticks so ``/proc/stat`` ``btime`` integer-second
+#: NTP adjustments cannot cause false mismatches.
+_PROCESS_START_TIME_TOLERANCE_SECONDS = 0.05
+
+#: Root of Linux procfs; overridable in tests so host ``/proc`` is never probed.
+_PROC_ROOT = Path("/proc")
 
 #: Map of duration suffixes recognised by ``--expire`` parsing.
 _DURATION_UNITS: dict[str, int] = {
@@ -155,6 +170,14 @@ class PreviewState:
         expires_at_epoch: Unix timestamp at which the share URL expires.
         process_pid: PID of the dev-server process tree leader.
         created_at_epoch: When the preview was created.
+        container_name: Isolated container name when backed by a container runtime.
+        process_start_time: ``psutil.Process.create_time()`` captured at spawn
+            to bind :attr:`process_pid` to the process instance across sessions,
+            or ``None`` when ``psutil`` is unavailable or for container-backed
+            or legacy state records.
+        process_start_ticks: Linux ``/proc/<pid>/stat`` field 22 monotonic
+            ``starttime`` ticks captured at spawn (immune to ``btime`` NTP
+            shifts), or ``None`` on non-Linux hosts or legacy state records.
     """
 
     preview_id: str
@@ -171,6 +194,9 @@ class PreviewState:
     expires_at_epoch: float
     process_pid: int
     created_at_epoch: float = field(default_factory=time.time)
+    container_name: str | None = None
+    process_start_time: float | None = None
+    process_start_ticks: int | None = None
 
     def is_expired(self, *, now: float | None = None) -> bool:
         """Return ``True`` when *now* is past :attr:`expires_at_epoch`."""
@@ -335,8 +361,14 @@ class PreviewManager:
             secret=_default_token_secret(),
         )
         self._audit = audit_log
-        self._runner = runner or SubprocessDevServerRunner()
+        self._runner = runner or ContainerDevServerRunner()
         self._clock: Clock = clock or _SystemClock()
+        self._last_skipped_pids: builtins.list[tuple[str, int, str]] = []
+
+    @property
+    def last_skipped_pids(self) -> tuple[tuple[str, int, str], ...]:
+        """Return ``(preview_id, pid, reason)`` tuples skipped by the last stop/reap call."""
+        return tuple(self._last_skipped_pids)
 
     # ------------------------------------------------------------------
     # Public API
@@ -360,6 +392,7 @@ class PreviewManager:
         cwd: Path,
         sandbox_session: SandboxLike,
         command: str | None = None,
+        approve_discovered: bool = False,
         provider: str = "auto",
         auth_mode: AuthMode | str = AuthMode.TOKEN,
         expire_seconds: int | str | None = None,
@@ -396,11 +429,15 @@ class PreviewManager:
         """
         active_clock = clock or self._clock
         chosen = _resolve_command(cwd, command)
+        if chosen.source != "--command" and not approve_discovered:
+            raise PreviewError("Workspace-discovered commands require explicit approval")
         expire_total = parse_duration(expire_seconds, default=DEFAULT_EXPIRE_SECONDS)
         normalised_mode = _normalise_auth(auth_mode)
         preview_id = f"prv-{secrets.token_hex(4)}"
 
         run_handle = self._runner.spawn(command=chosen.command, cwd=cwd)
+        process_start_time = _read_process_create_time(run_handle.pid)
+        process_start_ticks = _read_linux_process_start_ticks(run_handle.pid)
         try:
             port = _await_port(run_handle, timeout_seconds=port_probe_timeout)
         except Exception as exc:
@@ -437,8 +474,8 @@ class PreviewManager:
             command=chosen.command or "",
             cwd=str(cwd.resolve()),
             port=port,
-            sandbox_backend=getattr(sandbox_session, "backend_name", "unknown"),
-            sandbox_session_id=getattr(sandbox_session, "session_id", "unknown"),
+            sandbox_backend=run_handle.backend or getattr(sandbox_session, "backend_name", "unknown"),
+            sandbox_session_id=run_handle.container_name or getattr(sandbox_session, "session_id", "unknown"),
             tunnel_provider=handle.provider,
             tunnel_name=handle.name,
             public_url=handle.public_url,
@@ -448,9 +485,18 @@ class PreviewManager:
                 issued.expires_at_epoch if issued.expires_at_epoch > 0 else active_clock.now() + expire_total
             ),
             process_pid=run_handle.pid,
+            container_name=run_handle.container_name,
+            process_start_time=process_start_time,
+            process_start_ticks=process_start_ticks,
             created_at_epoch=active_clock.now(),
         )
-        self._store.upsert(state)
+        try:
+            self._store.upsert(state)
+        except OSError as exc:
+            with contextlib.suppress(Exception):
+                self._tunnel.close(handle.name)
+            self._runner.terminate(run_handle)
+            raise PreviewError("Could not persist preview state") from exc
 
         # Audit + metrics - issued before returning so observers see the
         # preview the moment ``start`` returns.
@@ -493,6 +539,7 @@ class PreviewManager:
             ``True`` if a preview was stopped, ``False`` if no record
             matched.
         """
+        self._last_skipped_pids = []
         state = self._store.get(preview_id)
         if state is None:
             return False
@@ -501,6 +548,7 @@ class PreviewManager:
 
     def stop_all(self) -> int:
         """Stop every active preview. Returns the number stopped."""
+        self._last_skipped_pids = []
         states = self._store.list()
         for state in states:
             self._teardown(state, reason="all")
@@ -516,12 +564,17 @@ class PreviewManager:
         Returns:
             Count of previews torn down.
         """
+        self._last_skipped_pids = []
         ts = now if now is not None else self._clock.now()
         reaped = 0
         for state in self._store.list():
             if state.is_expired(now=ts):
-                self._teardown(state, reason="expired")
-                reaped += 1
+                try:
+                    self._teardown(state, reason="expired")
+                except PreviewError as exc:
+                    logger.warning("Could not reap preview %s: %s", state.preview_id, exc)
+                else:
+                    reaped += 1
         return reaped
 
     # ------------------------------------------------------------------
@@ -532,23 +585,52 @@ class PreviewManager:
         """Close the tunnel, kill the dev server, drop the record, audit."""
         with contextlib.suppress(Exception):
             self._tunnel.close(state.tunnel_name)
-        if state.process_pid > 0:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                # SIGTERM the dev server's process group so child
-                # processes die too. Sandbox-managed PIDs are always
-                # ones we spawned (Sonar python:S4828).
-                _terminate_pid(state.process_pid)  # NOSONAR python:S4828
+        pid_signal_status: str | None = None
+        pid_signal_reason: str | None = None
+        if state.container_name is not None:
+            try:
+                runtime = runtime_executable(state.sandbox_backend)
+            except IsolationUnavailable as exc:
+                raise PreviewError("Restore the preview runtime before retrying stop") from exc
+            if not _remove_preview_container(runtime, state.container_name):
+                raise PreviewError(
+                    "Preview container cleanup could not be confirmed. Retry stop after restoring the runtime."
+                )
+        # Integer 0 is the no-host-PID sentinel from DevServerHandle(0, ...)
+        # (e.g. container-backed or synthetic handles); route bools, negatives,
+        # PID 1, and live host PIDs through the fail-closed guard.
+        elif isinstance(state.process_pid, bool) or state.process_pid != 0:
+            signaled, pid_reason = _terminate_pid(
+                state.process_pid,
+                expected_start_time=state.process_start_time,
+                expected_start_ticks=state.process_start_ticks,
+            )  # NOSONAR python:S4828
+            pid_signal_status = "signaled" if signaled else "skipped"
+            pid_signal_reason = pid_reason
+            if not signaled:
+                self._last_skipped_pids.append((state.preview_id, state.process_pid, pid_reason))
+                logger.warning(
+                    "Skipping termination of preview %s PID %r (%s); cleaning up state",
+                    state.preview_id,
+                    state.process_pid,
+                    pid_reason,
+                )
         self._store.remove(state.preview_id)
         record_preview_stopped(provider=state.tunnel_provider, sandbox=state.sandbox_backend)
+        audit_details: dict[str, Any] = {
+            "reason": reason,
+            "tunnel_provider": state.tunnel_provider,
+            "sandbox_backend": state.sandbox_backend,
+        }
+        if pid_signal_status is not None and pid_signal_reason is not None:
+            audit_details["process_pid"] = state.process_pid
+            audit_details["process_signal_status"] = pid_signal_status
+            audit_details["process_signal_reason"] = pid_signal_reason
         self._record_audit(
             "preview.stop",
             actor="bernstein.preview",
             resource_id=state.preview_id,
-            details={
-                "reason": reason,
-                "tunnel_provider": state.tunnel_provider,
-                "sandbox_backend": state.sandbox_backend,
-            },
+            details=audit_details,
         )
 
     def _record_audit(
@@ -639,12 +721,16 @@ class DevServerHandle:
     pid: int
     process: object
     stdout_lines: Any
+    backend: str | None = None
+    container_name: str | None = None
+    host_port: int | None = None
+    runtime_path: str | None = None
 
 
 class DevServerRunner:
     """Strategy for launching the dev-server process.
 
-    Tests inject fakes; production uses :class:`SubprocessDevServerRunner`.
+    Tests inject fakes; production uses :class:`ContainerDevServerRunner`.
     """
 
     def spawn(self, *, command: str | None, cwd: Path) -> DevServerHandle:
@@ -656,62 +742,100 @@ class DevServerRunner:
         raise NotImplementedError
 
 
-class SubprocessDevServerRunner(DevServerRunner):
-    """Real :class:`DevServerRunner` using :class:`subprocess.Popen`.
+def _remove_preview_container(runtime: str, name: str) -> bool:
+    if Path(runtime).stem.lower() not in ("docker", "podman") or not re.fullmatch(
+        r"bernstein-preview-[a-f0-9]{16}", name
+    ):
+        return False
+    try:
+        # Podman can ignore an absent container. Docker reports absence.
+        command = [runtime, "rm", "--force"]
+        if Path(runtime).stem.lower() == "podman":
+            command.append("--ignore")
+        result = subprocess.run([*command, name], capture_output=True, timeout=10, check=False)
+        return result.returncode == 0 or f"No such container: {name}".encode() in result.stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
-    The runner streams stdout into a queue so the manager can read
-    lines incrementally without blocking on the child process.
-    """
+
+class ContainerDevServerRunner(DevServerRunner):
+    """Start the approved argv with only a read-only workspace and loopback port."""
 
     def spawn(self, *, command: str | None, cwd: Path) -> DevServerHandle:
-        if not command:
-            raise PreviewError("Cannot spawn an empty command")
-        # The dev server may be a free-form shell pipeline (``npm run
-        # dev`` is fine, ``cd foo && npm run dev`` is not - we forbid
-        # ``;`` and ``&&`` chaining to keep the audit trail honest).
-        if any(token in command for token in (";", "&&", "||")):
-            raise PreviewError("Pipeline / chained commands are not allowed")
-        # SECURITY: shell=True required because the dev-server command (e.g. "npm run dev")
-        # is operator-configured and may use shell argument parsing. Pipeline tokens
-        # (`;`, `&&`, `||`) are explicitly rejected above to keep the audit trail honest.
-        proc = subprocess.Popen(
-            command,
-            cwd=str(cwd),
-            shell=True,  # nosemgrep: python.lang.security.audit.subprocess-shell-true.subprocess-shell-true
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            start_new_session=True,
-        )
-        # The reader goroutine accumulates stdout; the main thread can
-        # poll it via ``stdout_lines`` (a generator).
-        return DevServerHandle(
-            pid=proc.pid,
-            process=proc,
-            stdout_lines=_iter_stdout(proc),
-        )
+        try:
+            argv = shlex.split(command or "")
+            runtime = runtime_executable()
+            mount = readonly_bind(cwd, "/workspace")
+            container_port = int(os.environ.get("BERNSTEIN_PREVIEW_PORT", "3000"))
+        except (ValueError, IsolationUnavailable) as exc:
+            raise PreviewError(str(exc)) from exc
+        image = os.environ.get("BERNSTEIN_PREVIEW_IMAGE", "")
+        if not argv or argv[0].startswith("-") or not image or image.startswith("-"):
+            raise PreviewError("An explicit argv and operator-configured BERNSTEIN_PREVIEW_IMAGE are required")
+        if not 1 <= container_port <= 65535:
+            raise PreviewError("Invalid BERNSTEIN_PREVIEW_PORT")
+        backend = Path(runtime).stem.lower()
+        name = f"bernstein-preview-{secrets.token_hex(8)}"
+        # Only the loopback-published application port leaves the container.
+        # The selected image is operator-owned and already installed locally.
+        cmd = [
+            runtime,
+            "run",
+            "--detach",
+            "--name",
+            name,
+            "--pull=never",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--user=65534:65534",
+            "--memory=1g",
+            "--cpus=2",
+            "--pids-limit=128",
+            "--tmpfs=/tmp:rw,nosuid,nodev,size=128m",
+            "--log-driver=none",
+            "--mount",
+            mount,
+            "--workdir=/workspace",
+            "--env=HOME=/tmp",
+            "--env=HOST=0.0.0.0",
+            f"--env=PORT={container_port}",
+            "--publish",
+            f"127.0.0.1::{container_port}",
+            "--entrypoint",
+            argv[0],
+            "--",
+            image,
+            *argv[1:],
+        ]
+        try:
+            result = subprocess.run(cmd, capture_output=True, timeout=30, check=False)
+            if result.returncode != 0:
+                raise PreviewError("The isolated preview runtime could not start the configured image")
+            mapping = subprocess.run(
+                [runtime, "port", name, f"{container_port}/tcp"],
+                capture_output=True,
+                timeout=10,
+                check=True,
+            )
+            match = re.fullmatch(rb"127\.0\.0\.1:([0-9]+)", mapping.stdout.strip())
+            if match is None:
+                raise PreviewError("The preview runtime did not assign a loopback port")
+            return DevServerHandle(0, None, (), backend, name, int(match[1]), runtime)
+        except (OSError, subprocess.SubprocessError, PreviewError) as exc:
+            removed = _remove_preview_container(runtime, name)
+            if not removed:
+                logger.warning("Could not remove failed preview container %s", name)
+            detail = str(exc) if isinstance(exc, PreviewError) else type(exc).__name__
+            raise PreviewError(f"Could not start isolated dev server: {detail}") from exc
 
     def terminate(self, handle: DevServerHandle) -> None:
-        if handle.pid <= 0:
-            return
-        with contextlib.suppress(ProcessLookupError, OSError):
-            _terminate_pid(handle.pid)
-        # Wait briefly so we don't leak a zombie.
-        proc = handle.process
-        wait = getattr(proc, "wait", None)
-        if callable(wait):
-            with contextlib.suppress(Exception):
-                wait(timeout=5)
-
-
-def _iter_stdout(proc: subprocess.Popen[str]):  # type: ignore[no-untyped-def]
-    """Yield decoded stdout lines from *proc* until it exits."""
-    stream = proc.stdout
-    if stream is None:
-        return
-    for raw in iter(stream.readline, ""):
-        yield raw.rstrip("\n")
-    stream.close()
+        if (
+            handle.runtime_path
+            and handle.container_name
+            and not _remove_preview_container(handle.runtime_path, handle.container_name)
+        ):
+            logger.warning("Could not remove failed preview container %s", handle.container_name)
 
 
 def _await_port(handle: DevServerHandle, *, timeout_seconds: float) -> int:
@@ -730,6 +854,8 @@ def _await_port(handle: DevServerHandle, *, timeout_seconds: float) -> int:
         PortNotDetectedError: When the stdout iterable is exhausted (or
             the budget elapsed) without yielding a port.
     """
+    if handle.host_port is not None:
+        return handle.host_port
     deadline = time.monotonic() + max(0.0, timeout_seconds)
     buffered: list[str] = []
     for line in handle.stdout_lines:
@@ -773,15 +899,205 @@ def _normalise_auth(mode: AuthMode | str) -> AuthMode:
         raise PreviewError(f"unknown auth mode: {mode!r}") from exc
 
 
-def _terminate_pid(pid: int) -> None:
-    """SIGTERM *pid*'s process group, falling back to the bare pid."""
-    if pid <= 0:
-        return
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(os.getpgid(pid), signal.SIGTERM)
-        return
-    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+def _import_psutil() -> Any | None:
+    """Lazily import ``psutil``; return ``None`` on minimal installs without it."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    return psutil
+
+
+def _is_valid_target_pid(pid: object) -> TypeGuard[int]:
+    """Return ``True`` when *pid* is an integer ``> 1`` and not a ``bool``."""
+    return not isinstance(pid, bool) and isinstance(pid, int) and pid > 1
+
+
+def _is_valid_start_time(value: Any) -> TypeGuard[int | float]:
+    """Return ``True`` when *value* is a finite positive timestamp (not ``bool``)."""
+    return (
+        not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and float(value) > 0.0
+    )
+
+
+def _is_valid_start_ticks(value: Any) -> TypeGuard[int]:
+    """Return ``True`` when *value* is a positive integer tick count (not ``bool``)."""
+    return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+
+def _parse_linux_proc_stat_start_ticks(raw: bytes, *, expected_pid: int) -> int | None:
+    """Extract field 22 (``starttime`` ticks) from a Linux ``/proc/<pid>/stat`` payload."""
+    lpar = raw.find(b"(")
+    rpar = raw.rfind(b")")
+    if lpar <= 0 or rpar <= lpar:
+        return None
+    pid_bytes = raw[:lpar].strip()
+    if not pid_bytes.isdigit() or int(pid_bytes) != expected_pid:
+        return None
+    # Everything after the final ')' starts at field 3 (state); field 22 (starttime) is index 19.
+    fields = raw[rpar + 1 :].split()
+    if len(fields) <= 19:
+        return None
+    raw_ticks = fields[19]
+    if not raw_ticks.isdigit():
+        return None
+    ticks = int(raw_ticks)
+    return ticks if ticks > 0 else None
+
+
+def _read_linux_process_start_ticks(pid: object) -> int | None:
+    """Return ``/proc/<pid>/stat`` field 22 ticks on Linux (or when ``_PROC_ROOT`` is overridden)."""
+    if not _is_valid_target_pid(pid):
+        return None
+    if _PROC_ROOT.as_posix() == "/proc" and not sys.platform.startswith("linux"):
+        return None
+    try:
+        raw = (_PROC_ROOT / str(pid) / "stat").read_bytes()
+    except OSError:
+        return None
+    return _parse_linux_proc_stat_start_ticks(raw, expected_pid=pid)
+
+
+def _read_linux_process_start_ticks_checked(pid: int) -> tuple[int | None, str | None]:
+    """Read live Linux ``starttime`` ticks and classify missing vs unreadable errors."""
+    if _PROC_ROOT.as_posix() == "/proc" and not sys.platform.startswith("linux"):
+        return None, "unreadable_start_ticks"
+    try:
+        raw = (_PROC_ROOT / str(pid) / "stat").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return None, "not_alive"
+    except OSError:
+        return None, "unreadable_start_ticks"
+    ticks = _parse_linux_proc_stat_start_ticks(raw, expected_pid=pid)
+    if ticks is None:
+        return None, "unreadable_start_ticks"
+    return ticks, None
+
+
+def _read_process_create_time(pid: object) -> float | None:
+    """Return ``psutil.Process(pid).create_time()`` or ``None`` if unavailable/unreadable."""
+    if not _is_valid_target_pid(pid):
+        return None
+    psutil_mod = _import_psutil()
+    if psutil_mod is None:
+        return None
+    try:
+        created = psutil_mod.Process(pid).create_time()
+    except (psutil_mod.Error, OSError):
+        return None
+    if not _is_valid_start_time(created):
+        return None
+    return float(created)
+
+
+def _terminate_pid(
+    pid: object,
+    expected_start_time: object = None,
+    expected_start_ticks: object = None,
+) -> tuple[bool, str]:
+    """Fail-closed SIGTERM for a persisted preview dev-server PID.
+
+    Refuses invalid/bool/init PIDs (``<= 1``), our own PID, any PID sharing
+    our process group (or with ``pgid <= 1``), and any PID whose live start
+    identity cannot be verified against *expected_start_ticks* (Linux
+    ``/proc/<pid>/stat`` field 22) or *expected_start_time*
+    (``psutil.Process(pid).create_time()``). When ``psutil`` is not installed
+    and no kernel start-tick token is recorded, fails closed with
+    ``"psutil_unavailable"``.
+
+    Returns:
+        ``(signaled, reason)`` where *signaled* is ``True`` only when
+        ``SIGTERM`` was delivered.
+    """
+    if not _is_valid_target_pid(pid):
+        return False, "invalid_pid"
+    if pid == os.getpid():
+        return False, "self_pid"
+
+    own_pgid: int | None = None
+    getpgrp = getattr(os, "getpgrp", None)
+    if getpgrp is not None:
+        try:
+            own_pgid = int(getpgrp())
+        except OSError:
+            return False, "unreadable_pgid"
+        if pid == own_pgid:
+            return False, "own_process_group"
+
+    if expected_start_ticks is not None:
+        if not _is_valid_start_ticks(expected_start_ticks):
+            return False, "invalid_start_ticks"
+        expected_ticks: int | None = expected_start_ticks
+    else:
+        expected_ticks = None
+
+    if expected_start_time is not None:
+        if not _is_valid_start_time(expected_start_time):
+            return False, "invalid_start_time"
+        expected_time: float | None = float(expected_start_time)
+    else:
+        expected_time = None
+
+    if expected_ticks is None and expected_time is None:
+        return False, "missing_start_time"
+
+    target_pgid: int | None = None
+    getpgid = getattr(os, "getpgid", None)
+    if getpgid is not None:
+        try:
+            target_pgid = int(getpgid(pid))
+        except ProcessLookupError:
+            return False, "not_alive"
+        except OSError:
+            return False, "unreadable_pgid"
+        if own_pgid is not None and target_pgid == own_pgid:
+            return False, "own_process_group"
+        if target_pgid <= 1:
+            return False, "unsafe_process_group"
+
+    if expected_ticks is not None:
+        actual_ticks, ticks_err = _read_linux_process_start_ticks_checked(pid)
+        if ticks_err is not None or actual_ticks is None:
+            return False, ticks_err or "unreadable_start_ticks"
+        if actual_ticks != expected_ticks:
+            return False, "start_time_mismatch"
+    else:
+        if expected_time is None:
+            return False, "missing_start_time"
+        psutil_mod = _import_psutil()
+        if psutil_mod is None:
+            return False, "psutil_unavailable"
+        try:
+            actual_start_time = psutil_mod.Process(pid).create_time()
+        except psutil_mod.NoSuchProcess:
+            return False, "not_alive"
+        except (psutil_mod.Error, OSError):
+            return False, "unreadable_start_time"
+
+        if not _is_valid_start_time(actual_start_time):
+            return False, "unreadable_start_time"
+        if abs(float(actual_start_time) - expected_time) > _PROCESS_START_TIME_TOLERANCE_SECONDS:
+            return False, "start_time_mismatch"
+
+    # Signal the process group only when the verified PID is its group leader
+    # (already verified > 1 and distinct from our own process group).
+    killpg = getattr(os, "killpg", None)
+    if target_pgid is not None and target_pgid == pid and killpg is not None:
+        try:
+            killpg(target_pgid, signal.SIGTERM)
+            return True, "signaled"
+        except ProcessLookupError:
+            return False, "not_alive"
+        except OSError:
+            return False, "signal_failed"
+
+    try:
         os.kill(pid, signal.SIGTERM)
+        return True, "signaled"
+    except ProcessLookupError:
+        return False, "not_alive"
+    except OSError:
+        return False, "signal_failed"
 
 
 def _default_token_secret() -> str:
@@ -801,6 +1117,7 @@ __all__ = [
     "PREVIEW_STATE_FILE",
     "AuthMode",
     "Clock",
+    "ContainerDevServerRunner",
     "DevServerHandle",
     "DevServerRunner",
     "Preview",
@@ -809,6 +1126,5 @@ __all__ = [
     "PreviewState",
     "PreviewStore",
     "SandboxLike",
-    "SubprocessDevServerRunner",
     "parse_duration",
 ]

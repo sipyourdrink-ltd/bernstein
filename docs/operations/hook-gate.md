@@ -140,6 +140,33 @@ always-allow promotion) lets the call proceed, a reject refuses it with the
 operator's reason on stderr, and **TTL expiry is a denial, not a hang** — the
 worker is never left waiting on an operator who never came back.
 
+### Review the arguments after resolution
+
+Open `.sdd/runtime/approvals/<approval-id>.resolved.json` to recover the
+`tool_name` and full `tool_args` that were queued. The same file records the
+decision and principal for an allow, reject, or always-allow decision. It may
+contain file contents or other sensitive inputs. Keep it with the private
+workspace evidence when collecting a run for review.
+
+To check that file, verify the audit chain with `bernstein audit verify` and
+find the `human_approval_decision` event for the same `approval_id`. Compare
+its `tool` with the file's `tool_name` and its `tool_args_sha256` with this
+digest of the stored arguments. This example prints only the digest.
+
+```python
+import hashlib
+import json
+from pathlib import Path
+
+record = json.loads(Path(".sdd/runtime/approvals/<approval-id>.resolved.json").read_text())
+encoded = json.dumps(record["tool_args"], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+print(hashlib.sha256(encoded.encode("ascii")).hexdigest())
+```
+
+Older decisions lack these evidence fields. If the audit write failed, the
+resolution file still holds the decision and arguments, but there is no
+matching chain entry to verify them against.
+
 ### Coverage caveat
 
 The `PreToolUse` matcher is registered for write tools only

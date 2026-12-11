@@ -80,6 +80,24 @@ the members of `ComplianceFramework`
 All subcommands accept `--workdir` (default: `.`). Per-subcommand
 notes below cite `cli/commands/compliance_cmd.py` line numbers.
 
+### Article 50 content-credential evidence pack
+
+Build a ZIP of the pre-emitted content credentials associated with a period's recorded artifact versions. The pack is an evidence inventory for review. Its counts describe the available lineage and credentials. They do not determine legal compliance.
+
+```sh
+bernstein compliance pack article-50 --since 2026-06-01 --until 2026-06-02 \
+  --org "Example Org" --workdir . --output article-50.zip
+python -m bernstein_verify pack article-50.zip
+```
+
+Both dates are inclusive UTC calendar dates. The builder reads each run's authenticated `spine.jsonl` under `.sdd/lineage` (`--lineage-dir` overrides that directory). It selects the last production in append order **within the window for each run and artifact path**. The production timestamp determines the date. Sidecar creation and modification times play no part. Internal journal seals and undelivered attempts have no output to count. A produced external URI receives an explicit unsupported-source gap.
+
+The builder reads the existing `<artifact>.c2pa.json` beside each local artifact and checks its install signature, run, path, spine entry and content hash against the current artifact bytes. If a sidecar now describes a later write, the earlier snapshot gets a version gap. The spine audit key must exist (the normal `BERNSTEIN_AUDIT_KEY_PATH` or install default). The operator pack key defaults to `.sdd/keys/operator.key`, with `--operator-key` available. The credential verification key is the public half of the existing install credential key. `--credential-public-key PATH` accepts an independently provisioned Ed25519 public key PEM instead. No new credential or source key is issued by packing.
+
+A partial window produces a ZIP with a `status` for each eligible version in `article-50-evidence.json`. The offline verifier prints `expected_count`, `verified_count` and `gap_count`. With no eligible versions the builder exits 1 with `empty_window`. If eligible versions exist but none have a verified credential, it exits 1 with `no_verified_credentials` and lists their reasons. An unreadable or unauthenticated source is an input error. When a run has a signed spine head, its count and hash must match the corresponding log prefix. A head from before a later append can still verify. Older runs can use a legacy log without a head. A failed build leaves an existing destination intact.
+
+The standalone command verifies the operator's detached pack signature, each credential's separate install signature, membership, coverage counts, and the deterministic ZIP bytes. Compare the two public keys in the ZIP with independently trusted values to establish the signing identities. The original artifact bytes and audit HMAC key stay outside the ZIP. The verifier checks the credential's signed content digest against the inventory. To rehash the published asset, use the original bytes with the [content credential verifier](content-credentials.md#verifying-a-credential). Rebuilding with the same source bytes, keys, arguments and Bernstein version produces the same complete ZIP.
+
 ### `eu-ai-act` - task-risk summary
 
 ```
@@ -147,6 +165,23 @@ Prints policy id, framework, control id, severity, name. Without
 (`compliance_cmd.py:238-278`).
 
 ### `check` - evaluate policies against a runtime snapshot
+
+The default snapshot now reads the workspace through the same CMP library
+used by `govern audit --only CMP`. Explicit flags such as `--no-audit-logging`
+override that snapshot for legacy policy evaluation and remain operator
+declarations. Numeric thresholds that the library cannot measure retain their
+conservative defaults; audit retention still comes from retained audit segments.
+
+JSON output preserves `summary` and `results`, and adds `checks`: the same
+23 workspace findings emitted by `govern audit --only CMP --json`, with the
+same IDs, verdicts and evidence. Runtime declaration flags affect the legacy
+policy results, while `checks` continues to describe the workspace. A key found
+in a config file remains `declared`, with no measured pass. Profile and severity
+selection never turn those observations into a conformance claim.
+Default and relative workdirs are resolved to the same workspace as the audit
+runner. A failing library observation remains `not_measurable` in `checks`;
+the legacy policy snapshot treats that control as unsatisfied while retaining
+other readable observations.
 
 ```
 bernstein compliance check [--framework <name>] [--workdir .]

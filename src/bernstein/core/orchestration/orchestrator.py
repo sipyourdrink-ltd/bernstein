@@ -450,6 +450,8 @@ class Orchestrator:
         formal_verification_config: Any | None = None,
         data_class: str | None = None,
     ) -> None:
+        if config.hash_profile not in ("py-json-v1", "jcs-v2"):
+            raise ValueError(f"unknown hash_profile {config.hash_profile!r}")
         self._config = config
         self._spawner = spawner
         self._warm_pool = getattr(spawner, "_warm_pool", None)
@@ -799,7 +801,7 @@ class Orchestrator:
         # identity. Records by default (issue #2293); size is bounded by
         # BERNSTEIN_REPLAY_RETENTION over past runs rather than an on/off
         # gate.
-        self._recorder = EventJournal(run_id=run_id, sdd_dir=workdir / ".sdd")
+        self._recorder = EventJournal.resume(run_id=run_id, sdd_dir=workdir / ".sdd", hash_profile=config.hash_profile)
 
         # Last ``plan.graph`` digest appended this run (issue #3613). Empty
         # until the first normal tick records one. Held on the instance so a
@@ -1272,12 +1274,15 @@ class Orchestrator:
 
     def _current_capacity(self) -> NodeCapacity:
         """Build a NodeCapacity snapshot reflecting current agent usage."""
+        from bernstein.core.protocols.cluster.cluster import local_worker_capacity
+
         alive = sum(1 for a in self._agents.values() if a.status != "dead")
-        return NodeCapacity(
+        capacity = NodeCapacity(
             max_agents=self._config.max_agents,
             available_slots=max(0, self._config.max_agents - alive),
             active_agents=alive,
         )
+        return local_worker_capacity(self._workdir, capacity)
 
     @property
     def active_agents(self) -> dict[str, AgentSession]:
@@ -3194,27 +3199,32 @@ class Orchestrator:
         return signals_dir / name
 
     def _mark_finalization_started(self) -> None:
-        """Write the entry sentinel for demo teardown.
+        """Write the run-bound entry sentinel for teardown and ``--wait``.
 
-        Written *before* the seal/receipt so teardown can detect that
-        finalization is in progress. Without this, teardown cannot
-        distinguish "finalization hasn't started yet" from "already done"
-        from "crashed" — all three present as "no completion marker exists."
+        Written *before* ``run_completed`` and the seal/receipt so teardown and
+        ``--wait`` can detect that finalization is in progress without racing
+        the ``run_completed`` journal write or trusting a prior run's sentinel.
         """
         try:
-            self._finalization_marker(".finalizing").touch()
+            self._finalization_marker(".finalizing").write_text(
+                json.dumps({"run_id": self._run_id, "ts": time.time()}),
+                encoding="utf-8",
+            )
         except OSError as exc:
             logger.warning("failed to write .finalizing marker: %s", exc)
 
     def _mark_finalization_done(self) -> None:
-        """Write the completion sentinel for demo teardown.
+        """Write the run-bound completion sentinel for teardown and ``--wait``.
 
         Written in a finally so it appears on both success and failure.
-        A missing .finalized always means "still running", never "failed
-        silently" — that is what makes it safe to wait on.
+        A missing or mismatched ``.finalized`` always means "still running",
+        never "failed silently" — that is what makes it safe to wait on.
         """
         try:
-            self._finalization_marker(".finalized").write_text(json.dumps({"ts": time.time()}))
+            self._finalization_marker(".finalized").write_text(
+                json.dumps({"run_id": self._run_id, "ts": time.time()}),
+                encoding="utf-8",
+            )
         except OSError as exc:
             logger.warning("failed to write .finalized marker: %s", exc)
 
@@ -3285,6 +3295,9 @@ class Orchestrator:
         # longer exist.  Must happen after the server is confirmed reachable but
         # before the first tick.
         self._reconcile_claimed_tasks()
+        for stale_sentinel in (".finalizing", ".finalized"):
+            with contextlib.suppress(OSError):
+                (self._workdir / ".sdd" / "runtime" / stale_sentinel).unlink(missing_ok=True)
         self._record_run_started()
         # The owner record names the ``run_started`` row itself: recovery
         # verifies it against the journal's first event, so it is published
@@ -3513,15 +3526,15 @@ class Orchestrator:
         self._regenerate_final_retrospective(trigger_path="tick-loop-drain")
 
         self._post_bulletin("status", "run stopped")
-        self._recorder.record(
-            "run_completed",
-            run_id=self._run_id,
-            ticks=self._tick_count,
-            fingerprint=self._recorder.fingerprint(),
-            outcome=self._closure_outcome.value,
-        )
         self._mark_finalization_started()
         try:
+            self._recorder.record(
+                "run_completed",
+                run_id=self._run_id,
+                ticks=self._tick_count,
+                fingerprint=self._recorder.fingerprint(),
+                outcome=self._closure_outcome.value,
+            )
             self._record_run_quiescence()
             self._finalize_delegation_manifest()
             self._seal_journal_into_lineage_spine()
@@ -3675,7 +3688,9 @@ class Orchestrator:
         try:
             from bernstein.core.replay.run_receipt import write_run_receipt_if_configured
 
-            receipt_path = write_run_receipt_if_configured(self._run_id, self._workdir / ".sdd")
+            receipt_path = write_run_receipt_if_configured(
+                self._run_id, self._workdir / ".sdd", hash_profile=self._recorder.hash_profile
+            )
         except Exception as exc:
             logger.warning("Failed to write run receipt: %s", sanitize_log(str(exc)))
         else:
@@ -4410,6 +4425,7 @@ class Orchestrator:
             session_id=session.id if session is not None else None,
             role_model_policy=getattr(self._spawner, "role_model_policy", None),
             run_pinned_model=getattr(self._spawner, "default_model", None),
+            default_adapter_name=getattr(self._spawner, "default_adapter_name", None),
         )
 
     def _handle_anomaly_signal(self, signal: object) -> None:
@@ -4542,7 +4558,8 @@ class Orchestrator:
         """
         from bernstein.core.cost.cost import read_tokens_sidecar_totals  # local: avoid import cycle
 
-        any_change = False
+        budget_changed = False
+        new_sidecar_account = False
         for session in self._agents.values():
             if session.status == "dead":
                 continue
@@ -4552,7 +4569,8 @@ class Orchestrator:
             # the orchestrator root (never inside a per-task worktree).
             sidecar_path = self._workdir / ".sdd" / "runtime" / f"{session.id}.tokens"
             sidecar_in, sidecar_out = read_tokens_sidecar_totals(sidecar_path)
-            if sidecar_in > 0 or sidecar_out > 0:
+            runner_sidecar = sidecar_in > 0 or sidecar_out > 0
+            if runner_sidecar:
                 total_in, total_out = sidecar_in, sidecar_out
                 token_source = str(sidecar_path)
             elif session.tokens_used > 0:
@@ -4575,6 +4593,8 @@ class Orchestrator:
             # Issue #1320: tag the call with the session's role so the
             # ledger can attribute spend by role without an extra lookup.
             role_label = getattr(session, "role", "") or ""
+            if runner_sidecar and not self._cost_tracker.has_runner_sidecar_account(session.id):
+                new_sidecar_account = True
             delta_cost = self._cost_tracker.record_cumulative(
                 agent_id=session.id,
                 task_id=task_id,
@@ -4582,9 +4602,11 @@ class Orchestrator:
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
                 role=role_label,
+                cost_tags={"model_call_id": session.model_call_id} if session.model_call_id else None,
+                runner_sidecar=runner_sidecar,
             )
             if delta_cost > 0:
-                any_change = True
+                budget_changed = True
 
             if (
                 self._config.max_cost_per_agent > 0
@@ -4592,15 +4614,19 @@ class Orchestrator:
                 and self._cost_tracker.spent_for_agent(session.id) >= self._config.max_cost_per_agent
             ):
                 self._kill_agent_for_cost_cap(session)
-                any_change = True
+                budget_changed = True
 
-        if not any_change:
+        # A legacy snapshot may already include the observed tokens. Save its
+        # stream identity without reporting a budget change that never happened.
+        if not budget_changed and not new_sidecar_account:
             return
 
         try:
             self._cost_tracker.save(self._workdir / ".sdd")
         except OSError as exc:
             logger.warning("Failed to persist live cost tracker: %s", exc)
+        if not budget_changed:
+            return
         status = self._cost_tracker.status()
         self._post_bulletin(
             "status",
@@ -6243,6 +6269,10 @@ class Orchestrator:
                 endpoint_base_url=session.endpoint_base_url,
                 endpoint_profile_name=session.endpoint_profile_name,
             )
+            # Existing artifact events become signed, hop-scoped Trust Record
+            # references. These are evidence pointers, never admission inputs.
+            for reference in session.agent_manifest_references:
+                self._recorder.record("artifact_produced", agent_id=session.id, **reference)
             # Issue #3375: pin the declared context files the spawner resolved
             # for this session at their content addresses. Recorded only when
             # the tasks declared something, so undeclared runs journal exactly
@@ -6850,7 +6880,7 @@ if __name__ == "__main__":
     from pathlib import Path
 
     from bernstein.adapters.registry import get_adapter
-    from bernstein.core.seed import SeedConfig, parse_seed
+    from bernstein.core.seed import SeedConfig, SeedError, parse_seed
     from bernstein.core.spawner import AgentSpawner
 
     parser = argparse.ArgumentParser()
@@ -6995,6 +7025,10 @@ if __name__ == "__main__":
                     getattr(seed, "model", None),
                     bool(getattr(seed, "role_model_policy", None)),
                 )
+            except SeedError as exc:
+                logger.error("Invalid seed configuration: error_type=%s", type(exc).__name__)
+                _stand_down_watchdog(workdir, "invalid-seed-configuration")
+                sys.exit(1)
             except Exception as exc:
                 logger.warning("Failed to parse seed for adapter config: error_type=%s", type(exc).__name__)
 
@@ -7484,6 +7518,8 @@ if __name__ == "__main__":
                 # Carried through the env override too: dropping the pins here
                 # would leave a MESH node folding nothing from its peers (#2997).
                 gossip_peer_keys=(cluster_cfg.gossip_peer_keys if cluster_cfg else ()),
+                shards=(cluster_cfg.shards if cluster_cfg else ()),
+                shard_vnodes=(cluster_cfg.shard_vnodes if cluster_cfg else 128),
             )
 
         # Topology branch (#2558): MESH starts a leaderless coordinator instead
@@ -7499,6 +7535,7 @@ if __name__ == "__main__":
 
         config = OrchestratorConfig(
             server_url=server_url,
+            hash_profile=seed.hash_profile if seed else "py-json-v1",
             max_agents=seed.max_agents if seed else 6,
             budget_usd=budget_usd,
             dry_run=dry_run,

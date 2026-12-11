@@ -120,11 +120,11 @@ jobs:
     # Recursion guard: don't run on PRs the bot itself opened, and don't
     # run on legacy bot-contract-drift-* branches (kept for safety while
     # any old open bot PRs drain).
-    if: >-
-      !startsWith(github.head_ref, 'fleet/carry-') &&
-      !startsWith(github.event.pull_request.head.ref, 'fleet/carry-') &&
-      !startsWith(github.ref, 'refs/heads/fleet/carry-') &&
-      (github.event.pull_request.user.login != 'github-actions[bot]' && github.event.pull_request.user.login != 'bernstein[bot]' && github.event.pull_request.user.login != 'bernstein-orchestrator[bot]' && !startsWith(github.event.pull_request.head.ref, 'bot/contract-drift-'))
+    if: >
+      github.event.pull_request.user.login != 'github-actions[bot]' &&
+      github.event.pull_request.user.login != 'bernstein[bot]' &&
+      github.event.pull_request.user.login != 'bernstein-orchestrator[bot]' &&
+      !startsWith(github.event.pull_request.head.ref, 'bot/contract-drift-')
     steps:
       - name: Harden runner (audit mode)
         uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
@@ -157,7 +157,7 @@ jobs:
           # source PR. GITHUB_TOKEN-authored pushes are muted by GitHub.
           token: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
 
       - name: Sync project (dev group)
         run: uv sync --group dev

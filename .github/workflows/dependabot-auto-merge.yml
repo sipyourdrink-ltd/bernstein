@@ -26,10 +26,10 @@ jobs:
     # the User-Agent on the API call. Validate both the bot type and the
     # immutable Dependabot user id (49699333). See zizmor `bot-conditions`.
     if: >-
-      !startsWith(github.head_ref, 'fleet/carry-') &&
       !startsWith(github.event.pull_request.head.ref, 'fleet/carry-') &&
-      !startsWith(github.ref, 'refs/heads/fleet/carry-') &&
-      (github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.user.id == 49699333 && github.event.pull_request.user.type == 'Bot')
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.user.id == 49699333 &&
+      github.event.pull_request.user.type == 'Bot'
     steps:
       - name: Harden runner (audit mode)
         uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
@@ -59,9 +59,11 @@ jobs:
         # a literal true/false means the event did not say, and an update is
         # not armed on a guess.
         #
-        # No merge-method flag: main is behind a merge queue, so --auto
-        # enqueues and the queue applies its own configured method. An
-        # explicit --merge asks for a method the ruleset does not allow.
+        # No merge-method flag: main is behind a merge queue that applies its
+        # own configured method, so an explicit --merge asks for a method the
+        # ruleset does not allow. Under GITHUB_TOKEN this call only arms
+        # auto-merge and does not enqueue the PR; a maintainer still disables
+        # and re-arms/enqueues it manually once checks are green (#6845).
         run: |
           case "$PR_DRAFT" in
             true)

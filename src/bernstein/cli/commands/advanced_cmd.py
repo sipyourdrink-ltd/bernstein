@@ -53,26 +53,25 @@ _STYLE_BOLD_CYAN = "bold cyan"
     "--interval",
     default=2.0,
     show_default=True,
-    help="Polling interval in seconds.",
+    help="Polling interval in seconds for --classic.",
 )
 @click.option(
     "--classic",
     is_flag=True,
     default=False,
-    help="Use the classic Rich Live display instead of the interactive TUI.",
+    help="Use the classic Rich Live display.",
 )
 @click.option(
     "--no-splash",
     is_flag=True,
     default=False,
-    help="Skip the premium startup splash.",
+    help="Skip the Textual startup splash.",
 )
 def live(interval: float, classic: bool, no_splash: bool) -> None:
-    """Live dashboard: active agents, task events, and stats (Ctrl+C to exit).
+    """Live dashboard for active agents, tasks, and activity (Ctrl+C to exit).
 
-    Launches the two-column interactive Textual TUI by default:
-    Agents | Tasks, with a full-width activity feed + sparkline + chat input below.
-    Mouse + keyboard. Pass --classic for the simpler Rich Live display.
+    The default Textual dashboard shows Agents and Tasks side by side, with
+    the activity feed below. Use --classic for the Rich Live display.
     """
     seed_path = find_seed_file()
     seed_cfg = _load_live_seed_config(seed_path)
@@ -1517,6 +1516,14 @@ def trace_follow_cmd(
         console.print(f"[yellow]No trace entries reference:[/yellow] {entity_id}")
         raise SystemExit(1)
 
+    # Snapshot terminal status against the initial row set before table/file
+    # rendering. Re-checking disk only after rendering dropped entries that
+    # arrived alongside run.closed while the initial snapshot was printing.
+    already_terminal = False
+    if live and _is_entity_terminal(traces_path.parent, entity_id, unfiltered_ledger_entries):
+        _, _, post_terminal_rows = _collect_follow_entries(traces_path, entity_id)
+        already_terminal = {r[1] for r in post_terminal_rows} == live_seen_ids
+
     if since_id:
         match_idx = None
         for idx, r in enumerate(rows):
@@ -1680,7 +1687,7 @@ def trace_follow_cmd(
     if not live:
         return
 
-    if _is_entity_terminal(traces_path.parent, entity_id, unfiltered_ledger_entries):
+    if already_terminal:
         return
 
     seen_ids = live_seen_ids
