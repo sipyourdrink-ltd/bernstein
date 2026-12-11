@@ -1,19 +1,37 @@
 # Read-only web UI demo
 
-A public, read-only Bernstein dashboard that always runs a known commit, for
-example `demo.bernstein.run`. The sidebar shows `GH · v<version> · <sha>` and
-links to that commit on GitHub.
+A public, read-only Bernstein dashboard on a live run, for example
+`demo.bernstein.run`. The sidebar shows `GH · v<version> · <sha>` and links to
+that commit on GitHub.
 
 | Property | Value |
 |---|---|
-| Data | 10 synthetic tasks from `seed_demo.py`, reseeded on every start |
-| Writes | Refused with 405 (`BERNSTEIN_READONLY=1`) |
-| Agents / provider keys | None; no model is called |
+| Run | A real `bernstein run --idle` on the built-in mock adapter, started and kept busy by `demo_supervisor.py` |
+| Data | Tasks, agents, merges, the review board and the audit chain come from the run itself; approvals, 24 h of cost history, one mission and one fleet project are seeded at start |
+| Writes | Refused with 405 (`BERNSTEIN_READONLY=1`); only the in-container orchestrator holds a writer token |
+| Agents / provider keys | Mock agents only; no provider key is read and no model is called |
+| Lifetime | State lives in tmpfs. The supervisor exits after `DEMO_RESET_AFTER_S` (6 h) or `DEMO_MAX_TASKS` (400) and the restart policy brings up a fresh board |
 | Exposure | `127.0.0.1:${BERNSTEIN_DEMO_PORT:-18093}` and the `bernstein-demo-internal` network |
-| Container | Read-only root filesystem, all capabilities dropped, 512 MB, state in tmpfs |
+| Container | Read-only root filesystem, all capabilities dropped, 1.5 GB, state in tmpfs |
 
 This is separate from `docker/demo/`, which runs real agents and needs a
 provider key.
+
+## What the supervisor does
+
+`demo_supervisor.py` (standard library only) runs inside the container:
+
+1. Builds a throwaway git project and a plan under `$DEMO_WORKDIR`.
+2. Seeds what a mock run cannot produce by itself: pending tool-call
+   approvals, cost history, a mission and a fleet config.
+3. Starts `bernstein run --idle` with the read-only guard on. The mock adapter
+   sleeps for `BERNSTEIN_MOCK_IDLE_MIN_S`-`BERNSTEIN_MOCK_IDLE_MAX_S` seconds
+   and commits one note file per task, so merges, diffs and the review board
+   have real content.
+4. Keeps one task queued (`DEMO_MIN_QUEUED`) so the run does not end when the
+   plan drains.
+
+Every title, note, approval and cost figure is invented for the demo.
 
 ## Run it
 
@@ -36,11 +54,14 @@ docker network create --subnet 10.254.253.208/28 \
 
 ## Track a branch
 
-`update.sh` fetches the branch (default `main`), rebuilds when the tip moved,
-tags the image `bernstein-demo-ui:<sha>`, and swaps the container. If the new
-build does not pass `/health` within two minutes, the previous image is started
-again. A tip without `docker/demo-ui/` is skipped and the running build stays.
-Run it from a dedicated clone, for example from a systemd timer:
+`update.sh` fetches the branch (default `main`) and deploys the newest
+first-parent commit, looking back at most `BERNSTEIN_DEMO_CI_LOOKBACK` (10)
+commits, whose `CI gate` check run succeeded (public GitHub API; set
+`GITHUB_TOKEN` to raise the rate limit). It tags the image
+`bernstein-demo-ui:<sha>` and swaps the container. If the new build does not
+pass `/health` within two minutes, the previous image is started again. A tip
+without `docker/demo-ui/` is skipped and the running build stays. Run it from
+a dedicated clone, for example from a systemd timer:
 
 ```ini
 # /etc/systemd/system/bernstein-demo-update.service
@@ -59,17 +80,25 @@ WantedBy=timers.target
 
 ## Edge
 
-Terminate TLS in front of the container and pass only reads. With Caddy:
+`demo.caddy` is the public edge for Caddy 2.10: replace `demo.example.org`,
+join the edge to `bernstein-demo-internal`, and it proxies to
+`bernstein-demo:8052`.
 
-```caddyfile
-demo.example.org {
-  @write method POST PUT PATCH DELETE
-  respond @write "Read-only demo" 405
-  handle / {
-    redir * /ui/ 302
-  }
-  handle {
-    reverse_proxy bernstein-demo:8052   # edge joined to bernstein-demo-internal
-  }
-}
-```
+- Only the paths the web UI and the review board read are proxied. The rest
+  of the task server's API answers 404 at the edge, including `/status`, which
+  reports the host's config file path.
+- Write methods are refused at the edge as well as in the container.
+- Event streams are never compressed and are flushed per event.
+- The content security policy allows two inline scripts by hash (the web UI
+  theme bootstrap and the review board page). After changing either script,
+  recompute the hashes and update the `Content-Security-Policy` header:
+
+  ```bash
+  curl -s https://demo.example.org/ui/ | python3 docker/demo-ui/csp_hashes.py
+  curl -s https://demo.example.org/dashboard/review-board | python3 docker/demo-ui/csp_hashes.py
+  ```
+
+- While the container restarts (reset or redeploy) a page load gets a short
+  self-refreshing notice instead of a bare 502.
+
+Validate before reloading: `caddy validate --config <Caddyfile>`.

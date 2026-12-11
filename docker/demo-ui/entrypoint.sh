@@ -1,32 +1,13 @@
 #!/bin/sh
-# Public UI demo: seed a synthetic board once, then serve it read-only.
+# Public live demo: a real `bernstein run --idle` on the mock adapter, served
+# read-only. demo_supervisor.py builds a throwaway project in tmpfs, seeds the
+# sections a mock run cannot fill (approvals, cost history, a mission, fleet),
+# starts the run, keeps a task queued, and exits after a few hours so the
+# container restart policy brings up a fresh board.
 #
-# 1. If the state volume has no task log yet, start a private writable server on
-#    loopback, run seed_demo.py against it, and stop it.
-# 2. Serve the same state with BERNSTEIN_READONLY=1: every write method is
-#    answered 405 before auth runs, so anonymous visitors can only read.
-#
-# Auth is disabled because the demo has nothing to protect: synthetic data, no
-# provider keys, no runner. Read-only mode is what keeps it unchanged.
+# No provider key is read and no model is called: --idle forces the mock
+# adapter for every spawn. Anonymous writes get 405 (BERNSTEIN_READONLY=1);
+# only the in-container orchestrator holds the writer token.
 set -eu
-
 cd /workspace
-export BERNSTEIN_AUTH_DISABLED=1
-
-if [ ! -s .sdd/runtime/tasks.jsonl ]; then
-    python -m uvicorn bernstein.core.server:app --host 127.0.0.1 --port 8099 --log-level warning &
-    seed_pid=$!
-    if ! python /opt/bernstein-demo/seed_demo.py http://127.0.0.1:8099; then
-        kill "$seed_pid" 2>/dev/null || true
-        echo "demo-ui: seeding failed" >&2
-        exit 1
-    fi
-    kill "$seed_pid"
-    wait "$seed_pid" 2>/dev/null || true
-fi
-
-export BERNSTEIN_READONLY=1
-exec python -m uvicorn bernstein.core.server:app \
-    --host 0.0.0.0 --port 8052 \
-    --proxy-headers --forwarded-allow-ips='*' \
-    --log-level warning
+exec python /opt/bernstein-demo/demo_supervisor.py

@@ -4,9 +4,11 @@
 # stamped with the commit it was built from, so the sidebar chip reads
 # "GH · v<version> · <sha>" and links to that exact tree on GitHub.
 #
-# - Synthetic tasks only (seed_demo.py), reseeded on every start; no agent
-#   runs, no provider key is read.
-# - BERNSTEIN_READONLY=1: every write method returns 405.
+# - A real `bernstein run --idle` on the mock adapter (demo_supervisor.py):
+#   live agents, merges, approvals, audit, costs, missions. No provider key is
+#   read and no model is called. State is in tmpfs and rebuilt on every start.
+# - BERNSTEIN_READONLY=1: every anonymous write returns 405; only the
+#   in-container orchestrator holds the writer token.
 # - Loopback port only. Put a TLS edge in front (Caddy, Cloudflare tunnel); the
 #   edge can also join the `bernstein-demo-internal` network and proxy to
 #   bernstein-demo:8052 directly.
@@ -34,24 +36,32 @@ services:
       - "127.0.0.1:${BERNSTEIN_DEMO_PORT:-18093}:8052"
     volumes:
       - ./entrypoint.sh:/opt/bernstein-demo/entrypoint.sh:ro
-      - ./seed_demo.py:/opt/bernstein-demo/seed_demo.py:ro
-    # State lives in memory: every restart (and every new build) starts from a
-    # fresh synthetic seed, so nothing a visitor sees can drift or accumulate.
+      - ./demo_supervisor.py:/opt/bernstein-demo/demo_supervisor.py:ro
+    environment:
+      # Mock agents sleep this long, then commit one note file each.
+      BERNSTEIN_MOCK_IDLE_MIN_S: "40"
+      BERNSTEIN_MOCK_IDLE_MAX_S: "110"
+      # The supervisor exits after this long (or past DEMO_MAX_TASKS) and the
+      # restart policy brings up a fresh board.
+      DEMO_RESET_AFTER_S: "21600"
+      DEMO_MAX_TASKS: "400"
+    # State lives in memory: the project, its worktrees and .sdd are rebuilt
+    # on every start, so nothing a visitor sees can drift or accumulate.
     tmpfs:
-      - /workspace/.sdd:uid=1000,gid=1000,mode=0755
-      - /tmp
-      - /home/bernstein:uid=1000,gid=1000,mode=0755
+      - /workspace:uid=1000,gid=1000,mode=0755,size=512m
+      - /tmp:size=128m
+      - /home/bernstein:uid=1000,gid=1000,mode=0755,size=64m
     read_only: true
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
-    mem_limit: 512m
-    pids_limit: 256
+    mem_limit: 1536m
+    pids_limit: 512
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8052/health"]
       interval: 15s
       timeout: 5s
-      start_period: 40s
+      start_period: 90s
       retries: 4
     networks:
       - internal
