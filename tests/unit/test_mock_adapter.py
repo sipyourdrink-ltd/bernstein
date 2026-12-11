@@ -389,6 +389,62 @@ def test_mock_fix_commits_on_the_worktree_branch(tmp_path: Path) -> None:
     assert porcelain.strip() == "", porcelain
 
 
+def _idle_env(monkeypatch: pytest.MonkeyPatch, *, commit: bool) -> None:
+    monkeypatch.setenv("BERNSTEIN_MOCK_IDLE", "1")
+    monkeypatch.setenv("BERNSTEIN_MOCK_IDLE_MIN_S", "0")
+    monkeypatch.setenv("BERNSTEIN_MOCK_IDLE_MAX_S", "0")
+    monkeypatch.setenv("BERNSTEIN_MOCK_FAIL_RATE", "0")
+    if commit:
+        monkeypatch.setenv("BERNSTEIN_MOCK_IDLE_COMMIT", "1")
+    else:
+        monkeypatch.delenv("BERNSTEIN_MOCK_IDLE_COMMIT", raising=False)
+
+
+def test_idle_commit_mode_leaves_one_committed_note(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """BERNSTEIN_MOCK_IDLE_COMMIT=1: an idle task ends with a real, mergeable diff.
+
+    One note file under ``notes/`` is committed, the ``Modified:`` evidence
+    line names it, and the worktree is left clean.
+    """
+    _idle_env(monkeypatch, commit=True)
+    project = _make_demo_workdir(tmp_path)
+
+    log_path = _run_mock_script(project, "Cover currency rounding with property tests", tmp_path)
+
+    subject = subprocess.run(
+        ["git", "log", "-1", "--format=%s"], cwd=project, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert subject == "mock: Cover currency rounding with property tests"
+    note = project / "notes" / "cover-currency-rounding-with-property-tests-test-tas.md"
+    assert note.is_file()
+    assert "`test-task-id`" in note.read_text(encoding="utf-8")
+    log_lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert any(line == f"Modified: notes/{note.name}" for line in log_lines)
+    porcelain = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=project, check=True, capture_output=True, text=True
+    ).stdout
+    assert porcelain.strip() == "", porcelain
+
+
+def test_idle_mode_without_commit_opt_in_commits_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _idle_env(monkeypatch, commit=False)
+    project = _make_demo_workdir(tmp_path)
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=project, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    log_path = _run_mock_script(project, "Cover currency rounding with property tests", tmp_path)
+
+    assert (
+        subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=project, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        == head
+    )
+    assert not (project / "notes").exists()
+    assert "idle: completed" in log_path.read_text(encoding="utf-8")
+
+
 def test_mock_without_git_repo_degrades_to_log_evidence(tmp_path: Path) -> None:
     """A workdir that is not a git repository must not crash the agent: the
     fix is still applied, the ``Modified:`` evidence line still parses, and
