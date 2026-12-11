@@ -126,6 +126,14 @@ def check_task_layout(page: Page, base: str) -> None:
         expect(drawer).to_be_hidden()
         print(f"Task title, actions and detail tabs fit at {width}px", flush=True)
 
+    # The role must be present in exactly one layout, including at the
+    # breakpoint. A row can still have a title when both sets of metadata hide.
+    for width in (1119, 1120, 1121):
+        page.set_viewport_size({"width": width, "height": PHONE_VIEWPORT["height"]})
+        expect(title).to_be_visible()
+        expect(row.get_by_text("qa", exact=True).filter(visible=True)).to_have_count(1)
+        assert page.evaluate(SIDEWAYS_SCROLL) == 0, f"Tasks overflow at {width}px"
+
 
 def check_phone_layout(browser: Browser, base: str, state: StorageState, errors: list[str]) -> None:
     """At phone width the sidebar is a drawer and no screen scrolls sideways.

@@ -1198,26 +1198,26 @@ function TasksTable({
     <div className="h-full overflow-auto">
       <table aria-label="Tasks by latest update" className="w-full table-fixed border-collapse">
         <colgroup>
-          <col className="w-[16px] max-[1120px]:hidden" />
-          <col className="w-[86px] max-[1120px]:hidden" />
+          <col className="w-[16px] max-[1119px]:hidden" />
+          <col className="w-[86px] max-[1119px]:hidden" />
           <col />
-          <col className="w-[140px] max-[1120px]:hidden" />
-          <col className="w-[110px] max-[1120px]:hidden" />
-          <col className="w-[70px] max-[1120px]:hidden" />
-          <col className="w-[110px] max-[1120px]:hidden" />
-          <col className="w-[80px] max-[1120px]:hidden" />
-          <col className="w-[36px] max-[1120px]:hidden" />
+          <col className="w-[140px] max-[1119px]:hidden" />
+          <col className="w-[110px] max-[1119px]:hidden" />
+          <col className="w-[70px] max-[1119px]:hidden" />
+          <col className="w-[110px] max-[1119px]:hidden" />
+          <col className="w-[80px] max-[1119px]:hidden" />
+          <col className="w-[36px] max-[1119px]:hidden" />
         </colgroup>
-        <thead className="bg-muted/60 max-[1120px]:hidden">
+        <thead className="bg-muted/60 max-[1119px]:hidden">
           <tr className="text-left">
             <Th />
-            <Th className="max-[1120px]:hidden">ID</Th>
+            <Th className="max-[1119px]:hidden">ID</Th>
             <Th>Title</Th>
-            <Th className="max-[1120px]:hidden">Agent</Th>
-            <Th className="max-[1120px]:hidden">Role</Th>
+            <Th className="max-[1119px]:hidden">Agent</Th>
+            <Th className="max-[1119px]:hidden">Role</Th>
             <Th align="right">Dur</Th>
-            <Th className="max-[1120px]:hidden">Progress</Th>
-            <Th align="right" className="max-[1120px]:hidden">Cost</Th>
+            <Th className="max-[1119px]:hidden">Progress</Th>
+            <Th align="right" className="max-[1119px]:hidden">Cost</Th>
             <Th />
           </tr>
         </thead>
@@ -1251,16 +1251,16 @@ function TasksTable({
                 tabIndex={0}
                 aria-selected={sel}
               >
-                <Td className="pl-[14px] max-[1120px]:hidden">
+                <Td className="pl-[14px] max-[1119px]:hidden">
                   <StatusDot kind={ui} />
                 </Td>
-                <Td className="font-mono text-[11.5px] text-muted-foreground max-[1120px]:hidden">
+                <Td className="font-mono text-[11.5px] text-muted-foreground max-[1119px]:hidden">
                   <span className="block truncate" title={tk.id}>{tk.id}</span>
                 </Td>
-                <Td className="min-w-0 max-[1120px]:p-3">
+                <Td className="min-w-0 max-[1119px]:p-3">
                   {/* The desktop columns reserve 648px before the title. Fold their
                       key data into the same focusable row on phones and tablets. */}
-                  <div className="mb-1 flex items-center gap-2 text-[12px] text-muted-foreground min-[1120px]:hidden">
+                  <div className="mb-1 hidden items-center gap-2 text-[12px] text-muted-foreground max-[1119px]:flex">
                     <span className="inline-flex shrink-0 items-center gap-1.5 font-medium capitalize">
                       <StatusDot kind={ui} />
                       {tk.status === 'refused' || tk.status === 'cancelled' ? tk.status : ui}
@@ -1275,7 +1275,7 @@ function TasksTable({
                   <div
                     className={cn(
                       'truncate text-[12.5px] text-foreground',
-                      'max-[1120px]:line-clamp-3 max-[1120px]:whitespace-normal max-[1120px]:[overflow-wrap:anywhere] max-[1120px]:text-[15px] max-[1120px]:font-medium',
+                      'max-[1119px]:line-clamp-3 max-[1119px]:whitespace-normal max-[1119px]:[overflow-wrap:anywhere] max-[1119px]:text-[15px] max-[1119px]:font-medium',
                       sel && 'font-medium',
                     )}
                     title={tk.title}
@@ -1288,32 +1288,32 @@ function TasksTable({
                     </div>
                   )}
                 </Td>
-                <Td className="font-mono text-[11.5px] text-muted-foreground max-[1120px]:hidden">
+                <Td className="font-mono text-[11.5px] text-muted-foreground max-[1119px]:hidden">
                   <span className="block truncate" title={agent ?? undefined}>{agent ?? '-'}</span>
                 </Td>
-                <Td className="max-[1120px]:hidden">
+                <Td className="max-[1119px]:hidden">
                   <Pill kind="ghost">{tk.role}</Pill>
                 </Td>
                 <Td
                   align="right"
                   className={cn(
-                    'font-mono tabular-nums text-[11.5px] max-[1120px]:hidden',
+                    'font-mono tabular-nums text-[11.5px] max-[1119px]:hidden',
                     ui === 'stalled' ? 'text-warning' : 'text-foreground',
                   )}
                 >
                   {ui === 'queued' ? '-' : formatDuration(dur)}
                 </Td>
-                <Td className="max-[1120px]:hidden">
+                <Td className="max-[1119px]:hidden">
                   {ui === 'queued' || progress === null ? (
                     <span className="font-mono text-[11px] text-meta-foreground">-</span>
                   ) : (
                     <ProgressCell status={ui} value={progress} />
                   )}
                 </Td>
-                <Td align="right" className="font-mono tabular-nums text-[11.5px] max-[1120px]:hidden">
+                <Td align="right" className="font-mono tabular-nums text-[11.5px] max-[1119px]:hidden">
                   {formatUSD(cost)}
                 </Td>
-                <Td align="right" className="pr-3 text-meta-foreground max-[1120px]:hidden">
+                <Td align="right" className="pr-3 text-meta-foreground max-[1119px]:hidden">
                   <button
                     type="button"
                     className="grid size-6 place-items-center rounded-sm text-meta-foreground transition-colors hover:bg-muted hover:text-foreground"
