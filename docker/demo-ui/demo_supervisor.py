@@ -132,8 +132,19 @@ def log(msg: str) -> None:
 
 
 def _git(*args: str) -> None:
+    # The commits stay in this container's throwaway repository. The address is
+    # the recognised automation identity that
+    # tests/unit/test_commit_identity_workflow_yaml.py requires of every
+    # generated commit in the tree; the name says what made it.
     subprocess.run(
-        ["git", "-c", "user.name=bernstein-demo", "-c", "user.email=demo@bernstein.invalid", *args],
+        [
+            "git",
+            "-c",
+            "user.name=bernstein-demo",
+            "-c",
+            "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+            *args,
+        ],
         cwd=WORKDIR,
         check=True,
         capture_output=True,
@@ -268,9 +279,9 @@ def _env() -> dict[str, str]:
             "BERNSTEIN_MOCK_IDLE_COMMIT": "1",
             "BERNSTEIN_MOCK_FAIL_RATE": env.get("BERNSTEIN_MOCK_FAIL_RATE", "0.08"),
             "GIT_AUTHOR_NAME": "bernstein-demo",
-            "GIT_AUTHOR_EMAIL": "demo@bernstein.invalid",
+            "GIT_AUTHOR_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com",
             "GIT_COMMITTER_NAME": "bernstein-demo",
-            "GIT_COMMITTER_EMAIL": "demo@bernstein.invalid",
+            "GIT_COMMITTER_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com",
         }
     )
     return env
