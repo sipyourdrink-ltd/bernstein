@@ -291,6 +291,10 @@ export default function Agents() {
   // Tracks an explicit user-dismiss so the auto-select effect doesn't
   // immediately re-pop the drawer.  Cleared whenever the agent set changes.
   const [drawerDismissed, setDrawerDismissed] = useState(false);
+  // Below md the detail is a full-screen sheet, not a column. The first agent is still
+  // auto-selected (so the desktop column is never empty), but the sheet only opens once
+  // the user taps a card.
+  const [sheetOpen, setSheetOpen] = useState(false);
   const [roleFilter, setRoleFilter] = useState<string>('All roles');
   const [comparisonOpen, setComparisonOpen] = useState(false);
   const [killingId, setKillingId] = useState<string | null>(null);
@@ -333,11 +337,13 @@ export default function Agents() {
   const handleCloseDrawer = useCallback(() => {
     setSelectedId(null);
     setDrawerDismissed(true);
+    setSheetOpen(false);
   }, []);
 
   const handleSelect = useCallback((sid: string) => {
     setSelectedId(sid);
     setDrawerDismissed(false);
+    setSheetOpen(true);
   }, []);
 
   const selected = agents.find((a) => a.session_id === selectedId) ?? null;
@@ -377,7 +383,7 @@ export default function Agents() {
 
   // Header content.
   const header = (
-    <div className="mb-3.5 flex items-baseline justify-between gap-4">
+    <div className="mb-3.5 flex items-baseline justify-between gap-4 max-md:flex-wrap max-md:gap-y-3">
       <div>
         <h1 className="text-h2 text-foreground">Agents</h1>
         <div className="mt-0.5 text-[12px] text-muted-foreground">
@@ -460,9 +466,9 @@ export default function Agents() {
   }
 
   return (
-    <div className="grid h-full grid-cols-[1fr_420px] overflow-hidden">
+    <div className="grid h-full grid-cols-[1fr_420px] overflow-hidden max-md:grid-cols-1 max-md:overflow-visible">
       {/* LEFT - header + grid */}
-      <div className="overflow-auto px-[22px] py-[18px]">
+      <div className="overflow-auto px-[22px] py-[18px] max-md:px-4 max-md:py-4">
         {header}
         {roleChips}
         {bodyContent}
@@ -479,6 +485,7 @@ export default function Agents() {
       {/* RIGHT - selected agent drawer */}
       <AgentDrawer
         agent={selected}
+        sheetOpen={sheetOpen}
         reduceMotion={reduceMotion}
         killing={killingId === selected?.session_id}
         onKill={selected ? () => onKill(selected.session_id) : undefined}
@@ -587,13 +594,15 @@ function Metric({ label, value, valueClass, first }: MetricProps) {
 
 interface AgentDrawerProps {
   agent: Agent | null;
+  /** Below md: whether the full-screen sheet is showing. Has no effect from md up. */
+  sheetOpen: boolean;
   reduceMotion: boolean;
   killing: boolean;
   onKill?: () => void;
   onClose: () => void;
 }
 
-function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDrawerProps) {
+function AgentDrawer({ agent, sheetOpen, reduceMotion, killing, onKill, onClose }: AgentDrawerProps) {
   const readOnly = useReadOnly();
   // Local log buffer - capped at LOG_BUFFER_MAX, fed by SSE.
   const [liveLog, setLiveLog] = useState<LogLine[]>([]);
@@ -655,7 +664,7 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
 
   if (!agent) {
     return (
-      <aside className="flex flex-col overflow-hidden border-l border-border bg-secondary">
+      <aside className="flex flex-col overflow-hidden border-l border-border bg-secondary max-md:hidden">
         <div className="flex flex-1 items-center justify-center p-8">
           <div className="text-[12px] text-meta-foreground">Select an agent to inspect.</div>
         </div>
@@ -685,7 +694,15 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
   const tail = liveLog;
 
   return (
-    <aside className="flex flex-col overflow-hidden border-l border-border bg-secondary">
+    <aside
+      className={cn(
+        'flex flex-col overflow-hidden border-l border-border bg-secondary',
+        // Phone: a full-screen sheet over the list, shown only after a tap.
+        sheetOpen
+          ? 'max-md:fixed max-md:inset-0 max-md:z-40 max-md:overflow-y-auto max-md:overscroll-contain max-md:border-l-0'
+          : 'max-md:hidden',
+      )}
+    >
       {/* Header */}
       <div className="border-b border-border px-4 pb-2.5 pt-3.5">
         <div className="flex items-center justify-between">
@@ -693,7 +710,9 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
           <button
             type="button"
             onClick={onClose}
-            className="rounded p-0.5 text-meta-foreground hover:text-foreground"
+            // On a phone this is the only way out of the full-screen sheet, so it gets a thumb-sized
+            // target; the negative margin keeps the header the height it was.
+            className="rounded p-0.5 text-meta-foreground hover:text-foreground max-md:-m-2 max-md:grid max-md:size-8 max-md:place-items-center max-md:p-0"
             aria-label="Close drawer"
           >
             <X className="size-3" strokeWidth={1.5} />
@@ -769,7 +788,7 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
       {/* Live log */}
       <div
         ref={logScrollRef}
-        className="min-h-0 flex-1 overflow-auto border border-border-subtle bg-background px-3.5 py-2.5 font-mono text-log text-foreground"
+        className="min-h-0 flex-1 overflow-auto border border-border-subtle bg-background px-3.5 py-2.5 font-mono text-log text-foreground max-md:min-h-[12rem]"
       >
         {isSynthetic || streamUnavailable ? (
           <div className="text-meta-foreground">

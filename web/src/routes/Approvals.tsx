@@ -413,7 +413,7 @@ export default function Approvals() {
       </aside>
 
       {/* RIGHT - selected approval */}
-      <section className="flex flex-col gap-3.5 overflow-auto px-[22px] py-[18px]">
+      <section className="flex flex-col gap-3.5 overflow-auto px-[22px] py-[18px] max-md:px-4 max-md:py-4">
         {selected ? (
           <SelectedApproval
             approval={selected}
@@ -551,7 +551,7 @@ function SelectedApproval({
   return (
     <>
       {/* Header */}
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex items-start justify-between gap-4 max-md:flex-col max-md:gap-1.5">
         <div className="min-w-0">
           <div className="font-mono text-[11px] uppercase tracking-[0.1em] text-meta-foreground">
             APPROVAL · {approval.id}
@@ -569,8 +569,8 @@ function SelectedApproval({
             <span className="truncate">{target}</span>
           </div>
         </div>
-        <div className="shrink-0 text-right">
-          <div className="mt-1.5 font-mono text-[11px] tabular-nums text-meta-foreground">
+        <div className="shrink-0 text-right max-md:text-left">
+          <div className="mt-1.5 font-mono text-[11px] tabular-nums text-meta-foreground max-md:mt-0">
             waiting {formatDuration(waitS, 's')} · expires after {formatDuration(approval.ttl_seconds, 's')}
           </div>
         </div>

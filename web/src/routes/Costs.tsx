@@ -185,7 +185,7 @@ export default function Costs() {
   // Page-level error: only escalate when the *primary* query fails.
   if (current.isError) {
     return (
-      <div className="mx-auto w-full max-w-7xl p-6">
+      <div className="mx-auto w-full max-w-7xl p-6 max-md:p-4">
         <PageHeader />
         <div className="mt-4">
           <ErrorState
@@ -202,7 +202,7 @@ export default function Costs() {
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-7xl flex-col gap-4 p-6">
+    <div className="mx-auto flex w-full max-w-7xl flex-col gap-4 p-6 max-md:p-4">
       <PageHeader lastSync={current.data?.last_sync_at} />
 
       <KpiRow data={current.data} forecast={forecast.data} loading={current.isLoading} />
@@ -630,7 +630,7 @@ function AdapterCard({
 
   return (
     <div className="overflow-hidden rounded-md border border-border bg-card">
-      <header className="flex items-center justify-between border-b border-border px-4 py-2.5">
+      <header className="flex items-center justify-between border-b border-border px-4 py-2.5 max-md:flex-wrap max-md:gap-x-3 max-md:gap-y-0.5">
         <span className="text-body-md text-foreground">By adapter · last 24h</span>
         <span className="font-mono text-[11px] tabular-nums text-meta-foreground">
           {headerRight}
@@ -657,23 +657,27 @@ function AdapterCard({
           <LoadingState rows={6} />
         </div>
       ) : (
-        <table className="w-full border-collapse">
-          <thead className="bg-secondary">
-            <tr>
-              <Th align="left">Adapter</Th>
-              <Th align="right">Calls</Th>
-              <Th align="right">Tokens</Th>
-              <Th align="right">Cost</Th>
-              <Th align="left">Share</Th>
-              <Th align="right">Δ 7d</Th>
-            </tr>
-          </thead>
-          <tbody>
-            {safeRows.map((r, i) => (
-              <AdapterRow key={`${r.adapter}-${i}`} row={r} />
-            ))}
-          </tbody>
-        </table>
+        // The wrapper only matters on a phone, where the six columns scroll inside the card
+        // instead of being clipped by it.
+        <div className="max-md:overflow-x-auto">
+          <table className="w-full border-collapse">
+            <thead className="bg-secondary">
+              <tr>
+                <Th align="left">Adapter</Th>
+                <Th align="right">Calls</Th>
+                <Th align="right">Tokens</Th>
+                <Th align="right">Cost</Th>
+                <Th align="left">Share</Th>
+                <Th align="right">Δ 7d</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {safeRows.map((r, i) => (
+                <AdapterRow key={`${r.adapter}-${i}`} row={r} />
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </div>
   );

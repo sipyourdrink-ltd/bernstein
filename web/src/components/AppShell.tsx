@@ -33,6 +33,8 @@ import { AuthTokenPrompt } from './AuthTokenPrompt';
 import { MonitorModeBanner } from './MonitorModeBanner';
 import { ReadOnlyBanner, ReconnectingBanner } from './ReadOnlyBanner';
 import { useConnectionLost } from '@/lib/connection';
+import { useMobileNav } from '@/lib/useMobileNav';
+import { CloseGlyph, MenuGlyph } from './NavGlyphs';
 
 export const NAV = [
   { to: '/tasks', label: 'Tasks', icon: ListChecks, key: 'tasks' as const },
@@ -51,6 +53,9 @@ export const NAV = [
 // both have sidebar entries now (smoke-test follow-up), but keep the map
 // so any future "topbar-only" routes have a consistent home.
 const TOPBAR_LABELS: Record<string, string> = {};
+
+/** `id` of the sidebar; the phone top-bar toggle points `aria-controls` at it. */
+export const SIDEBAR_ID = 'app-sidebar';
 
 const FLEET_STORAGE_KEY = 'bernstein-fleet-mode';
 const FLEET_URL_PARAM = 'fleet';
@@ -170,6 +175,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const menuRef = useRef<HTMLDivElement>(null);
   const approvalsCount = useApprovalsBadge();
   const stats = useFooterStats();
+  const nav = useMobileNav(location.pathname);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -276,19 +282,51 @@ export default function AppShell({ children }: { children: ReactNode }) {
   return (
     <>
       <div className="min-h-screen flex bg-background text-foreground">
-        {/* Sidebar - 220 px, secondary background; pinned to the viewport so the build chip stays visible */}
-        <aside className="sticky top-0 h-screen self-start w-[220px] shrink-0 border-r border-border bg-secondary flex flex-col">
-          <div className="px-[18px] pt-[18px] pb-[16px] border-b border-border-subtle">
-            <Link to="/tasks" className="flex items-center gap-[10px]">
+        {/* Phone only: dims the page behind the open drawer; a tap on it closes the drawer */}
+        {nav.open && (
+          <div
+            data-testid="nav-backdrop"
+            aria-hidden="true"
+            onClick={nav.closeNav}
+            className="fixed inset-0 z-30 bg-black/50 md:hidden animate-fade-in"
+          />
+        )}
+
+        {/* Sidebar - 220 px, secondary background; pinned to the viewport so the build chip stays visible.
+            Below md it is a drawer instead: fixed over the page, off-canvas and out of the tab order
+            (visibility: hidden) until the top-bar toggle opens it. */}
+        <aside
+          id={SIDEBAR_ID}
+          ref={nav.panelRef}
+          data-nav-open={nav.open ? 'true' : 'false'}
+          className={cn(
+            'sticky top-0 h-screen self-start w-[220px] shrink-0 border-r border-border bg-secondary flex flex-col',
+            // Explicit height: `self-start` would otherwise shrink-wrap a fixed box to its content.
+            'max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:h-dvh max-md:w-[272px] max-md:max-w-[85vw]',
+            'max-md:transition-[transform,visibility] max-md:duration-200',
+            nav.open ? 'max-md:visible max-md:translate-x-0' : 'max-md:invisible max-md:-translate-x-full',
+          )}
+        >
+          <div className="max-md:relative px-[18px] pt-[18px] pb-[16px] border-b border-border-subtle">
+            <Link to="/tasks" className="flex items-center gap-[10px]" onClick={nav.closeNav}>
               <BrandMark size={26} className="shrink-0" />
               <span className="text-[15px] font-semibold tracking-[-0.01em]">Bernstein</span>
             </Link>
             <div className="mt-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-meta-foreground">
               Conducting Podium
             </div>
+            <button
+              type="button"
+              ref={nav.closeRef}
+              onClick={nav.closeNav}
+              aria-label="Close navigation menu"
+              className="md:hidden absolute right-2.5 top-2.5 size-8 grid place-items-center rounded-md text-muted-foreground hover:text-foreground hover:bg-card/60"
+            >
+              <CloseGlyph className="size-3.5" />
+            </button>
           </div>
 
-          <nav className="flex-1 min-h-0 overflow-y-auto px-2 py-2.5 flex flex-col gap-px">
+          <nav className="flex-1 min-h-0 overflow-y-auto max-md:overscroll-contain px-2 py-2.5 flex flex-col gap-px">
             {NAV.map((item) => {
               const Icon = item.icon;
               const active = location.pathname === item.to || location.pathname.startsWith(`${item.to}/`);
@@ -297,6 +335,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
                 <Link
                   key={item.to}
                   to={item.to}
+                  // Same-route taps do not change the path, so the route-change close never fires.
+                  onClick={nav.closeNav}
                   className={cn(
                     'flex items-center gap-[10px] px-3 py-[9px] rounded-md text-[13px] -tracking-[0.005em]',
                     active
@@ -349,34 +389,50 @@ export default function AppShell({ children }: { children: ReactNode }) {
           </div>
         </aside>
 
-        {/* Main column */}
-        <main className="flex-1 min-w-0 flex flex-col">
+        {/* Main column. While the phone drawer is open it is inert: no focus, no taps, hidden from
+            assistive tech, so the drawer behaves as the modal it looks like. */}
+        <main className="flex-1 min-w-0 flex flex-col" inert={nav.open}>
           {/* Topbar - 52 px */}
-          <header className="h-[52px] shrink-0 flex items-center justify-between px-5 bg-background border-b border-border">
+          <header className="h-[52px] shrink-0 flex items-center justify-between max-md:gap-2 px-5 max-md:px-3 bg-background border-b border-border">
             <div className="flex items-center gap-3 min-w-0">
+              {/* Phone only: opens the navigation drawer */}
+              <button
+                type="button"
+                ref={nav.toggleRef}
+                onClick={() => {
+                  setMenuOpen(false);
+                  nav.openNav();
+                }}
+                aria-label="Open navigation menu"
+                aria-expanded={nav.open}
+                aria-controls={SIDEBAR_ID}
+                className="md:hidden -ml-1 size-8 shrink-0 grid place-items-center rounded-md bg-card border border-border text-muted-foreground hover:text-foreground"
+              >
+                <MenuGlyph className="size-3.5" />
+              </button>
               {breadcrumb ? (
-                <div className="flex items-center gap-2 text-[12.5px] text-muted-foreground">
-                  <span>{breadcrumb[0]}</span>
-                  <ChevronRight className="size-2.5 text-meta-foreground" strokeWidth={1.5} />
-                  <span className="text-foreground font-medium">{breadcrumb[1]}</span>
+                <div className="flex items-center gap-2 text-[12.5px] text-muted-foreground max-md:min-w-0">
+                  <span className="max-md:shrink-0">{breadcrumb[0]}</span>
+                  <ChevronRight className="size-2.5 text-meta-foreground max-md:shrink-0" strokeWidth={1.5} />
+                  <span className="text-foreground font-medium max-md:truncate">{breadcrumb[1]}</span>
                 </div>
               ) : (
-                <div className="text-[15px] font-semibold -tracking-[0.005em]">{topbarLabel}</div>
+                <div className="text-[15px] font-semibold -tracking-[0.005em] max-md:truncate">{topbarLabel}</div>
               )}
             </div>
 
-            <div className="flex items-center gap-2">
-              {/* Jump-to / ⌘K trigger */}
+            <div className="flex items-center gap-2 max-md:shrink-0">
+              {/* Jump-to / ⌘K trigger. On a phone it shrinks to an icon; the label stays for screen readers. */}
               <button
                 type="button"
                 onClick={() => setPaletteOpen(true)}
-                className="flex items-center justify-between gap-2 min-w-[220px] px-2.5 py-1.5 rounded-md bg-card border border-border text-[12px] text-muted-foreground hover:text-foreground transition-colors"
+                className="flex items-center justify-between gap-2 min-w-[220px] px-2.5 py-1.5 rounded-md bg-card border border-border text-[12px] text-muted-foreground hover:text-foreground transition-colors max-md:min-w-0 max-md:size-8 max-md:justify-center max-md:p-0"
               >
                 <span className="flex items-center gap-2">
                   <Search className="size-3 text-meta-foreground" strokeWidth={1.5} />
-                  <span>Jump to…</span>
+                  <span className="max-md:sr-only">Jump to…</span>
                 </span>
-                <span className="font-mono text-[10px] text-meta-foreground border border-border-subtle rounded px-1.5 py-px">
+                <span className="font-mono text-[10px] text-meta-foreground border border-border-subtle rounded px-1.5 py-px max-md:hidden">
                   ⌘K
                 </span>
               </button>
@@ -508,8 +564,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 function FooterBar({ stats }: { stats: FooterStats }) {
   return (
-    <footer className="h-[26px] shrink-0 flex items-center justify-between px-4 bg-secondary border-t border-border font-mono text-[10.5px] text-meta-foreground uppercase tracking-[0.08em]">
-      <div className="flex items-center gap-3.5">
+    // A phone has no room for both stat groups on one 26 px line, so below md the bar grows and wraps.
+    <footer className="h-[26px] shrink-0 flex items-center justify-between px-4 bg-secondary border-t border-border font-mono text-[10.5px] text-meta-foreground uppercase tracking-[0.08em] max-md:h-auto max-md:min-h-[26px] max-md:flex-wrap max-md:gap-x-3.5 max-md:gap-y-0.5 max-md:px-3 max-md:py-1.5">
+      <div className="flex items-center gap-3.5 max-md:flex-wrap max-md:gap-y-0.5">
         <span className="flex items-center gap-1.5">
           <span
             className={cn(
@@ -525,7 +582,7 @@ function FooterBar({ stats }: { stats: FooterStats }) {
           <span className="tabular-nums">{stats.agentsRunning}</span> running
         </span>
       </div>
-      <div className="flex items-center gap-3.5">
+      <div className="flex items-center gap-3.5 max-md:flex-wrap max-md:gap-y-0.5">
         <span>
           today{' '}
           <span className="text-foreground tabular-nums">

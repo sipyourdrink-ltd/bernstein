@@ -593,7 +593,7 @@ export default function Tasks() {
   return (
     <div className="grid h-full min-h-0 grid-cols-1">
       {/* ── LEFT: query + table ─────────────────────────────────────────── */}
-      <section className="flex min-w-0 flex-col overflow-hidden px-[22px] py-[18px]">
+      <section className="flex min-w-0 flex-col overflow-hidden px-[22px] py-[18px] max-md:px-4 max-md:py-4">
         <Header
           totalCount={totalCount}
           runningCount={runningCount}
@@ -977,7 +977,7 @@ function DrawerShell({
         aria-modal="true"
         aria-labelledby="task-drawer-title"
         tabIndex={-1}
-        className="absolute right-0 top-0 flex h-full flex-col overflow-hidden border-l border-border bg-secondary shadow-2xl outline-none"
+        className="absolute right-0 top-0 flex h-full flex-col overflow-hidden border-l border-border bg-secondary shadow-2xl outline-none max-md:max-w-full"
         style={
           {
             width,
@@ -997,7 +997,7 @@ function DrawerShell({
           tabIndex={0}
           onPointerDown={onResizePointerDown}
           onKeyDown={onResizeKeyDown}
-          className="group absolute left-0 top-0 z-10 h-full w-1.5 -translate-x-1/2 cursor-col-resize select-none"
+          className="group absolute left-0 top-0 z-10 h-full w-1.5 -translate-x-1/2 cursor-col-resize select-none max-md:hidden"
         >
           <div className="absolute left-1/2 top-1/2 h-12 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-border transition-colors group-hover:bg-accent group-focus-visible:bg-accent" />
         </div>
@@ -1032,7 +1032,7 @@ function Header({
 }) {
   const roProps = readOnlyControlProps(useReadOnly());
   return (
-    <div className="mb-[14px] flex items-baseline justify-between gap-4">
+    <div className="mb-[14px] flex items-baseline justify-between gap-4 max-md:flex-wrap max-md:gap-y-3">
       <div className="min-w-0">
         <h1 className="text-h2 text-foreground">Tasks</h1>
         <div className="mt-[3px] text-[12px] text-muted-foreground">
@@ -1242,25 +1242,25 @@ function TasksTable({
       <table className="w-full table-fixed border-collapse">
         <colgroup>
           <col className="w-[16px]" />
-          <col className="w-[86px]" />
+          <col className="w-[86px] max-md:hidden" />
           <col />
-          <col className="w-[140px]" />
-          <col className="w-[110px]" />
+          <col className="w-[140px] max-md:hidden" />
+          <col className="w-[110px] max-md:hidden" />
           <col className="w-[70px]" />
-          <col className="w-[110px]" />
-          <col className="w-[80px]" />
+          <col className="w-[110px] max-md:hidden" />
+          <col className="w-[80px] max-md:hidden" />
           <col className="w-[36px]" />
         </colgroup>
         <thead className="bg-muted/60">
           <tr className="text-left">
             <Th />
-            <Th>ID</Th>
+            <Th className="max-md:hidden">ID</Th>
             <Th>Title</Th>
-            <Th>Agent</Th>
-            <Th>Role</Th>
+            <Th className="max-md:hidden">Agent</Th>
+            <Th className="max-md:hidden">Role</Th>
             <Th align="right">Dur</Th>
-            <Th>Progress</Th>
-            <Th align="right">Cost</Th>
+            <Th className="max-md:hidden">Progress</Th>
+            <Th align="right" className="max-md:hidden">Cost</Th>
             <Th />
           </tr>
         </thead>
@@ -1297,13 +1297,14 @@ function TasksTable({
                 <Td className="pl-[14px]">
                   <StatusDot kind={ui} />
                 </Td>
-                <Td className="font-mono text-[11.5px] text-muted-foreground">
+                <Td className="font-mono text-[11.5px] text-muted-foreground max-md:hidden">
                   <span className="block truncate" title={tk.id}>{tk.id}</span>
                 </Td>
                 <Td className="min-w-0">
                   <div
                     className={cn(
-                      'truncate text-[12.5px]',
+                      // A phone gets two wrapped lines instead of one clipped one.
+                      'truncate text-[12.5px] max-md:line-clamp-2 max-md:whitespace-normal',
                       sel ? 'font-medium text-foreground' : 'text-foreground',
                     )}
                     title={tk.title}
@@ -1316,10 +1317,10 @@ function TasksTable({
                     </div>
                   )}
                 </Td>
-                <Td className="font-mono text-[11.5px] text-muted-foreground">
+                <Td className="font-mono text-[11.5px] text-muted-foreground max-md:hidden">
                   <span className="block truncate" title={agent ?? undefined}>{agent ?? '-'}</span>
                 </Td>
-                <Td>
+                <Td className="max-md:hidden">
                   <Pill kind="ghost">{tk.role}</Pill>
                 </Td>
                 <Td
@@ -1331,14 +1332,14 @@ function TasksTable({
                 >
                   {ui === 'queued' ? '-' : formatDuration(dur)}
                 </Td>
-                <Td>
+                <Td className="max-md:hidden">
                   {ui === 'queued' || progress === null ? (
                     <span className="font-mono text-[11px] text-meta-foreground">-</span>
                   ) : (
                     <ProgressCell status={ui} value={progress} />
                   )}
                 </Td>
-                <Td align="right" className="font-mono tabular-nums text-[11.5px]">
+                <Td align="right" className="font-mono tabular-nums text-[11.5px] max-md:hidden">
                   {formatUSD(cost)}
                 </Td>
                 <Td align="right" className="pr-3 text-meta-foreground">
@@ -1842,15 +1843,18 @@ function TabPlaceholder({ tab }: { tab: DetailTab }) {
 function Th({
   children,
   align = 'left',
+  className,
 }: {
   children?: ReactNode;
   align?: 'left' | 'right';
+  className?: string;
 }) {
   return (
     <th
       className={cn(
         'border-b border-border-subtle px-2 py-2 font-mono text-[10px] font-normal uppercase tracking-[0.12em] text-meta-foreground',
         align === 'right' ? 'text-right' : 'text-left',
+        className,
       )}
     >
       {children}

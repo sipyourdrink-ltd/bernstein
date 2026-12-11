@@ -262,9 +262,9 @@ export default function Audit() {
 
   return (
     <div className="h-full overflow-auto">
-      <div className="px-[22px] py-[18px]">
+      <div className="px-[22px] py-[18px] max-md:px-4 max-md:py-4">
         {/* Header */}
-        <div className="mb-4 flex items-end justify-between gap-4">
+        <div className="mb-4 flex items-end justify-between gap-4 max-md:flex-wrap max-md:gap-y-3">
           <div className="min-w-0">
             <h1 className="text-h1 text-foreground">Audit log</h1>
             <div className="mt-1.5 font-mono text-[12px] text-muted-foreground">
@@ -355,11 +355,12 @@ export default function Audit() {
         {/* Filters */}
         <form
           onSubmit={applyFilters}
-          className="mb-3 grid grid-cols-[1.4fr_1fr_1fr_1.2fr_auto] items-stretch gap-0 rounded-md border border-border bg-card p-2.5"
+          className="mb-3 grid grid-cols-[1.4fr_1fr_1fr_1.2fr_auto] items-stretch gap-0 rounded-md border border-border bg-card p-2.5 max-md:grid-cols-2 max-md:gap-y-1.5"
         >
           <FilterField
             label="search"
             divider
+            className="max-md:col-span-2 max-md:border-b max-md:border-r-0 max-md:pb-2"
             input={
               <div className="flex items-center gap-1.5">
                 <Search className="size-3 text-meta-foreground" strokeWidth={1.5} />
@@ -377,6 +378,7 @@ export default function Audit() {
           <FilterField
             label="actor"
             divider
+            className="max-md:pb-2"
             input={
               <input
                 type="text"
@@ -391,6 +393,7 @@ export default function Audit() {
           <FilterField
             label="action"
             divider
+            className="max-md:border-r-0 max-md:pb-2"
             input={
               <input
                 type="text"
@@ -404,6 +407,7 @@ export default function Audit() {
           />
           <FilterField
             label="time"
+            className="max-md:col-span-2"
             input={
               <div className="flex items-center gap-1.5">
                 <input
@@ -426,7 +430,7 @@ export default function Audit() {
               </div>
             }
           />
-          <div className="flex items-center justify-end pl-2">
+          <div className="flex items-center justify-end pl-2 max-md:col-span-2">
             <button
               type="button"
               onClick={resetFilters}
@@ -438,8 +442,9 @@ export default function Audit() {
         </form>
 
         {/* Table */}
-        <div className="overflow-hidden rounded-md border border-border bg-card">
-          <table className="w-full table-fixed border-collapse">
+        {/* On a phone the six columns keep their widths and scroll inside the card. */}
+        <div className="overflow-hidden rounded-md border border-border bg-card max-md:overflow-x-auto">
+          <table className="w-full table-fixed border-collapse max-md:min-w-[960px]">
             <colgroup>
               <col style={{ width: 200 }} />
               <col style={{ width: 180 }} />
@@ -601,16 +606,19 @@ function FilterField({
   label,
   input,
   divider = false,
+  className,
 }: {
   label: string;
   input: React.ReactNode;
   divider?: boolean;
+  className?: string;
 }) {
   return (
     <div
       className={cn(
         'flex min-w-0 flex-col gap-1 px-2.5 py-1',
         divider && 'border-r border-border-subtle',
+        className,
       )}
     >
       <span className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-meta-foreground">
