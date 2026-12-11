@@ -472,17 +472,22 @@ def _run_isolated(cmd: list[str], *, timeout: int, env: dict[str, str]) -> sp.Co
         reap_owned_process_tree,
     )
 
+    options = process_group_popen_kwargs()
+    if sys.platform == "win32":
+        # CREATE_SUSPENDED: a job covers only descendants born after assignment.
+        options["creationflags"] |= 0x00000004
     with (
         tempfile.TemporaryFile(mode="w+t") as stdout,
         tempfile.TemporaryFile(mode="w+t") as stderr,
         WindowsJobObject() as job,
-        sp.Popen(cmd, stdout=stdout, stderr=stderr, env=env, **process_group_popen_kwargs()) as proc,
+        sp.Popen(cmd, stdout=stdout, stderr=stderr, env=env, **options) as proc,
     ):
         try:
             if sys.platform == "win32":
                 if not job.create() or not job.assign(proc.pid):
                     proc.kill()
                     raise RuntimeError("Could not supervise pytest with a Windows Job Object")
+                psutil.Process(proc.pid).resume()
                 proc.wait(timeout=timeout)
             else:
                 # Keep the exited leader unreaped: its PID pins our process
