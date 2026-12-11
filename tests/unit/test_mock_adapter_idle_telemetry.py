@@ -13,8 +13,10 @@ run ledger prices the same sidecar and must keep reading it as no spend.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -284,6 +286,22 @@ def test_idle_agent_writes_a_session_log_a_person_can_read(finished_run: tuple[A
     assert named, f"the activity should name the project's own files; got {lines}"
     # Bookkeeping stays in the orchestrator's copy: no timestamps, no TaskID, no idle: lines.
     assert not [line for line in lines if line.startswith(("idle:", "TaskID:")) or re.match(r"^\d+\.\d+ ", line)]
+
+
+def test_agent_reads_two_different_files_when_the_project_has_them(tmp_path: Path) -> None:
+    """A session that reads the same file twice in a row looks scripted; the second pick avoids the first."""
+    script = tmp_path / "mock_agent_under_test.py"
+    script.write_text(MockAgentAdapter.agent_script_source(), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("mock_agent_under_test", script)
+    assert spec is not None and spec.loader is not None
+    worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker)
+    project = _make_project(tmp_path)
+
+    for seed in range(40):
+        steps = worker.activity_script(project, TASK_TITLE, random.Random(seed))
+        reads = [line for _, line in steps if line.startswith("tool_call · read_file(")]
+        assert len(reads) == 2 and reads[0] != reads[1], (seed, reads)
 
 
 def test_session_log_reads_as_a_healthy_run_to_the_orchestrators_aggregator(

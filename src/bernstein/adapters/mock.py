@@ -605,7 +605,8 @@ def activity_script(workdir: Path, task_title: str, rng: random.Random) -> list[
     """
     files = tracked_files(workdir)
     first = files[rng.randrange(len(files))] if files else "README.md"
-    second = files[rng.randrange(len(files))] if len(files) > 1 else first
+    others = [name for name in files if name != first]
+    second = others[rng.randrange(len(others))] if others else first
     words = [w for w in re.findall(r"[A-Za-z]{5,}", task_title) if w.lower() not in {"which", "where", "their"}]
     term = words[rng.randrange(len(words))].lower() if words else "todo"
     passed = rng.randint(6, 24)
