@@ -44,12 +44,12 @@ async def test_subscription_schema_and_tiers(monkeypatch):
 
 def test_bus_never_enqueues_unscoped_or_cross_role_title_events():
     bus = SSEBus(max_buffer=1)
-    dashboard = bus.subscribe()
+    dashboard = bus.subscribe(tenant_id="default")
     scoped = bus.subscribe(task_role="backend", tenant_id="a", task_ids=frozenset({"id"}))
     for role, tenant, task_id in [("reviewer", "a", "id"), ("backend", "b", "id"), ("backend", "a", "other")]:
         bus.publish("task.created", '{"title":"secret"}', task_role=role, tenant_id=tenant, task_id=task_id)
     assert dashboard.empty() and scoped.empty()
-    bus.publish("task_update", '{"id":"other"}')
+    bus.publish("task_update", '{"id":"other"}', tenant_id="default")
     assert scoped.empty()
     bus.publish("task.created", '{"title":"visible"}', task_role="backend", tenant_id="a", task_id="id")
     bus.publish("task.created", '{"title":"overflow"}', task_role="backend", tenant_id="a", task_id="id")

@@ -583,3 +583,79 @@ def test_receipt_entry_omits_the_field_without_attachments(tmp_path: Path) -> No
     assert _run(tmp_path, task).ok
     entries = [entry for entry, _raw in LineageStore(tmp_path / ".sdd" / "lineage").read_log()]
     assert [e.attachment_digests for e in entries] == [None]
+
+
+def test_ingestion_enforces_the_byte_limit_before_issuing_a_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bernstein.core.tasks import artifact_completion
+
+    monkeypatch.setattr(artifact_completion, "MAX_ARTIFACT_BYTES", 4, raising=False)
+    task = _task(kind=ArtifactKind.BLOB, output_path="report.bin")
+    _write(tmp_path, "report.bin", "1234")
+    assert load_artifact(task, tmp_path) == b"1234"
+    _write(tmp_path, "report.bin", "12345")
+    with pytest.raises(ArtifactCompletionError, match="4-byte limit"):
+        load_artifact(task, tmp_path)
+    result = _run(tmp_path, task)
+    assert not result.ok and result.receipt is None
+
+
+def test_strict_artifact_policy_on_a_platform_without_anchoring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bernstein.core.persistence import anchored_read
+
+    task = _task(kind=ArtifactKind.BLOB, output_path="report.bin")
+    _write(tmp_path, "report.bin", "report")
+    monkeypatch.setattr(anchored_read, "CONTAINED_READ_SUPPORTED", False, raising=False)
+    monkeypatch.setenv("BERNSTEIN_STRICT_ARTIFACT_CONTAINMENT", "1")
+    with pytest.raises(ArtifactCompletionError, match="not supported"):
+        load_artifact(task, tmp_path)
+    monkeypatch.delenv("BERNSTEIN_STRICT_ARTIFACT_CONTAINMENT")
+    assert load_artifact(task, tmp_path) == b"report"
+
+
+@pytest.mark.parametrize(
+    ("metadata_change", "reason"),
+    [
+        ("link_count", "outside the task workdir"),
+        ("file_type", "not a regular file"),
+        ("modified_after_read", "changed while being read"),
+    ],
+)
+def test_descriptor_refusal_ends_completion_without_a_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metadata_change: str, reason: str
+) -> None:
+    """Report controlled metadata for one ordinary fixture file at the descriptor boundary."""
+    import os
+    import stat
+    from types import SimpleNamespace
+
+    task = _task(kind=ArtifactKind.DATASET, output_path="result.jsonl")
+    _write(tmp_path, "result.jsonl", "{}\n")
+    fixture = (tmp_path / "result.jsonl").stat()
+    real_fstat = os.fstat
+    observations = 0
+
+    def fixture_fstat(fd: int) -> os.stat_result | SimpleNamespace:
+        nonlocal observations
+        metadata = real_fstat(fd)
+        if (metadata.st_dev, metadata.st_ino) != (fixture.st_dev, fixture.st_ino):
+            return metadata
+        observations += 1
+        fields = ("st_dev", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+        result = SimpleNamespace(**{name: getattr(metadata, name) for name in fields})
+        if metadata_change == "link_count":
+            result.st_nlink = 2
+        elif metadata_change == "file_type":
+            result.st_mode = stat.S_IFIFO
+        elif observations > 1:
+            result.st_mtime_ns += 1
+        return result
+
+    monkeypatch.setattr(os, "fstat", fixture_fstat)
+    result = _run(tmp_path, task)
+    assert observations >= 1
+    assert not result.ok and result.receipt is None
+    assert any(reason in failure for failure in result.failures)

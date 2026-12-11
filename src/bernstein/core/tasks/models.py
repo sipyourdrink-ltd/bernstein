@@ -1234,6 +1234,7 @@ class AgentSession:
     runtime_backend: Literal["local", "openclaw"] = "local"
     bridge_session_key: str | None = None
     bridge_run_id: str | None = None
+    tenant_id: str | None = None
     transition_reason: TransitionReason | None = None
     abort_reason: AbortReason | None = None
     abort_detail: str = ""

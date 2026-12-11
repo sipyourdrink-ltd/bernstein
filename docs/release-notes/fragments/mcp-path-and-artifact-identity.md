@@ -1,0 +1,7 @@
+## Enforce MCP URL path-segment containment and authenticated task actor binding
+
+Hardens MCP task-server request routing and task-server principal attribution across artifact, claim-receipt, and mailbox endpoints.
+
+- Validates administrative `run_id` values (`^admin-[a-f0-9]{32}$` with control-character rejection), MCP Tasks extension `taskId` handles (`tasks/get`, `tasks/result`, `tasks/cancel`), and tool-level path segments (rejecting `.` and `..` dot-segments, query/fragment `server_url` bases, and verifying canonical `httpx.URL` paths) before issuing authenticated requests to the task server.
+- Resolves `POST /tasks/{task_id}/artifacts` claim-holder authorization and audit attribution strictly from `SSOAuthMiddleware`-bound credentials (`agent_identity`, `user`, `auth_claims`), forwarding `x-bernstein-agent-id` from `bernstein_post_artifact` only when no bearer credential is configured for local auth-disabled development.
+- **Breaking / migration:** On authenticated servers, `claimer_id` on `POST /tasks/claim-receipt`, `poster` on `POST /tasks/{task_id}/artifacts`, and `sender` on `POST /tasks/{task_id}/messages` must match the caller's authenticated principal (`agent_identity.id`/`session_id`, SSO `user.id`/`email`, JWT `agent_id`/`sub`, or `"operator"` for the legacy static bearer token). Fleet-shared cluster credentials are refused (`403`) on per-agent claim-receipt and mailbox endpoints.

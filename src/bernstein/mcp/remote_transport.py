@@ -42,6 +42,7 @@ from bernstein.mcp.approval_gate import (
     refusal_payload,
 )
 from bernstein.mcp.capability import package_repo_url, package_version
+from bernstein.mcp.input_validation import build_contained_server_url, validate_url_path_segment
 from bernstein.mcp.streaming import InFlightRegistry, cancelled_envelope
 
 if TYPE_CHECKING:
@@ -1317,18 +1318,20 @@ class StreamableHTTPTransport:
             return self._shutdown_tool(arguments)
 
         if name == "bernstein_approve":
-            task_id = arguments["task_id"]
+            task_id = str(arguments["task_id"])
+            safe_task_id = validate_url_path_segment(task_id, field_name="task_id")
+            build_contained_server_url(self._server_url, "tasks", safe_task_id, "complete")
             note = arguments.get("note", "Approved via MCP")
             # The gate is the same one the in-process server enforces: read
             # the task first and refuse anything that is not holding a
             # finished result for sign-off, so the remote transport is not a
             # way around it.
-            raw_task = await self._proxy_get(f"/tasks/{task_id}")
+            raw_task = await self._proxy_get(f"/tasks/{safe_task_id}")
             current_status = str(json.loads(raw_task).get("status") or "")
             if not is_approvable(current_status):
                 return json.dumps(refusal_payload(task_id, current_status), indent=2)
             return await self._proxy_post(
-                f"/tasks/{task_id}/complete",
+                f"/tasks/{safe_task_id}/complete",
                 {"result_summary": note},
             )
 
@@ -1337,13 +1340,15 @@ class StreamableHTTPTransport:
             # reports the result of a task it holds, and a task that is
             # waiting on its subtasks or whose worker is gone is refused
             # rather than marked done on request.
-            task_id = arguments["task_id"]
-            raw_task = await self._proxy_get(f"/tasks/{task_id}")
+            task_id = str(arguments["task_id"])
+            safe_task_id = validate_url_path_segment(task_id, field_name="task_id")
+            build_contained_server_url(self._server_url, "tasks", safe_task_id, "complete")
+            raw_task = await self._proxy_get(f"/tasks/{safe_task_id}")
             current_status = str(json.loads(raw_task).get("status") or "")
             if not is_worker_completable(current_status):
                 return json.dumps(completion_refusal_payload(task_id, current_status), indent=2)
             return await self._proxy_post(
-                f"/tasks/{task_id}/complete",
+                f"/tasks/{safe_task_id}/complete",
                 {"result_summary": arguments["result_summary"]},
             )
 
@@ -1376,8 +1381,9 @@ class StreamableHTTPTransport:
             return self._shutdown_tool(arguments)
 
         # bernstein_create_subtask
+        safe_parent_sub = validate_url_path_segment(str(arguments["parent_task_id"]), field_name="parent_task_id")
         payload_sub: dict[str, Any] = {
-            "parent_task_id": arguments["parent_task_id"],
+            "parent_task_id": safe_parent_sub,
             "title": arguments["goal"][:120],
             "description": arguments["goal"],
             "role": arguments.get("role", "auto"),
@@ -1437,7 +1443,7 @@ class StreamableHTTPTransport:
         endpoint = "/tasks"
         parent = arguments.get("parent_task_id")
         if parent:
-            payload["parent_task_id"] = parent
+            payload["parent_task_id"] = validate_url_path_segment(str(parent), field_name="parent_task_id")
             endpoint = "/tasks/self-create"
         return await self._proxy_post(endpoint, payload)
 
@@ -1451,10 +1457,13 @@ class StreamableHTTPTransport:
         from bernstein.mcp.server import _CANCELLABLE_STATUSES  # pyright: ignore[reportPrivateUsage]
 
         task_id = str(arguments.get("task_id", ""))
+        safe_task_id = validate_url_path_segment(task_id, field_name="task_id")
+        task_url = build_contained_server_url(self._server_url, "tasks", safe_task_id)
+        cancel_url = build_contained_server_url(self._server_url, "tasks", safe_task_id, "cancel")
         reason = str(arguments.get("reason", ""))
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
             read = await client.get(
-                f"{self._server_url}/tasks/{task_id}",
+                task_url,
                 headers=_task_server_auth_headers(),
             )
             if read.status_code == 404:
@@ -1477,13 +1486,13 @@ class StreamableHTTPTransport:
                     }
                 )
             resp = await client.post(
-                f"{self._server_url}/tasks/{task_id}/cancel",
+                cancel_url,
                 json={"reason": reason},
                 headers=_task_server_auth_headers(),
             )
             if resp.status_code == 409:
                 reread = await client.get(
-                    f"{self._server_url}/tasks/{task_id}",
+                    task_url,
                     headers=_task_server_auth_headers(),
                 )
                 moved = str(reread.json().get("status") or "unknown") if reread.is_success else "unknown"

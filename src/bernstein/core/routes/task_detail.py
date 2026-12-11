@@ -176,7 +176,11 @@ async def task_log_stream(request: Request, task_id: str) -> StreamingResponse:
     after the task completes or ``_MAX_IDLE_TICKS`` seconds of no new data.
     """
     store = _get_store(request)
-    task = store.get_task(task_id)
+    cached_task = getattr(getattr(request, "state", None), "_tenant_gate_addressed_task", None)
+    if isinstance(cached_task, tuple) and len(cached_task) == 2 and cached_task[0] == task_id:
+        task = cached_task[1]
+    else:
+        task = store.get_task(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found")
 
