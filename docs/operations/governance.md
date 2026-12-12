@@ -27,6 +27,8 @@ the run's spine so the record and its anchor share one root.
 
 ## Access control (RBAC)
 
+<div class="bn-illustrated" markdown>
+
 `decide_access` resolves a subject's IDP groups to a role via a **signed
 `RoleBindings`** (IDP-group -> role, role -> permissions), then projects the
 role's permissions onto the requested action. When the role grants the action
@@ -34,6 +36,12 @@ the verdict is `allow`; otherwise a signed `deny` record is written. A denied
 action is still a signed, anchored record - not merely a log line. When a
 subject's groups map to more than one role, the highest-privilege role wins
 (`admin` > `operator` > `viewer`).
+
+<figure class="syd-illustration syd-illustration--callout" markdown>
+  ![A gryphon checks a snail's sealed invitation at the garden gate.](../assets/illustrations/gryphon.svg){ width="1448" height="1086" loading=lazy decoding=async }
+</figure>
+
+</div>
 
 ## Budgets
 

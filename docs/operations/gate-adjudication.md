@@ -11,11 +11,19 @@ bernstein gate verify <run_id> --inputs inputs.json [--workdir DIR]
 
 ## Why
 
+<div class="bn-illustrated" markdown>
+
 A gate decision historically left no attestable record of what the checker
 or panel actually saw. `bernstein gate verify` recomputes the inputs hash
 from the claimed inputs and confirms the recorded panel saw exactly those
 inputs, then confirms the record is still anchored in a spine that itself
 verifies.
+
+<figure class="syd-illustration syd-illustration--callout" markdown>
+  ![One gardener paints a check mark over a cross while another holds the original results.](../assets/illustrations/gardeners.svg){ width="1448" height="1086" loading=lazy decoding=async }
+</figure>
+
+</div>
 
 ## What a record binds
 
