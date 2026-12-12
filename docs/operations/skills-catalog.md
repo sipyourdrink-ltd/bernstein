@@ -212,9 +212,10 @@ revocations cached there keep applying across the upgrade.
 
 `bernstein skills catalog sync` recomputes the on-disk content digest
 for every installed catalog skill and reports rows that do not match the
-lockfile. Drift indicates either a manual edit under
-`.bernstein/skills/<name>/` or an upstream rewrite; either is
-operator-actionable, never silently re-installed.
+lockfile. It reports changes to installed files, including manual edits under
+`.bernstein/skills/<name>/`. If a replay is refused because an upstream
+manifest changed, contact the catalog publisher to check the change. The
+sync command only compares installed files with the lockfile.
 
 ## Agent Plugins directory installs (#3772)
 
