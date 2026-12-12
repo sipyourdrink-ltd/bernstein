@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "source": "sipyourdrink-ltd/design",
+  "ref": "2ada0501d64d89862822fe046404fade586e1503",
+  "hygienePaths": [
+    "docs/stylesheets/illustrations.css",
+    "design.lock.json"
+  ],
+  "excludePaths": [],
+  "files": {
+    "docs/stylesheets/illustrations.css": {
+      "upstream": "v1/targets/css/illustrations.css",
+      "sha256": "0289654a9cbd2eb9ec86c7b3a3fb82805554433ff71acb075c2ea610a4845d26"
+    }
+  }
+}
