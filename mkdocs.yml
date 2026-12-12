@@ -57,6 +57,7 @@ theme:
     repo: fontawesome/brands/github
 
 extra_css:
+  - stylesheets/illustrations.css
   - stylesheets/extra.css
 
 extra:

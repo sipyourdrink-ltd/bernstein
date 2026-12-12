@@ -166,52 +166,50 @@ export function DiffFileView({
       className="overflow-hidden rounded-md border border-border-subtle bg-card"
       aria-label={`Diff for ${file.path}`}
     >
-      <header
-        className={cn(
-          'flex items-center gap-2 border-b border-border-subtle bg-muted/40 px-2.5 py-1.5',
-        )}
-      >
+      <header className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-2 gap-y-1.5 border-b border-border-subtle bg-muted/40 px-2.5 py-1.5">
         <button
           type="button"
           onClick={onToggleCollapse}
-          className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-meta-foreground transition-colors hover:bg-muted hover:text-foreground"
+          className="inline-flex size-6 items-center justify-center rounded-sm text-meta-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent"
           aria-expanded={!collapsed}
           aria-label={collapsed ? `Expand ${file.path}` : `Collapse ${file.path}`}
         >
           {collapsed ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
         </button>
-        <span
-          className={cn(
-            'inline-flex h-4 items-center rounded-sm border px-1.5 font-mono text-[9.5px] uppercase tracking-tight',
-            statusToneClass(file),
+        <div className="min-w-0 self-center [overflow-wrap:anywhere]">
+          {file.old_path && file.old_path !== file.path && (
+            <span
+              className="block font-mono text-[10.5px] text-meta-foreground"
+              title={`Renamed from ${file.old_path}`}
+            >
+              {file.old_path}
+              <span className="ml-1.5 text-meta-foreground/60">→</span>
+            </span>
           )}
-        >
-          {file.status}
-        </span>
-        {file.old_path && file.old_path !== file.path && (
           <span
-            className="truncate font-mono text-[10.5px] text-meta-foreground"
-            title={`Renamed from ${file.old_path}`}
+            className="block font-mono text-[11.5px] text-foreground"
+            title={file.path}
           >
-            {file.old_path}
-            <span className="mx-1.5 text-meta-foreground/60">→</span>
+            {file.path}
           </span>
-        )}
-        <span
-          className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-foreground"
-          title={file.path}
-        >
-          {file.path}
-        </span>
-        {file.language && (
-          <span className="hidden shrink-0 rounded-sm bg-card px-1.5 py-px font-mono text-[9.5px] uppercase tracking-tight text-meta-foreground sm:inline-block">
-            {file.language}
+        </div>
+        <div className="col-start-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10.5px]">
+          <span
+            className={cn(
+              'inline-flex min-h-4 items-center whitespace-nowrap rounded-sm border px-1.5 py-px text-[9.5px] uppercase tracking-tight',
+              statusToneClass(file),
+            )}
+          >
+            {file.status}
           </span>
-        )}
-        <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px]">
-          {counts.additions && <span className="text-success">{counts.additions}</span>}
-          {counts.deletions && <span className="text-destructive">{counts.deletions}</span>}
-        </span>
+          {file.language && (
+            <span className="hidden whitespace-nowrap rounded-sm bg-card px-1.5 py-px text-[9.5px] uppercase tracking-tight text-meta-foreground sm:inline-block">
+              {file.language}
+            </span>
+          )}
+          {counts.additions && <span className="whitespace-nowrap text-success">{counts.additions}</span>}
+          {counts.deletions && <span className="whitespace-nowrap text-destructive">{counts.deletions}</span>}
+        </div>
       </header>
       {!collapsed && (
         <div className="overflow-x-auto">

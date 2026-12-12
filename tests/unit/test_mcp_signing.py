@@ -476,8 +476,8 @@ class TestEnforceMCPServerLoad:
                 policy=policy,
             )
         assert exc.value.verdict == VerificationVerdict.UNSIGNED
-        # Remediation message must cite the verify CLI verb
-        assert "bernstein mcp verify" in str(exc.value)
+        assert "Get a signed bundle from a trusted publisher" in str(exc.value)
+        assert "bernstein mcp verify" not in str(exc.value)
 
     def test_unsigned_warn_only_logs_and_counts(self, caplog: pytest.LogCaptureFixture) -> None:
         """(c) Unsigned server in warn-only mode → log + counter tick."""

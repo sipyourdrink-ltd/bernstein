@@ -69,7 +69,7 @@ export default function Settings() {
   const dirty = tokenInput.trim() !== savedToken;
 
   return (
-    <div className="max-w-3xl p-6">
+    <div className="max-w-3xl p-4 md:p-6">
       <header className="mb-6">
         <h1 className="text-2xl font-semibold">Settings</h1>
         <p className="mt-1 text-sm text-muted-foreground">
@@ -80,7 +80,7 @@ export default function Settings() {
       </header>
 
       {/* Theme ------------------------------------------------------------ */}
-      <section className="mb-6 rounded-md border border-border bg-card p-5">
+      <section className="mb-6 rounded-md border border-border bg-card p-4 md:p-5">
         <h2 className="text-base font-medium text-foreground">Theme</h2>
         <p className="mt-1 text-sm text-muted-foreground">
           Pick a colour scheme. <span className="font-mono">System</span>{' '}
@@ -118,28 +118,29 @@ export default function Settings() {
       </section>
 
       {/* Auth token ------------------------------------------------------- */}
-      <section className="mb-6 rounded-md border border-border bg-card p-5">
+      <section className="mb-6 rounded-md border border-border bg-card p-4 md:p-5">
         <h2 className="text-base font-medium text-foreground">Auth token</h2>
         <p className="mt-1 text-sm text-muted-foreground">
           Bearer token for <code className="font-mono text-xs">/api/v1</code>.
           Stored only in this browser's localStorage. Cleared automatically on
           a 401 response.
         </p>
-        <div className="mt-4 flex items-center gap-2">
-          <div className="relative flex-1">
+        <div className="mt-4 flex items-center gap-2 max-sm:flex-wrap">
+          <div className="relative min-w-0 flex-1 max-sm:basis-full">
             <input
               type={reveal ? 'text' : 'password'}
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
+              aria-label="Auth token"
               placeholder="paste token…"
               spellCheck={false}
               autoComplete="off"
-              className="w-full rounded-md border border-border bg-background px-3 py-2 pr-10 font-mono text-[12.5px] text-foreground outline-none focus:border-foreground"
+              className="w-full rounded-md border border-border bg-background px-3 py-2 pr-11 font-mono text-base sm:text-[12.5px] max-sm:h-11 text-foreground outline-none focus:border-foreground"
             />
             <button
               type="button"
               onClick={() => setReveal((v) => !v)}
-              className="absolute right-1.5 top-1/2 grid size-7 -translate-y-1/2 place-items-center rounded-sm text-muted-foreground hover:bg-secondary hover:text-foreground"
+              className="absolute right-1.5 top-1/2 grid size-7 max-sm:right-0 max-sm:size-11 -translate-y-1/2 place-items-center rounded-sm text-muted-foreground hover:bg-secondary hover:text-foreground"
               aria-label={reveal ? 'Hide token' : 'Show token'}
             >
               {reveal ? (
@@ -153,7 +154,7 @@ export default function Settings() {
             type="button"
             onClick={handleSaveToken}
             disabled={!dirty}
-            className="rounded-md border border-foreground bg-foreground px-3 py-2 text-sm font-medium text-background transition-colors hover:bg-foreground/90 disabled:opacity-50"
+            className="max-sm:min-h-11 max-sm:flex-1 rounded-md border border-foreground bg-foreground px-3 py-2 text-sm font-medium text-background transition-colors hover:bg-foreground/90 disabled:opacity-50"
           >
             Save
           </button>
@@ -161,7 +162,7 @@ export default function Settings() {
             type="button"
             onClick={handleClearToken}
             disabled={!savedToken && !tokenInput}
-            className="grid size-9 place-items-center rounded-md border border-border bg-secondary text-muted-foreground hover:text-destructive disabled:opacity-50"
+            className="grid size-9 max-sm:size-11 place-items-center rounded-md border border-border bg-secondary text-muted-foreground hover:text-destructive disabled:opacity-50"
             aria-label="Clear token"
             title="Clear stored token"
           >
@@ -176,13 +177,13 @@ export default function Settings() {
       </section>
 
       {/* Fleet mode ------------------------------------------------------- */}
-      <section className="mb-6 rounded-md border border-border bg-card p-5">
+      <section className="mb-6 rounded-md border border-border bg-card p-4 md:p-5">
         <h2 className="text-base font-medium text-foreground">Fleet mode</h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          Mirror of the topbar toggle. Switches between a single installation
-          view and the multi-project fleet supervisor.
+          Switch between a single installation and the multi-project fleet
+          supervisor.
         </p>
-        <label className="mt-4 inline-flex cursor-pointer items-center gap-3">
+        <label className="mt-4 inline-flex max-sm:min-h-11 cursor-pointer items-center gap-3">
           <input
             type="checkbox"
             checked={fleetMode}
@@ -197,8 +198,7 @@ export default function Settings() {
           </span>
         </label>
         <p className="mt-2 text-[11px] text-muted-foreground">
-          Note: AppShell reads this flag once at mount. Reload the page after
-          toggling for the topbar control to reflect the new value.
+          Reload the page after changing this setting to update the navigation.
         </p>
       </section>
 

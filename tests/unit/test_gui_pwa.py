@@ -8,8 +8,10 @@ onboarding URL composer.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
+import zlib
 from pathlib import Path
 
 import pytest
@@ -31,6 +33,7 @@ from bernstein.gui.pwa import (
     new_auth_issue,
     new_auth_token,
     new_passphrase,
+    render_icon_png,
 )
 
 # ---------------------------------------------------------------------------
@@ -204,6 +207,94 @@ def test_service_worker_precaches_the_manifest_icons() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Legacy PNG renderer
+# ---------------------------------------------------------------------------
+
+
+def test_icon_192_starts_with_png_signature() -> None:
+    assert render_icon_png(192).startswith(_PNG_SIG)
+
+
+def test_icon_512_starts_with_png_signature() -> None:
+    assert render_icon_png(512).startswith(_PNG_SIG)
+
+
+def test_icon_ihdr_records_correct_dimensions() -> None:
+    blob = render_icon_png(64)
+    # IHDR width/height are at byte offsets 16..24 (8 sig + 4 length + 4 type)
+    width = int.from_bytes(blob[16:20], "big")
+    height = int.from_bytes(blob[20:24], "big")
+    assert width == 64
+    assert height == 64
+
+
+def test_icon_chunks_have_iend_terminator() -> None:
+    assert render_icon_png(32).endswith(b"IEND\xaeB`\x82")
+
+
+def test_icon_idat_decompresses_to_expected_size() -> None:
+    size = 32
+    blob = render_icon_png(size)
+    # find the IDAT chunk: scan for the b"IDAT" tag after sig.
+    idx = blob.index(b"IDAT")
+    length = int.from_bytes(blob[idx - 4 : idx], "big")
+    payload = blob[idx + 4 : idx + 4 + length]
+    raw = zlib.decompress(payload)
+    # 1 filter byte + size*3 RGB bytes per row, size rows.
+    assert len(raw) == size * (1 + size * 3)
+
+
+def test_icon_rejects_zero_size() -> None:
+    with pytest.raises(ValueError):
+        render_icon_png(0)
+
+
+def test_icon_rejects_negative_size() -> None:
+    with pytest.raises(ValueError):
+        render_icon_png(-1)
+
+
+def test_icon_default_colours_render_dark_background() -> None:
+    blob = render_icon_png(8)
+    # decode the first pixel after the filter byte; it should equal the bg
+    # colour (top-left corner is outside the hexagon for size 8).
+    idx = blob.index(b"IDAT")
+    length = int.from_bytes(blob[idx - 4 : idx], "big")
+    raw = zlib.decompress(blob[idx + 4 : idx + 4 + length])
+    # row 0: filter byte at raw[0], pixel 0 at raw[1:4]
+    r, g, b = raw[1], raw[2], raw[3]
+    assert (r, g, b) == (19, 19, 15)  # the dark ``bg`` design token, #13130F
+
+
+def test_icon_custom_background_colour_applied() -> None:
+    blob = render_icon_png(8, bg=(200, 50, 0))
+    idx = blob.index(b"IDAT")
+    length = int.from_bytes(blob[idx - 4 : idx], "big")
+    raw = zlib.decompress(blob[idx + 4 : idx + 4 + length])
+    r, g, b = raw[1], raw[2], raw[3]
+    assert (r, g, b) == (200, 50, 0)
+
+
+def test_icon_decodes_via_pillow_when_available() -> None:
+    # Optional smoke test: if pillow is installed, the icon must round-trip.
+    PIL = pytest.importorskip("PIL.Image")
+    img = PIL.open(io.BytesIO(render_icon_png(48)))
+    assert img.size == (48, 48)
+
+
+def test_icon_custom_palette_at_nonstandard_size() -> None:
+    bg, fg = (1, 2, 3), (230, 240, 250)
+    blob = render_icon_png(37, bg=bg, fg=fg)
+    assert blob[16:24] == (37).to_bytes(4, "big") * 2
+    idx = blob.index(b"IDAT")
+    length = int.from_bytes(blob[idx - 4 : idx], "big")
+    raw = zlib.decompress(blob[idx + 4 : idx + 4 + length])
+    stride = 1 + 37 * 3
+    pixels = {raw[i : i + 3] for row in range(37) for i in range(row * stride + 1, (row + 1) * stride, 3)}
+    assert pixels == {bytes(bg), bytes(fg)}
+
+
+# ---------------------------------------------------------------------------
 # Auth token + passphrase
 # ---------------------------------------------------------------------------
 
@@ -343,6 +434,7 @@ def test_module_re_exports_public_surface() -> None:
     assert hasattr(pwa, "SERVICE_WORKER_JS")
     assert hasattr(pwa, "OFFLINE_HTML")
     assert hasattr(pwa, "ICON_FILES")
+    assert hasattr(pwa, "render_icon_png")
     assert hasattr(pwa, "new_auth_token")
     assert hasattr(pwa, "new_passphrase")
     assert hasattr(pwa, "new_auth_issue")

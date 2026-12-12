@@ -330,8 +330,8 @@ export default function Approvals() {
 
   if (queueQ.isLoading) {
     return (
-      <div className="grid h-full grid-cols-1 overflow-hidden md:grid-cols-[440px_1fr]">
-        <div className="flex flex-col border-b border-border bg-secondary p-4 md:border-b-0 md:border-r">
+      <div className="grid h-full grid-cols-1 overflow-hidden lg:grid-cols-[min(440px,42%)_minmax(0,1fr)] max-lg:block max-lg:overflow-auto">
+        <div className="flex flex-col border-b border-border bg-secondary p-4 lg:border-b-0 lg:border-r">
           <SectionLabel className="mb-3">Approvals queue</SectionLabel>
           <LoadingState rows={5} />
         </div>
@@ -364,11 +364,11 @@ export default function Approvals() {
       : 0;
 
   return (
-    <div className="grid h-full grid-cols-1 overflow-hidden md:grid-cols-[440px_1fr]">
-      {/* LEFT - queue list. On narrow viewports we stack and cap height so the
-          selected approval still gets screen real estate below. */}
-      <aside className="flex max-h-[40vh] flex-col overflow-hidden border-b border-border bg-secondary md:max-h-none md:border-b-0 md:border-r">
-        <header className="px-[18px] pb-3 pt-[18px]">
+    <div className="grid h-full grid-cols-1 overflow-hidden lg:grid-cols-[min(440px,42%)_minmax(0,1fr)] max-lg:block max-lg:overflow-auto">
+      {/* Only the list is capped on small screens. Keep the decision and full diff
+          together in the main scroll flow, including when the phone is rotated. */}
+      <aside className="flex min-w-0 flex-col overflow-hidden border-b border-border bg-secondary lg:border-b-0 lg:border-r">
+        <header className="px-[18px] pb-3 pt-[18px] max-lg:flex max-lg:flex-wrap max-lg:items-baseline max-lg:justify-between max-lg:gap-x-3 max-lg:px-4 max-lg:py-3">
           <h2 ref={queueHeading} tabIndex={-1} className="text-h2 text-foreground">Approvals queue</h2>
           <div className="mt-1 text-[12px] text-muted-foreground">
             <span className="font-mono tabular-nums">{pending.length}</span> pending
@@ -382,7 +382,7 @@ export default function Approvals() {
             )}
           </div>
         </header>
-        <div className="flex-1 overflow-auto">
+        <div className="min-h-0 overflow-auto lg:flex-1 max-lg:max-h-[max(8rem,28dvh)]">
           {pending.length === 0 ? (
             <div className="p-4">
               <EmptyState
@@ -403,6 +403,7 @@ export default function Approvals() {
                   key={approval.id}
                   approval={approval}
                   selected={approval.id === selectedId}
+                  canDecide={!readOnly && !isResolving && Boolean(approval.nonce)}
                   waitS={waitSeconds(approval.created_at, now)}
                   onClick={() => setSelectedId(approval.id)}
                 />
@@ -413,7 +414,13 @@ export default function Approvals() {
       </aside>
 
       {/* RIGHT - selected approval */}
-      <section className="flex flex-col gap-3.5 overflow-auto px-[22px] py-[18px]">
+      <section
+        aria-label="Selected approval"
+        className={cn(
+          'flex min-w-0 flex-col gap-3.5 overflow-auto px-[22px] py-[18px] max-lg:overflow-visible max-lg:p-4',
+          !selected && 'max-lg:hidden',
+        )}
+      >
         {selected ? (
           <SelectedApproval
             approval={selected}
@@ -433,7 +440,7 @@ export default function Approvals() {
       <div
         aria-live={toast?.kind === 'error' ? 'assertive' : 'polite'}
         role={toast?.kind === 'error' ? 'alert' : 'status'}
-        className="pointer-events-none fixed bottom-10 right-6 z-50"
+        className="pointer-events-none fixed bottom-10 right-6 z-50 max-lg:inset-x-4 max-lg:[overflow-wrap:anywhere]"
       >
         {toast && (
           <div
@@ -459,11 +466,12 @@ export default function Approvals() {
 interface QueueRowProps {
   approval: QueuedApproval;
   selected: boolean;
+  canDecide: boolean;
   waitS: number;
   onClick: () => void;
 }
 
-function QueueRow({ approval, selected, waitS, onClick }: QueueRowProps) {
+function QueueRow({ approval, selected, canDecide, waitS, onClick }: QueueRowProps) {
   const target = approvalTarget(approval);
   // Keep the selected request visible when the queue changes.
   const buttonRef = useRef<HTMLButtonElement | null>(null);
@@ -481,7 +489,7 @@ function QueueRow({ approval, selected, waitS, onClick }: QueueRowProps) {
         type="button"
         data-approval-id={approval.id}
         aria-current={selected ? 'true' : undefined}
-        aria-keyshortcuts={selected ? 'ArrowUp ArrowDown A D' : 'ArrowUp ArrowDown'}
+        aria-keyshortcuts={selected && canDecide ? 'ArrowUp ArrowDown A D' : 'ArrowUp ArrowDown'}
         onClick={onClick}
         className={cn(
           'group flex w-full items-start justify-between gap-2.5 border-b border-border-subtle px-4 py-3 text-left transition-colors',
@@ -492,23 +500,23 @@ function QueueRow({ approval, selected, waitS, onClick }: QueueRowProps) {
         )}
       >
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 [overflow-wrap:anywhere]">
             <span className="rounded-sm border border-border-subtle bg-surface-raised px-1.5 py-px font-mono text-[11px] font-medium text-foreground">
               {approval.tool_name}
             </span>
-            <Pill kind="ghost">{approval.agent_role}</Pill>
+            <Pill kind="ghost" className="max-w-full">{approval.agent_role}</Pill>
           </div>
-          <div className="mt-1.5 truncate font-mono text-[11.5px] text-foreground">
+          <div className="mt-1.5 truncate font-mono text-[11.5px] text-foreground max-lg:text-[12px]">
             {target}
           </div>
           <div className="mt-1.5 flex items-center gap-2.5">
-            <span className="font-mono text-[10.5px] text-meta-foreground">
+            <span className="font-mono text-[10.5px] text-meta-foreground [overflow-wrap:anywhere] max-lg:text-[11px]">
               {approval.session_id}
             </span>
           </div>
         </div>
         <div className="shrink-0 text-right">
-          <div className="mt-1.5 font-mono text-[10.5px] tabular-nums text-meta-foreground">
+          <div className="mt-1.5 font-mono text-[10.5px] tabular-nums text-meta-foreground max-lg:text-[11px]">
             {formatDuration(waitS, 's')}
           </div>
         </div>
@@ -551,12 +559,12 @@ function SelectedApproval({
   return (
     <>
       {/* Header */}
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex items-start justify-between gap-4 max-xl:flex-col max-xl:gap-1.5 [overflow-wrap:anywhere]">
         <div className="min-w-0">
           <div className="font-mono text-[11px] uppercase tracking-[0.1em] text-meta-foreground">
             APPROVAL · {approval.id}
           </div>
-          <div className="mt-1 flex flex-wrap items-center gap-2.5 text-h2 text-foreground">
+          <div className="mt-1 flex flex-wrap items-center gap-2.5 text-h2 text-foreground max-lg:gap-y-1">
             <span>{approval.tool_name}</span>
             <span className="text-[14px] font-normal text-meta-foreground">
               requested by
@@ -566,11 +574,11 @@ function SelectedApproval({
             </span>
           </div>
           <div className="mt-1.5 font-mono text-[12px] text-muted-foreground">
-            <span className="truncate">{target}</span>
+            {target}
           </div>
         </div>
-        <div className="shrink-0 text-right">
-          <div className="mt-1.5 font-mono text-[11px] tabular-nums text-meta-foreground">
+        <div className="shrink-0 text-right max-xl:text-left">
+          <div className="mt-1.5 font-mono text-[11px] tabular-nums text-meta-foreground max-xl:mt-0">
             waiting {formatDuration(waitS, 's')} · expires after {formatDuration(approval.ttl_seconds, 's')}
           </div>
         </div>
@@ -578,7 +586,7 @@ function SelectedApproval({
 
       {/* Why? card */}
       <div className="rounded-md border border-border bg-card p-3.5">
-        <div className="mb-2 flex items-center gap-2">
+        <div className="mb-2 flex items-center gap-2 max-lg:flex-wrap">
           <ShieldCheck className="size-3.5 text-foreground" strokeWidth={1.5} />
           <span className="text-body-md text-foreground">Why this needs review</span>
           <span className="flex-1" />
@@ -590,7 +598,7 @@ function SelectedApproval({
           {reasons.map((r, i) => (
             <li
               key={i}
-              className="flex items-start gap-2 text-[12.5px] text-foreground"
+              className="flex items-start gap-2 text-[12.5px] text-foreground [overflow-wrap:anywhere]"
             >
               <span className="pt-1.5">
                 <StatusDot kind={REASON_DOT_KIND[r.severity ?? 'info']} />
@@ -602,9 +610,9 @@ function SelectedApproval({
       </div>
 
       {/* Diff card */}
-      <div className="overflow-hidden rounded-md border border-border bg-card">
+      <div className="shrink-0 overflow-hidden rounded-md border border-border bg-card">
         <div className="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-surface-raised px-3.5 py-2.5">
-          <div className="font-mono text-[11.5px] text-foreground">
+          <div className="font-mono text-[11.5px] text-foreground [overflow-wrap:anywhere]">
             {filename}
             {diffPayload.kind === 'diff' ? (
               <span className="ml-2.5 tabular-nums text-meta-foreground">
@@ -627,7 +635,8 @@ function SelectedApproval({
           </div>
         ) : (
           <pre
-            className="m-0 max-h-[240px] overflow-auto bg-background px-3.5 py-2.5 font-mono text-log text-foreground"
+            tabIndex={0}
+            className="m-0 max-h-[240px] overflow-auto bg-background px-3.5 py-2.5 font-mono text-log text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring max-lg:whitespace-pre-wrap max-lg:[overflow-wrap:anywhere]"
             aria-label={diffPayload.kind === 'diff' ? 'Approval diff' : 'Approval tool args'}
           >
             {diffPayload.text.split('\n').map((line, i) => (
@@ -654,7 +663,7 @@ function SelectedApproval({
 
       {/* Action bar */}
       <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-card p-3">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 max-lg:w-full max-lg:[&>button]:min-h-11 max-lg:[&>button]:flex-1 max-lg:[&>button]:justify-center max-lg:[&>button]:whitespace-nowrap">
           <button
             type="button"
             disabled={disabled}
@@ -696,17 +705,19 @@ function SelectedApproval({
             This request has no approval nonce. Reload the queue before deciding.
           </p>
         )}
-        <div className="font-mono text-[10.5px] text-meta-foreground">
-          With the selected queue row focused:{' '}
-          <kbd className="mr-1 rounded-sm border border-border-subtle px-1.5 py-px">
-            A
-          </kbd>
-          = approve ·{' '}
-          <kbd className="mx-1 rounded-sm border border-border-subtle px-1.5 py-px">
-            D
-          </kbd>
-          = deny
-        </div>
+        {!disabled && (
+          <div className="font-mono text-[10.5px] text-meta-foreground">
+            With the selected queue row focused:{' '}
+            <kbd className="mr-1 rounded-sm border border-border-subtle px-1.5 py-px">
+              A
+            </kbd>
+            = approve ·{' '}
+            <kbd className="mx-1 rounded-sm border border-border-subtle px-1.5 py-px">
+              D
+            </kbd>
+            = deny
+          </div>
+        )}
       </div>
     </>
   );

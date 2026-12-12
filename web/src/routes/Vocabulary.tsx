@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
 import {
   EmptyState,
   ErrorState,
@@ -82,7 +82,33 @@ function isHslToken(value: string): boolean {
   return /^-?[\d.]+(?:deg)?\s+-?[\d.]+%\s+-?[\d.]+%(?:\s*\/\s*-?[\d.]+%)?$/.test(value);
 }
 
+function TokenPreview({ name, value }: CssToken) {
+  const hsl = isHslToken(value);
+  if (hsl || /^#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i.test(value)) {
+    const background = hsl ? `hsl(var(${name}))` : `var(${name})`;
+    return <div data-token-preview="color" className="mb-3 h-14 rounded-sm border border-border-subtle" style={{ background }} />;
+  }
+  return (
+    <div data-token-preview="value" className="mb-3 flex h-14 items-center rounded-sm border border-border-subtle bg-muted px-3">
+      <div className="h-7 w-full bg-foreground" style={{ borderRadius: `var(${name})` }} />
+    </div>
+  );
+}
+
+function subscribeToTheme(onChange: () => void) {
+  const observer = new MutationObserver(onChange);
+  observer.observe(document.documentElement, { attributeFilter: ['class', 'data-theme'] });
+  return () => observer.disconnect();
+}
+
+function readRootTheme() {
+  const root = document.documentElement;
+  return `${root.classList.contains('dark')}:${root.dataset.theme}`;
+}
+
 function useCssTokens(): CssToken[] {
+  // ThemeProvider applies the dashboard class and studio attribute after render.
+  const theme = useSyncExternalStore(subscribeToTheme, readRootTheme, () => '');
   return useMemo(() => {
     if (typeof document === 'undefined') return [];
     const rootStyle = getComputedStyle(document.documentElement);
@@ -90,7 +116,7 @@ function useCssTokens(): CssToken[] {
       document.styleSheets,
       (name) => rootStyle.getPropertyValue(name),
     );
-  }, []);
+  }, [theme]);
 }
 
 const statusKinds = ['running', 'queued', 'stalled', 'failed', 'done', 'merging', 'idle'] as const;
@@ -115,13 +141,7 @@ export function VocabularyContent({ tokens }: { tokens: CssToken[] }) {
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {tokens.map((token) => (
               <article key={token.name} data-token={token.name} className="rounded-md border border-border bg-card p-3">
-                {isHslToken(token.value) ? (
-                  <div data-token-preview="color" className="mb-3 h-14 rounded-sm border border-border-subtle" style={{ background: `hsl(var(${token.name}))` }} />
-                ) : (
-                  <div data-token-preview="value" className="mb-3 flex h-14 items-center rounded-sm border border-border-subtle bg-muted px-3">
-                    <div className="h-7 w-full bg-foreground" style={{ borderRadius: `var(${token.name})` }} />
-                  </div>
-                )}
+                <TokenPreview {...token} />
                 <code className="block text-body-md text-foreground">{token.name}</code>
                 <code className="mt-1 block text-log text-muted-foreground">{token.value}</code>
               </article>

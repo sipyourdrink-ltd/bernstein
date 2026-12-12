@@ -10,7 +10,7 @@ that commit on GitHub.
 | Data | Tasks, agents, merges, the review board and the audit chain come from the run itself; approvals, 24 h of cost history, one mission and one fleet project are seeded at start |
 | Writes | Refused with 405 (`BERNSTEIN_READONLY=1`); only the in-container orchestrator holds a writer token |
 | Agents / provider keys | Mock agents only; no provider key is read and no model is called |
-| Lifetime | State lives in tmpfs. The supervisor exits after `DEMO_RESET_AFTER_S` (6 h) or `DEMO_MAX_TASKS` (400) and the restart policy brings up a fresh board |
+| Lifetime | State lives in tmpfs. The supervisor exits after `DEMO_RESET_AFTER_S` (6 h) or `DEMO_MAX_TASKS` (400) and the restart policy brings up a fresh board. The task server's per-tenant quota (100 tasks of any state, then HTTP 429) is raised to `DEMO_MAX_TASKS` + 100 in the demo project, so the reset ends a board, not the quota |
 | Exposure | `127.0.0.1:${BERNSTEIN_DEMO_PORT:-18093}` and the `bernstein-demo-internal` network |
 | Container | Read-only root filesystem, all capabilities dropped, 1.5 GB, state in tmpfs |
 
@@ -27,9 +27,11 @@ provider key.
 3. Starts `bernstein run --idle` with the read-only guard on. The mock adapter
    sleeps for `BERNSTEIN_MOCK_IDLE_MIN_S`-`BERNSTEIN_MOCK_IDLE_MAX_S` seconds
    and commits one note file per task, so merges, diffs and the review board
-   have real content.
+   have real content. The CLI wait is `DEMO_RESET_AFTER_S` plus five minutes
+   for startup and shutdown, so the supervisor controls the timed reset.
 4. Keeps one task queued (`DEMO_MIN_QUEUED`) so the run does not end when the
-   plan drains.
+   plan drains. Three consecutive HTTP 429 responses during feeding trigger
+   a fresh board. A successful feed or any other feed error clears the count.
 
 Every title, note, approval and cost figure is invented for the demo.
 

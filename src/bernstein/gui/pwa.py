@@ -15,6 +15,7 @@ It also exposes:
   for the QR onboarding flow
 * :func:`new_passphrase` - generate a 6-word diceware passphrase from a
   small embedded wordlist
+* :func:`render_icon_png` - render the legacy mark at a caller-selected size
 * :func:`build_manifest` - pure function returning the manifest dict (so
   it is easy to snapshot-test)
 
@@ -25,6 +26,8 @@ wiring lives in :mod:`bernstein.gui`.
 from __future__ import annotations
 
 import secrets
+import struct
+import zlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -555,6 +558,98 @@ OFFLINE_HTML = """\
 </body>
 </html>
 """
+
+
+# ---------------------------------------------------------------------------
+# Legacy Python icon renderer
+# ---------------------------------------------------------------------------
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    """Build a single PNG chunk (length + tag + data + CRC32)."""
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+
+def render_icon_png(
+    size: int,
+    *,
+    bg: tuple[int, int, int] = (19, 19, 15),
+    fg: tuple[int, int, int] = (245, 165, 36),
+) -> bytes:
+    """Render the legacy Bernstein mark as a square PNG for Python callers.
+
+    The operator GUI serves its bundled studio icons independently.
+
+    The icon is the Bernstein mark - a pointy-top hexagon with the terminal
+    prompt ``>_`` cut through it - on a solid background, the same geometry
+    as ``docs/assets/brand/bernstein-mark.svg`` (see ``docs/design/brand.md``).
+    It is rasterised here in pure Python so the GUI extra pulls in no image
+    library. The hexagon sits inside the maskable safe zone (the inner 80 %
+    circle), so a launcher may crop the square to a circle without clipping.
+    Output is a valid 8-bit RGB PNG using zlib deflate.
+
+    Args:
+        size: Side length in pixels. Must be a positive integer.
+        bg: Background RGB triple (default: the dark ``bg`` design token).
+        fg: Mark RGB triple (default: brand amber).
+
+    Returns:
+        Raw PNG file bytes.
+
+    Raises:
+        ValueError: If ``size`` is not positive.
+    """
+    if size <= 0:
+        raise ValueError("Icon size must be a positive integer")
+
+    # Geometry in unit space (0..1), matching the SVG source: hexagon of
+    # circumradius 0.30 centred at (0.5, 0.5); chevron and underscore as in
+    # the 800-px master scaled by 1/800.
+    cx = cy = 0.5
+    r = 0.30
+    # A point is inside a regular pointy-top hexagon when |x| <= r*sqrt(3)/2
+    # and |y| + |x|/sqrt(3) <= r  (two of the three edge-pair half-planes).
+    half_w = r * 0.8660254
+    inv_sqrt3 = 0.5773503
+
+    def in_hexagon(x: float, y: float) -> bool:
+        dx, dy = abs(x - cx), abs(y - cy)
+        return dx <= half_w and dy + dx * inv_sqrt3 <= r
+
+    # Chevron: outer triangle (216,290)-(433,400)-(216,510) minus the inner
+    # triangle (216,350)-(315,400)-(216,450); underscore: rect 453..583 x 452..510.
+    def in_triangle(px: float, py: float, ax: float, ay: float, bx: float, by: float, qx: float, qy: float) -> bool:
+        d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by)
+        d2 = (px - qx) * (by - qy) - (bx - qx) * (py - qy)
+        d3 = (px - ax) * (qy - ay) - (qx - ax) * (py - ay)
+        return not ((d1 < 0 or d2 < 0 or d3 < 0) and (d1 > 0 or d2 > 0 or d3 > 0))
+
+    def in_prompt(x: float, y: float) -> bool:
+        px, py = x * 800, y * 800
+        chevron = in_triangle(px, py, 216, 290, 433, 400, 216, 510) and not in_triangle(
+            px, py, 216, 350, 315, 400, 216, 450
+        )
+        underscore = 453 <= px <= 583 and 452 <= py <= 510
+        return chevron or underscore
+
+    rows: list[bytes] = []
+    for y in range(size):
+        row = bytearray()
+        row.append(0)  # PNG filter byte: None
+        uy = (y + 0.5) / size
+        for x in range(size):
+            ux = (x + 0.5) / size
+            on_mark = in_hexagon(ux, uy) and not in_prompt(ux, uy)
+            r_, g_, b_ = fg if on_mark else bg
+            row.extend((r_, g_, b_))
+        rows.append(bytes(row))
+
+    raw = b"".join(rows)
+    compressed = zlib.compress(raw, level=6)
+
+    signature = b"\x89PNG\r\n\x1a\n"
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)  # 8-bit RGB
+    return signature + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", compressed) + _png_chunk(b"IEND", b"")
 
 
 # ---------------------------------------------------------------------------

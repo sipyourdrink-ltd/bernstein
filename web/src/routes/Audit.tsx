@@ -3,6 +3,8 @@
 // Spec: design_handoff_bernstein_phase1/README.md §6.04 + §8 (states contract).
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useDrawerFocus } from '@/lib/useDrawerFocus';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router';
 import {
@@ -96,6 +98,7 @@ function buildAuditPath(params: URLSearchParams): string {
 export default function Audit() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [verifyOpen, setVerifyOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const readOnly = useReadOnly();
   const exportRef = useRef<HTMLDivElement>(null);
@@ -121,6 +124,7 @@ export default function Audit() {
   const urlAction = searchParams.get('event_type') ?? '';
   const urlFrom = searchParams.get('from') ?? '';
   const urlTo = searchParams.get('to') ?? '';
+  const activeFilters = [urlActor, urlAction, urlFrom, urlTo].filter(Boolean).length;
   useEffect(() => {
     setSearchInput(urlSearch);
     setActorInput(urlActor);
@@ -262,9 +266,9 @@ export default function Audit() {
 
   return (
     <div className="h-full overflow-auto">
-      <div className="px-[22px] py-[18px]">
+      <div className="px-[22px] py-[18px] max-md:px-4 max-md:py-4">
         {/* Header */}
-        <div className="mb-4 flex items-end justify-between gap-4">
+        <div className="mb-4 flex items-end justify-between gap-4 max-lg:flex-wrap max-lg:gap-y-3">
           <div className="min-w-0">
             <h1 className="text-h1 text-foreground">Audit log</h1>
             <div className="mt-1.5 font-mono text-[12px] text-muted-foreground">
@@ -284,11 +288,11 @@ export default function Audit() {
               )}
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2 max-lg:w-full max-lg:flex-wrap max-lg:[&_button]:min-h-10">
             <button
               type="button"
               onClick={() => auditQuery.refetch()}
-              className="grid size-8 place-items-center rounded-md border border-border bg-card text-muted-foreground hover:text-foreground"
+              className="grid size-8 place-items-center max-lg:size-10 rounded-md border border-border bg-card text-muted-foreground hover:text-foreground"
               aria-label="Refresh"
               title="Refresh"
             >
@@ -311,10 +315,10 @@ export default function Audit() {
                 Export
                 <ChevronDown className="size-3" strokeWidth={1.5} />
               </button>
-              {exportMenuOpen && (
+              {exportMenuOpen && !readOnly && (
                 <div
                   role="menu"
-                  className="absolute right-0 top-9 z-30 w-44 rounded-md border border-border bg-popover py-1 shadow-md"
+                  className="absolute right-0 top-9 z-30 w-44 max-lg:left-0 max-lg:right-auto max-lg:top-full rounded-md border border-border bg-popover py-1 shadow-md"
                 >
                   <button
                     type="button"
@@ -340,8 +344,11 @@ export default function Audit() {
 
             <button
               type="button"
-              onClick={() => setVerifyOpen(true)}
-              className="flex items-center gap-1.5 rounded-md border border-primary bg-primary px-3 py-1.5 text-[12px] font-medium text-primary-foreground hover:bg-primary/90"
+              onClick={(event) => {
+                event.currentTarget.focus({ preventScroll: true });
+                setVerifyOpen(true);
+              }}
+              className="flex items-center gap-1.5 rounded-md border border-primary bg-primary px-3 py-1.5 text-[12px] font-medium text-primary-foreground hover:bg-primary/90 max-lg:ml-auto"
             >
               <ShieldCheck className="size-3.5" strokeWidth={1.5} />
               Verify chain
@@ -355,11 +362,12 @@ export default function Audit() {
         {/* Filters */}
         <form
           onSubmit={applyFilters}
-          className="mb-3 grid grid-cols-[1.4fr_1fr_1fr_1.2fr_auto] items-stretch gap-0 rounded-md border border-border bg-card p-2.5"
+          className="mb-3 grid grid-cols-[1.4fr_1fr_1fr_1.2fr_auto] items-stretch gap-0 rounded-md border border-border bg-card p-2.5 max-lg:grid-cols-2 max-lg:gap-y-1.5"
         >
           <FilterField
             label="search"
             divider
+            className="max-lg:col-span-2 max-lg:border-r-0"
             input={
               <div className="flex items-center gap-1.5">
                 <Search className="size-3 text-meta-foreground" strokeWidth={1.5} />
@@ -368,79 +376,100 @@ export default function Audit() {
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value)}
                   onBlur={applyFilters}
+                  aria-label="Search audit events"
                   placeholder="search audit events"
-                  className="w-full bg-transparent font-mono text-[12px] text-foreground placeholder:text-meta-foreground focus:outline-none"
+                  className="min-w-0 w-full bg-transparent font-mono text-[12px] text-foreground placeholder:text-meta-foreground focus:outline-none max-lg:min-h-9"
                 />
+                <button
+                  type="button"
+                  className="flex min-h-10 shrink-0 items-center gap-1 rounded-md border border-border px-2 text-[12px] text-foreground lg:hidden"
+                  aria-expanded={filtersOpen}
+                  aria-controls="audit-filters"
+                  onClick={() => setFiltersOpen((open) => !open)}
+                >
+                  Filters{activeFilters ? ` (${activeFilters})` : ''}
+                  <ChevronDown className={cn('size-3', filtersOpen && 'rotate-180')} />
+                </button>
               </div>
             }
           />
-          <FilterField
-            label="actor"
-            divider
-            input={
-              <input
-                type="text"
-                value={actorInput}
-                onChange={(e) => setActorInput(e.target.value)}
-                onBlur={applyFilters}
-                placeholder="all actors"
-                className="w-full bg-transparent font-mono text-[12px] text-foreground placeholder:text-meta-foreground focus:outline-none"
-              />
-            }
-          />
-          <FilterField
-            label="action"
-            divider
-            input={
-              <input
-                type="text"
-                value={actionInput}
-                onChange={(e) => setActionInput(e.target.value)}
-                onBlur={applyFilters}
-                placeholder="all actions"
-                className="w-full bg-transparent font-mono text-[12px] text-foreground placeholder:text-meta-foreground focus:outline-none"
-              />
-            }
-          />
-          <FilterField
-            label="time"
-            input={
-              <div className="flex items-center gap-1.5">
+          <div id="audit-filters" className={cn('contents', !filtersOpen && 'max-lg:hidden')}>
+            <FilterField
+              label="actor"
+              divider
+              className="max-lg:border-t"
+              input={
                 <input
-                  type="datetime-local"
-                  value={fromInput}
-                  onChange={(e) => setFromInput(e.target.value)}
+                  type="text"
+                  value={actorInput}
+                  onChange={(e) => setActorInput(e.target.value)}
                   onBlur={applyFilters}
-                  aria-label="from"
-                  className="w-full min-w-0 bg-transparent font-mono text-[11.5px] text-foreground focus:outline-none"
+                  aria-label="Actor"
+                  placeholder="all actors"
+                  className="min-w-0 w-full bg-transparent font-mono text-[12px] text-foreground placeholder:text-meta-foreground focus:outline-none max-lg:min-h-9"
                 />
-                <span className="font-mono text-[10px] text-meta-foreground">→</span>
+              }
+            />
+            <FilterField
+              label="action"
+              divider
+              className="max-lg:border-r-0 max-lg:border-t"
+              input={
                 <input
-                  type="datetime-local"
-                  value={toInput}
-                  onChange={(e) => setToInput(e.target.value)}
+                  type="text"
+                  value={actionInput}
+                  onChange={(e) => setActionInput(e.target.value)}
                   onBlur={applyFilters}
-                  aria-label="to"
-                  className="w-full min-w-0 bg-transparent font-mono text-[11.5px] text-foreground focus:outline-none"
+                  aria-label="Action"
+                  placeholder="all actions"
+                  className="min-w-0 w-full bg-transparent font-mono text-[12px] text-foreground placeholder:text-meta-foreground focus:outline-none max-lg:min-h-9"
                 />
-              </div>
-            }
-          />
-          <div className="flex items-center justify-end pl-2">
-            <button
-              type="button"
-              onClick={resetFilters}
-              className="rounded-md px-2.5 py-1 text-[12px] text-muted-foreground hover:bg-secondary hover:text-foreground"
-            >
-              Reset filters
-            </button>
+              }
+            />
+            <FilterField
+              label="time"
+              className="max-lg:col-span-2 max-lg:border-t max-lg:border-border-subtle"
+              input={
+                <div className="flex items-center gap-1.5 max-sm:grid max-sm:grid-cols-[auto_minmax(0,1fr)]">
+                  <span aria-hidden="true" className="text-[12px] text-muted-foreground sm:hidden">From</span>
+                  <input
+                    type="datetime-local"
+                    value={fromInput}
+                    onChange={(e) => setFromInput(e.target.value)}
+                    onBlur={applyFilters}
+                    aria-label="from"
+                    className="w-full min-w-0 max-w-full bg-transparent font-mono text-[11.5px] text-foreground focus:outline-none max-lg:min-h-9"
+                  />
+                  <span className="font-mono text-[10px] text-meta-foreground max-sm:hidden">→</span>
+                  <span aria-hidden="true" className="text-[12px] text-muted-foreground sm:hidden">To</span>
+                  <input
+                    type="datetime-local"
+                    value={toInput}
+                    onChange={(e) => setToInput(e.target.value)}
+                    onBlur={applyFilters}
+                    aria-label="to"
+                    className="w-full min-w-0 max-w-full bg-transparent font-mono text-[11.5px] text-foreground focus:outline-none max-lg:min-h-9"
+                  />
+                </div>
+              }
+            />
+            <div className="flex items-center justify-end pl-2 max-lg:col-span-2">
+              <button
+                type="button"
+                onClick={resetFilters}
+                className="rounded-md px-2.5 py-1 text-[12px] text-muted-foreground hover:bg-secondary hover:text-foreground max-lg:min-h-10"
+              >
+                Reset filters
+              </button>
+            </div>
           </div>
         </form>
 
-        {/* Table */}
+        {/* One set of rows for both layouts. Keep the headers available to assistive
+            technology when the event and its chain status lead each narrow row. */}
         <div className="overflow-hidden rounded-md border border-border bg-card">
-          <table className="w-full table-fixed border-collapse">
-            <colgroup>
+          <table role="table" aria-label="Audit events" className="w-full table-fixed border-collapse max-xl:block">
+            <colgroup className="max-xl:hidden">
               <col style={{ width: 200 }} />
               <col style={{ width: 180 }} />
               <col style={{ width: 150 }} />
@@ -448,7 +477,7 @@ export default function Audit() {
               <col style={{ width: 120 }} />
               <col style={{ width: 110 }} />
             </colgroup>
-            <thead className="bg-secondary">
+            <thead className="bg-secondary max-xl:sr-only">
               <tr className="text-left">
                 <Th>Timestamp</Th>
                 <Th>Actor</Th>
@@ -458,7 +487,7 @@ export default function Audit() {
                 <Th>Chain</Th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-border-subtle">
+            <tbody role="rowgroup" className="divide-y divide-border-subtle max-xl:block">
               {isError && (
                 <tr>
                   <td colSpan={6} className="p-4">
@@ -490,33 +519,42 @@ export default function Audit() {
                 !isError &&
                 items.map((row, idx) => {
                   const operator = isOperator(row.actor);
-                  const verified = (row.chain_status ?? 'verified') === 'verified';
+                  const chain = row.chain_status ?? 'unknown';
                   // Stable key: prefer id, fall back to hash+ts, finally row index
                   // (guards against null/undefined hash producing "undefinedundefined").
                   const rowKey = row.id ?? (row.hash ? `${row.hash}-${row.ts}` : `row-${idx}-${row.ts}`);
                   return (
-                    <tr key={rowKey} className="h-[42px] hover:bg-secondary/40">
-                      <Td className="font-mono text-[11.5px] tabular-nums text-foreground">
+                    <tr
+                      key={rowKey}
+                      role="row"
+                      className="h-[42px] hover:bg-secondary/40 max-xl:grid max-xl:h-auto max-xl:grid-cols-[minmax(0,1fr)_auto] max-xl:items-baseline max-xl:gap-x-2 max-xl:gap-y-1 max-xl:p-3"
+                    >
+                      <Td className="font-mono text-[11.5px] tabular-nums text-foreground max-xl:col-start-1 max-xl:row-start-4 max-xl:mt-1 max-xl:text-meta-foreground">
                         {row.ts}
                       </Td>
                       <Td
+                        label="Actor"
                         className={cn(
-                          'font-mono text-[11.5px]',
+                          'font-mono text-[11.5px] max-xl:col-span-2 max-xl:row-start-2',
                           operator ? 'text-foreground' : 'text-muted-foreground',
                         )}
                       >
                         {row.actor}
                       </Td>
-                      <Td className="font-mono text-[11.5px] text-foreground">{row.action}</Td>
-                      <Td className="truncate text-[12px] text-foreground">{row.resource}</Td>
-                      <Td className="font-mono text-[11px] text-meta-foreground">
+                      <Td className="font-mono text-[11.5px] text-foreground max-xl:col-start-1 max-xl:row-start-1 max-xl:text-[13px] max-xl:font-medium">
+                        {row.action}
+                      </Td>
+                      <Td label="Resource" className="text-[12px] text-foreground max-xl:col-span-2 max-xl:row-start-3">
+                        {row.resource}
+                      </Td>
+                      <Td label="Hash" className="font-mono text-[11px] text-meta-foreground max-xl:col-start-2 max-xl:row-start-4 max-xl:text-right">
                         {safeHash(row.hash, 8)}
                       </Td>
-                      <Td>
+                      <Td className="max-xl:col-start-2 max-xl:row-start-1 max-xl:text-right">
                         <span className="inline-flex items-center gap-1.5 text-[11px]">
-                          <StatusDot kind={verified ? 'done' : 'stalled'} />
-                          <span className={cn(verified ? 'text-success' : 'text-warning')}>
-                            {verified ? 'verified' : 'rebuilt'}
+                          <StatusDot kind={chain === 'verified' ? 'done' : chain === 'broken' ? 'failed' : 'stalled'} />
+                          <span className={chain === 'verified' ? 'text-success' : chain === 'broken' ? 'text-destructive' : 'text-warning'}>
+                            {chain}
                           </span>
                         </span>
                       </Td>
@@ -528,13 +566,13 @@ export default function Audit() {
 
           {/* Pagination footer */}
           {!isLoading && !isError && !isEmpty && (
-            <div className="flex items-center justify-between border-t border-border bg-secondary px-3.5 py-2.5 font-mono text-[11px] text-muted-foreground">
+            <div className="flex items-center justify-between border-t border-border bg-secondary px-3.5 py-2.5 font-mono text-[11px] text-muted-foreground max-xl:flex-wrap max-xl:gap-y-2">
               <span>
                 showing{' '}
                 <span className="tabular-nums text-foreground">{formatCount(items.length)}</span>{' '}
                 of <span className="tabular-nums">{formatCount(total)}</span>
               </span>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 max-xl:[&>button]:min-h-10 max-sm:w-full max-sm:justify-between max-sm:[&>span]:px-0">
                 <button
                   type="button"
                   onClick={() => goPage(page - 1)}
@@ -577,7 +615,7 @@ export default function Audit() {
 
 function Th({ children }: { children: React.ReactNode }) {
   return (
-    <th className="border-b border-border px-3 py-2 text-left font-mono text-[10px] uppercase tracking-[0.12em] text-meta-foreground">
+    <th scope="col" className="border-b border-border px-3 py-2 text-left font-mono text-[10px] uppercase tracking-[0.12em] text-meta-foreground">
       {children}
     </th>
   );
@@ -586,13 +624,18 @@ function Th({ children }: { children: React.ReactNode }) {
 function Td({
   children,
   className,
+  label,
 }: {
   children: React.ReactNode;
   className?: string;
+  label?: string;
 }) {
   return (
-    <td className={cn('px-3 py-2 align-middle', className)}>
-      <div className="truncate">{children}</div>
+    <td role="cell" className={cn('px-3 py-2 align-middle max-xl:min-w-0 max-xl:p-0', className)}>
+      <div className="max-xl:[overflow-wrap:anywhere] xl:truncate">
+        {label && <span aria-hidden="true" className="mr-1.5 font-sans text-[11px] text-meta-foreground xl:hidden">{label}</span>}
+        {children}
+      </div>
     </td>
   );
 }
@@ -601,16 +644,19 @@ function FilterField({
   label,
   input,
   divider = false,
+  className,
 }: {
   label: string;
   input: React.ReactNode;
   divider?: boolean;
+  className?: string;
 }) {
   return (
     <div
       className={cn(
-        'flex min-w-0 flex-col gap-1 px-2.5 py-1',
+        'flex min-w-0 flex-col gap-1 px-2.5 py-1 focus-within:ring-1 focus-within:ring-ring',
         divider && 'border-r border-border-subtle',
+        className,
       )}
     >
       <span className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-meta-foreground">
@@ -627,7 +673,7 @@ interface ChainStatusBannerProps {
 
 function ChainStatusBanner({ verify }: ChainStatusBannerProps) {
   const containerCls =
-    'mb-3.5 grid grid-cols-1 gap-0 rounded-md border border-border bg-card p-3.5 sm:grid-cols-2 lg:grid-cols-4';
+    'mb-3.5 grid grid-cols-2 rounded-md border border-border bg-card p-3.5 max-lg:gap-y-3 lg:grid-cols-4';
 
   if (verify.isPending) {
     return (
@@ -635,7 +681,7 @@ function ChainStatusBanner({ verify }: ChainStatusBannerProps) {
         {[0, 1, 2, 3].map((i) => (
           <div
             key={i}
-            className={cn('px-4', i > 0 && 'lg:border-l lg:border-border-subtle')}
+            className={cn('min-w-0 px-4 max-lg:px-1 max-lg:[overflow-wrap:anywhere]', i > 0 && 'lg:border-l lg:border-border-subtle')}
           >
             <LoadingState rows={1} />
           </div>
@@ -726,13 +772,13 @@ function ChainStatusBanner({ verify }: ChainStatusBannerProps) {
       {cells.map((c, i) => (
         <div
           key={c.label}
-          className={cn('px-4', i > 0 && 'lg:border-l lg:border-border-subtle')}
+          className={cn('min-w-0 px-4 max-lg:px-1 max-lg:[overflow-wrap:anywhere]', i > 0 && 'lg:border-l lg:border-border-subtle')}
         >
           <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-meta-foreground">
             {c.label}
           </div>
           <div className="mt-1.5 flex items-baseline gap-2">{c.value}</div>
-          <div className="mt-1 truncate font-mono text-[10.5px] text-meta-foreground">
+          <div className="mt-1 truncate font-mono text-[10.5px] text-meta-foreground max-lg:whitespace-normal">
             {c.sub}
           </div>
         </div>
@@ -758,19 +804,14 @@ function VerifyChainModal({
   onReverify,
   onClose,
 }: VerifyChainModalProps) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
+  const panel = useDrawerFocus(true, onClose);
   const reverifyChunk = verify?.rotated_chunk ?? null;
 
-  return (
-    <div
-      className="fixed inset-0 z-50 grid place-items-center bg-foreground/40 p-4"
+  return createPortal(
+    <section
+      ref={panel}
+      tabIndex={-1}
+      className="fixed inset-0 z-50 grid grid-cols-1 place-items-center bg-foreground/40 p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="verify-chain-title"
@@ -778,7 +819,7 @@ function VerifyChainModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-lg rounded-md border border-border bg-card shadow-lg">
+      <div className="w-full max-w-lg max-h-[calc(100dvh-2rem)] overflow-auto overscroll-contain rounded-md border border-border bg-card shadow-lg [overflow-wrap:anywhere]">
         <div className="flex items-center justify-between border-b border-border-subtle px-4 py-3">
           <div className="flex items-center gap-2">
             <ShieldCheck className="size-4 text-foreground" strokeWidth={1.5} />
@@ -789,7 +830,7 @@ function VerifyChainModal({
           <button
             type="button"
             onClick={onClose}
-            className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground"
+            className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-secondary hover:text-foreground max-lg:size-10"
             aria-label="Close"
           >
             <X className="size-3.5" strokeWidth={1.5} />
@@ -853,7 +894,7 @@ function VerifyChainModal({
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-border-subtle bg-secondary px-4 py-3">
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border-subtle bg-secondary px-4 py-3 max-lg:[&>button]:min-h-10">
           <button
             type="button"
             onClick={onClose}
@@ -876,13 +917,14 @@ function VerifyChainModal({
           </button>
         </div>
       </div>
-    </div>
+    </section>,
+    document.body,
   );
 }
 
 function KV({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="grid grid-cols-[140px_1fr] items-center gap-3">
+    <div className="grid grid-cols-[140px_1fr] items-center gap-3 max-sm:grid-cols-1 max-sm:gap-0.5">
       <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-meta-foreground">
         {label}
       </span>

@@ -250,6 +250,8 @@ def test_run_scan_writes_rollup_and_json(tmp_path: Path) -> None:
     assert "Trend scan rollup" in md
     assert "stub-source" in md
     assert "Python 3.13 RC available" in md
+    assert "file the relevant tickets manually" in md
+    assert "bernstein backlog new" not in md
 
     json_path = result.rollup_path.with_suffix(".json")
     assert json_path.exists()

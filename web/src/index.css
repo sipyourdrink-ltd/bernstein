@@ -252,3 +252,16 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* The operator can resize this drawer independently of the viewport. */
+.task-detail {
+  container-type: inline-size;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* Keep the normal column count, but let enlarged labels take the space they need. */
+.task-detail-tabs > button { flex: 1 0 25%; }
+
+@container (min-width: 544px) {
+  .task-detail-tabs > button { flex-basis: 12.5%; }
+}

@@ -57,7 +57,7 @@ export const LogSearchBar = forwardRef<LogSearchBarHandle, Props>(function LogSe
   return (
     <div
       className={cn(
-        'inline-flex h-7 min-w-0 flex-1 items-center gap-1 rounded-md border border-border-subtle bg-card pl-2 pr-1 text-[11.5px]',
+        'inline-flex h-7 min-w-[min(100%,16rem)] flex-1 items-center gap-1 rounded-md border border-border-subtle bg-card pl-2 pr-1 text-[11.5px]',
         'focus-within:border-border-strong focus-within:ring-1 focus-within:ring-accent/30',
       )}
     >

@@ -64,6 +64,8 @@ A run in flight is watchable from either operator surface. Both read the same ta
 |:---:|:---:|
 | `BERNSTEIN_SERVER_URL="<task-server-url>"` `bernstein live` — the terminal dashboard, including remote cluster workers | `<task-server-url>/ui/` — browser dashboard already served by `bernstein run` when GUI assets are installed. Use `bernstein gui serve` only as a standalone server when no run is active on port 8052. |
 
+On a [phone](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/mobile.md#layout-on-a-phone), open the menu to switch views. Tap a task to inspect its progress, logs or trace.
+
 For an authenticated server, set `BERNSTEIN_AUTH_TOKEN` for `bernstein live` and `/api/v1/*` requests, or sign in via the browser login screen. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### at a glance
