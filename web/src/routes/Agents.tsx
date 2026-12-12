@@ -1,6 +1,8 @@
 // Agents - grid of agent cards + drawer with token meter and live log tail.
 // Source: design_handoff_bernstein_phase1/design-source/screens/screen-agents.jsx + README §6.02 / §8.
 
+import { createPortal } from 'react-dom';
+import { useDrawerFocus } from '@/lib/useDrawerFocus';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { X } from 'lucide-react';
@@ -75,6 +77,8 @@ interface ComparisonResponse {
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][\s\S]*?(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 const LOG_BUFFER_MAX = 500;
+// At tablet widths the sidebar still takes 220px. Match the lg split below.
+const AGENT_SPLIT_QUERY = '(min-width: 1024px)';
 
 const STATE_PILL_KIND: Record<AgentState, 'default' | 'success' | 'warning' | 'accent' | 'danger' | 'ghost'> = {
   spawning: 'default',
@@ -288,9 +292,14 @@ function normalizeAgents(raw: unknown): Agent[] {
 export default function Agents() {
   const queryClient = useQueryClient();
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  // Tracks an explicit user-dismiss so the auto-select effect doesn't
-  // immediately re-pop the drawer.  Cleared whenever the agent set changes.
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const compareButton = useRef<HTMLButtonElement>(null);
+  // A dismissed or expired selection stays closed until the user picks another agent.
   const [drawerDismissed, setDrawerDismissed] = useState(false);
+  // Below lg the detail is a full-screen sheet, not a column. The first agent is still
+  // auto-selected (so the desktop column is never empty), but the sheet only opens once
+  // the user taps a card.
+  const [sheetOpen, setSheetOpen] = useState(false);
   const [roleFilter, setRoleFilter] = useState<string>('All roles');
   const [comparisonOpen, setComparisonOpen] = useState(false);
   const [killingId, setKillingId] = useState<string | null>(null);
@@ -319,26 +328,40 @@ export default function Agents() {
     ? agents
     : agents.filter((a) => a.role === roleFilter);
 
-  // Auto-select first agent once data lands, but only if the user hasn't
-  // explicitly dismissed the drawer this session and the previous selection
-  // is still around. Drops a stale `selectedId` if the underlying session
-  // disappears (e.g. agent killed mid-poll).
-  useEffect(() => {
-    if (drawerDismissed) return;
-    if (visibleAgents.length === 0) return;
-    if (selectedId && visibleAgents.some((a) => a.session_id === selectedId)) return;
-    setSelectedId(visibleAgents[0].session_id);
-  }, [selectedId, visibleAgents, drawerDismissed]);
-
   const handleCloseDrawer = useCallback(() => {
     setSelectedId(null);
     setDrawerDismissed(true);
+    setSheetOpen(false);
   }, []);
+
+  // Never retarget an open inspector (and its Kill action) on a poll or SSE update.
+  // Auto-selection is only for the initial desktop view or a deliberate filter change.
+  useEffect(() => {
+    if (drawerDismissed) return;
+    if (selectedId && !agents.some((a) => a.session_id === selectedId)) {
+      handleCloseDrawer();
+      setComparisonOpen(false);
+      return;
+    }
+    if (!selectedId && visibleAgents.length) setSelectedId(visibleAgents[0].session_id);
+  }, [agents, selectedId, visibleAgents, drawerDismissed, handleCloseDrawer]);
 
   const handleSelect = useCallback((sid: string) => {
     setSelectedId(sid);
     setDrawerDismissed(false);
+    setSheetOpen(!window.matchMedia(AGENT_SPLIT_QUERY).matches);
   }, []);
+
+  // Widening the viewport turns the modal back into a regular side column.
+  useEffect(() => {
+    if (!sheetOpen) return;
+    const desktop = window.matchMedia(AGENT_SPLIT_QUERY);
+    const onChange = () => {
+      if (desktop.matches) setSheetOpen(false);
+    };
+    desktop.addEventListener('change', onChange);
+    return () => desktop.removeEventListener('change', onChange);
+  }, [sheetOpen]);
 
   const selected = agents.find((a) => a.session_id === selectedId) ?? null;
 
@@ -377,9 +400,9 @@ export default function Agents() {
 
   // Header content.
   const header = (
-    <div className="mb-3.5 flex items-baseline justify-between gap-4">
+    <div className="mb-3.5 flex items-baseline justify-between gap-4 max-lg:flex-wrap max-lg:gap-y-3">
       <div>
-        <h1 className="text-h2 text-foreground">Agents</h1>
+        <h1 ref={headingRef} tabIndex={-1} className="text-h2 text-foreground">Agents</h1>
         <div className="mt-0.5 text-[12px] text-muted-foreground">
           <span className="font-mono tabular-nums">{agents.length}</span> sessions ·{' '}
           <span className="font-mono tabular-nums">{liveAgents}</span> live · burn{' '}
@@ -392,11 +415,14 @@ export default function Agents() {
       <div className="flex items-center gap-1.5">
         <button
           type="button"
+          ref={compareButton}
+          aria-expanded={comparisonOpen && canCompare}
           onClick={() => canCompare && setComparisonOpen((v) => !v)}
           disabled={!canCompare}
           title={canCompare ? undefined : 'Need at least 2 agents to compare'}
           className={cn(
             'rounded-md border border-border bg-card px-2.5 py-1.5 text-[11.5px] text-foreground hover:bg-secondary',
+            'max-lg:min-h-10',
             !canCompare && 'cursor-not-allowed opacity-50 hover:bg-card',
           )}
         >
@@ -415,9 +441,13 @@ export default function Agents() {
           <button
             key={r}
             type="button"
-            onClick={() => setRoleFilter(r)}
+            aria-pressed={active}
+            onClick={() => {
+              setRoleFilter(r);
+              if (r !== 'All roles' && selected?.role !== r) setSelectedId(null);
+            }}
             className={cn(
-              'rounded-full border px-2.5 py-[3px] text-[11.5px] transition-colors',
+              'rounded-full border px-2.5 py-[3px] text-[11.5px] transition-colors max-lg:min-h-9 max-lg:max-w-full max-lg:[overflow-wrap:anywhere]',
               active
                 ? 'border-foreground bg-foreground text-background'
                 : 'border-border bg-card text-muted-foreground hover:text-foreground',
@@ -460,18 +490,21 @@ export default function Agents() {
   }
 
   return (
-    <div className="grid h-full grid-cols-[1fr_420px] overflow-hidden">
+    <div className="grid h-full grid-cols-[minmax(0,1fr)_420px] overflow-hidden max-lg:grid-cols-1">
       {/* LEFT - header + grid */}
-      <div className="overflow-auto px-[22px] py-[18px]">
+      <div className="min-w-0 overflow-auto px-[22px] py-[18px] max-lg:px-4 max-lg:py-4">
         {header}
         {roleChips}
         {bodyContent}
 
         {comparisonOpen && canCompare && (
           <ComparisonOverlay
-            primary={selected}
+            primary={selected ?? visibleAgents[0] ?? null}
             agents={agents}
-            onClose={() => setComparisonOpen(false)}
+            onClose={() => {
+              setComparisonOpen(false);
+              compareButton.current?.focus();
+            }}
           />
         )}
       </div>
@@ -479,6 +512,8 @@ export default function Agents() {
       {/* RIGHT - selected agent drawer */}
       <AgentDrawer
         agent={selected}
+        sheetOpen={sheetOpen}
+        fallbackFocus={headingRef}
         reduceMotion={reduceMotion}
         killing={killingId === selected?.session_id}
         onKill={selected ? () => onKill(selected.session_id) : undefined}
@@ -506,28 +541,33 @@ function AgentCard({ agent, selected, onSelect }: AgentCardProps) {
   return (
     <button
       type="button"
-      onClick={onSelect}
+      aria-current={selected || undefined}
+      onClick={(event) => {
+        // Safari does not always focus a tapped button. Remember the actual card for Escape.
+        event.currentTarget.focus({ preventScroll: true });
+        onSelect();
+      }}
       className={cn(
-        'relative flex w-full flex-col rounded-md border p-3.5 text-left transition-colors',
+        'relative flex w-full min-w-0 flex-col rounded-md border p-3.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring',
         selected
           ? 'border-border-strong bg-surface-raised outline outline-1 -outline-offset-1 outline-accent'
           : 'border-border bg-card hover:border-border-strong',
       )}
     >
       <div className="flex items-start justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <span className="grid size-[26px] place-items-center rounded-md border border-border bg-muted font-mono text-[10px] tracking-[0.05em] text-muted-foreground">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="grid size-[26px] shrink-0 place-items-center rounded-md border border-border bg-muted font-mono text-[10px] tracking-[0.05em] text-muted-foreground">
             {avatarLabel(agent.role, agent.name)}
           </span>
           <div className="min-w-0">
-            <div className="truncate text-[13px] font-medium text-foreground">{agent.name}</div>
-            <div className="mt-px font-mono text-[10.5px] text-meta-foreground">
+            <div className="truncate text-[13px] font-medium text-foreground max-lg:whitespace-normal max-lg:[overflow-wrap:anywhere]">{agent.name}</div>
+            <div className="mt-px font-mono text-[10.5px] text-meta-foreground [overflow-wrap:anywhere] max-lg:text-[11px]">
               {agent.session_id} · {agent.role || '-'}
               {agent.synthetic && ' · synthetic'}
             </div>
           </div>
         </div>
-        <Pill kind={pillKind}>
+        <Pill kind={pillKind} className="shrink-0">
           <StatusDot kind={dotKind} />
           {STATE_LABEL[agent.status]}
         </Pill>
@@ -535,14 +575,14 @@ function AgentCard({ agent, selected, onSelect }: AgentCardProps) {
 
       <div
         className={cn(
-          'mt-2.5 min-h-8 text-[12px] leading-snug',
+          'mt-2.5 min-h-8 text-[12px] leading-snug [overflow-wrap:anywhere] max-lg:text-[13px]',
           idle || !agent.current_task ? 'text-meta-foreground' : 'text-foreground',
         )}
       >
         {idle || !agent.current_task ? 'no current task - awaiting dispatch' : agent.current_task}
       </div>
 
-      <div className="mt-3 grid grid-cols-4 border-t border-border-subtle pt-2.5">
+      <div className="mt-3 grid grid-cols-4 border-t border-border-subtle pt-2.5 max-[389px]:grid-cols-2 max-[389px]:gap-y-2 max-[389px]:[&>:nth-child(3)]:border-l-0 max-[389px]:[&>:nth-child(3)]:pl-0">
         <Metric label="duration" value={formatDuration(agent.duration_ms)} valueClass={durationColor(agent.status, agent.duration_ms)} first />
         <Metric label="tok in" value={formatTokens(agent.tokens_in)} />
         <Metric label="tok out" value={formatTokens(agent.tokens_out)} />
@@ -567,7 +607,7 @@ function Metric({ label, value, valueClass, first }: MetricProps) {
   return (
     <div
       className={cn(
-        'flex flex-col gap-0.5',
+        'flex min-w-0 flex-col gap-0.5 [overflow-wrap:anywhere]',
         first ? 'pl-0' : 'border-l border-border-subtle pl-2.5',
       )}
     >
@@ -587,19 +627,23 @@ function Metric({ label, value, valueClass, first }: MetricProps) {
 
 interface AgentDrawerProps {
   agent: Agent | null;
+  /** Below md: whether the full-screen sheet is showing. Has no effect from md up. */
+  sheetOpen: boolean;
+  fallbackFocus: React.RefObject<HTMLHeadingElement | null>;
   reduceMotion: boolean;
   killing: boolean;
   onKill?: () => void;
   onClose: () => void;
 }
 
-function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDrawerProps) {
+function AgentDrawer({ agent, sheetOpen, fallbackFocus, reduceMotion, killing, onKill, onClose }: AgentDrawerProps) {
   const readOnly = useReadOnly();
   // Local log buffer - capped at LOG_BUFFER_MAX, fed by SSE.
   const [liveLog, setLiveLog] = useState<LogLine[]>([]);
   const [recentTools, setRecentTools] = useState<ToolCall[]>([]);
   const [streamUnavailable, setStreamUnavailable] = useState(false);
   const logScrollRef = useRef<HTMLDivElement>(null);
+  const panelRef = useDrawerFocus(sheetOpen && Boolean(agent), onClose, null, fallbackFocus);
   const sessionId = agent?.session_id ?? null;
   const isSynthetic = Boolean(agent?.synthetic);
 
@@ -655,7 +699,7 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
 
   if (!agent) {
     return (
-      <aside className="flex flex-col overflow-hidden border-l border-border bg-secondary">
+      <aside className="flex flex-col overflow-hidden border-l border-border bg-secondary max-lg:hidden">
         <div className="flex flex-1 items-center justify-center p-8">
           <div className="text-[12px] text-meta-foreground">Select an agent to inspect.</div>
         </div>
@@ -684,29 +728,45 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
   const history = liveLog.length === 0 ? HISTORY_FALLBACK : [];
   const tail = liveLog;
 
-  return (
-    <aside className="flex flex-col overflow-hidden border-l border-border bg-secondary">
+  const panel = (
+    <aside
+      ref={panelRef}
+      role={sheetOpen ? 'dialog' : undefined}
+      aria-modal={sheetOpen || undefined}
+      aria-label={sheetOpen ? agent.name : undefined}
+      tabIndex={sheetOpen ? -1 : undefined}
+      className={cn(
+        'flex flex-col overflow-hidden border-l border-border bg-secondary',
+        // Phone: a full-screen sheet over the list, shown only after a tap.
+        sheetOpen
+          ? 'max-lg:fixed max-lg:inset-0 max-lg:z-40 max-lg:overflow-y-auto max-lg:[overflow-wrap:anywhere] max-lg:overscroll-contain max-lg:border-l-0'
+          : 'max-lg:hidden',
+      )}
+    >
       {/* Header */}
       <div className="border-b border-border px-4 pb-2.5 pt-3.5">
-        <div className="flex items-center justify-between">
-          <SectionLabel>SESSION · {agent.session_id}</SectionLabel>
+        <div className="flex items-center justify-between gap-3">
+          <SectionLabel className="min-w-0 [overflow-wrap:anywhere]">SESSION · {agent.session_id}</SectionLabel>
           <button
             type="button"
             onClick={onClose}
-            className="rounded p-0.5 text-meta-foreground hover:text-foreground"
+            // On a phone this is the only way out of the full-screen sheet, so it gets a thumb-sized
+            // target; the negative margin keeps the header the height it was, and shrink-0 stops a
+            // long session id from squeezing it back down.
+            className="rounded p-0.5 text-meta-foreground hover:text-foreground max-lg:-m-2 max-lg:grid max-lg:size-10 max-lg:shrink-0 max-lg:place-items-center max-lg:p-0"
             aria-label="Close drawer"
           >
             <X className="size-3" strokeWidth={1.5} />
           </button>
         </div>
-        <div className="mt-1.5 flex items-center gap-2">
+        <div className="mt-1.5 flex items-center gap-2 max-lg:flex-wrap">
           <span className="text-[14px] font-medium text-foreground">{agent.name}</span>
-          <Pill kind={pillKind}>
+          <Pill kind={pillKind} className="shrink-0">
             <StatusDot kind={dotKind} />
             {statusLabel}
           </Pill>
         </div>
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        <div className="mt-2 flex flex-wrap items-center gap-1.5 max-lg:[&>button]:min-h-10">
           <button
             type="button"
             className="rounded-md border border-border bg-card px-2.5 py-1.5 text-[11.5px] text-foreground hover:bg-secondary"
@@ -739,7 +799,7 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
       {/* Token meter */}
       <div className="border-b border-border px-4 py-3">
         <SectionLabel>TOKENS THIS RUN</SectionLabel>
-        <div className="mt-1 flex items-baseline gap-2.5">
+        <div className="mt-1 flex items-baseline gap-2.5 max-lg:flex-wrap max-lg:gap-y-0.5">
           <span className="font-mono text-[22px] font-medium tabular-nums text-foreground">
             {total.toLocaleString('en-US')}
           </span>
@@ -759,7 +819,7 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
           {safeNum(agent.tokens_out).toLocaleString('en-US')} out
           {contextOfBudgetPct != null && ` · ${contextOfBudgetPct}% context`}
         </div>
-        <div className="mt-1 flex justify-between font-mono text-[10.5px] tabular-nums text-meta-foreground">
+        <div className="mt-1 flex justify-between max-lg:flex-wrap max-lg:gap-x-2 font-mono text-[10.5px] tabular-nums text-meta-foreground">
           <span>prompt {prompt.toLocaleString('en-US')}</span>
           <span>context {context.toLocaleString('en-US')}</span>
           <span>tools {tools.toLocaleString('en-US')}</span>
@@ -769,7 +829,10 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
       {/* Live log */}
       <div
         ref={logScrollRef}
-        className="min-h-0 flex-1 overflow-auto border border-border-subtle bg-background px-3.5 py-2.5 font-mono text-log text-foreground"
+        role="region"
+        aria-label="Session log"
+        tabIndex={0}
+        className="min-h-0 flex-1 overflow-auto border border-border-subtle bg-background px-3.5 py-2.5 font-mono text-log text-foreground max-lg:min-h-[12rem]"
       >
         {isSynthetic || streamUnavailable ? (
           <div className="text-meta-foreground">
@@ -828,7 +891,7 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
                   }
                 />
                 <span className="tabular-nums">{t.ts}</span>
-                <span className="truncate text-foreground">{t.name}</span>
+                <span className="truncate text-foreground max-lg:whitespace-normal">{t.name}</span>
               </li>
             ))
           )}
@@ -836,14 +899,15 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
       </div>
     </aside>
   );
+  return sheetOpen ? createPortal(panel, document.body) : panel;
 }
 
 function LogRow({ line }: { line: LogLine }) {
   return (
-    <div className="flex items-baseline gap-2.5 py-px">
+    <div className="flex items-baseline gap-2.5 py-px max-lg:grid max-lg:grid-cols-[auto_1fr] max-lg:gap-y-0 max-lg:py-1">
       <span className="min-w-[92px] text-[10.5px] text-meta-foreground tabular-nums">{line.ts}</span>
       <span className={cn('min-w-[36px] text-[10.5px]', LEVEL_CLASS[line.level])}>{line.level}</span>
-      <span className={cn('break-all', LEVEL_CLASS[line.level])}>{line.text}</span>
+      <span className={cn('break-all max-lg:col-span-2 max-lg:break-normal max-lg:[overflow-wrap:anywhere]', LEVEL_CLASS[line.level])}>{line.text}</span>
     </div>
   );
 }
@@ -868,6 +932,14 @@ interface ComparisonOverlayProps {
 
 function ComparisonOverlay({ primary, agents, onClose }: ComparisonOverlayProps) {
   const [otherId, setOtherId] = useState<string | null>(null);
+
+  const summary = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!window.matchMedia(AGENT_SPLIT_QUERY).matches) {
+      summary.current?.focus();
+      summary.current?.scrollIntoView({ block: 'start' });
+    }
+  }, []);
 
   // Keep `otherId` valid as the agents list changes - initialise once when
   // we first see a viable peer, drop it if the chosen peer disappears.
@@ -899,7 +971,7 @@ function ComparisonOverlay({ primary, agents, onClose }: ComparisonOverlayProps)
       open
       className="mt-4 rounded-md border border-border bg-card"
     >
-      <summary className="flex cursor-pointer items-center justify-between px-4 py-2 text-[12px] text-foreground">
+      <summary ref={summary} className="flex cursor-pointer items-center justify-between px-4 py-2 text-[12px] text-foreground">
         <span className="font-mono uppercase tracking-[0.1em] text-meta-foreground">COMPARISON</span>
         <button
           type="button"
@@ -907,7 +979,7 @@ function ComparisonOverlay({ primary, agents, onClose }: ComparisonOverlayProps)
             e.preventDefault();
             onClose();
           }}
-          className="rounded p-0.5 text-meta-foreground hover:text-foreground"
+          className="rounded p-0.5 text-meta-foreground hover:text-foreground max-lg:grid max-lg:size-10 max-lg:place-items-center"
           aria-label="Close comparison"
         >
           <X className="size-3" strokeWidth={1.5} />
@@ -916,14 +988,15 @@ function ComparisonOverlay({ primary, agents, onClose }: ComparisonOverlayProps)
       <div className="border-t border-border-subtle p-4">
         <div className="mb-3 flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground">
           <span>Compare</span>
-          <span className="rounded-md border border-border bg-surface-raised px-2 py-1 font-mono text-[10.5px] text-foreground">
+          <span className="max-w-full rounded-md border border-border bg-surface-raised px-2 py-1 font-mono text-[10.5px] text-foreground [overflow-wrap:anywhere]">
             {primary?.name ?? '-'}
           </span>
           <span>vs.</span>
           <select
+            aria-label="Comparison agent"
             value={otherId ?? ''}
             onChange={(e) => setOtherId(e.target.value || null)}
-            className="rounded-md border border-border bg-card px-2 py-1 text-[11.5px] text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+            className="min-w-0 max-w-full rounded-md border border-border bg-card px-2 py-1 max-lg:min-h-10 text-[11.5px] text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
           >
             <option value="">Select agent…</option>
             {agents
@@ -944,7 +1017,7 @@ function ComparisonOverlay({ primary, agents, onClose }: ComparisonOverlayProps)
           />
         )}
         {!comparisonQuery.isLoading && !comparisonQuery.isError && (
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
             <ComparisonPane agent={left} side="left" />
             <ComparisonPane agent={other} side="right" />
           </div>
@@ -965,13 +1038,13 @@ function ComparisonPane({ agent, side }: { agent: Agent | null; side: 'left' | '
   const pillKind = STATE_PILL_KIND[agent.status];
   const dotKind = STATE_DOT_KIND[agent.status];
   return (
-    <div className="rounded-md border border-border bg-surface-raised p-3">
+    <div className="min-w-0 rounded-md border border-border bg-surface-raised p-3 [overflow-wrap:anywhere]">
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <div className="truncate text-[13px] font-medium text-foreground">{agent.name}</div>
+          <div className="truncate text-[13px] font-medium text-foreground max-lg:whitespace-normal max-lg:[overflow-wrap:anywhere]">{agent.name}</div>
           <div className="font-mono text-[10.5px] text-meta-foreground">{agent.session_id}</div>
         </div>
-        <Pill kind={pillKind}>
+        <Pill kind={pillKind} className="shrink-0">
           <StatusDot kind={dotKind} />
           {STATE_LABEL[agent.status]}
         </Pill>
