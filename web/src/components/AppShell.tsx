@@ -121,6 +121,21 @@ function useFooterStats(): FooterStats {
     refetchInterval: (query) => (query.state.data === false ? 5_000 : 60_000),
   });
 
+  // A single route can be unavailable while the rest of the server is up.
+  // Check health promptly, but only refresh the board after a confirmed
+  // outage. Otherwise every successful background request restarts retries.
+  const queryClient = useQueryClient();
+  const connectionLost = useConnectionLost();
+  const { data: healthy, refetch: checkHealth } = healthQ;
+  const wasDown = useRef(false);
+  useEffect(() => {
+    if (connectionLost && healthy === true) void checkHealth({ cancelRefetch: false });
+  }, [connectionLost, healthy, checkHealth]);
+  useEffect(() => {
+    if (wasDown.current && healthy === true) void queryClient.invalidateQueries();
+    wasDown.current = healthy === false;
+  }, [healthy, queryClient]);
+
   const agents = coerceList<AgentLite>(agentsQ.data);
   return {
     agentsTotal: agents.length,
@@ -153,15 +168,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
   const guiMetaQ = useGuiMeta();
-  // After a server restart the board is new: once requests succeed again,
-  // refetch everything instead of waiting for each query's own timer.
-  const queryClient = useQueryClient();
-  const connectionLost = useConnectionLost();
-  const wasLost = useRef(false);
-  useEffect(() => {
-    if (wasLost.current && !connectionLost) void queryClient.invalidateQueries();
-    wasLost.current = connectionLost;
-  }, [connectionLost, queryClient]);
   const metaText = formatGuiMetaLabel(guiMetaQ);
   const [searchParams, setSearchParams] = useSearchParams();
   const [fleetMode, setFleetMode] = useState<boolean>(readInitialFleetMode);
