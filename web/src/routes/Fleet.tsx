@@ -169,7 +169,7 @@ function ProjectCard({
         </Pill>
       </div>
 
-      <div className="grid w-full grid-cols-3 gap-2 pt-1 text-[11.5px]">
+      <div className="grid w-full grid-cols-[1fr_1fr_auto] gap-2 pt-1 text-[11.5px]">
         <div className="flex flex-col">
           <span className="font-mono uppercase tracking-[0.12em] text-meta-foreground">
             agents
@@ -198,7 +198,7 @@ function ProjectCard({
       </div>
 
       {roleSummary && (
-        <div className="truncate text-[11px] text-muted-foreground">
+        <div className="max-w-full truncate text-[11px] text-muted-foreground">
           {roleSummary}
         </div>
       )}
@@ -245,19 +245,19 @@ function CrossProjectSearch({
           spellCheck={false}
           autoCorrect="off"
           autoCapitalize="off"
-          className="flex-1 bg-transparent text-[13px] text-foreground placeholder:text-meta-foreground focus:outline-none"
+          className="min-w-0 flex-1 bg-transparent text-base md:text-[13px] text-foreground placeholder:text-meta-foreground focus:outline-none"
         />
       </div>
       {(chips.length > 0 || parsed.freeText) && (
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
           {chips.map(([k, v]) => (
-            <Pill key={`${k}=${v}`} kind="accent">
+            <Pill key={`${k}=${v}`} kind="accent" className="max-w-full [overflow-wrap:anywhere]">
               <span className="text-meta-foreground">{k}:</span>
               <span>{v}</span>
             </Pill>
           ))}
           {parsed.freeText && (
-            <span className="font-mono text-meta-foreground">
+            <span className="font-mono text-meta-foreground [overflow-wrap:anywhere]">
               text · {parsed.freeText}
             </span>
           )}
@@ -313,14 +313,14 @@ export default function Fleet() {
   const stubbed = data?.stub ?? false;
 
   return (
-    <div className="flex h-full flex-col gap-5 p-6">
+    <div className="flex h-full flex-col gap-5 p-4 md:p-6">
       <div className="flex items-start justify-between gap-3">
         <div className="flex flex-col gap-1">
           <h1 className="text-h2 text-foreground">Fleet overview</h1>
           <p className="max-w-2xl text-body text-muted-foreground">
             Multi-project supervisor view. Each Bernstein installation is one
-            card. Click a card to drill into per-project tasks; the topbar
-            toggle returns you here.
+            card. Select a card to see its tasks. Choose Fleet in the
+            navigation to return here.
           </p>
         </div>
         <div className="flex items-center gap-2 font-mono text-meta text-meta-foreground">
@@ -336,8 +336,9 @@ export default function Fleet() {
         <input
           value={steerTaskId}
           onChange={(e) => setSteerTaskId(e.target.value)}
+          aria-label="Task ID to steer"
           placeholder="task id to steer"
-          className="w-full max-w-sm rounded-md border border-border bg-background p-2 font-mono text-[12px] text-foreground"
+          className="w-full max-w-sm rounded-md border border-border bg-background p-2 font-mono text-base md:text-[12px] text-foreground"
         />
         <SteeringControls taskId={steerTaskId} />
       </div>

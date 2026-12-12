@@ -132,7 +132,7 @@ Cada nodo lo reclama un agente cuyo rol permite la fase; las vallas de rol y los
 Los reintentos conservan `dispatch_tier`; al reabrir una tarea se puede seleccionar el nivel explícitamente. Consulta el [contrato de niveles de despacho](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen).
 
 ### instalación en 30 segundos
-<!-- l10n: en="install in 30 seconds" hash="sha256:b24c255f61fb" -->
+<!-- l10n: en="install in 30 seconds" hash="sha256:5c07d56ff232" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -165,6 +165,8 @@ Una ejecución en curso se puede observar desde cualquiera de las dos interfaces
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
 | `BERNSTEIN_SERVER_URL="<task-server-url>"` `bernstein live` — el panel de terminal (nodos de trabajo remotos) | `<task-server-url>/ui/` — panel web del servidor de tareas en ejecución, si están instalados los archivos de la GUI. `bernstein gui serve` inicia un servidor independiente en el espacio de trabajo actual. |
+
+En el [teléfono](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/mobile.md#layout-on-a-phone), abre el menú para cambiar de vista. Toca una tarea para consultar su progreso, los registros o la traza de ejecución.
 
 Si el servidor requiere autenticación, configura `BERNSTEIN_AUTH_TOKEN` para el terminal e introduce un token autorizado en la pantalla de acceso del navegador. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 

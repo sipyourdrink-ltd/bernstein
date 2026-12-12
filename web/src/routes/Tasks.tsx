@@ -5,7 +5,6 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,9 +13,10 @@ import {
   type ReactNode,
   type Ref,
 } from 'react';
+import { useDrawerFocus } from '@/lib/useDrawerFocus';
 import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query';
-import { Check, Copy, MoreHorizontal, Plus, Command as CommandIcon, Search, X } from 'lucide-react';
+import { Check, ChevronRight, Copy, MoreHorizontal, Plus, Command as CommandIcon, Search, X } from 'lucide-react';
 import { apiGet, apiPost, ApiError } from '@/lib/api';
 import { useGuiMeta } from '@/lib/guiMeta';
 import { READ_ONLY_TITLE, readOnlyControlProps, useReadOnly } from '@/lib/readOnly';
@@ -554,6 +554,9 @@ export default function Tasks() {
   const lastSync = listQ.dataUpdatedAt ? new Date(listQ.dataUpdatedAt).toISOString() : null;
 
   const selected = items.find((t) => t.id === selectedId) ?? null;
+  const drawerTask = detailQ.data ?? selected;
+  const loadingDetail = detailQ.isLoading && !detailQ.data;
+  const detailFailed = detailQ.isError && (!detailQ.data || isGone(detailQ.error));
 
   const openCreate = (focus: 'title' | 'prompt', trigger: HTMLButtonElement, fromEmptyState = false) => {
     createTrigger.current = fromEmptyState ? headerCreateButton.current : trigger;
@@ -593,7 +596,7 @@ export default function Tasks() {
   return (
     <div className="grid h-full min-h-0 grid-cols-1">
       {/* ── LEFT: query + table ─────────────────────────────────────────── */}
-      <section className="flex min-w-0 flex-col overflow-hidden px-[22px] py-[18px]">
+      <section className="flex min-w-0 flex-col overflow-hidden px-[22px] py-[18px] max-md:px-4 max-md:py-4">
         <Header
           totalCount={totalCount}
           runningCount={runningCount}
@@ -721,11 +724,21 @@ export default function Tasks() {
         returnFocusTo={drawerCreateTrigger.current}
         fallbackFocus={headerCreateButton}
       >
-        {selectedId === null ? null : detailQ.isLoading && !detailQ.data ? (
-          <DrawerLoading id={selectedId} fallback={selected} onClose={closeDrawer} />
-        ) : detailQ.isError && (!detailQ.data || isGone(detailQ.error)) ? (
-          <DrawerError
+        {/* Keep the focused close button mounted while the detail request settles. */}
+        {selectedId !== null && (
+          <DrawerHeader
             id={selectedId}
+            title={detailFailed ? undefined : drawerTask?.title ?? '-'}
+            task={loadingDetail || detailFailed ? null : drawerTask}
+            onClose={closeDrawer}
+          />
+        )}
+        {selectedId === null ? null : loadingDetail ? (
+          <div className="flex-1 overflow-auto px-[18px] py-[14px]">
+            <LoadingState rows={6} />
+          </div>
+        ) : detailFailed ? (
+          <DrawerError
             message={
               detailQ.error instanceof ApiError
                 ? detailQ.error.message
@@ -735,12 +748,11 @@ export default function Tasks() {
             gone={isGone(detailQ.error)}
             onClose={closeDrawer}
           />
-        ) : (
+        ) : drawerTask ? (
           <DetailDrawer
-            task={(detailQ.data ?? selected) as TaskDetail | TaskRow}
+            task={drawerTask}
             activeTab={activeTab}
             onTabChange={setActiveTab}
-            onClose={closeDrawer}
             onCancel={() => selectedId && cancelMut.mutate(selectedId)}
             onRerun={() => selectedId && rerunMut.mutate(selectedId)}
             onPrioritize={() => selectedId && prioritizeMut.mutate(selectedId)}
@@ -750,7 +762,7 @@ export default function Tasks() {
             isPrioritizing={prioritizeMut.isPending}
             isKilling={killMut.isPending}
           />
-        )}
+        ) : null}
       </DrawerShell>
     </div>
   );
@@ -806,80 +818,9 @@ function DrawerShell({
   fallbackFocus: { current: HTMLElement | null };
   children: ReactNode;
 }) {
-  const panelRef = useRef<HTMLDivElement | null>(null);
-  const triggerRef = useRef<Element | null>(null);
+  const panelRef = useDrawerFocus(open, onClose, returnFocusTo, fallbackFocus);
   const [width, setWidth] = useState<number>(() => loadDrawerWidth());
   const dragStateRef = useRef<{ startX: number; startW: number } | null>(null);
-
-  // Capture the element that had focus when the drawer opens so we can
-  // restore focus to it on close (modal-best-practice).
-  useLayoutEffect(() => {
-    if (!open) return;
-    triggerRef.current = returnFocusTo ?? document.activeElement;
-    // Move focus into the panel - the first focusable element wins.
-    const node = panelRef.current;
-    if (!node) return;
-    const firstFocusable = node.querySelector<HTMLElement>(
-      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-    );
-    if (firstFocusable) {
-      firstFocusable.focus();
-    } else {
-      node.focus();
-    }
-  }, [open, returnFocusTo]);
-
-  // ESC closes; Tab is trapped within the panel.
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-        return;
-      }
-      if (e.key !== 'Tab') return;
-      const node = panelRef.current;
-      if (!node) return;
-      const focusables = Array.from(
-        node.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((el) => !el.hasAttribute('aria-hidden') && el.offsetParent !== null);
-      if (focusables.length === 0) {
-        e.preventDefault();
-        node.focus();
-        return;
-      }
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement as HTMLElement | null;
-      if (e.shiftKey) {
-        if (active === first || !node.contains(active)) {
-          e.preventDefault();
-          last.focus();
-        }
-      } else if (active === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onClose]);
-
-  // Restore focus to the trigger on close (best-effort).
-  useEffect(() => {
-    if (open) return;
-    const trigger = triggerRef.current as HTMLElement | null;
-    triggerRef.current = null;
-    if (trigger?.isConnected && typeof trigger.focus === 'function') {
-      trigger.focus();
-    } else if (trigger) {
-      fallbackFocus.current?.focus();
-    }
-  }, [open, fallbackFocus]);
 
   // Drag-to-resize handle. Width is the distance from the right edge of the
   // viewport to the drawer's left edge, so dragging the handle leftward
@@ -977,7 +918,7 @@ function DrawerShell({
         aria-modal="true"
         aria-labelledby="task-drawer-title"
         tabIndex={-1}
-        className="absolute right-0 top-0 flex h-full flex-col overflow-hidden border-l border-border bg-secondary shadow-2xl outline-none"
+        className="absolute right-0 top-0 task-detail flex h-full max-w-full flex-col overflow-y-auto border-l border-border bg-secondary shadow-2xl outline-none"
         style={
           {
             width,
@@ -997,7 +938,7 @@ function DrawerShell({
           tabIndex={0}
           onPointerDown={onResizePointerDown}
           onKeyDown={onResizeKeyDown}
-          className="group absolute left-0 top-0 z-10 h-full w-1.5 -translate-x-1/2 cursor-col-resize select-none"
+          className="group absolute left-0 top-0 z-10 h-full w-1.5 -translate-x-1/2 cursor-col-resize select-none max-md:hidden"
         >
           <div className="absolute left-1/2 top-1/2 h-12 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-border transition-colors group-hover:bg-accent group-focus-visible:bg-accent" />
         </div>
@@ -1030,12 +971,13 @@ function Header({
   onCreateFromPrompt: MouseEventHandler<HTMLButtonElement>;
   createButtonRef: Ref<HTMLButtonElement>;
 }) {
-  const roProps = readOnlyControlProps(useReadOnly());
+  const readOnly = useReadOnly();
+  const roProps = readOnlyControlProps(readOnly);
   return (
-    <div className="mb-[14px] flex items-baseline justify-between gap-4">
+    <div className="mb-[14px] flex items-baseline justify-between gap-4 flex-wrap gap-y-3">
       <div className="min-w-0">
-        <h1 className="text-h2 text-foreground">Tasks</h1>
-        <div className="mt-[3px] text-[12px] text-muted-foreground">
+        <h1 className="text-h2 text-foreground max-md:text-[24px]">Tasks</h1>
+        <div className="mt-[3px] text-[12px] text-muted-foreground max-md:text-[13px]">
           <span className="font-mono tabular-nums">
             {loading ? '-' : formatCount(totalCount)}
           </span>{' '}
@@ -1047,13 +989,17 @@ function Header({
           <span className="font-mono tabular-nums">
             {loading ? '-' : formatCount(stalledCount)}
           </span>{' '}
-          stalled · last sync{' '}
-          <span className="font-mono">
-            {lastSync ? formatRelative(lastSync) : 'just now'}
+          stalled
+          <span className="whitespace-nowrap">
+            {' · last sync '}
+            <span className="font-mono">{lastSync ? formatRelative(lastSync) : 'just now'}</span>
           </span>
         </div>
       </div>
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className={cn(
+        'flex flex-wrap items-center gap-1.5 max-md:[&>button]:min-h-11',
+        readOnly && 'max-md:hidden',
+      )}>
         <button
           type="button"
           ref={createButtonRef}
@@ -1137,14 +1083,14 @@ function SearchBar({
   onChange: (v: string) => void;
 }) {
   return (
-    <div className="relative flex items-center gap-2 rounded-md border border-border bg-card px-2.5 py-2 font-mono text-[12.5px]">
-      <Search className="size-3 shrink-0 text-meta-foreground" strokeWidth={1.5} />
-      <span className="shrink-0 text-meta-foreground">filter:</span>
-      <div className="relative flex-1">
+    <div className="relative flex items-center gap-2 rounded-md border border-border bg-card px-2.5 py-2 font-mono text-[12.5px] focus-within:ring-2 focus-within:ring-ring max-md:min-h-11 max-md:py-0">
+      <Search className="size-3 shrink-0 text-meta-foreground max-md:size-4" strokeWidth={1.5} />
+      <span className="shrink-0 text-meta-foreground max-md:hidden">filter:</span>
+      <div className="relative min-w-0 flex-1">
         {/* Highlight overlay (visual layer) */}
         <div
           aria-hidden
-          className="pointer-events-none absolute inset-0 truncate whitespace-pre text-foreground"
+          className="pointer-events-none absolute inset-0 truncate whitespace-pre text-foreground max-md:hidden"
         >
           <HighlightedQuery value={value} />
         </div>
@@ -1152,12 +1098,23 @@ function SearchBar({
           type="text"
           value={value}
           onChange={(e) => onChange(e.target.value)}
-          className="relative w-full bg-transparent text-transparent caret-foreground outline-none [&::selection]:bg-accent/30 [&::selection]:text-foreground"
+          className="relative w-full bg-transparent md:text-transparent placeholder:text-muted-foreground md:placeholder:text-transparent max-md:h-11 max-md:font-sans max-md:text-base caret-foreground outline-none [&::selection]:bg-accent/30 [&::selection]:text-foreground"
           spellCheck={false}
+          placeholder="Filter tasks…"
           aria-label="Operator-syntax filter"
         />
       </div>
-      <span className="ml-auto shrink-0 rounded-sm border border-border-subtle px-1.5 py-px font-mono text-[10px] text-meta-foreground">
+      {value && (
+        <button
+          type="button"
+          className="grid size-11 -mr-2 shrink-0 place-items-center text-muted-foreground md:hidden"
+          onClick={() => onChange('')}
+          aria-label="Clear task filter"
+        >
+          <X className="size-4" />
+        </button>
+      )}
+      <span className="ml-auto shrink-0 max-md:hidden rounded-sm border border-border-subtle px-1.5 py-px font-mono text-[10px] text-meta-foreground">
         ↵
       </span>
     </div>
@@ -1188,7 +1145,7 @@ function ChipsRow({
   onSelect: (k: ChipKey) => void;
 }) {
   return (
-    <div className="mt-[10px] flex flex-wrap items-center gap-1.5">
+    <div className="mt-[10px] flex flex-wrap items-center gap-1.5 max-md:grid max-md:grid-cols-3">
       {CHIPS.map((c) => {
         const isActive = c.key === active;
         const lookups = CHIP_COUNT_KEYS[c.key];
@@ -1201,7 +1158,7 @@ function ChipsRow({
             key={c.key}
             onClick={() => onSelect(c.key)}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-[3px] text-[11.5px] transition-colors',
+              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-[3px] text-[11.5px] transition-colors max-md:min-h-11 max-md:justify-center max-md:rounded-md max-md:px-1 max-md:text-[13px] max-md:flex-wrap max-md:gap-x-1 max-md:gap-y-0',
               isActive
                 ? 'bg-foreground text-background border-foreground'
                 : 'border-border bg-card text-muted-foreground hover:text-foreground',
@@ -1209,19 +1166,19 @@ function ChipsRow({
             aria-pressed={isActive}
           >
             {c.label}
-            <span
-              className={cn(
+            {n != null && (
+              <span className={cn(
                 'font-mono tabular-nums text-[10.5px]',
                 isActive ? 'opacity-80' : 'text-meta-foreground',
-              )}
-            >
-              {n != null ? formatCount(n) : '-'}
-            </span>
+              )}>
+                {formatCount(n)}
+              </span>
+            )}
           </button>
         );
       })}
-      <span className="flex-1" />
-      <SectionLabel className="ml-auto !text-[10.5px]">sort: updated ↓</SectionLabel>
+      <span className="flex-1 max-md:hidden" />
+      <SectionLabel className="ml-auto !text-[10.5px] max-md:hidden">sort: updated ↓</SectionLabel>
     </div>
   );
 }
@@ -1239,28 +1196,28 @@ function TasksTable({
 }) {
   return (
     <div className="h-full overflow-auto">
-      <table className="w-full table-fixed border-collapse">
+      <table aria-label="Tasks by latest update" className="w-full table-fixed border-collapse">
         <colgroup>
-          <col className="w-[16px]" />
-          <col className="w-[86px]" />
+          <col className="w-[16px] max-[1119px]:hidden" />
+          <col className="w-[86px] max-[1119px]:hidden" />
           <col />
-          <col className="w-[140px]" />
-          <col className="w-[110px]" />
-          <col className="w-[70px]" />
-          <col className="w-[110px]" />
-          <col className="w-[80px]" />
-          <col className="w-[36px]" />
+          <col className="w-[140px] max-[1119px]:hidden" />
+          <col className="w-[110px] max-[1119px]:hidden" />
+          <col className="w-[70px] max-[1119px]:hidden" />
+          <col className="w-[110px] max-[1119px]:hidden" />
+          <col className="w-[80px] max-[1119px]:hidden" />
+          <col className="w-[36px] max-[1119px]:hidden" />
         </colgroup>
-        <thead className="bg-muted/60">
+        <thead className="bg-muted/60 max-[1119px]:hidden">
           <tr className="text-left">
             <Th />
-            <Th>ID</Th>
+            <Th className="max-[1119px]:hidden">ID</Th>
             <Th>Title</Th>
-            <Th>Agent</Th>
-            <Th>Role</Th>
+            <Th className="max-[1119px]:hidden">Agent</Th>
+            <Th className="max-[1119px]:hidden">Role</Th>
             <Th align="right">Dur</Th>
-            <Th>Progress</Th>
-            <Th align="right">Cost</Th>
+            <Th className="max-[1119px]:hidden">Progress</Th>
+            <Th align="right" className="max-[1119px]:hidden">Cost</Th>
             <Th />
           </tr>
         </thead>
@@ -1294,17 +1251,32 @@ function TasksTable({
                 tabIndex={0}
                 aria-selected={sel}
               >
-                <Td className="pl-[14px]">
+                <Td className="pl-[14px] max-[1119px]:hidden">
                   <StatusDot kind={ui} />
                 </Td>
-                <Td className="font-mono text-[11.5px] text-muted-foreground">
+                <Td className="font-mono text-[11.5px] text-muted-foreground max-[1119px]:hidden">
                   <span className="block truncate" title={tk.id}>{tk.id}</span>
                 </Td>
-                <Td className="min-w-0">
+                <Td className="min-w-0 max-[1119px]:p-3">
+                  {/* The desktop columns reserve 648px before the title. Fold their
+                      key data into the same focusable row on phones and tablets. */}
+                  <div className="mb-1 hidden items-center gap-2 text-[12px] text-muted-foreground max-[1119px]:flex">
+                    <span className="inline-flex shrink-0 items-center gap-1.5 font-medium capitalize">
+                      <StatusDot kind={ui} />
+                      {tk.status === 'refused' || tk.status === 'cancelled' ? tk.status : ui}
+                    </span>
+                    <span className="truncate">{tk.role}</span>
+                    <span className="ml-auto flex shrink-0 gap-2 tabular-nums">
+                      {ui !== 'queued' && dur != null && <span>{formatDuration(dur)}</span>}
+                      {cost != null && <span>{formatUSD(cost)}</span>}
+                    </span>
+                    <ChevronRight className="size-4 shrink-0" aria-hidden />
+                  </div>
                   <div
                     className={cn(
-                      'truncate text-[12.5px]',
-                      sel ? 'font-medium text-foreground' : 'text-foreground',
+                      'truncate text-[12.5px] text-foreground',
+                      'max-[1119px]:line-clamp-3 max-[1119px]:whitespace-normal max-[1119px]:[overflow-wrap:anywhere] max-[1119px]:text-[15px] max-[1119px]:font-medium',
+                      sel && 'font-medium',
                     )}
                     title={tk.title}
                   >
@@ -1316,32 +1288,32 @@ function TasksTable({
                     </div>
                   )}
                 </Td>
-                <Td className="font-mono text-[11.5px] text-muted-foreground">
+                <Td className="font-mono text-[11.5px] text-muted-foreground max-[1119px]:hidden">
                   <span className="block truncate" title={agent ?? undefined}>{agent ?? '-'}</span>
                 </Td>
-                <Td>
+                <Td className="max-[1119px]:hidden">
                   <Pill kind="ghost">{tk.role}</Pill>
                 </Td>
                 <Td
                   align="right"
                   className={cn(
-                    'font-mono tabular-nums text-[11.5px]',
+                    'font-mono tabular-nums text-[11.5px] max-[1119px]:hidden',
                     ui === 'stalled' ? 'text-warning' : 'text-foreground',
                   )}
                 >
                   {ui === 'queued' ? '-' : formatDuration(dur)}
                 </Td>
-                <Td>
+                <Td className="max-[1119px]:hidden">
                   {ui === 'queued' || progress === null ? (
                     <span className="font-mono text-[11px] text-meta-foreground">-</span>
                   ) : (
                     <ProgressCell status={ui} value={progress} />
                   )}
                 </Td>
-                <Td align="right" className="font-mono tabular-nums text-[11.5px]">
+                <Td align="right" className="font-mono tabular-nums text-[11.5px] max-[1119px]:hidden">
                   {formatUSD(cost)}
                 </Td>
-                <Td align="right" className="pr-3 text-meta-foreground">
+                <Td align="right" className="pr-3 text-meta-foreground max-[1119px]:hidden">
                   <button
                     type="button"
                     className="grid size-6 place-items-center rounded-sm text-meta-foreground transition-colors hover:bg-muted hover:text-foreground"
@@ -1393,53 +1365,72 @@ function ProgressCell({ status, value }: { status: TaskStatus; value: number }) 
 
 // ── Drawer states ──────────────────────────────────────────────────────────
 
-function DrawerLoading({
+function DrawerHeader({
   id,
-  fallback,
+  title,
+  task,
   onClose,
 }: {
   id: string;
-  fallback: TaskRow | null;
+  title?: string;
+  task: TaskRow | null;
   onClose: () => void;
 }) {
   return (
-    <>
-      <div className="border-b border-border px-[18px] pb-[10px] pt-[14px]">
-        <div className="flex items-center justify-between gap-2">
-          <span className="truncate font-mono text-[11px] tracking-[0.1em] text-meta-foreground">
-            TASK · {id}
-          </span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="shrink-0 text-meta-foreground transition-colors hover:text-foreground"
-            aria-label="Close detail"
-          >
-            <X className="size-3" strokeWidth={1.5} />
-          </button>
-        </div>
+    <div className="shrink-0 border-b border-border px-[18px] pb-[10px] pt-[14px] max-md:pt-1">
+      <div className="flex items-center justify-between gap-2">
+        <span
+          id={title === undefined ? 'task-drawer-title' : undefined}
+          className="truncate font-mono text-[11px] tracking-[0.1em] text-meta-foreground"
+        >
+          TASK · {id}
+        </span>
+        <button
+          type="button"
+          onClick={onClose}
+          className="grid size-11 -mr-2 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-card hover:text-foreground"
+          aria-label="Close detail"
+        >
+          <X className="size-[18px]" strokeWidth={1.5} />
+        </button>
+      </div>
+      {title !== undefined && (
         <div
           id="task-drawer-title"
-          className="mt-1.5 text-[14px] font-medium leading-snug text-foreground"
+          className="text-[16px] font-medium leading-snug text-foreground [overflow-wrap:anywhere]"
         >
-          {fallback?.title ?? '-'}
+          {title}
         </div>
-      </div>
-      <div className="flex-1 overflow-auto px-[18px] py-[14px]">
-        <LoadingState rows={6} />
-      </div>
-    </>
+      )}
+      {task && <DrawerStatus task={task} />}
+    </div>
+  );
+}
+
+function DrawerStatus({ task }: { task: TaskRow }) {
+  const ui = toUiStatus(task.status);
+  const durMs = readDurationMs(task);
+  const durLabel = ui === 'queued' ? 'queued' : `${ui} · ${formatDuration(durMs)}`;
+  const agent = readAgent(task);
+
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+      <Pill kind={statusToPillKind(ui)}>
+        <StatusDot kind={ui} />
+        {durLabel}
+      </Pill>
+      {agent && <Pill>{agent}</Pill>}
+      <Pill kind="ghost">{task.role}</Pill>
+    </div>
   );
 }
 
 function DrawerError({
-  id,
   message,
   retry,
   gone = false,
   onClose,
 }: {
-  id: string;
   message: string;
   retry: () => void;
   /** The task returned 404: the board was reset under an open drawer. */
@@ -1447,31 +1438,13 @@ function DrawerError({
   onClose: () => void;
 }) {
   return (
-    <>
-      <div className="flex items-center justify-between border-b border-border px-[18px] pb-[10px] pt-[14px]">
-        <span
-          id="task-drawer-title"
-          className="font-mono text-[11px] tracking-[0.1em] text-meta-foreground"
-        >
-          TASK · {id}
-        </span>
-        <button
-          type="button"
-          onClick={onClose}
-          className="text-meta-foreground transition-colors hover:text-foreground"
-          aria-label="Close detail"
-        >
-          <X className="size-3" strokeWidth={1.5} />
-        </button>
-      </div>
-      <div className="flex-1 overflow-auto px-[18px] py-[14px]">
-        {gone ? (
-          <GoneState onBack={onClose} backLabel="Back to tasks" />
-        ) : (
-          <ErrorState message={message} retry={retry} />
-        )}
-      </div>
-    </>
+    <div className="flex-1 overflow-auto px-[18px] py-[14px]">
+      {gone ? (
+        <GoneState onBack={onClose} backLabel="Back to tasks" />
+      ) : (
+        <ErrorState message={message} retry={retry} />
+      )}
+    </div>
   );
 }
 
@@ -1481,7 +1454,6 @@ function DetailDrawer({
   task,
   activeTab,
   onTabChange,
-  onClose,
   onCancel,
   onRerun,
   onPrioritize,
@@ -1494,7 +1466,6 @@ function DetailDrawer({
   task: TaskDetail | TaskRow;
   activeTab: DetailTab;
   onTabChange: (t: DetailTab) => void;
-  onClose: () => void;
   onCancel: () => void;
   onRerun: () => void;
   onPrioritize: () => void;
@@ -1505,11 +1476,6 @@ function DetailDrawer({
   isKilling: boolean;
 }) {
   const detail = task as TaskDetail;
-  const ui = toUiStatus(task.status);
-  const durMs = readDurationMs(task);
-  const durLabel = ui === 'queued' ? 'queued' : `${ui} · ${formatDuration(durMs)}`;
-  const agent = readAgent(task);
-
   // KPI: tokens, cost, branch, approvals - all tolerate field-shape variance.
   // Tokens: prefer typed in/out (sum), fall back to the row's metadata.tokens.
   const tokensIn = readTokensIn(detail);
@@ -1535,39 +1501,8 @@ function DetailDrawer({
 
   return (
     <>
-      {/* Header */}
-      <div className="border-b border-border px-[18px] pb-[10px] pt-[14px]">
-        <div className="flex items-center justify-between gap-2">
-          <span className="truncate font-mono text-[11px] tracking-[0.1em] text-meta-foreground">
-            TASK · {task.id}
-          </span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="shrink-0 text-meta-foreground transition-colors hover:text-foreground"
-            aria-label="Close detail"
-          >
-            <X className="size-3" strokeWidth={1.5} />
-          </button>
-        </div>
-        <div
-          id="task-drawer-title"
-          className="mt-1.5 text-[14px] font-medium leading-snug text-foreground"
-        >
-          {task.title}
-        </div>
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          <Pill kind={statusToPillKind(ui)}>
-            <StatusDot kind={ui} />
-            {durLabel}
-          </Pill>
-          {agent && <Pill>{agent}</Pill>}
-          <Pill kind="ghost">{task.role}</Pill>
-        </div>
-      </div>
-
       {/* Tabs */}
-      <div className="flex gap-0 border-b border-border px-3 text-[12px]">
+      <div className="task-detail-tabs grid shrink-0 grid-cols-4 border-b border-border px-1 text-[12px]">
         {DETAIL_TABS.map((tab) => {
           const isActive = tab === activeTab;
           return (
@@ -1576,7 +1511,7 @@ function DetailDrawer({
               key={tab}
               onClick={() => onTabChange(tab)}
               className={cn(
-                'border-b-2 px-2.5 py-2.5 transition-colors',
+                'min-h-11 border-b-2 transition-colors',
                 isActive
                   ? 'border-accent font-medium text-foreground'
                   : 'border-transparent text-muted-foreground hover:text-foreground',
@@ -1590,7 +1525,7 @@ function DetailDrawer({
       </div>
 
       {/* Body */}
-      <div className="flex-1 overflow-auto px-[18px] py-[14px] text-[12.5px]">
+      <div className="min-h-40 flex-1 overflow-auto px-[18px] py-[14px] text-[12.5px] [overflow-wrap:anywhere]">
         {activeTab === 'Summary' && (
           <>
             {/* KPI 2×2 */}
@@ -1842,15 +1777,18 @@ function TabPlaceholder({ tab }: { tab: DetailTab }) {
 function Th({
   children,
   align = 'left',
+  className,
 }: {
   children?: ReactNode;
   align?: 'left' | 'right';
+  className?: string;
 }) {
   return (
     <th
       className={cn(
         'border-b border-border-subtle px-2 py-2 font-mono text-[10px] font-normal uppercase tracking-[0.12em] text-meta-foreground',
         align === 'right' ? 'text-right' : 'text-left',
+        className,
       )}
     >
       {children}

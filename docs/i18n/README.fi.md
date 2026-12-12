@@ -132,7 +132,7 @@ Jokaisen solmun ottaa agentti, jonka roolin vaihe sallii; rooliaidat ja hyväksy
 Uudelleenyritykset säilyttävät `dispatch_tier`-arvon; tehtävää uudelleen avattaessa tason voi valita erikseen. Katso [suoritustasojen sopimus](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen).
 
 ### asennus 30 sekunnissa
-<!-- l10n: en="install in 30 seconds" hash="sha256:b24c255f61fb" -->
+<!-- l10n: en="install in 30 seconds" hash="sha256:5c07d56ff232" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -165,6 +165,8 @@ Käynnissä olevaa ajoa voidaan seurata kummasta tahansa käyttöliittymästä. 
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
 | `BERNSTEIN_SERVER_URL="<task-server-url>"` `bernstein live` — terminaalinäkymä (etätyöntekijäsolmut) | `<task-server-url>/ui/` — käynnissä olevan tehtäväpalvelimen selainkäyttöliittymä, kun GUI-tiedostot on asennettu. `bernstein gui serve` käynnistää erillisen palvelimen nykyisessä työtilassa. |
+
+Vaihda näkymää [puhelimella](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/mobile.md#layout-on-a-phone) avaamalla valikko. Napauta tehtävää nähdäksesi sen edistymisen, lokit tai suoritusjäljen.
 
 Jos palvelin vaatii todennuksen, aseta terminaalille `BERNSTEIN_AUTH_TOKEN` ja anna valtuutettu tunniste selaimen kirjautumisnäkymässä. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 

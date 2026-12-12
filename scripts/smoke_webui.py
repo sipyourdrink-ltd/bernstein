@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 from capture_webui_renders import gui_server, resolve_bernstein
-from playwright.sync_api import Locator, Page, Request, Route, expect, sync_playwright
+from playwright.sync_api import Browser, Locator, Page, Request, Route, StorageState, expect, sync_playwright
 
 from bernstein.core.approval.models import PendingApproval
 from bernstein.core.approval.queue import ApprovalQueue
@@ -32,6 +32,13 @@ ROUTES = {
     "vocabulary": "Reference",
 }
 TASK_TITLE = "Check operator UI smoke task"
+PHONE_VIEWPORT = {"width": 375, "height": 812}
+PHONE_USER_AGENT = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Mobile Safari/537.36"
+)
+# How far the page can be dragged sideways; anything but 0 means something is wider than the screen.
+SIDEWAYS_SCROLL = "() => document.documentElement.scrollWidth - document.documentElement.clientWidth"
 
 
 def check_routes(page: Page, base: str, dashboard_password: str, headers: dict[str, str]) -> None:
@@ -57,6 +64,174 @@ def check_routes(page: Page, base: str, dashboard_password: str, headers: dict[s
 
     page.goto(f"{base}/ui/unknown-smoke-route")
     expect(page.get_by_role("heading", name="Route not found")).to_be_visible()
+
+
+def check_phone_drawer(page: Page, trigger: Locator, name: str) -> None:
+    """Keyboard navigation must stay in the sheet until Escape returns to the row or card."""
+    trigger.focus()
+    page.keyboard.press("Enter")
+    drawer = page.get_by_role("dialog", name=name, exact=True)
+    expect(drawer).to_be_visible()
+    for key in ("Tab", "Shift+Tab", "Shift+Tab", "Tab"):
+        page.keyboard.press(key)
+        expect(drawer.locator(":focus")).to_have_count(1)
+    expect(page.locator("#root")).to_have_attribute("inert", "")
+    # The palette shortcut must never stack another modal on this drawer.
+    page.keyboard.press("Control+k")
+    expect(page.get_by_role("dialog", include_hidden=True)).to_have_count(1)
+    page.keyboard.press("Escape")
+    expect(drawer).to_be_hidden()
+    expect(trigger).to_be_focused()
+
+
+def check_task_layout(page: Page, base: str) -> None:
+    """Check the contents of the table and drawer even when the document itself fits."""
+    row = page.get_by_role("row").filter(has_text=TASK_TITLE)
+    # The third DOM cell can also contain visible metadata while its title has zero width.
+    title = row.locator("td:nth-child(3)").get_by_text(TASK_TITLE, exact=True)
+    drawer = page.get_by_role("dialog", name=TASK_TITLE, exact=True)
+    close = drawer.get_by_role("button", name="Close detail", exact=True)
+
+    for width in (320, 390, 768):
+        page.set_viewport_size({"width": width, "height": PHONE_VIEWPORT["height"]})
+        # Start at the top even if the previous check scrolled to a task below the fold.
+        page.goto(f"{base}/ui/tasks")
+        expect(title).to_be_visible()
+        for label in ("Create task", "New from prompt"):
+            action = page.get_by_role("button", name=label, exact=True)
+            expect(action).to_be_enabled()
+            expect(action).to_be_in_viewport(ratio=0.99)
+        box = title.bounding_box()
+        assert box and box["width"] > 0, f"Task title collapsed at {width}px"
+        row.scroll_into_view_if_needed()
+        expect(title).to_be_in_viewport()
+        assert page.evaluate(SIDEWAYS_SCROLL) == 0, f"Tasks overflow at {width}px"
+
+        title.tap()
+        expect(drawer).to_be_visible()
+        expect(drawer.get_by_role("button", name="Summary", exact=True)).to_be_visible()
+        assert page.evaluate(SIDEWAYS_SCROLL) == 0, f"Task summary overflows at {width}px"
+        expect(close).to_be_in_viewport(ratio=0.99)
+        if width < 768:
+            target = close.bounding_box()
+            assert target and min(target["width"], target["height"]) >= 40, f"Small Close detail target at {width}px"
+        for label in ("Trace", "Steer"):
+            tab = drawer.get_by_role("button", name=label, exact=True)
+            # Check before tap: Playwright can scroll even an overflow-hidden parent.
+            expect(tab).to_be_in_viewport(ratio=0.99)
+            tab.tap()
+            expect(tab).to_have_attribute("aria-pressed", "true")
+            assert page.evaluate(SIDEWAYS_SCROLL) == 0, f"Task {label} overflows at {width}px"
+        close.tap()
+        expect(drawer).to_be_hidden()
+        print(f"Task title, actions and detail tabs fit at {width}px", flush=True)
+
+    # The role must be present in exactly one layout, including at the
+    # breakpoint. A row can still have a title when both sets of metadata hide.
+    for width in (1119, 1120, 1121):
+        page.set_viewport_size({"width": width, "height": PHONE_VIEWPORT["height"]})
+        expect(title).to_be_visible()
+        expect(row.get_by_text("qa", exact=True).filter(visible=True)).to_have_count(1)
+        assert page.evaluate(SIDEWAYS_SCROLL) == 0, f"Tasks overflow at {width}px"
+
+
+def check_phone_layout(browser: Browser, base: str, state: StorageState, errors: list[str]) -> None:
+    """At phone width the sidebar is a drawer and no screen scrolls sideways.
+
+    The public demo is opened from phones. A fixed 220 px sidebar there widened the layout
+    viewport to 621 px and pushed nine screens 246 px sideways, which nothing else here would
+    notice because every other check runs at 1440 px.
+    """
+    context = browser.new_context(
+        viewport=PHONE_VIEWPORT,
+        is_mobile=True,
+        has_touch=True,
+        user_agent=PHONE_USER_AGENT,
+        service_workers="block",
+        storage_state=state,
+    )
+    page = context.new_page()
+    page.set_default_timeout(8_000)
+    page.on("pageerror", lambda error: errors.append(str(error)))
+
+    def assert_fits(route: str) -> None:
+        overflow = page.evaluate(SIDEWAYS_SCROLL)
+        assert overflow == 0, f"/ui/{route} scrolls {overflow}px sideways at {PHONE_VIEWPORT['width']}px wide"
+        print(f"/ui/{route} fits a phone", flush=True)
+
+    for route, heading in ROUTES.items():
+        page.goto(f"{base}/ui/{route}")
+        expect(page.get_by_role("heading", name=heading, exact=True)).to_be_visible()
+        if route == "tasks":
+            # The table is the widest thing on this screen: measure it with its rows in.
+            expect(page.get_by_role("row").filter(has_text=TASK_TITLE)).to_be_visible()
+        assert_fits(route)
+    page.goto(f"{base}/ui/governance")
+    expect(page.get_by_text("governance coverage", exact=True)).to_be_visible()
+    assert_fits("governance")
+
+    # Two cards expose a focus leak to the next agent behind the sheet.
+    agents = [{"session_id": f"phone-{i}", "name": f"Phone agent {i}", "synthetic": True} for i in (1, 2)]
+    page.route("**/api/v1/agents", lambda route: route.fulfill(json=agents))
+    page.goto(f"{base}/ui/agents")
+    check_phone_drawer(page, page.get_by_role("button", name="Phone agent 1"), "Phone agent 1")
+    second = page.get_by_role("button", name="Phone agent 2")
+    second.tap()
+    expect(page.get_by_role("dialog", name="Phone agent 2")).to_be_visible()
+    page.get_by_role("button", name="Close drawer").tap()
+    expect(second).to_be_focused()
+
+    page.goto(f"{base}/ui/tasks")
+    # Hold the cold-cache detail response so we can check both sides of the
+    # loading transition before the first Tab has a chance to recover focus.
+    row = page.get_by_role("row").filter(has_text=TASK_TITLE)
+    task = page.get_by_role("dialog", name=TASK_TITLE, exact=True)
+    close = task.get_by_role("button", name="Close detail")
+
+    def serve_detail(route: Route) -> None:
+        try:
+            expect(close).to_be_focused()
+        finally:
+            route.continue_()
+
+    detail_url = "**/api/v1/tasks/*"
+    page.route(detail_url, serve_detail, times=1)
+    with page.expect_response(detail_url):
+        row.press("Enter")
+    expect(task.get_by_role("button", name="Summary", exact=True)).to_be_visible()
+    expect(close).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(row).to_be_focused()
+    check_phone_drawer(page, row, TASK_TITLE)
+    toggle = page.get_by_role("button", name="Open navigation menu", exact=True)
+    sidebar = page.locator("#app-sidebar")
+    expect(toggle).to_be_visible()
+    expect(sidebar).to_be_hidden()
+    toggle.click()
+    expect(sidebar).to_be_visible()
+    expect(toggle).to_have_attribute("aria-expanded", "true")
+    palette = page.get_by_role("dialog", name="Command palette")
+    page.keyboard.press("Control+k")
+    expect(palette).to_have_count(0)
+    page.keyboard.press("Escape")
+    expect(sidebar).to_be_hidden()
+    jump = page.get_by_role("button", name="Jump to…")
+    jump.press("Enter")
+    expect(palette.get_by_role("textbox")).to_be_focused()
+    palette.get_by_role("textbox").fill("Costs")
+    page.keyboard.press("Tab")
+    expect(palette.get_by_role("button", name="Cancel")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(palette).to_have_count(0)
+    expect(page).to_have_url(f"{base}/ui/tasks")
+    expect(jump).to_be_focused()
+    toggle.click()
+    sidebar.get_by_role("link", name="Costs", exact=True).click()
+    expect(page).to_have_url(f"{base}/ui/costs")
+    expect(sidebar).to_be_hidden()
+    print("phone navigation drawer opens, closes on Escape and on navigation", flush=True)
+    check_task_layout(page, base)
+    context.close()
 
 
 def check_governance_receipt(page: Page, base: str) -> None:
@@ -910,7 +1085,18 @@ def check_approvals(
     queue_url = f"{base}/api/v1/approvals/queue"
     nav = page.get_by_role("navigation")
     nav.get_by_role("link", name="Tasks", exact=True).click()
-    page.route(queue_url, lambda route: route.fulfill(status=503, json={"detail": "Queue unavailable"}))
+
+    # The first 503 simulates a gateway outage. While the rest of the server
+    # recovers, keep this endpoint in error. Repeating 503 would continually
+    # swap the local Retry button for the global Reconnecting panel.
+    def queue_unavailable(route: Route) -> None:
+        if page.evaluate("() => window.queueRetryClicked === true"):
+            route.continue_()
+        else:
+            route.fulfill(status=500, json={"detail": "Queue unavailable"})
+
+    page.route(queue_url, queue_unavailable)
+    page.route(queue_url, lambda route: route.fulfill(status=503, json={"detail": "Gateway unavailable"}), times=1)
     page.evaluate("() => { const now = Date.now; Date.now = () => now() + 6_000; }")
     with page.expect_response(queue_url) as queue_error:
         nav.get_by_role("link", name="Approvals").click()
@@ -918,8 +1104,15 @@ def check_approvals(
     expect(page.get_by_text("Could not load approvals", exact=True)).to_be_visible(timeout=25_000)
     page.keyboard.press("a")
     assert len(attempts) == 2
-    page.unroute(queue_url)
-    page.get_by_role("button", name="Retry", exact=True).click()
+    # Background polling must not recover the queue before the operator clicks.
+    retry = page.get_by_role("button", name="Retry", exact=True)
+    retry.evaluate(
+        "button => button.addEventListener('click', () => { window.queueRetryClicked = true }, { once: true })"
+    )
+    with page.expect_response(lambda response: response.url == queue_url and response.ok) as recovered:
+        retry.click()
+    assert recovered.value.request.method == "GET"
+    page.unroute(queue_url, queue_unavailable)
     expect(approve).to_be_visible()
 
     url = f"{base}/api/v1/approvals/{stale.id}/resolve"
@@ -960,6 +1153,9 @@ def check_approvals(
     url = f"{base}/api/v1/approvals/{last_row.id}/resolve"
     request = defer_decision(row, "d", url)
     expect(approve).to_be_disabled()
+    # The scrollable payload remains keyboard-readable while a decision is pending.
+    page.keyboard.press("Tab")
+    expect(page.get_by_label("Approval tool args", exact=True)).to_be_focused()
     page.keyboard.press("Tab")
     assert page.evaluate("() => !document.hasFocus() && document.activeElement === document.body")
     with page.expect_response(url) as tab_reply:
@@ -1055,6 +1251,9 @@ def main() -> None:
             check_task_creation_empty_state_focus(page, base)
             check_monitor_only_empty_state(page, base)
             check_governance_receipt(page, base)
+            # Last on purpose: the approvals seeded above carry a 120 s lifetime, which the
+            # checks before this point are timed against, and a sweep of every screen is slow.
+            check_phone_layout(browser, base, page.context.storage_state(), errors)
             assert not errors, "Browser errors:\n" + "\n".join(errors)
             browser.close()
     print("Web UI route, drawer, auth, task, approval and receipt smoke passed", flush=True)

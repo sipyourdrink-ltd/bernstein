@@ -132,7 +132,7 @@ flowchart LR
 重試會保留 `dispatch_tier`；重新開啟任務時可以明確選擇層級。請參閱[調度層級契約](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen)。
 
 ### 30 秒安裝
-<!-- l10n: en="install in 30 seconds" hash="sha256:b24c255f61fb" -->
+<!-- l10n: en="install in 30 seconds" hash="sha256:5c07d56ff232" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -165,6 +165,8 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
 | `BERNSTEIN_SERVER_URL="<task-server-url>"` `bernstein live` — 終端機儀表板 (遠端工作節點) | `<task-server-url>/ui/` — 執行中的任務伺服器的瀏覽器儀表板，需安裝 GUI 檔案。 `bernstein gui serve` 會在目前工作區啟動獨立伺服器。 |
+
+在[手機](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/mobile.md#layout-on-a-phone)上，開啟選單即可切換檢視畫面。點選工作可查看進度、記錄或執行軌跡。
 
 如果伺服器要求身分驗證，請為終端機設定 `BERNSTEIN_AUTH_TOKEN`，並在瀏覽器登入畫面輸入已獲授權的權杖。 [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 

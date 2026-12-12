@@ -132,7 +132,7 @@ flowchart LR
 Повторні спроби зберігають `dispatch_tier`; під час повторного відкриття завдання можна явно вибрати рівень. Див. [контракт рівнів виконання](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen).
 
 ### встановлення за 30 секунд
-<!-- l10n: en="install in 30 seconds" hash="sha256:b24c255f61fb" -->
+<!-- l10n: en="install in 30 seconds" hash="sha256:5c07d56ff232" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -165,6 +165,8 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
 | `BERNSTEIN_SERVER_URL="<task-server-url>"` `bernstein live` — панель у терміналі (віддалені робочі вузли) | `<task-server-url>/ui/` — панель у браузері вже запущеного сервера завдань, якщо встановлено файли GUI. `bernstein gui serve` запускає окремий сервер у поточному робочому каталозі. |
+
+На [телефоні](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/mobile.md#layout-on-a-phone) перемикайтеся між розділами через меню. Торкніться завдання, щоб переглянути перебіг роботи, журнали або трасування.
 
 Якщо сервер вимагає автентифікацію, задайте `BERNSTEIN_AUTH_TOKEN` для термінала й введіть дозволений токен на екрані входу в браузері. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 

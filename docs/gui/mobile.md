@@ -60,10 +60,29 @@ https://<tunnel>.trycloudflare.com/ui/#t=<urlsafe-token>
 
 The token lives in the URL fragment so it never appears in webserver access logs. The SPA reads it once on first load, stashes it in `localStorage`, and scrubs the fragment from the URL.
 
+## Layout on a phone
+
+Below 768 px, use the menu button at the left of the top bar to open navigation and switch Fleet mode. Tap a link, the background or the close button to dismiss the menu. Search and account controls stay in the top bar. The public demo keeps its read-only notice visible even when you collapse its explanation.
+
+| Screen | On a phone |
+|---|---|
+| Tasks | Filter by status or text. Each row shows the status, role and title, with time and cost when available. Tap a row for details. The full table returns at 1120 px. |
+| Task details | The eight tabs wrap into two rows in a narrow drawer. Trace and Steer stay within reach. |
+| Agents | Tap a card to open the session. Below 1024 px it opens as a sheet. If the selected session disappears, its panel closes. |
+| Approvals | Open a request to inspect the details before deciding. |
+| Audit | Expand the filters to narrow events. Each record shows its fields together. |
+| Costs | On small phones the six adapter metrics are arranged in pairs. |
+
+When using a keyboard on a phone, press Enter on a task row or agent card to open its detail panel.
+Tab and Shift+Tab cycle through the panel controls. Escape closes the panel and returns focus to the
+row or card that opened it.
+
 ## Acceptance checklist
 
 | Behaviour                                                     | How to test                                       |
 |---------------------------------------------------------------|---------------------------------------------------|
+| No screen scrolls sideways at 375 px and the menu button opens the drawer | Browser device mode at 375 x 812, or the phone-layout step of `scripts/smoke_webui.py` |
+| Task titles, Trace, Steer and the close button fit | Run the task layout check at 320, 390 and 768 px in the same script |
 | QR scans and opens the SPA at the tunnel URL                  | `bernstein gui serve --tunnel`, scan with phone   |
 | iOS "Add to Home Screen" promotes the app                     | Safari -> share sheet -> Add to Home Screen       |
 | Android "Install app" prompt fires                            | Chrome -> menu -> Install app                     |
