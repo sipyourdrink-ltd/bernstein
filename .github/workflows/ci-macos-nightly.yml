@@ -66,6 +66,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Provide the repository default ref for Git-based tests
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          tracking_ref="refs/remotes/origin/$DEFAULT_BRANCH"
+          if ! git show-ref --verify --quiet "$tracking_ref"; then
+            git fetch --no-tags --depth=1 --no-recurse-submodules origin \
+              "refs/heads/$DEFAULT_BRANCH:$tracking_ref"
+          fi
+          git symbolic-ref refs/remotes/origin/HEAD "$tracking_ref"
       - uses: ./.github/actions/bootstrap
         with:
           python-version: ${{ matrix.python-version }}

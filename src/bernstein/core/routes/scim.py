@@ -426,10 +426,10 @@ def list_users(
 
     try:
         effective_tenant = resolve_request_effective_tenant(request)
-    except PermissionError as exc:
-        return _scim_error(403, str(exc))
-    except LookupError as exc:
-        return _scim_error(404, str(exc), scim_type="invalidValue")
+    except PermissionError:
+        return _scim_error(403, "Tenant access denied")
+    except LookupError:
+        return _scim_error(404, "Tenant not found", scim_type="invalidValue")
 
     app = request.scope.get("app") or getattr(request, "app", None)
     store: Any = identity_store_for_request(request)

@@ -4558,7 +4558,8 @@ class Orchestrator:
         """
         from bernstein.core.cost.cost import read_tokens_sidecar_totals  # local: avoid import cycle
 
-        any_change = False
+        budget_changed = False
+        new_sidecar_account = False
         for session in self._agents.values():
             if session.status == "dead":
                 continue
@@ -4568,7 +4569,8 @@ class Orchestrator:
             # the orchestrator root (never inside a per-task worktree).
             sidecar_path = self._workdir / ".sdd" / "runtime" / f"{session.id}.tokens"
             sidecar_in, sidecar_out = read_tokens_sidecar_totals(sidecar_path)
-            if sidecar_in > 0 or sidecar_out > 0:
+            runner_sidecar = sidecar_in > 0 or sidecar_out > 0
+            if runner_sidecar:
                 total_in, total_out = sidecar_in, sidecar_out
                 token_source = str(sidecar_path)
             elif session.tokens_used > 0:
@@ -4591,6 +4593,8 @@ class Orchestrator:
             # Issue #1320: tag the call with the session's role so the
             # ledger can attribute spend by role without an extra lookup.
             role_label = getattr(session, "role", "") or ""
+            if runner_sidecar and not self._cost_tracker.has_runner_sidecar_account(session.id):
+                new_sidecar_account = True
             delta_cost = self._cost_tracker.record_cumulative(
                 agent_id=session.id,
                 task_id=task_id,
@@ -4598,9 +4602,11 @@ class Orchestrator:
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
                 role=role_label,
+                cost_tags={"model_call_id": session.model_call_id} if session.model_call_id else None,
+                runner_sidecar=runner_sidecar,
             )
             if delta_cost > 0:
-                any_change = True
+                budget_changed = True
 
             if (
                 self._config.max_cost_per_agent > 0
@@ -4608,15 +4614,19 @@ class Orchestrator:
                 and self._cost_tracker.spent_for_agent(session.id) >= self._config.max_cost_per_agent
             ):
                 self._kill_agent_for_cost_cap(session)
-                any_change = True
+                budget_changed = True
 
-        if not any_change:
+        # A legacy snapshot may already include the observed tokens. Save its
+        # stream identity without reporting a budget change that never happened.
+        if not budget_changed and not new_sidecar_account:
             return
 
         try:
             self._cost_tracker.save(self._workdir / ".sdd")
         except OSError as exc:
             logger.warning("Failed to persist live cost tracker: %s", exc)
+        if not budget_changed:
+            return
         status = self._cost_tracker.status()
         self._post_bulletin(
             "status",

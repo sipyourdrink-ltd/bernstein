@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict
 from typing import TYPE_CHECKING
+from unittest.mock import patch
+from uuid import UUID
 
+import pytest
 from bernstein.core.traces import (
     AgentTrace,
     TraceStep,
@@ -187,6 +191,95 @@ class TestTraceStore:
             assert private_key_body.encode() not in persisted
             assert persisted.count(b"[REDACTED]") == 2
             assert sha256.encode() in persisted
+
+    def test_generated_numeric_trace_id_survives_redaction(self, tmp_path: Path) -> None:
+        traces_dir = tmp_path / "traces"
+        # A synthetic UUID4 whose 16-character prefix passes the card checksum.
+        uuid = UUID("83955942-1293-4705-8000-000000000000")
+        with patch("bernstein.core.observability.traces.uuid.uuid4", return_value=uuid):
+            trace = new_trace("sess-1", ["task-abc"], "backend", "sonnet", "high")
+        trace.steps.append(TraceStep(type="verify", timestamp=1.0, detail=trace.trace_id))
+        trace.task_snapshots = [{"trace_id": trace.trace_id}]
+
+        TraceStore(traces_dir).write(trace)
+        direct = traces_dir / f"trace-{trace.trace_id}.json"
+        per_task = traces_dir / "task-abc.jsonl"
+        assert direct.read_bytes() == per_task.read_bytes()
+        stored = json.loads(direct.read_bytes())
+        assert stored["trace_id"] == uuid.hex[:16]
+        assert stored["steps"][-1]["detail"] == "[REDACTED]"
+        assert stored["task_snapshots"] == [{"trace_id": "[REDACTED]"}]
+
+        reopened = TraceStore(traces_dir)
+        loaded = reopened.read_by_trace_id(trace.trace_id)
+        assert loaded is not None and loaded.trace_id == trace.trace_id
+        assert [entry.trace_id for entry in reopened.read_by_task("task-abc")] == [trace.trace_id]
+
+        direct.unlink()
+        recovered = reopened.read_by_trace_id(trace.trace_id)
+        assert recovered is not None and recovered.trace_id == trace.trace_id
+
+    @pytest.mark.parametrize("trace_id", ["8395594212934705", "abcde1234f567890"])
+    def test_nested_values_stay_readable_after_redaction(self, tmp_path: Path, trace_id: str) -> None:
+        traces_dir = tmp_path / "traces"
+        trace = new_trace("sess-1", ["task-a", "task-b"], "backend", "sonnet", "high")
+        trace.trace_id = trace_id
+        digest = "0123456789abcdef" * 2
+        trace.task_snapshots = [
+            {
+                "reference_number": 4242424242424242,
+                "operator@example.invalid": "contact",
+                "api_key": digest,
+                "digest": digest,
+                "ordinary": [7, 1.5, True, False, None],
+            }
+        ]
+        TraceStore(traces_dir).write(trace)
+
+        direct = traces_dir / f"trace-{trace_id}.json"
+        for path in (traces_dir / "task-a.jsonl", traces_dir / "task-b.jsonl"):
+            assert path.read_bytes() == direct.read_bytes()
+        stored = json.loads(direct.read_bytes())
+        assert stored["trace_id"] == trace_id
+        assert stored["task_snapshots"] == [
+            {
+                "reference_number": "[REDACTED]",
+                "[REDACTED]": "contact",
+                "api_key": "[REDACTED]",
+                "digest": digest,
+                "ordinary": [7, 1.5, True, False, None],
+            }
+        ]
+
+        direct.unlink()
+        recovered = TraceStore(traces_dir).read_by_trace_id(trace_id)
+        assert recovered is not None and recovered.task_snapshots == stored["task_snapshots"]
+
+    def test_multiline_secret_across_steps_stays_redacted(self, tmp_path: Path) -> None:
+        traces_dir = tmp_path / "traces"
+        trace = new_trace("sess-1", ["task-abc"], "backend", "sonnet", "high")
+        parts = ["-----BEGIN PRIVATE KEY-----", "synthetic trace test data", "-----END PRIVATE KEY-----"]
+        trace.steps.extend(TraceStep(type="verify", timestamp=1.0, detail=part) for part in parts)
+        trace.settings_snapshot = {"timeout": 20}
+
+        TraceStore(traces_dir).write(trace)
+        direct = traces_dir / f"trace-{trace.trace_id}.json"
+        raw = direct.read_bytes()
+        assert raw == (traces_dir / "task-abc.jsonl").read_bytes()
+        assert all(part.encode() not in raw for part in parts)
+        reloaded = TraceStore(traces_dir).read_by_trace_id(trace.trace_id)
+        assert reloaded is not None and reloaded.trace_id == trace.trace_id
+        assert reloaded.session_id == "sess-1"
+        assert reloaded.settings_snapshot == {"timeout": 20}
+
+    def test_noncanonical_trace_id_still_receives_pii_redaction(self, tmp_path: Path) -> None:
+        traces_dir = tmp_path / "traces"
+        trace = new_trace("sess-1", ["task-abc"], "backend", "sonnet", "high")
+        trace.trace_id = "trace-user@example.invalid"
+        TraceStore(traces_dir).write(trace)
+
+        for path in (traces_dir / f"trace-{trace.trace_id}.json", traces_dir / "task-abc.jsonl"):
+            assert json.loads(path.read_bytes())["trace_id"] == "[REDACTED]"
 
     def test_write_and_read_by_trace_id(self, tmp_path: Path) -> None:
         store = TraceStore(tmp_path / "traces")

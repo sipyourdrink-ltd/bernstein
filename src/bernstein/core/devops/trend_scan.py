@@ -11,7 +11,7 @@ review.
 Design constraints:
 
 * No auto-filing. The output is a rollup file; the operator decides which
-  candidates become tickets via the existing ``bernstein backlog new`` flow.
+  candidates warrant a manually filed ticket.
 * No network calls inside this module. Source fetchers are injected as
   callables so tests can stub them and so the CLI can wire whatever fetch
   primitive the operator prefers (``WebFetch``, ``urllib``, a cached HTTP
@@ -357,9 +357,7 @@ def build_rollup_markdown(
             f"_Generated: {generated_at}_",
             "",
             "Scheduled job that ingests upstream dependency-relevant signals into the "
-            "orchestrator state. No tickets are filed automatically - the operator "
-            "reviews this rollup and runs `bernstein backlog new` for the rows that "
-            "warrant a ticket.",
+            "orchestrator state. Review this rollup and file the relevant tickets manually.",
             "",
             f"Sources scanned: {len(sources)}. Candidates surfaced: {len(candidates)}.",
             "",

@@ -1137,6 +1137,7 @@ def create_app(
     plan_mode: bool = False,
     readonly: bool = False,
     slack_signing_secret: str | None = None,
+    readonly_writer_token: str | None = None,
     claim_control_path: Path | None = None,
     claim_controller_id: str | None = None,
     enforce_loopback_host: bool | None = None,
@@ -1156,6 +1157,10 @@ def create_app(
             rejected with 405.  The dashboard, events stream, and read
             endpoints remain fully accessible.  Useful for public demo
             deployments.
+        readonly_writer_token: With ``readonly``, a write carrying exactly this
+            bearer token is let through, so an orchestrator inside the same
+            deployment can drive a public read-only demo. Ignored when
+            ``readonly`` is False.
         claim_control_path: Explicit operator-owned persistent claim controller database.
             Paired with claim_controller_id; omitted keeps existing claim behavior.
         claim_controller_id: Operator-chosen installation controller identity.
@@ -1443,7 +1448,7 @@ def create_app(
 
     # Read-only mode - blocks all writes before auth is even checked
     if readonly:
-        application.add_middleware(ReadOnlyMiddleware)
+        application.add_middleware(ReadOnlyMiddleware, writer_token=readonly_writer_token)
 
     # Auth middleware - supports SSO JWTs, agent identity JWTs (zero-trust),
     # and legacy bearer tokens.  The agent identity store is shared with
@@ -1914,6 +1919,7 @@ def get_app() -> FastAPI:
         auth_token=os.environ.get("BERNSTEIN_AUTH_TOKEN"),
         cluster_config=cluster_config,
         readonly=os.environ.get("BERNSTEIN_READONLY", "").lower() in ("1", "true", "yes"),
+        readonly_writer_token=os.environ.get("BERNSTEIN_READONLY_WRITER_TOKEN") or None,
         slack_signing_secret=os.environ.get("SLACK_SIGNING_SECRET"),
     )
 
