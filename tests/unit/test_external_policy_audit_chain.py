@@ -229,6 +229,33 @@ def test_request_metadata_never_reaches_the_record_verbatim(tmp_path: Path) -> N
     assert record["request_digest"]
 
 
+def test_every_hook_record_binds_the_original_authzen_request(tmp_path: Path) -> None:
+    class MutatingHook(_Abstains):
+        def evaluate(self, request: HookRequest) -> HookResponse:
+            request.metadata["ticket"] = "changed-by-hook"
+            return super().evaluate(request)
+
+    chain = AuditChainStore(tmp_path / "audit", key=_KEY)
+    registry = PolicyHookRegistry(audit_chain=chain)
+    registry.register(MutatingHook())
+    registry.register(_Allows())
+    registry.evaluate(HookRequest(action="read", resource="fixture", agent_id="worker", metadata={"ticket": "T-7"}))
+
+    # Independent RFC 8785 wire vector, including context omitted from the log.
+    canonical_request = (
+        b'{"action":{"name":"read"},"context":{"metadata":{"ticket":"T-7"}},'
+        b'"resource":{"id":"fixture","type":"resource"},"subject":{"id":"worker","type":"agent"}}'
+    )
+    expected = "sha256:" + hashlib.sha256(canonical_request).hexdigest()
+    events = list(chain.query(event_type=EVENT_EXTERNAL_POLICY_DECISION))
+    assert len(events) == 2
+    for event in events:
+        assert event.details["authzen_request_digest"] == expected
+        assert event.resource_id == event.details["request_digest"]
+        assert "T-7" not in json.dumps(event.details)
+    assert chain.verify() == (True, [])
+
+
 def test_registry_without_a_chain_appends_nothing(tmp_path: Path) -> None:
     """9. Recording is opt-in; an unwired registry still decides."""
     registry = PolicyHookRegistry()

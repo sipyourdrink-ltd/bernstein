@@ -13,6 +13,7 @@ import { CircleSlash, Compass, MessageSquare, Pause, Play, ShieldCheck } from 'l
 import { steerTask, ApiError } from '@/lib/api';
 import type { SteerCommand, SteerKind, SteerReceipt } from '@/lib/api';
 import { cn } from '@/lib/utils';
+import { READ_ONLY_TITLE, useReadOnly } from '@/lib/readOnly';
 
 const KIND_META: Record<SteerKind, { label: string; icon: typeof Pause }> = {
   pause: { label: 'Pause', icon: Pause },
@@ -35,6 +36,7 @@ export default function SteeringControls({ taskId }: SteeringControlsProps) {
   const [sessionId, setSessionId] = useState('');
   const [reason, setReason] = useState('');
   const [receipt, setReceipt] = useState<SteerReceipt | null>(null);
+  const readOnly = useReadOnly();
 
   const mutation = useMutation({
     mutationFn: (command: SteerCommand) => steerTask(taskId, command),
@@ -55,6 +57,7 @@ export default function SteeringControls({ taskId }: SteeringControlsProps) {
   };
 
   const disabled =
+    readOnly ||
     mutation.isPending ||
     !taskId ||
     (needsGuidance && !guidance.trim()) ||
@@ -68,6 +71,18 @@ export default function SteeringControls({ taskId }: SteeringControlsProps) {
         <span className="font-mono">steer worker · {taskId || 'no task selected'}</span>
       </div>
 
+      {readOnly && (
+        <p role="note" className="text-[12px] text-muted-foreground">
+          Steering is disabled in the read-only demo.
+        </p>
+      )}
+
+      <fieldset
+        disabled={readOnly}
+        aria-disabled={readOnly || undefined}
+        title={readOnly ? READ_ONLY_TITLE : undefined}
+        className="m-0 flex min-w-0 flex-col gap-3 border-0 p-0 disabled:opacity-60"
+      >
       <div className="flex flex-wrap gap-1.5">
         {KIND_ORDER.map((k) => {
           const Meta = KIND_META[k];
@@ -128,6 +143,8 @@ export default function SteeringControls({ taskId }: SteeringControlsProps) {
           type="button"
           onClick={submit}
           disabled={disabled}
+          aria-disabled={disabled}
+          title={readOnly ? READ_ONLY_TITLE : undefined}
           className={cn(
             'rounded-md px-3 py-1.5 text-[12px] font-medium',
             disabled
@@ -141,11 +158,14 @@ export default function SteeringControls({ taskId }: SteeringControlsProps) {
         {mutation.isError && (
           <span className="text-[12px] text-destructive">
             {mutation.error instanceof ApiError
-              ? `${mutation.error.status} - rejected`
+              ? mutation.error.status === 405
+                ? mutation.error.message
+                : `${mutation.error.status} - rejected`
               : 'failed'}
           </span>
         )}
       </div>
+      </fieldset>
 
       {receipt && (
         <div className="rounded-md border border-border bg-background p-2 text-[11px] text-muted-foreground">

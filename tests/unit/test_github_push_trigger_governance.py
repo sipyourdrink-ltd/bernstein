@@ -167,6 +167,27 @@ async def test_routes_without_rules_config_are_behavior_identical(client: AsyncC
 
 
 @pytest.mark.anyio
+async def test_operator_guide_push_rule_only_cools_down_main(client: AsyncClient, sdd_dir: Path) -> None:
+    """Run the documented triggers.yaml example through the receiving route."""
+    guide = Path(__file__).resolve().parents[2] / "docs" / "operations" / "trigger-sources.md"
+    _, marker, example = guide.read_text(encoding="utf-8").partition("```yaml\n# .sdd/config/triggers.yaml\n")
+    assert marker, "The operator guide must include the example triggers.yaml"
+    policy, fence, _ = example.partition("\n```")
+    assert fence, "The example triggers.yaml needs a closing code fence"
+    config_path = sdd_dir / "config" / "triggers.yaml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(policy, encoding="utf-8")
+
+    first = await _post_push(client, after="main-first")
+    assert first.json()["tasks_created"] == 1
+    second = await _post_push(client, after="main-second")
+    assert second.json()["tasks_created"] == 0
+    assert "cooldown" in second.json()["skipped_reason"]
+    other = await _post_push(client, ref="refs/heads/topic", after="topic-first")
+    assert other.json()["tasks_created"] == 1
+
+
+@pytest.mark.anyio
 async def test_push_on_unfiltered_branch_is_not_governed(client: AsyncClient, sdd_dir: Path) -> None:
     """A trigger scoped to `branches: [main]` does not gate pushes to other
     branches - `no_filter_match` is not a suppression of the direct task."""

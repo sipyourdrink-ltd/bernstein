@@ -701,6 +701,7 @@ def pack_group() -> None:
 
     \b
       article-12  record-keeping bundle (default; Article 12).
+      article-50  pre-emitted content credentials and uncovered artifact versions.
       retention   chain-continuity evidence for a window (Article 12(3)).
       incident    serious-incident report from a run (Article 73).
       oversight   human-oversight evidence from receipts (Article 14).
@@ -769,6 +770,54 @@ def pack_article12(
         operator_key_path=resolved_key,
     )
     click.echo(f"Compliance pack written to: {out_path}")
+
+
+@pack_group.command("article-50")
+@click.option("--since", required=True, help="First UTC calendar date (YYYY-MM-DD, inclusive).")
+@click.option("--until", required=True, help="Last UTC calendar date (YYYY-MM-DD, inclusive).")
+@click.option("--org", required=True, help="Organisation named in the sealed manifest.")
+@click.option("--output", required=True, type=click.Path(path_type=Path), help="Destination ZIP.")
+@click.option(
+    "--workdir", default=".", show_default=True, type=click.Path(exists=True, file_okay=False, path_type=Path)
+)
+@click.option("--lineage-dir", type=click.Path(path_type=Path), help="Directory containing per-run spines.")
+@click.option("--operator-key", type=click.Path(path_type=Path), help="PEM Ed25519 pack signing key.")
+@click.option(
+    "--credential-public-key",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Install Ed25519 public key (PEM). Defaults to the public half of the existing credential key.",
+)
+def pack_article50(
+    since: str,
+    until: str,
+    org: str,
+    output: Path,
+    workdir: Path,
+    lineage_dir: Path | None,
+    operator_key: Path | None,
+    credential_public_key: Path | None,
+) -> None:
+    """Seal pre-emitted content credentials. Exit 1 when none verify."""
+    from bernstein.core.compliance.pack import build_article50_pack
+    from bernstein.core.persistence.anchored_read import ContainedReadError
+    from bernstein.core.security.audit import AuditKeyMissingError, AuditKeyPermissionError
+
+    start, end = _window_dates(since, until)
+    root = workdir.resolve()
+    try:
+        built = build_article50_pack(
+            since=start,
+            until=end,
+            org=org,
+            workdir=root,
+            lineage_dir=lineage_dir or (root / ".sdd" / "lineage"),
+            output_path=output,
+            operator_key_path=_require_operator_key(operator_key, root),
+            credential_public_key=credential_public_key,
+        )
+    except (ContainedReadError, AuditKeyMissingError, AuditKeyPermissionError, OSError, ValueError, TypeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Article 50 pack written to {built}")
 
 
 @pack_group.command("retention")

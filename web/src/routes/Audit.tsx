@@ -13,7 +13,8 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { apiGet, getAuthToken } from '@/lib/api';
+import { apiGet, getAuthToken, READ_ONLY_MESSAGE } from '@/lib/api';
+import { readOnlyControlProps, useReadOnly } from '@/lib/readOnly';
 import { formatCount, formatRelative, truncateHash } from '@/lib/format';
 import {
   EmptyState,
@@ -96,6 +97,7 @@ export default function Audit() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [verifyOpen, setVerifyOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const readOnly = useReadOnly();
   const exportRef = useRef<HTMLDivElement>(null);
 
   const page = Math.max(1, Number(searchParams.get('page') ?? '1') || 1);
@@ -187,6 +189,7 @@ export default function Audit() {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
       });
+      if (res.status === 405) throw new Error(READ_ONLY_MESSAGE);
       if (!res.ok) throw new Error(`Export failed: ${res.status} ${res.statusText}`);
       const blob = await res.blob();
       const objectUrl = URL.createObjectURL(blob);
@@ -299,7 +302,8 @@ export default function Audit() {
               <button
                 type="button"
                 onClick={() => setExportMenuOpen((v) => !v)}
-                className="flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-[12px] text-foreground hover:bg-secondary"
+                {...readOnlyControlProps(readOnly)}
+                className="flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-[12px] text-foreground hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-card"
                 aria-haspopup="menu"
                 aria-expanded={exportMenuOpen}
               >

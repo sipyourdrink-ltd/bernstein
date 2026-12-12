@@ -32,6 +32,7 @@ permissions:
 
 jobs:
   release:
+    if: ${{ !startsWith(github.ref, 'refs/heads/fleet/carry-') }}
     name: "${{ inputs.bump }} release"
     runs-on: [self-hosted, linux, vps]
     timeout-minutes: 60
@@ -42,7 +43,8 @@ jobs:
       actions: read
       checks: read
     steps:
-      - name: Harden runner (audit mode)
+      - &harden-runner
+        name: Harden runner (audit mode)
         uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
@@ -57,7 +59,8 @@ jobs:
           enable-cache: false
 
       # Read and bump version
-      - name: Bump version
+      - &plan-version
+        name: Bump version
         id: bump
         run: |
           VERSION=$(grep '^version = ' pyproject.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
@@ -88,9 +91,10 @@ jobs:
       # routine (queue-branch runs get cancelled to free runners), but a lane
       # that ran to completion and failed still means main is broken, so those
       # are refused too.
-      - name: Verify CI green
+      - &verify-ci
+        name: Verify CI green
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
         run: |
@@ -156,7 +160,8 @@ jobs:
         run: uv run python scripts/bump_version.py "${NEW_VERSION}"
 
       # Generate changelog section for the PR body
-      - name: Generate changelog
+      - &plan-changelog
+        name: Generate changelog
         id: changelog
         run: |
           PREV_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
@@ -243,10 +248,12 @@ jobs:
             echo "- Bump PR **${PR_URL}** was opened with GITHUB_TOKEN: its required checks will never run. Close and reopen it under a user account." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Dry run summary
+      - &dry-run-summary
+        name: Dry run summary
         if: inputs.dry_run == true
         env:
           BUMP_TYPE: ${{ inputs.bump }}
+          CARRY_PREVIEW: ${{ startsWith(github.ref, 'refs/heads/fleet/carry-') }}
           OLD_VERSION: ${{ steps.bump.outputs.old }}
           NEW_VERSION: ${{ steps.bump.outputs.new }}
           CHANGELOG: ${{ inputs.changelog }}
@@ -262,5 +269,35 @@ jobs:
             echo "$COMMITS"
             echo '```'
             echo ""
-            echo "No PR opened (dry run). A real run opens \`auto/bump-v${NEW_VERSION}\` against main with auto-merge armed; auto-release.yml and publish.yml take it from there."
+            if [[ "$CARRY_PREVIEW" == "true" ]]; then
+              echo "Read-only carry preview. Opening a version bump PR requires an authorized release ref."
+            else
+              echo "No PR opened (dry run). A real run opens \`auto/bump-v${NEW_VERSION}\` against main with auto-merge armed; auto-release.yml and publish.yml take it from there."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  carry-preview:
+    name: Check carried release candidate
+    if: startsWith(github.ref, 'refs/heads/fleet/carry-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    steps:
+      - *harden-runner
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - *plan-version
+      - *verify-ci
+      - *plan-changelog
+      - *dry-run-summary
+      - name: Refuse carry publication
+        if: inputs.dry_run == false
+        run: |
+          echo "::error::Release checks passed. Opening a version bump PR from a carry branch is prohibited."
+          exit 1
