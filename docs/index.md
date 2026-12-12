@@ -17,7 +17,7 @@ hide:
   - toc
 ---
 
-<div class="bn-hero" markdown>
+<div class="bn-hero bn-illustrated" markdown>
 
 <p class="bn-eyebrow">Bernstein documentation</p>
 
@@ -30,6 +30,10 @@ hide:
 [Take the first run](getting-started/first-run.md){ .md-button }
 [Read the architecture](architecture/ARCHITECTURE.md){ .md-button }
 </div>
+
+<figure class="syd-illustration syd-illustration--section" markdown>
+  ![A spectacled owl perches on an open book in a library.](assets/illustrations/owl.svg){ width="1448" height="1086" decoding=async }
+</figure>
 
 </div>
 

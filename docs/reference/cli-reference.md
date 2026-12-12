@@ -8,7 +8,7 @@ search:
 Bernstein ships a large surface of CLI commands registered in `cli/main.py`. This page is the single-source reference for every flag on every visible command. For driving Bernstein from a script, also read [`cli/task-lifecycle.md`](cli/task-lifecycle.md) and [`cli/replay.md`](cli/replay.md).
 
 > **Find a command fast:** `Ctrl-F` for the command name. Every entry below cites its source as `cli/<file>:<line>`.
-> **Get rich help in the terminal:** `bernstein --help` (root rich-formatted help) and `bernstein help-all` (the same, exhaustive). Per-command help: `bernstein <command> --help` works on every visible command and group.
+> **Get help in the terminal:** `bernstein --help` shows the root command summary and its top-level options. `bernstein help-all` currently prints the same root help; it is not an exhaustive command or flag reference. Use `bernstein <command> --help` for a command or group, then repeat for a nested subcommand (for example, `bernstein receipt verify --help`).
 
 ---
 
@@ -48,7 +48,7 @@ Bernstein ships a large surface of CLI commands registered in `cli/main.py`. Thi
 | `--auto-pr` | off | Auto-open a GitHub PR when all tasks complete. |
 | `--activity-log [PATH]` | off | Write activity to a log file. Default path `.sdd/logs/activity.log`. |
 
-The hidden flags (`--evolve`, `--max-cycles`, `--interval`, `--github`, `--headless`, `--yes`) are visible via `--help-all` and via `bernstein --evolve --help` once you know they exist.
+The root `--help` output is not a complete inventory of nested or hidden options. Check the relevant command's `--help` output for its current flags; this reference page documents the intended command surface.
 
 Any global flag may also be set via `bernstein.yaml` (e.g. `budget: 5.00`); the CLI flag wins on conflict.
 
