@@ -62,11 +62,31 @@ export default {
         md: 'calc(var(--radius) - 2px)',
         sm: 'calc(var(--radius) - 4px)',
       },
+      // Studio families (--syd-font-sans / --syd-font-mono in syd-tokens.css).
       fontFamily: {
-        sans: ["'Inter Tight'", 'system-ui', 'sans-serif'],
+        sans: ['Inter', 'system-ui', 'sans-serif'],
         mono: ["'JetBrains Mono'", 'ui-monospace', 'monospace'],
       },
       fontSize: typeScale,
+      // The studio system separates surfaces with an edge, never elevation
+      // (STYLE-GUIDE 6.1). Every shadow step resolves to nothing, while
+      // `ring-*` keeps working because it composes through its own variables.
+      boxShadow: {
+        sm: '0 0 #0000',
+        DEFAULT: '0 0 #0000',
+        md: '0 0 #0000',
+        lg: '0 0 #0000',
+        xl: '0 0 #0000',
+        '2xl': '0 0 #0000',
+      },
+      // Colour and border transitions only: 120ms / 200ms on the studio curve
+      // (--syd-duration-fast / --syd-duration-base / --syd-ease).
+      transitionDuration: {
+        DEFAULT: '120ms',
+      },
+      transitionTimingFunction: {
+        DEFAULT: 'cubic-bezier(0.2, 0, 0, 1)',
+      },
       keyframes: {
         'drawer-in': {
           '0%': { transform: 'translateX(8px)', opacity: '0' },
@@ -78,8 +98,8 @@ export default {
         },
       },
       animation: {
-        'drawer-in': 'drawer-in 250ms cubic-bezier(0.16, 1, 0.3, 1)',
-        'fade-in': 'fade-in 90ms cubic-bezier(0.16, 1, 0.3, 1)',
+        'drawer-in': 'drawer-in 200ms cubic-bezier(0.2, 0, 0, 1)',
+        'fade-in': 'fade-in 120ms cubic-bezier(0.2, 0, 0, 1)',
       },
     },
   },

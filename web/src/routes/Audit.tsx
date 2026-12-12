@@ -12,7 +12,7 @@ import {
   Search,
   ShieldCheck,
   X,
-} from 'lucide-react';
+} from '@/components/icons';
 import { apiGet, getAuthToken, READ_ONLY_MESSAGE } from '@/lib/api';
 import { readOnlyControlProps, useReadOnly } from '@/lib/readOnly';
 import { formatCount, formatRelative, truncateHash } from '@/lib/format';

@@ -16,7 +16,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query';
-import { Check, Copy, MoreHorizontal, Plus, Command as CommandIcon, Search, X } from 'lucide-react';
+import { Check, Copy, MoreHorizontal, Plus, Command as CommandIcon, Search, X } from '@/components/icons';
 import { apiGet, apiPost, ApiError } from '@/lib/api';
 import { useGuiMeta } from '@/lib/guiMeta';
 import { READ_ONLY_TITLE, readOnlyControlProps, useReadOnly } from '@/lib/readOnly';
@@ -964,7 +964,7 @@ function DrawerShell({
           provides clear visual separation. Click anywhere on it closes. */}
       <div
         aria-hidden="true"
-        className="absolute inset-0 bg-foreground/20 backdrop-blur-[1px] animate-fade-in"
+        className="absolute inset-0 bg-foreground/20 animate-fade-in"
         onMouseDown={(e) => {
           e.stopPropagation();
           onClose();
@@ -1221,7 +1221,7 @@ function ChipsRow({
         );
       })}
       <span className="flex-1" />
-      <SectionLabel className="ml-auto !text-[10.5px]">sort: updated ↓</SectionLabel>
+      <SectionLabel className="ml-auto">sort: updated ↓</SectionLabel>
     </div>
   );
 }

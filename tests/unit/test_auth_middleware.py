@@ -186,7 +186,7 @@ def test_gui_shell_and_pwa_assets_are_public_without_auth() -> None:
         "/ui",
         "/ui/",
         "/ui/assets/index-abc123.js",
-        "/ui/icon-192.png",
+        "/ui/favicon.svg",
         "/favicon.ico",
         "/manifest.webmanifest",
         "/sw.js",

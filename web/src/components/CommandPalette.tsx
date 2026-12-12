@@ -2,7 +2,7 @@
 // task screens can extend by hooking into a shared store later.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Search, ListChecks, Activity, ShieldCheck, ScrollText, DollarSign, Settings as SettingsIcon, Command, GitPullRequest } from 'lucide-react';
+import { Search, ListChecks, Activity, ShieldCheck, ScrollText, DollarSign, Settings as SettingsIcon, Command, GitPullRequest } from '@/components/icons';
 import { cn } from '@/lib/utils';
 
 type NavItem = { label: string; to: string };

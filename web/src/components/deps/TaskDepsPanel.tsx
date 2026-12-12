@@ -244,11 +244,11 @@ function LoadingPair() {
   return (
     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
       <div className="rounded-md border border-border-subtle bg-card/40 p-2.5">
-        <SectionLabel className="mb-2 !text-[10.5px]">Upstream</SectionLabel>
+        <SectionLabel className="mb-2">Upstream</SectionLabel>
         <LoadingState rows={3} />
       </div>
       <div className="rounded-md border border-border-subtle bg-card/40 p-2.5">
-        <SectionLabel className="mb-2 !text-[10.5px]">Downstream</SectionLabel>
+        <SectionLabel className="mb-2">Downstream</SectionLabel>
         <LoadingState rows={3} />
       </div>
     </div>
@@ -273,7 +273,7 @@ function Column({
   return (
     <div className="rounded-md border border-border-subtle bg-card/40 p-2.5">
       <div className="mb-2 flex items-baseline justify-between gap-2">
-        <SectionLabel className="!text-[10.5px]">{label}</SectionLabel>
+        <SectionLabel>{label}</SectionLabel>
         <span className="font-mono text-[10px] text-meta-foreground">{sub}</span>
       </div>
       {items.length === 0 ? (

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { Eye, EyeOff, Trash2 } from 'lucide-react';
+import { Eye, EyeOff, Trash2 } from '@/components/icons';
 import { useTheme, type Theme } from '@/components/ThemeProvider';
 import { clearAuthToken, getAuthToken, setAuthToken } from '@/lib/api';
 import { cn } from '@/lib/utils';

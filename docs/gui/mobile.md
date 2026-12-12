@@ -27,7 +27,8 @@ Prints a Cloudflare (or ngrok / bore / Tailscale) URL, a 6-word passphrase, and 
 | Manifest                         | `/manifest.webmanifest` + `/ui/`  | `application/manifest+json` media type  |
 | Service worker                   | `/sw.js` + `/ui/sw.js`            | `Service-Worker-Allowed: /` header      |
 | Offline fallback                 | `/ui/offline.html`                | Self-contained, no external assets      |
-| App icons                        | `/ui/icon-192.png`, `/ui/icon-512.png` | Programmatically rendered, maskable |
+| App icons                        | `/ui/favicon.svg`, `/ui/favicon-{16,32,180,512}.png`, `/ui/favicon.ico` | Vendored from the studio design system (`design.lock.json`); PNGs maskable |
+| Legacy app icons                 | `/ui/icon-192.png`, `/ui/icon-512.png` | Cached manifests can still load both PNGs at their original sizes. |
 | SPA shell                        | `/ui/`                            | Existing Vite+React mount               |
 
 ## CLI

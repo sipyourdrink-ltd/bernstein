@@ -177,9 +177,16 @@ def test_docs_og_image_is_the_brand_export() -> None:
         assert og in (REPO / rel).read_text(encoding="utf-8"), rel
 
 
-def test_operator_gui_favicon_is_the_amber_mark() -> None:
+def test_operator_gui_icons_are_the_vendored_design_icons() -> None:
+    """The GUI links the icon files pinned in design.lock.json, not an inline copy."""
     html = (REPO / "web" / "index.html").read_text(encoding="utf-8")
-    assert "%23F5A524" in html and "fill-rule='evenodd'" in html
+    assert '<link rel="icon" href="/favicon.svg" type="image/svg+xml" />' in html
+    assert '<link rel="icon" href="/favicon.ico" sizes="32x32" />' in html
+    assert '<link rel="apple-touch-icon" href="/favicon-180.png" />' in html
+    assert "data:image/svg+xml" not in html
+    lock = (REPO / "design.lock.json").read_text(encoding="utf-8")
+    for name in ("favicon.svg", "favicon.ico", "favicon-180.png"):
+        assert f'"web/public/{name}"' in lock, name
 
 
 def test_vscode_icons_are_the_mark() -> None:

@@ -28,7 +28,7 @@ import {
   Flag,
   ShieldAlert,
   Target,
-} from 'lucide-react';
+} from '@/components/icons';
 
 import {
   getMission,

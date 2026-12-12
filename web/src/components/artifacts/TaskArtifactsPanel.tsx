@@ -7,7 +7,7 @@
 // hash check renders as tampered, never as content. The visual language mirrors
 // the Gates and Diff panels so operators don't context-switch between tabs.
 
-import { FileStack } from 'lucide-react';
+import { FileStack } from '@/components/icons';
 import { useMemo } from 'react';
 
 import { ErrorState } from '@/lib/states';

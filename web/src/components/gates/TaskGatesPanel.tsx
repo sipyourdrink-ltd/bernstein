@@ -6,7 +6,7 @@
 // panel - same drawer height envelope, same pill vocabulary, same monospaced
 // metadata strip - so operators don't context-switch when flipping tabs.
 
-import { ScrollText, ShieldCheck } from 'lucide-react';
+import { ScrollText, ShieldCheck } from '@/components/icons';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { ErrorState } from '@/lib/states';

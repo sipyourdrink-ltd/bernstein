@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "source": "sipyourdrink-ltd/design",
+  "ref": "6fc2824ee2a0f10e662e13043b34c9e994757d0c",
+  "hygienePaths": [
+    "web/src",
+    "web/index.html",
+    "design.lock.json"
+  ],
+  "excludePaths": [
+    "tests",
+    "__tests__"
+  ],
+  "files": {
+    "tools/sync_design.py": {
+      "upstream": "scripts/sync_design.py",
+      "sha256": "baf84fb5696545ea1a9ff245a633190d6cc60cf824794b5be98f288c1f3e00c6"
+    },
+    "web/src/styles/syd-tokens.css": {
+      "upstream": "v1/tokens/syd-tokens.css",
+      "sha256": "f4ea1567e5baa5a0e14f8114d18de16bbb07ec040ee0f39d14e77abbd6f96c1a"
+    },
+    "web/src/components/syd/syd-icons.ts": {
+      "upstream": "v1/icons/syd-icons.ts",
+      "sha256": "6ee087a040056eafd18581aa4257d078c03723c15bd4a2b8b9b47c11037f2ed9"
+    },
+    "web/src/components/syd/SydIcon.tsx": {
+      "upstream": "v1/targets/react/SydIcon.tsx",
+      "sha256": "71827ac1d62582a82d775fca03e5018cced0e235ba2d91a3c23739c54222c9bf"
+    },
+    "web/public/favicon.svg": {
+      "upstream": "v1/banners/bernstein/favicon.svg",
+      "sha256": "13cdd27e9c10eeb11fa006e12b0bc8cd9e1e98165076279fa1ef2e8f0fd7f4b5"
+    },
+    "web/public/favicon.ico": {
+      "upstream": "v1/banners/bernstein/favicon.ico",
+      "sha256": "673e5783c3ef13fb327a9c3d7e4ca7a658d47bb9ba5cbc447d7496d365d69155"
+    },
+    "web/public/favicon-16.png": {
+      "upstream": "v1/banners/bernstein/favicon-16.png",
+      "sha256": "3932f7171326ae76695152a64dff4f955f5e0f731f4001418670f53ae5e9f296"
+    },
+    "web/public/favicon-32.png": {
+      "upstream": "v1/banners/bernstein/favicon-32.png",
+      "sha256": "032245645be846e7e70900da5df994dbafb86f8459bc6c439c942408bb754a16"
+    },
+    "web/public/favicon-180.png": {
+      "upstream": "v1/banners/bernstein/favicon-180.png",
+      "sha256": "77900b6053cdb3803d82e4ca6ee44a55978bed3c891a4be1de8595fe20ccc241"
+    },
+    "web/public/favicon-512.png": {
+      "upstream": "v1/banners/bernstein/favicon-512.png",
+      "sha256": "ef31b198dc0b93c8a9d7154f21127522b361b30abfe1dc7d7e6da8d9a8a30253"
+    }
+  }
+}

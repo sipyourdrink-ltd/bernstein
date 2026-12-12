@@ -4,7 +4,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ShieldCheck, Check, X } from 'lucide-react';
+import { ShieldCheck, Check, X } from '@/components/icons';
 import { ApiError, apiGet, apiPost } from '@/lib/api';
 import { readOnlyControlProps, useReadOnly } from '@/lib/readOnly';
 import { useEventStream } from '@/lib/sse';

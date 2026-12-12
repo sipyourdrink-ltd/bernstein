@@ -6,8 +6,8 @@ installable PWA:
 * a web app manifest (``manifest.webmanifest``)
 * a service worker (``sw.js``) using a stale-while-revalidate strategy
 * an offline fallback page (``offline.html``)
-* programmatically-rendered app icons (PNG, served from the registered
-  icon endpoints)
+* the app icon set (:data:`ICON_FILES`), vendored from the studio design
+  system into ``web/public`` and copied into the bundle root by Vite
 
 It also exposes:
 
@@ -25,8 +25,6 @@ wiring lives in :mod:`bernstein.gui`.
 from __future__ import annotations
 
 import secrets
-import struct
-import zlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,11 +38,23 @@ APP_NAME = "Bernstein"
 #: Default short name (used when the home-screen has limited width).
 APP_SHORT_NAME = "Bernstein"
 
-#: Default theme colour (matches the SPA's dark chrome).
-THEME_COLOR = "#111111"
+#: Default theme colour (the dark studio page ground, ``--syd-page``).
+THEME_COLOR = "#0D1117"
 
-#: Default background colour for the splash screen.
-BACKGROUND_COLOR = "#111111"
+#: Default background colour for the splash screen (``--syd-page``, dark).
+BACKGROUND_COLOR = "#0D1117"
+
+#: App icons served from the bundle root under ``/ui/``, with their media
+#: types. The files come from ``sipyourdrink-ltd/design``
+#: (``v1/banners/bernstein/``), pinned in ``design.lock.json``.
+ICON_FILES: dict[str, str] = {
+    "favicon.svg": "image/svg+xml",
+    "favicon.ico": "image/x-icon",
+    "favicon-16.png": "image/png",
+    "favicon-32.png": "image/png",
+    "favicon-180.png": "image/png",
+    "favicon-512.png": "image/png",
+}
 
 #: Manifest start URL - opens directly into the operator dashboard.
 START_URL = "/ui/"
@@ -374,18 +384,27 @@ def build_manifest(
         "theme_color": theme_color,
         "categories": ["developer", "productivity"],
         "lang": "en",
+        # The PNGs are a full-bleed accent panel with the mark inside the
+        # maskable safe zone (the inner 80 % circle), so a launcher may crop
+        # them to any shape; the SVG is the same artwork at every size.
         "icons": [
             {
-                "src": "/ui/icon-192.png",
-                "sizes": "192x192",
+                "src": "/ui/favicon-180.png",
+                "sizes": "180x180",
                 "type": "image/png",
                 "purpose": "any maskable",
             },
             {
-                "src": "/ui/icon-512.png",
+                "src": "/ui/favicon-512.png",
                 "sizes": "512x512",
                 "type": "image/png",
                 "purpose": "any maskable",
+            },
+            {
+                "src": "/ui/favicon.svg",
+                "sizes": "any",
+                "type": "image/svg+xml",
+                "purpose": "any",
             },
         ],
     }
@@ -415,7 +434,7 @@ SERVICE_WORKER_JS = """\
  * The version string is bumped by build pipelines (or hand-edited) when the
  * shell changes. Bumping forces a full re-cache on next activation.
  */
-const VERSION = 'bernstein-pwa-v1';
+const VERSION = 'bernstein-pwa-v2';
 const SHELL_CACHE = VERSION + '-shell';
 const RUNTIME_CACHE = VERSION + '-runtime';
 
@@ -424,8 +443,9 @@ const SHELL_ASSETS = [
   '/ui/index.html',
   '/ui/offline.html',
   '/ui/manifest.webmanifest',
-  '/ui/icon-192.png',
-  '/ui/icon-512.png',
+  '/ui/favicon.svg',
+  '/ui/favicon-180.png',
+  '/ui/favicon-512.png',
 ];
 
 const RUNTIME_PATHS = ['/api/projects', '/api/cost', '/api/v1/projects', '/api/v1/cost'];
@@ -501,20 +521,27 @@ OFFLINE_HTML = """\
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Offline - Bernstein</title>
 <style>
-  :root { color-scheme: dark; }
-  html, body { margin: 0; padding: 0; height: 100%; background: #111; color: #eaeaea;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  /* Studio tokens (sipyourdrink-ltd/design syd-tokens.css), inlined because
+     this page must render with no network. */
+  :root { color-scheme: light dark; --page: #FFFFFF; --surface: #F5F7F9; --ink: #1F242B;
+    --muted: #5E646B; --edge: #82878C; }
+  @media (prefers-color-scheme: dark) {
+    :root { --page: #0D1117; --surface: #151A20; --ink: #E4E8ED; --muted: #A5ABB4; --edge: #646970; }
+  }
+  html, body { margin: 0; padding: 0; height: 100%; background: var(--page); color: var(--ink);
+    font-family: Inter, system-ui, sans-serif; }
   body { display: grid; place-items: center; padding: 1.5rem; }
-  .card { max-width: 28rem; border: 1px solid #2a2a2a; border-radius: 12px;
-    background: #161616; padding: 1.5rem 1.75rem; }
-  h1 { font-size: 1.25rem; margin: 0 0 .5rem 0; }
-  p { margin: .5rem 0 0 0; color: #b8b8b8; line-height: 1.45; }
-  .meta { margin-top: 1.25rem; font-size: .8rem; color: #888;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  button { margin-top: 1.25rem; appearance: none; border: 1px solid #3a3a3a;
-    background: #1f1f1f; color: #eaeaea; padding: .55rem .9rem; border-radius: 8px;
-    font: inherit; cursor: pointer; }
-  button:hover { background: #262626; }
+  .card { max-width: 28rem; border: 1px solid var(--edge); border-radius: 6px;
+    background: var(--surface); padding: 1.5rem 1.75rem; }
+  h1 { font-size: 20px; margin: 0 0 .5rem 0; }
+  p { margin: .5rem 0 0 0; color: var(--muted); font-size: 16px; line-height: 1.5; }
+  .meta { margin-top: 1.25rem; font-size: 12px; color: var(--muted);
+    font-family: 'JetBrains Mono', ui-monospace, monospace; }
+  button { margin-top: 1.25rem; appearance: none; border: 1px solid var(--edge);
+    background: var(--page); color: var(--ink); padding: .55rem .9rem; border-radius: 6px;
+    font: inherit; cursor: pointer; transition: border-color 120ms cubic-bezier(0.2, 0, 0, 1); }
+  button:hover, button:focus-visible { border-color: var(--ink); }
+  button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 </style>
 </head>
 <body>
@@ -522,102 +549,12 @@ OFFLINE_HTML = """\
     <h1>Offline</h1>
     <p>Bernstein could not reach the orchestrator. Your last cached fleet snapshot is still available.
        Open the app to view it.</p>
-    <div class="meta">bernstein-pwa-v1</div>
+    <div class="meta">bernstein-pwa-v2</div>
     <button onclick="location.reload()">Retry</button>
   </main>
 </body>
 </html>
 """
-
-
-# ---------------------------------------------------------------------------
-# Icon generation
-# ---------------------------------------------------------------------------
-
-
-def _png_chunk(tag: bytes, data: bytes) -> bytes:
-    """Build a single PNG chunk (length + tag + data + CRC32)."""
-    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-
-
-def render_icon_png(
-    size: int,
-    *,
-    bg: tuple[int, int, int] = (19, 19, 15),
-    fg: tuple[int, int, int] = (245, 165, 36),
-) -> bytes:
-    """Render a flat square PNG icon of ``size`` x ``size`` pixels.
-
-    The icon is the Bernstein mark - a pointy-top hexagon with the terminal
-    prompt ``>_`` cut through it - on a solid background, the same geometry
-    as ``docs/assets/brand/bernstein-mark.svg`` (see ``docs/design/brand.md``).
-    It is rasterised here in pure Python so the GUI extra pulls in no image
-    library. The hexagon sits inside the maskable safe zone (the inner 80 %
-    circle), so a launcher may crop the square to a circle without clipping.
-    Output is a valid 8-bit RGB PNG using zlib deflate.
-
-    Args:
-        size: Side length in pixels. Must be a positive integer.
-        bg: Background RGB triple (default: the dark ``bg`` design token).
-        fg: Mark RGB triple (default: brand amber).
-
-    Returns:
-        Raw PNG file bytes.
-
-    Raises:
-        ValueError: If ``size`` is not positive.
-    """
-    if size <= 0:
-        raise ValueError("Icon size must be a positive integer")
-
-    # Geometry in unit space (0..1), matching the SVG source: hexagon of
-    # circumradius 0.30 centred at (0.5, 0.5); chevron and underscore as in
-    # the 800-px master scaled by 1/800.
-    cx = cy = 0.5
-    r = 0.30
-    # A point is inside a regular pointy-top hexagon when |x| <= r*sqrt(3)/2
-    # and |y| + |x|/sqrt(3) <= r  (two of the three edge-pair half-planes).
-    half_w = r * 0.8660254
-    inv_sqrt3 = 0.5773503
-
-    def in_hexagon(x: float, y: float) -> bool:
-        dx, dy = abs(x - cx), abs(y - cy)
-        return dx <= half_w and dy + dx * inv_sqrt3 <= r
-
-    # Chevron: outer triangle (216,290)-(433,400)-(216,510) minus the inner
-    # triangle (216,350)-(315,400)-(216,450); underscore: rect 453..583 x 452..510.
-    def in_triangle(px: float, py: float, ax: float, ay: float, bx: float, by: float, qx: float, qy: float) -> bool:
-        d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by)
-        d2 = (px - qx) * (by - qy) - (bx - qx) * (py - qy)
-        d3 = (px - ax) * (qy - ay) - (qx - ax) * (py - ay)
-        return not ((d1 < 0 or d2 < 0 or d3 < 0) and (d1 > 0 or d2 > 0 or d3 > 0))
-
-    def in_prompt(x: float, y: float) -> bool:
-        px, py = x * 800, y * 800
-        chevron = in_triangle(px, py, 216, 290, 433, 400, 216, 510) and not in_triangle(
-            px, py, 216, 350, 315, 400, 216, 450
-        )
-        underscore = 453 <= px <= 583 and 452 <= py <= 510
-        return chevron or underscore
-
-    rows: list[bytes] = []
-    for y in range(size):
-        row = bytearray()
-        row.append(0)  # PNG filter byte: None
-        uy = (y + 0.5) / size
-        for x in range(size):
-            ux = (x + 0.5) / size
-            on_mark = in_hexagon(ux, uy) and not in_prompt(ux, uy)
-            r_, g_, b_ = fg if on_mark else bg
-            row.extend((r_, g_, b_))
-        rows.append(bytes(row))
-
-    raw = b"".join(rows)
-    compressed = zlib.compress(raw, level=6)
-
-    signature = b"\x89PNG\r\n\x1a\n"
-    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)  # 8-bit RGB
-    return signature + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", compressed) + _png_chunk(b"IEND", b"")
 
 
 # ---------------------------------------------------------------------------

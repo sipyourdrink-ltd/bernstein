@@ -8,7 +8,7 @@
 
 import { useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { CircleSlash, Compass, MessageSquare, Pause, Play, ShieldCheck } from 'lucide-react';
+import { CircleSlash, Compass, MessageSquare, Pause, Play, ShieldCheck } from '@/components/icons';
 
 import { steerTask, ApiError } from '@/lib/api';
 import type { SteerCommand, SteerKind, SteerReceipt } from '@/lib/api';

@@ -102,12 +102,6 @@ def mount(app: FastAPI) -> None:
 
     manifest_payload = pwa.build_manifest()
 
-    # Pre-render icons once at mount time - small (a few KB) and the
-    # generator is deterministic, so caching the bytes here is a wash
-    # vs. a disk read.
-    icon_192 = pwa.render_icon_png(192)
-    icon_512 = pwa.render_icon_png(512)
-
     # The closure-defined handlers are registered with FastAPI via the
     # ``@app.get`` decorator; pyright cannot see that traversal so it flags
     # them as ``reportUnusedFunction``. The suppression below matches the
@@ -144,13 +138,26 @@ def mount(app: FastAPI) -> None:
     def pwa_offline() -> HTMLResponse:  # pyright: ignore[reportUnusedFunction]
         return HTMLResponse(content=pwa.OFFLINE_HTML)
 
-    @app.get("/ui/icon-192.png", include_in_schema=False)
-    def pwa_icon_192() -> Response:  # pyright: ignore[reportUnusedFunction]
-        return Response(content=icon_192, media_type="image/png")
+    # App icons. Vite copies them from web/public into the bundle root, which
+    # the /ui/assets mount above does not cover, so each gets an explicit
+    # route registered before the SPA catch-all below would answer it with
+    # index.html. /favicon.ico is the path browsers probe on their own.
+    def _icon_route(path: str, file: Path, media_type: str) -> None:
+        @app.get(path, include_in_schema=False, response_class=FileResponse)
+        def pwa_icon() -> FileResponse:  # pyright: ignore[reportUnusedFunction]
+            return FileResponse(file, media_type=media_type)
 
-    @app.get("/ui/icon-512.png", include_in_schema=False)
-    def pwa_icon_512() -> Response:  # pyright: ignore[reportUnusedFunction]
-        return Response(content=icon_512, media_type="image/png")
+    for icon_name, icon_media_type in pwa.ICON_FILES.items():
+        icon_file = STATIC_DIR / icon_name
+        if icon_file.is_file():
+            _icon_route(f"/ui/{icon_name}", icon_file, icon_media_type)
+
+    # Cached manifests still name the original sizes. Keep the former
+    # 192px icon because the new 180px touch icon is too small.
+    _icon_route("/ui/icon-192.png", STATIC_DIR / "icon-192.png", "image/png")
+    _icon_route("/ui/icon-512.png", STATIC_DIR / "favicon-512.png", "image/png")
+    if (STATIC_DIR / "favicon.ico").is_file():
+        _icon_route("/favicon.ico", STATIC_DIR / "favicon.ico", pwa.ICON_FILES["favicon.ico"])
 
     @app.get("/ui", include_in_schema=False, response_class=FileResponse)
     @app.get("/ui/{full_path:path}", include_in_schema=False, response_class=FileResponse)

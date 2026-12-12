@@ -10,6 +10,18 @@ not defined rather than filled in with a neighbour.
 The identity that sits on these tokens - the mark, the wordmark, the brand
 amber - is specified in [Brand and logo](brand.md).
 
+## Decision — operator UI on the studio tokens (2026-12-11)
+
+The operator UI takes both themes from the studio design system,
+`sipyourdrink-ltd/design`, vendored as `web/src/styles/syd-tokens.css` and
+pinned by commit in `design.lock.json` (`python3 tools/sync_design.py --sync`
+to refresh, `--check` to verify offline). `web/src/index.css` keeps the HSL
+triples its components compose, each one an exact conversion of the `--syd-*`
+value named beside it; `tests/unit/test_webui_syd_tokens.py` fails if a triple
+and its studio token drift apart. The accent is the Bernstein product accent
+at text strength: `#984526` light, `#D9876A` dark. The dark column below is
+the operator UI after this change.
+
 ## Decision — the canonical accent (2026-09-02)
 
 The canonical accent is the website's terracotta, `oklch(55% 0.10 35)` /
@@ -24,12 +36,12 @@ surface they were tuned on.
 
 | Semantic | Light source | Light hex | Dark source | Dark hex |
 |---|---|---|---|---|
-| `bg` | `oklch(96% 0.015 75)` | `#F8F1E7` | `hsl(60 11.8% 6.7%)` | `#13130F` |
-| `surface` | `oklch(94% 0.02 75)` | `#F3EADD` | `hsl(60 10.6% 9.2%)` | `#1A1A15` |
-| `text` | `oklch(20% 0.005 60)` | `#181614` | `hsl(45 31.6% 92.5%)` | `#F2EFE6` |
-| `muted` | `oklch(45% 0.005 60)` | `#575552` | `hsl(44.3 11.1% 59.4%)` | `#A39D8C` |
-| `border` | `oklch(85% 0.01 75)` | `#D2CDC7` | `hsl(60 8.5% 18.4%)` | `#33332B` |
-| `accent` | `oklch(55% 0.10 35)` | `#A35B48` | `hsl(12 38.6% 72%)` | `#DB8E7A` |
+| `bg` | `oklch(96% 0.015 75)` | `#F8F1E7` | `--syd-page` | `#0D1117` |
+| `surface` | `oklch(94% 0.02 75)` | `#F3EADD` | `--syd-surface` | `#151A20` |
+| `text` | `oklch(20% 0.005 60)` | `#181614` | `--syd-ink` | `#E4E8ED` |
+| `muted` | `oklch(45% 0.005 60)` | `#575552` | `--syd-muted` | `#A5ABB4` |
+| `border` | `oklch(85% 0.01 75)` | `#D2CDC7` | `--syd-edge` | `#646970` |
+| `accent` | `oklch(55% 0.10 35)` | `#A35B48` | `--syd-bernstein-text-dark` | `#D9876A` |
 | `success` | `oklch(45% 0.08 145)` | `#376139` | `hsl(129.4 37.6% 63.5%)` | `#7FC58A` |
 | `warning` | `oklch(55% 0.10 60)` | `#9C622F` | `hsl(38.7 59.1% 63.5%)` | `#D9B26B` |
 | `danger` | `oklch(50% 0.12 25)` | `#9C433F` | `hsl(6.5 65.9% 70%)` | `#E58B80` |
@@ -46,12 +58,12 @@ is 4.5:1 for normal text, 3:1 for large text; AAA is 7:1.
 
 | Pair | Light | Level | Dark | Level |
 |---|---|---|---|---|
-| `text` on `bg` | 16.11:1 | AAA | 16.17:1 | AAA |
-| `muted` on `bg` | 6.62:1 | AA | 6.87:1 | AA |
-| `accent` on `bg` | 4.51:1 | AA | 9.28:1 | AAA |
-| `success` on `bg` | 6.38:1 | AA | 9.08:1 | AAA |
-| `warning` on `bg` | 4.44:1 | AA large only | 9.32:1 | AAA |
-| `danger` on `bg` | 5.67:1 | AA | 7.38:1 | AAA |
+| `text` on `bg` | 16.11:1 | AAA | 15.38:1 | AAA |
+| `muted` on `bg` | 6.62:1 | AA | 8.19:1 | AAA |
+| `accent` on `bg` | 4.51:1 | AA | 6.87:1 | AA |
+| `success` on `bg` | 6.38:1 | AA | 9.24:1 | AAA |
+| `warning` on `bg` | 4.44:1 | AA large only | 9.49:1 | AAA |
+| `danger` on `bg` | 5.67:1 | AA | 7.51:1 | AAA |
 
 Two results constrain use. Light `warning` measures 4.44:1, under the
 body-text threshold — large text, icons, and fills only. The
@@ -84,14 +96,14 @@ repository. Each step ships size, leading, tracking, and weight together.
 | `mono-kbd` | 0.75rem | 1 | 0.02em | 500 |
 
 The operator UI runs a separate nine-step ramp in `web/src/lib/type-scale.js`,
-11px to 30px, tabulated in [web-ui-inventory.md](web-ui-inventory.md). It is
+12px to 30px on the studio ladder, tabulated in [web-ui-inventory.md](web-ui-inventory.md). It is
 not a subset of the fourteen and is not being merged into them — the two
 surfaces set text at different densities.
 
 | Surface | Sans | Serif | Mono |
 |---|---|---|---|
 | Website | Inter, `-apple-system`, `system-ui` | Fraunces, Iowan Old Style, Charter, Georgia | JetBrains Mono, SF Mono, Fira Code |
-| Operator UI | Inter Tight 300–700 | none | JetBrains Mono 400–600 |
+| Operator UI | Inter 100–900 | none | JetBrains Mono 400–600 |
 | Terminal UI | the terminal's own font | — | the terminal's own font |
 
 The operator UI vendors both families under `web/src/fonts/` and loads no
@@ -176,7 +188,7 @@ so the two do not drift.
 | Surface | Source file | Holds |
 |---|---|---|
 | Website | `styles/globals.css` in the website repository | light palette, spacing, radii, shadows, font stacks |
-| Operator UI | `web/src/index.css` | both themes; type ramp in `web/src/lib/type-scale.js` |
+| Operator UI | `web/src/styles/syd-tokens.css` (vendored, `design.lock.json`) mapped in `web/src/index.css` | both themes; type ramp in `web/src/lib/type-scale.js` |
 | Terminal UI | `src/bernstein/tui/themes.py` | all three terminal themes |
 
 A colour change to `web/src/index.css` also has to pass

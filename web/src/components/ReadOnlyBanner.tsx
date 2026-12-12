@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ChevronDown, Eye, LoaderCircle } from 'lucide-react';
+import { ChevronDown, Eye, Loader2 } from '@/components/icons';
 import { REPO_URL } from '@/lib/guiMeta';
 import { useConnectionLost } from '@/lib/connection';
 import { cn } from '@/lib/utils';
@@ -85,7 +85,7 @@ export function ReconnectingBanner() {
       aria-live="polite"
       className="flex shrink-0 items-center gap-2 border-b border-border bg-warning/10 px-3 py-1.5 text-[12px] text-foreground sm:px-5"
     >
-      <LoaderCircle className="size-3.5 animate-spin text-muted-foreground" strokeWidth={1.5} aria-hidden />
+      <Loader2 className="size-3.5 animate-spin text-muted-foreground" strokeWidth={1.5} aria-hidden />
       Reconnecting… the server may be restarting. This page recovers on its own.
     </div>
   );
