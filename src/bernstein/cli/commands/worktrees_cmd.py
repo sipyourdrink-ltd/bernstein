@@ -39,7 +39,7 @@ from bernstein.core.worktrees.classifier import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
     from bernstein.core.sandbox.leak_sweep import LeakedLane
     from bernstein.core.security.audit import AuditLog
@@ -191,7 +191,7 @@ def _acquire_gc_lock_fd(lock_path: Path) -> int:
 
 
 @contextlib.contextmanager
-def lock_gc(repo_root: Path):  # type: ignore[no-untyped-def]
+def lock_gc(repo_root: Path) -> Iterator[Path]:
     """Acquire :data:`GC_LOCK_RELPATH` exclusively, yielding the lock path.
 
     The lock file is created with ``O_EXCL``; a concurrent invocation by a live
