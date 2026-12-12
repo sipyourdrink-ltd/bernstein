@@ -468,13 +468,13 @@ def _b64url_encode(data: bytes) -> str:
 
 
 def _b64url_decode(s: str) -> bytes:
-    """Base64url decode with padding restoration."""
+    """Decode canonical unpadded base64url from a JOSE segment."""
     import base64
 
-    padding = 4 - len(s) % 4
-    if padding != 4:
-        s += "=" * padding
-    return base64.urlsafe_b64decode(s)
+    decoded = base64.b64decode(s + "=" * (-len(s) % 4), altchars=b"-_", validate=True)
+    if _b64url_encode(decoded) != s:
+        raise ValueError("non-canonical base64url encoding")
+    return decoded
 
 
 def decode_jwt_header_unverified(token: str) -> dict[str, Any] | None:

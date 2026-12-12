@@ -1,15 +1,13 @@
 # Trigger sources: normalizing external events into tasks
 
-`core/trigger_sources/` is the package of adapter modules that turn a raw
-external event — a GitHub webhook, a Slack message, an OData row change, a
-schedule fire — into a common `TriggerEvent` shape. Everything downstream
-(rule matching, task creation, audit anchoring) works against that one
-normalized shape instead of against N different payload formats.
+`core/trigger_sources/` contains adapters that turn external events into a
+common `TriggerEvent`. Webhook routes use that shape when evaluating trigger
+rules. Their task mappers still decide what each created task contains.
 
 ```python
 @dataclass
 class TriggerEvent:
-    source: str  # "github", "slack", "schedule", ...
+    source: str  # "github_push", "slack", "schedule", ...
     timestamp: float
     raw_payload: dict[str, Any]
     repo: str = ""
@@ -30,39 +28,40 @@ method accepts a raw-event mapping and returns a normalized `TriggerEvent`.
 Normalization does not create a task; task creation is the caller's
 responsibility through one of the paths below.
 
-## Two independent paths from event to task
+## Webhook task mapping and trigger rules
 
-Bernstein does not route every event through one central dispatcher. Two
-separate mechanisms consume `TriggerEvent`s, and which one applies depends
-on the source:
+These routes consult the first enabled rule whose source and filters match
+the delivery. The route keeps its ordinary task mapping when no rule matches.
 
-**1. Direct task creation** — a handful of production HTTP routes normalize
-the incoming payload and create a task immediately, bypassing the generic
-trigger-rule pipeline entirely:
-
-| Source | Route | Normalizer used |
+| Endpoint | Events governed by trigger rules | `triggers.yaml` source |
 |---|---|---|
-| Slack Events API | `POST /webhooks/slack/events` | `trigger_sources/slack.py` (`normalize_slack_message`, `verify_slack_signature`) — a message that @-mentions the bot becomes a task directly. |
-| SLA breach | internal (`schedule_supervisor.py` tick) | `trigger_sources/sla.py` (`normalize_sla_violation`) — feeds the schedule supervisor's own trigger sink. |
-| Schedule fire | internal (`schedule_supervisor.py` tick) | `trigger_sources/schedule.py` (`normalize_schedule_fire`) — see [Recurring schedules](schedule.md). |
-| OData row change | poll loop | `trigger_sources/odata_poll.py` — see [OData integration](odata.md). |
+| `POST /webhooks/github` | Push | `github_push` |
+| `POST /webhooks/github` | Completed workflow run with a failure conclusion | `github_workflow_run` |
+| `POST /webhooks/gitlab` | Events mapped to tasks by the GitLab handler | `gitlab_webhook` |
+| `POST /webhooks/slack/events` | Actionable user messages | `slack` |
+| `POST /webhook` | Authenticated task submissions | `webhook` |
 
-**2. The generic `TriggerManager` pipeline** — operator-authored rules in
-`.sdd/config/triggers.yaml` match against `TriggerEvent.source` (plus
-filters/conditions) and produce a task from a configurable template. This
-is what `bernstein triggers list/history/fire` inspects and drives:
+GitHub issue-opened, issue-labeled, issue-comment and PR review-comment
+deliveries still go directly to their task mappers. Their rule integration
+is tracked in [#4545](https://github.com/sipyourdrink-ltd/bernstein/issues/4545).
+
+## Template-based triggers
+
+`TriggerManager.evaluate()` builds task payloads from the template of each
+matching rule. `bernstein triggers fire` uses this path. The `github_push`
+example below applies a five-minute cooldown to pushes on `main`.
 
 ```yaml
 # .sdd/config/triggers.yaml
 defaults:
-  max_tasks_per_minute: 5     # global rate limit across all triggers
+  max_tasks_per_minute: 5     # checked during template evaluation
 
 triggers:
   - name: ci-failure-fix
     source: github_push
     enabled: true
     filters:
-      branch: main
+      branches: [main]
     conditions:
       cooldown_s: 300          # suppress refires within 5 minutes
     task:
@@ -72,13 +71,18 @@ triggers:
       description_template: "Investigate: {message}"
 ```
 
-`TriggerManager` (`core/orchestration/trigger_manager.py`) loads this file,
-matches an incoming `TriggerEvent` against each enabled rule's `source` and
-`filters` (glob matching on branch/file patterns), enforces the global
-`defaults.max_tasks_per_minute` rate limit, per-trigger `conditions`
-(`cooldown_s`, `max_retries`, dedup, and more), and a default excluded-sender
-list (`bernstein[bot]`, `github-actions[bot]`), then returns task payloads
-for the caller to submit.
+`TriggerManager.evaluate()` checks `defaults.max_tasks_per_minute` before
+processing template rules. The direct webhook path (`gate_direct_task`)
+records admitted events in the shared counter but does not check this
+limit when admitting a task.
+
+For `github_push`, list exact branch names in `filters.branches`. GitHub
+path filters and GitLab branch filters accept glob patterns. During
+template evaluation the manager matches enabled rules by source and
+filters, applies conditions such as cooldown, retry limits and
+deduplication, and excludes senders such as `bernstein[bot]` and
+`github-actions[bot]` by default. It returns task payloads for the caller
+to submit.
 
 ### GitLab task routing
 
@@ -109,30 +113,23 @@ to the task server.
 
 ## Adapter inventory and wiring status
 
-The Notes on this feature name eight adapters. Not all of them sit on a live
-event path in this codebase today — this table is the ground truth, not the
-aspiration:
+The built-in adapters have the following runtime consumers.
 
 | Adapter | Module | Normalizes | Wired into a live path? |
 |---|---|---|---|
-| Slack | `trigger_sources/slack.py` | Events API message payloads | **Yes** — `POST /webhooks/slack/events` calls `normalize_slack_message` directly and creates a task. |
+| Slack | `trigger_sources/slack.py` | Events API message payloads | `POST /webhooks/slack/events` normalizes actionable messages and checks matching `slack` rules before creating tasks. |
 | Schedule | `trigger_sources/schedule.py` | An in-project schedule fire | **Yes** — via `schedule_supervisor.py`. See [Recurring schedules](schedule.md). |
 | SLA | `trigger_sources/sla.py` | A signed SLA-violation receipt | **Yes** — via `schedule_supervisor.py`'s SLA monitor. |
 | OData | `trigger_sources/odata_poll.py` | A polled system-of-record row change | **Yes**, own poll loop. See [OData integration](odata.md). |
 | Generic webhook | `trigger_sources/receipt.py` (`automation_platforms.py`) | Inbound payloads from an external automation platform | **Yes** — `POST /webhook`. See [Automation bridge](../integrations/automation-bridge.md). |
 | Discord | `trigger_sources/discord.py` | Slash-command interactions | **Partial** — `POST /webhooks/discord/interactions` uses `verify_discord_signature` from this module for request verification; command handling builds its response directly rather than through `normalize_discord_interaction`, which is unused in production. |
-| Generic HTTP | `trigger_sources/webhook.py` (`normalize_webhook`) | Arbitrary path/method/headers/payload | **No** — not called from any route in this codebase; the live generic-webhook endpoint (`POST /webhook`) creates a task from a task-shaped payload instead of normalizing through this function. |
-| File watch | `trigger_sources/file_watch.py` (`FileWatchSource`) | Debounced filesystem change events (via `watchdog`) | **No** — the class is defined but never instantiated outside its own module; no orchestrator loop drains its queue. The unrelated `bernstein watch` CLI command does not use it either. |
+| Generic HTTP | `trigger_sources/webhook.py` (`normalize_webhook`) | HTTP path, method and task-shaped payload | `POST /webhook` calls the normalizer when evaluating a configured trigger policy. It passes an empty header mapping because the request signature covers the timestamp and body. |
+| File watch | `trigger_sources/file_watch.py` (`FileWatchSource`) | Debounced filesystem changes | The source registry exposes the class as `file_watch`. An embedding application owns the watcher lifecycle. |
 
-## Limitations
-
-Some of the named adapters (generic HTTP webhook, file watch) are
-normalization functions with no production caller in this codebase — they are usable if you wire them into a custom route or
-a `TriggerManager` rule yourself, but out of the box nothing invokes them.
-Treat the "wired" column above as authoritative over the module list; it
-will drift as routes change, so re-check the call sites (`grep -rn
-"from bernstein.core.trigger_sources"`) before depending on one of the
-"No" rows.
+To consume filesystem changes, an embedding application can look up the class
+with `get_trigger_source("file_watch")`, instantiate it, call `start(paths)`,
+drain events with `drain_events()`, and call `stop()` on shutdown. The built-in
+orchestrator does not start a watcher when a `file_watch` rule is declared.
 
 ## Source
 

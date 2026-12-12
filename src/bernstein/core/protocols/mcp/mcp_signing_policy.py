@@ -443,16 +443,13 @@ def _remediation_message(
 ) -> str:
     """Build the user-facing remediation message for strict-mode refusals.
 
-    Cites the CLI verb the operator is meant to run, names the verdict in
-    plain English, and lists CRITICAL findings up to the first three (so
-    the message stays log-friendly even when many fire).
+    Names the verdict and a recovery path, then lists up to three CRITICAL
+    findings so the message stays log-friendly when many fire.
     """
     head = (
         f"Refusing to load MCP server {server_name!r}: "
         f"{verification.verdict} ({verification.failure_reason}). "
-        f"Run `bernstein mcp verify <spec>` for full diagnostic output, "
-        "or set `mcp.allow_unsigned: true` in bernstein.yaml (or "
-        f"`{ENV_ALLOW_UNSIGNED}=true` for one-off opt-in) to override."
+        "Get a signed bundle from a trusted publisher and resolve any critical findings before retrying."
     )
     critical = [f for f in findings if f.severity == ScannerSeverity.CRITICAL]
     if critical:

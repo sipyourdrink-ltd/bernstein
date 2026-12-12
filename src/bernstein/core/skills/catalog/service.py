@@ -338,8 +338,7 @@ class SkillCatalogService:
                     raise SkillCatalogError(
                         f"upstream manifest sha for {entry_id!r} drifted from chain head "
                         f"(known {prior_sha[:12]}..., now {manifest_sha[:12]}...). "
-                        "Refusing replay; run `bernstein skills catalog sync --force` to "
-                        "acknowledge the drift and emit a new chain entry.",
+                        "Replay refused. Contact the catalog publisher to check the changed manifest.",
                     )
 
         # Stage install on disk. The staged content passes the trust gate
