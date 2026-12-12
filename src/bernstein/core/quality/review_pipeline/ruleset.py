@@ -214,13 +214,13 @@ def load_ruleset(
 
     if not path.is_file():
         if named is not None:
-            raise ReviewRulesetError(f"rules file not found: {path}")
+            raise ReviewRulesetError(f"rules file not found: {path.as_posix()}")
         loaded = EMPTY_RULESET
     else:
         try:
-            loaded = parse_ruleset(path.read_text(encoding="utf-8"), source=str(path))
+            loaded = parse_ruleset(path.read_text(encoding="utf-8"), source=path.as_posix())
         except OSError as exc:
-            raise ReviewRulesetError(f"cannot read rules file {path}: {exc}") from exc
+            raise ReviewRulesetError(f"cannot read rules file {path.as_posix()}: {exc}") from exc
 
     if spec is None or not (spec.raise_rules or spec.guard_rules):
         return loaded
