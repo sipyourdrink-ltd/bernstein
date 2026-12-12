@@ -317,13 +317,6 @@ class ClusterServiceImpl:
                 cap.supported_models = list(request.capacity.supported_models)
         else:
             cap = NodeCapacity()
-        # Re-registration is keyed on the node's operator-visible identity
-        # (name + url), not on a per-call id. A worker that restarts has no
-        # memory of the id the server gave it, so minting a fresh NodeInfo per
-        # call would leave the old entry behind: the registry would carry one
-        # row per restart and cluster_summary would count that worker's
-        # capacity once per row.
-        existing = self._registry.find_by_identity(request.name, request.url)
         info = NodeInfo(
             name=request.name,
             url=request.url,
@@ -331,9 +324,7 @@ class ClusterServiceImpl:
             labels=dict(request.labels) if request.labels else {},
             cell_ids=list(request.cell_ids) if request.cell_ids else [],
         )
-        if existing is not None:
-            info.id = existing.id
-        node = self._registry.register(info)
+        node = self._registry.register(info, resolve_identity=True)
         resp = cluster_pb2.RegisterNodeResponse()
         self._fill_node_proto(resp.node, node)
         # auth_token is the node's own credential for subsequent heartbeats,
