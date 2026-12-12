@@ -266,7 +266,7 @@ async def test_e2e_authenticated_spa_sse_and_task_log_stream(tmp_path: Path, mon
             lines = events_resp.aiter_lines()
             first_line = await anext(lines)
             assert "event: heartbeat" in first_line
-            asyncio.get_running_loop().call_later(0.05, app.state.sse_bus.publish, "heartbeat")
+            asyncio.get_running_loop().call_later(0.05, app.state.sse_bus.publish_heartbeat)
 
         for task_route in (
             f"/api/v1/tasks/{task_id}/detail",

@@ -5,6 +5,8 @@ budget and produce the same failure.
 
 ## Overview
 
+<div class="bn-illustrated" markdown>
+
 The default retry path reruns with the same model, prompt, and gate
 criteria - so attempt #2 typically fails the same way as attempt #1.
 
@@ -13,6 +15,12 @@ on each retry. The first retry degrades the first criterion, the
 second retry the second, and so on. Once every criterion has been
 degraded the floor is held: further retries are permitted but produce
 no additional degradation.
+
+<figure class="syd-illustration syd-illustration--callout" markdown>
+  ![The Hatter presses Retry as tea circulates among teapots and the cup stays empty.](../assets/illustrations/hatter.svg){ width="1448" height="1086" loading=lazy decoding=async }
+</figure>
+
+</div>
 
 Source:
 

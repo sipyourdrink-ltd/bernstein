@@ -57,6 +57,7 @@ theme:
     repo: fontawesome/brands/github
 
 extra_css:
+  - stylesheets/illustrations.css
   - stylesheets/extra.css
 
 extra:
@@ -176,6 +177,7 @@ nav:
           - Tamper-evident audit trail: use-cases/tamper-evident-audit-trail.md
           - Signed results from untrusted workers: use-cases/signed-worker-results.md
       - Scope (what this does not do): scope.md
+      - Enforced invariants: invariants.md
       - What's new: whats-new.md
       - Mentions: mentions.md
       - Benchmarks: benchmarks/BENCHMARKS.md
@@ -586,6 +588,8 @@ nav:
       - Release notes:
           - Changelog: CHANGELOG.md
           - Unreleased: release-notes/unreleased.md
+          - v4.0.4: release-notes/v4.0.4.md
+          - v4.0.3: release-notes/v4.0.3.md
           - v4.0.2: release-notes/v4.0.2.md
           - v4.0.1: release-notes/v4.0.1.md
           - v4.0.0: release-notes/v4.0.0.md

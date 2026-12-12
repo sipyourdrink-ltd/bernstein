@@ -17,7 +17,7 @@ hide:
   - toc
 ---
 
-<div class="bn-hero" markdown>
+<div class="bn-hero bn-illustrated" markdown>
 
 <p class="bn-eyebrow">Bernstein documentation</p>
 
@@ -30,6 +30,10 @@ hide:
 [Take the first run](getting-started/first-run.md){ .md-button }
 [Read the architecture](architecture/ARCHITECTURE.md){ .md-button }
 </div>
+
+<figure class="syd-illustration syd-illustration--section" markdown>
+  ![A spectacled owl perches on an open book in a library.](assets/illustrations/owl.svg){ width="1448" height="1086" decoding=async }
+</figure>
 
 </div>
 
@@ -164,6 +168,7 @@ for offline client compliance review.
 | :material-history: [Release notes](release-notes/unreleased.md) | One page per tagged version, plus what has landed since the newest tag |
 | :material-shield-lock: [Air-gap installation](installation/air-gap.md) | Wheelhouse build, signed verification, `--profile airgap`, deny-all egress |
 | :material-table-check: [Governance coverage](governance/coverage.md) | Which failure class each control prevents, the test that proves it, and what is left uncovered |
+| :material-check-decagram: [Enforced invariants](invariants.md) | Falsifiable enforced properties paired with enforcing code paths, tests, and known limits |
 
 ## Links
 

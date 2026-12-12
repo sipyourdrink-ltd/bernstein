@@ -7,6 +7,7 @@ The parent ``server`` module re-exports every name for backward compatibility.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import ipaddress
 import os
 from contextlib import suppress
@@ -296,7 +297,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
                 content={"detail": "Missing or invalid Authorization header"},
             )
         token = auth_header[7:]  # Strip "Bearer "
-        if token != self._token:
+        if not hmac.compare_digest(token, self._token):
             return JSONResponse(
                 status_code=403,
                 content={"detail": "Invalid auth token"},
@@ -315,14 +316,31 @@ class ReadOnlyMiddleware(BaseHTTPMiddleware):
     Useful for public demo deployments where the dashboard should be
     visible but task mutation must be disabled entirely.  All GET/HEAD/OPTIONS
     requests pass through; any write method returns 405.
+
+    A deployment that runs its own orchestrator against the read-only server
+    (the live public demo) sets ``writer_token``: a write that carries exactly
+    that bearer token passes, every other write is still refused. Without the
+    token nothing changes.
     """
+
+    def __init__(self, app: Any, writer_token: str | None = None) -> None:
+        super().__init__(app)
+        self._writer_token = writer_token or ""
+
+    def _is_internal_writer(self, request: Request) -> bool:
+        if not self._writer_token:
+            return False
+        auth_header = request.headers.get("authorization", "")
+        if not auth_header.startswith("Bearer "):
+            return False
+        return hmac.compare_digest(auth_header[7:].encode(), self._writer_token.encode())
 
     async def dispatch(
         self,
         request: Request,
         call_next: Callable[[Request], Any],
     ) -> StarletteResponse:
-        if request.method in _WRITE_METHODS:
+        if request.method in _WRITE_METHODS and not self._is_internal_writer(request):
             return JSONResponse(
                 status_code=405,
                 content={"detail": "Server is in read-only mode"},

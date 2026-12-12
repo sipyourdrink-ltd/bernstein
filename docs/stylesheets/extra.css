@@ -1240,8 +1240,43 @@ html {
 }
 
 /* ===================================================================
- * 6. Home page (docs/index.md)
+ * 6. Illustrated guides and home page (docs/index.md)
  * =================================================================== */
+
+/* Keep the text and actions first on narrow screens. */
+.md-typeset .bn-illustrated .syd-illustration {
+  --syd-illustration-width: 190px;
+  margin: var(--bn-space-4) auto 0;
+}
+.md-typeset .bn-illustrated > p {
+  margin-top: 0;
+}
+@media screen and (min-width: 45em) {
+  .md-typeset .bn-illustrated {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) min(32%, 240px);
+    column-gap: var(--bn-space-5);
+  }
+  .md-typeset .bn-illustrated .syd-illustration {
+    --syd-illustration-width: 320px;
+    grid-column: 2;
+    grid-row: 1 / 3;
+    align-self: center;
+    margin: 0;
+  }
+  .md-typeset .bn-hero {
+    grid-template-columns: minmax(0, 1fr) min(33%, 320px);
+  }
+  .md-typeset .bn-hero .syd-illustration {
+    grid-row: 1 / 4;
+  }
+  .md-typeset .bn-actions {
+    grid-column: 1 / -1;
+  }
+}
+@media print {
+  .md-typeset .bn-illustrated .syd-illustration { display: none; }
+}
 
 .md-typeset .bn-hero {
   margin: var(--bn-space-2) 0 var(--bn-space-7);

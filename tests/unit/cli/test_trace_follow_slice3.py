@@ -133,15 +133,26 @@ def test_live_follow_already_closed_run_terminates_immediately(sdd_dir: Path, tr
     assert "Ledger entries referencing T-done" in output
 
 
-def test_live_follow_streams_new_entries_until_run_terminates(sdd_dir: Path, traces_dir: Path) -> None:
+def test_live_follow_streams_new_entries_until_run_terminates(
+    sdd_dir: Path, traces_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Live follow polls for new entries and stops when `run.closed` is recorded."""
     run_path = _ledger_dir(sdd_dir, "run-active")
     ledger = WorkLedger.open(run_path)
     ledger.append(kind="agent.claimed", task_id="T-live", payload={})
     ledger.close()
 
+    poll_entered = threading.Event()
+    real_sleep = time.sleep
+
+    def _signal_then_sleep(delay: float) -> None:
+        poll_entered.set()
+        real_sleep(delay)
+
+    monkeypatch.setattr("bernstein.cli.commands.advanced_cmd.time.sleep", _signal_then_sleep)
+
     def _append_later() -> None:
-        time.sleep(0.05)
+        assert poll_entered.wait(timeout=5)
         bg_ledger = WorkLedger.open(run_path)
         bg_ledger.append(kind="task.completed", task_id="T-live", payload={"outcome": "ok"})
         bg_ledger.append(kind="run.closed", task_id="", payload={"status": "done"})
@@ -158,7 +169,64 @@ def test_live_follow_streams_new_entries_until_run_terminates(sdd_dir: Path, tra
     assert "run terminated" in output
 
 
-def test_since_with_live_does_not_replay_history_before_the_resume_point(sdd_dir: Path, traces_dir: Path) -> None:
+@pytest.mark.parametrize("hook_point", ["after_initial_collect", "during_table_render"])
+def test_live_follow_drains_entries_written_before_poll_loop(
+    sdd_dir: Path,
+    traces_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hook_point: str,
+) -> None:
+    """Entries + run.closed landing after initial collect and before loop entry are not dropped."""
+    import bernstein.cli.commands.advanced_cmd as adv_mod
+
+    run_path = _ledger_dir(sdd_dir, f"run-race-{hook_point}")
+    ledger = WorkLedger.open(run_path)
+    ledger.append(kind="agent.claimed", task_id="T-race", payload={})
+    ledger.close()
+
+    injected = False
+
+    def _inject_closing_writes() -> None:
+        nonlocal injected
+        if injected:
+            return
+        injected = True
+        bg_ledger = WorkLedger.open(run_path)
+        bg_ledger.append(kind="task.completed", task_id="T-race", payload={"outcome": "ok"})
+        bg_ledger.append(kind="run.closed", task_id="", payload={"status": "done"})
+        bg_ledger.close()
+
+    if hook_point == "after_initial_collect":
+        real_collect = adv_mod._collect_follow_entries
+
+        def _collect_then_close(traces_p: Path, ent_id: str):  # type: ignore[no-untyped-def]
+            res = real_collect(traces_p, ent_id)
+            _inject_closing_writes()
+            return res
+
+        monkeypatch.setattr(adv_mod, "_collect_follow_entries", _collect_then_close)
+    else:
+        real_print = adv_mod.console.print
+
+        def _print_then_close(*args: object, **kwargs: object) -> None:
+            real_print(*args, **kwargs)
+            _inject_closing_writes()
+
+        monkeypatch.setattr(adv_mod.console, "print", _print_then_close)
+
+    out_file = tmp_path / f"race-{hook_point}.txt"
+    code, output = _follow(traces_dir, "T-race", "--live", "--poll-interval", "0.01", "--out", str(out_file))
+
+    assert code == 0, output
+    assert "task.completed" in output
+    assert "run terminated" in output
+    assert "task.completed" in out_file.read_text(encoding="utf-8")
+
+
+def test_since_with_live_does_not_replay_history_before_the_resume_point(
+    sdd_dir: Path, traces_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """`--since` + `--live` is "reconnect without replaying", so it must not replay.
 
     The poll loop re-collects unfiltered, so seeding the seen set from the
@@ -177,8 +245,17 @@ def test_since_with_live_does_not_replay_history_before_the_resume_point(sdd_dir
     assert code == 0, output
     assert "task.started" in output
 
+    poll_entered = threading.Event()
+    real_sleep = time.sleep
+
+    def _signal_then_sleep(delay: float) -> None:
+        poll_entered.set()
+        real_sleep(delay)
+
+    monkeypatch.setattr("bernstein.cli.commands.advanced_cmd.time.sleep", _signal_then_sleep)
+
     def _append_later() -> None:
-        time.sleep(0.05)
+        assert poll_entered.wait(timeout=5)
         bg = WorkLedger.open(run_path)
         bg.append(kind="task.completed", task_id="T-resume", payload={"outcome": "ok"})
         bg.append(kind="run.closed", task_id="", payload={"status": "done"})
@@ -196,7 +273,9 @@ def test_since_with_live_does_not_replay_history_before_the_resume_point(sdd_dir
     assert "task.completed" in live_output
 
 
-def test_live_out_file_is_one_format_throughout(sdd_dir: Path, traces_dir: Path, tmp_path: Path) -> None:
+def test_live_out_file_is_one_format_throughout(
+    sdd_dir: Path, traces_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A `--live --out` file is readable by one parser, whatever it is called.
 
     The format follows `--as-json` and `--live`, never the suffix. Text mode
@@ -208,8 +287,17 @@ def test_live_out_file_is_one_format_throughout(sdd_dir: Path, traces_dir: Path,
     ledger.append(kind="agent.claimed", task_id="T-fmt", payload={})
     ledger.close()
 
+    poll_entered = threading.Event()
+    real_sleep = time.sleep
+
+    def _signal_then_sleep(delay: float) -> None:
+        poll_entered.set()
+        real_sleep(delay)
+
+    monkeypatch.setattr("bernstein.cli.commands.advanced_cmd.time.sleep", _signal_then_sleep)
+
     def _close_later() -> None:
-        time.sleep(0.05)
+        assert poll_entered.wait(timeout=5)
         bg = WorkLedger.open(run_path)
         bg.append(kind="task.completed", task_id="T-fmt", payload={"outcome": "ok"})
         bg.append(kind="run.closed", task_id="", payload={"status": "done"})

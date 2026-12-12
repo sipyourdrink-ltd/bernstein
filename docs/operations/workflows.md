@@ -22,7 +22,7 @@ auto-detected from the same command group - the current YAML manifest
 | `bernstein workflow validate <file>` | Validate a manifest (either schema). |
 | `bernstein workflow init <name>` | Scaffold a new manifest. |
 | `bernstein workflow show <name>` | Inspect a legacy DSL file's phases/edges. |
-| `bernstein workflow resume <run_id>` | Resume a killed or interrupted workflow run. |
+| `bernstein workflow resume <run_id> -g "<original goal>"` | Resume an interrupted workflow run with its original goal. |
 
 Manifests resolve from three places, project-local wins:
 
@@ -127,7 +127,7 @@ gate on accepted task outcomes. An `always_run` node still cannot turn
 an aborted run into a success, and downstream non-`always_run` nodes
 remain skipped. A node with `loop:` re-fires until
 its `until` bash predicate exits `0` or `max_iterations` is reached, at
-which point the run raises rather than silently truncating.
+which point the node records a failure if its predicate still has not passed.
 
 `bernstein workflow run` exits non-zero if any node ends up `failed`.
 
@@ -145,30 +145,62 @@ bernstein workflow resume <run_id> -g "Add JWT auth"
 bernstein workflow resume <run_id> -m ./my-flow.yaml -g "Add JWT auth"
 ```
 
-Pass the original goal again when unfinished nodes use `{goal}`, including
-when supplying `-m`. The resume command defaults `--goal` to an empty string;
-it does not restore the goal from `spec_snapshot.json`.
+When a checkpoint has a goal digest, pass the exact original `-g` value on
+resume, including when supplying `-m`. The checkpoint stores a SHA-256 digest
+of the original UTF-8 input. Whitespace and Unicode spelling are significant.
+For an originally empty goal, omit `-g` or pass `-g ""`. A mismatch stops the
+run before any node or condition executes.
+
+Older checkpoints lack a goal digest. They can resume with `-g` omitted when
+no remaining agent prompt can use `{goal}`. A pending conditional prompt can
+still run. If the original goal cannot be verified for a reachable prompt,
+review the retained results and start a new run.
 
 The resume command:
 - Validates that the provided manifest matches the one used at run start via spec digest
-- Loads persisted state from `.sdd/runs/<run_id>/`
+- Loads persisted state from `runs/<run_id>/` under the workflow working directory
 - Skips already-completed nodes
 - Continues execution from the first non-completed node
-- Preserves loop iteration counts when resuming loop nodes
+- Preserves the original total iteration limit when resuming a command loop
 
-State persistence location: `.sdd/runs/<run_id>/` contains:
+Direct `bernstein workflow run` and `bernstein workflow resume` use the
+current working directory. A caller that configures
+`WorkflowRunner(workdir=...)` uses that directory as the base. Each
+`runs/<run_id>/` directory contains:
+
 - `spec_snapshot.json` - state format `version`, `spec_name`, `spec_version`,
-  `spec_digest`, `node_ids`, and `source` (manifest path or name); no goal text
+  `spec_digest`, `node_ids`, `source` (manifest path or name), and, for new
+  runs, `goal_digest`. The goal binding contains only the digest
 - `<node_id>.node.json` - checkpoint for each completed node
-- `run_complete.json` - sentinel written when run finishes
+- `<node_id>.loop.json` - progress for a command loop, including the current iteration and its last durable decision
+- `command_loops.json` - tracks command-loop initialization for the manifest. The runner marks it active before any workflow effect can start.
+- `run_complete.json` - sentinel written when the run finishes
+
+If node checkpoints survive but `spec_snapshot.json` is missing, restore the
+original snapshot before resuming. You can also review the retained results and
+start a new run with a new run ID.
 
 **Spec digest validation**: On resume, the runner computes a digest of the
 provided manifest and compares it to the one recorded at run start. A mismatch
 is refused to prevent executing different manifests with the same run ID.
 
-**Loop node resume behavior**: When resuming a loop node, the runner reads
-the persisted iteration count and continues from the next iteration, preserving
-all loop state.
+A command loop checkpoints its outer `when` decision, each successful command,
+and the decision made by `until`. Resuming continues at the next unstarted
+step. The original `max_iterations` applies across all starts and resumes.
+A successful stop, a command failure, a predicate timeout or exhaustion retains
+its outcome even if interruption preceded the ordinary terminal node checkpoint.
+
+If the workspace trust check refuses a predicate before dispatch, the runner
+preserves the previous checkpoint. Once the workflow can dispatch effects,
+a missing command-loop checkpoint or a started effect without a saved outcome
+stops both runner entry points before another node can execute. Review the
+external effects and retained results before starting a new run.
+
+An interrupted initialization can recreate missing loop checkpoints while
+the initialization marker still establishes that dispatch was impossible.
+Older runs with no loop checkpoint require the same review even if an earlier
+node has no checkpoint. A completed node’s ordinary checkpoint remains
+authoritative.
 
 ## Validating and inspecting
 
@@ -186,6 +218,40 @@ schema. The non-matching path imports no schema, so a malformed DSL file
 can't crash the manifest validator or vice versa. `init` scaffolds a
 blank manifest and round-trips it through the parser before writing, so
 the scaffold can never fail its own `validate`.
+
+## Command timeouts and process cleanup
+
+Command-typed nodes run inside an isolated process group on POSIX
+(`start_new_session=True`) and a `WindowsJobObject` / process-tree
+wrapper on Windows. Output streams (`stdout` and `stderr`) are drained
+by non-blocking cancellable readers with a 4 MiB per-stream retention
+cap, and pipe EOF is awaited before `proc.wait()` so an exited POSIX
+session leader stays as a kernel-pinned zombie across the entire
+`timeout_seconds` window when descendants inherit pipes. When
+`timeout_seconds` expires or the runner receives `KeyboardInterrupt`
+(including signalling active worker threads in multi-node parallel
+layers via the runner's cancellation event):
+
+1. **Graceful stop first:** the runner delivers `SIGTERM` to the owned
+   process group while the leader still pins the group ID (or requests
+   graceful Windows tree stop) and polls while reaping the direct shell
+   child (`proc.poll()`).
+2. **Force escalation:** if any descendant remains alive past the grace
+   window, the runner escalates to `SIGKILL` on POSIX or
+   `TerminateJobObject` on an assigned `WindowsJobObject` and polls OS
+   observations (`ESRCH` on the POSIX process group, or
+   `QueryInformationJobObject` `ActiveProcesses == 0` on Windows).
+3. **Confirmed vs unconfirmed termination:** `NodeExecution.cleanup_confirmed`
+   (mirrored into `<node_id>.node.json` and `workflow.node_finish`,
+   `workflow.command_timeout_reap`, and `workflow.command_interrupt_reap`
+   audit events) is `True` only when **both** OS group/job exit **and**
+   pipe EOF were observed. If a detached survivor keeps pipes open, if
+   Windows Job Object attachment failed before wrapper exit, or if
+   surviving processes cannot be confirmed dead, reader threads cancel
+   cleanly and close their read descriptors, `cleanup_confirmed` is
+   `False`, downstream `always_run` nodes are skipped, and
+   `bernstein workflow resume` refuses re-entry fail-closed (including
+   on malformed or tampered cleanup fields).
 
 ## Legacy DSL
 

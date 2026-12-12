@@ -214,7 +214,7 @@ async def test_batch_direct_store_and_failed_persistence(live_server, monkeypatc
     app, url = live_server
     async with httpx.AsyncClient(base_url=url, headers={"Authorization": "Bearer operator-secret"}) as client:
         # An unscoped dashboard queue must not receive the new title-bearing event.
-        dashboard = app.state.sse_bus.subscribe()
+        dashboard = app.state.sse_bus.subscribe(tenant_id="default")
         async with client.stream("GET", "/events/tasks?role=backend") as response:
             lines = await ready(response)
             batch = await client.post(

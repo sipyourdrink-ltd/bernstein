@@ -319,12 +319,18 @@ def test_serve_unconfigured_non_loopback_and_tunnel_never_auto_mint(
             raise NotImplementedError
 
         def start(self, port: int, name: str) -> TunnelHandle:
-            return TunnelHandle(name=name, provider="cloudflared", port=port, public_url="https://t.example", pid=1)
+            return TunnelHandle(name=name, provider="cloudflared", port=port, public_url="https://t.example", pid=0)
 
         def stop(self, name: str) -> None:
             return None
 
     monkeypatch.setattr(gui_cli, "PASSPHRASE_FILE", tmp_path / "passphrase")
+    killed_pids: list[tuple[int, int]] = []
+
+    def _record_kill(pid: int, sig: int) -> None:
+        killed_pids.append((pid, sig))
+
+    monkeypatch.setattr(os, "kill", _record_kill)
 
     def _build_reg() -> Any:
         reg = TunnelRegistry(state_path=tmp_path / "tunnels.json")
@@ -338,6 +344,7 @@ def test_serve_unconfigured_non_loopback_and_tunnel_never_auto_mint(
     )
     assert res_tunnel.exit_code == 0, res_tunnel.output
     assert not os.environ.get("BERNSTEIN_AUTH_TOKEN")
+    assert killed_pids == []
 
     import webbrowser
 
@@ -517,12 +524,22 @@ def test_serve_loopback_refuses_and_rotates_unsafe_token_file(tmp_path: Path, mo
         # Case 3: foreign owner uid must be refused and rotated cleanly.
         persist_run_auth_token(tmp_path, "foreign-owner-token")
         foreign_uid = token_path.stat().st_uid + 1
-        monkeypatch.setattr(os, "getuid", lambda: foreign_uid)
+        # Only the run-token reader sees an owner mismatch. Other startup
+        # checks, including signing-key custody, must see the real uid.
+        from types import SimpleNamespace
+
+        from bernstein.core import run_auth_token
+
+        token_os = SimpleNamespace(**vars(os))
+        token_os.getuid = lambda: foreign_uid
+        monkeypatch.setattr(run_auth_token, "os", token_os)
         res_uid = CliRunner().invoke(gui_cli.serve, ["--no-open", "--host", "127.0.0.1", "--port", "8052"])
         assert res_uid.exit_code == 0, res_uid.output
         rotated = os.environ.pop("BERNSTEIN_AUTH_TOKEN", "")
         assert rotated
         assert rotated != "foreign-owner-token"
+        assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+        assert token_path.read_text(encoding="utf-8").strip() == rotated
 
 
 def test_loopback_host_403_names_allowed_hosts_and_allowlist_works(
