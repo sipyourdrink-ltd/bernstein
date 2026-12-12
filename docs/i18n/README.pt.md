@@ -169,7 +169,7 @@ Uma execução em andamento pode ser assistida a partir de qualquer uma das inte
 Se o servidor exigir autenticação, defina `BERNSTEIN_AUTH_TOKEN` para o terminal e insira um token autorizado na tela de login do navegador. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### comprovar uma execução
-<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
+<!-- l10n: en="prove a run" hash="sha256:3d244b20720f" -->
 
 O determinismo aqui é algo que você confere, não algo que você aceita por fé. Execute uma vez com auditoria habilitada e depois verifique o que foi registrado:
 
@@ -194,6 +194,8 @@ Na interface web, abra **Governance** e use **Verify a receipt** para verificar 
 Para artefatos publicados, o [pacote de evidências do artigo 50](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) reúne as credenciais de conteúdo já emitidas para um intervalo de datas em UTC e indica as lacunas de cobertura. Um auditor pode verificar o arquivo ZIP e suas assinaturas sem conexão com a internet.
 
 A mesma verificabilidade se aplica a números de benchmark. `bernstein bench run <suite> --reliability k` (também escrito `bernstein eval --reliability k`) executa cada tarefa `k` vezes sob coordenação fixa, e então relata um piso `pass^k` (todas as `k` tentativas devem passar) ao lado do teto `pass@1`. Esse resultado é selado em um recibo assinado que `bernstein bench reliability-verify` recalcula offline, de modo que um piso forjado falha na verificação. Detalhes: [piso de confiabilidade pass^k](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
+
+`bernstein model admit` só pode registrar uma admissão pelo operador depois que uma avaliação assinada confiável vincular o modelo exato e as classes de tarefas e passar na suíte de testes qualificada pelo operador. Os pacotes antigos continuam legíveis; o modo de roteamento padrão permanece inalterado. Veja [admissão de modelos baseada em evidências verificadas](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/model-admission.md).
 
 Use `bernstein govern audit --format json` ou `--format sarif` para obter resultados legíveis por máquina e `--strict --quiet` para determinar a aprovação na CI. Consulte [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). O pacote de evidências `cosai` inclui as classes de ameaças MCP da versão fixada do documento de 2026-01-08 e indica as lacunas de cobertura restantes.
 

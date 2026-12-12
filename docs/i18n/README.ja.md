@@ -169,7 +169,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 認証が必要なサーバーでは、ターミナル用に `BERNSTEIN_AUTH_TOKEN` を設定し、ブラウザのログイン画面に許可されたトークンを入力してください。 [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### 実行を証明する
-<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
+<!-- l10n: en="prove a run" hash="sha256:3d244b20720f" -->
 
 ここでの決定性は、信じるものではなく確かめるものである。監査を有効にして一度走らせ、記録された内容を検証する:
 
@@ -194,6 +194,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 公開済みの成果物については、[第50条の証拠パック](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack)が、指定した UTC の日付範囲に対応する発行済みのコンテンツクレデンシャルを収集し、証拠が欠けている箇所を報告する。監査担当者は ZIP ファイルとその署名をオフラインで検証できる。
 
 同じ検証可能性は評価の数値にも当てはまる。`bernstein bench run <suite> --reliability k`（`bernstein eval --reliability k` とも書ける）は各タスクを固定された協調のもとで `k` 回実行し、`pass^k` の下限（`k` 回すべてが通ること）を `pass@1` の上限と並べて報告する。その結果は署名済みレシートに封じられ、`bernstein bench reliability-verify` がオフラインで再計算するので、捏造された下限は検証に落ちる。詳細: [pass^k 信頼性下限](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md)。
+
+`bernstein model admit` がオペレーターによるモデルの利用承認を記録できるのは、信頼できる署名付き評価が正確なモデルとタスク種別を結び付け、オペレーターが適格と認めたテストスイートに合格した後だけです。古いバンドルも引き続き読み取れ、デフォルトのルーティングモードは変わりません。[検証済みの証拠に基づくモデルの利用承認](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/model-admission.md)を参照してください。
 
 機械可読な検査結果には `bernstein govern audit --format json` または `--format sarif` を、CI の判定には `--strict --quiet` を使います。詳しくは [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). `cosai` エビデンスパックには、2026-01-08付の文書の固定バージョンにあるMCP脅威クラスと、未対応の範囲が明記されます。
 

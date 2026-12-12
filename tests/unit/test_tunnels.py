@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -277,7 +278,12 @@ def test_stop_all_sigterms_every_pid(tmp_path: Path, monkeypatch: pytest.MonkeyP
     """``bernstein tunnel stop --all`` should SIGTERM each active PID."""
     state = tmp_path / "tunnels.json"
     reg = TunnelRegistry(state_path=state)
-    prov = _FakeProvider("cloudflared", "cloudflared", base_port=10000)
+    # The guard reserves the caller PID and its process-group leader.
+    pid_base = os.getpid()
+    if hasattr(os, "getpgrp"):
+        with contextlib.suppress(OSError):
+            pid_base = max(pid_base, os.getpgrp())
+    prov = _FakeProvider("cloudflared", "cloudflared", base_port=pid_base)
     reg.register(prov)
     reg.create(port=3000, provider="cloudflared", name="a")
     reg.create(port=3001, provider="cloudflared", name="b")
@@ -323,7 +329,7 @@ def test_stop_all_sigterms_every_pid(tmp_path: Path, monkeypatch: pytest.MonkeyP
     result = runner.invoke(tunnel_group, ["stop", "--all"])
     assert result.exit_code == 0, result.output
     pids = sorted(p for p, _ in sent)
-    assert pids == [10001, 10002]
+    assert pids == [pid_base + 1, pid_base + 2]
     assert all(sig == signal.SIGTERM for _, sig in sent)
     # Both tunnels should be gone from persisted state.
     assert TunnelRegistry(state_path=state).list_active() == []

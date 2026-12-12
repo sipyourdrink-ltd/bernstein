@@ -120,6 +120,7 @@ def test_real_cli_adapter_cancel_reaps_grandchild_and_spawn_is_nonblocking(
         f"#!/bin/sh\nsleep 30 &\necho $! > {gc_claude}\nwait\n",
     )
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("BERNSTEIN_GEMINI_BINARY", str(bin_dir / "gemini"))
 
     for cli_name, gc_file in (("gemini", gc_gemini), ("claude", gc_claude)):
         ws = tmp_path / f"ws_{cli_name}"
@@ -144,21 +145,42 @@ def test_real_cli_adapter_cancel_reaps_grandchild_and_spawn_is_nonblocking(
             sid = sess["sessionId"]
             await srv.registry.dispatch(ACPRequestContext("session/set_mode", 3), {"sessionId": sid, "modeId": "auto"})
 
-            prompt_task = asyncio.create_task(
-                srv.registry.dispatch(
-                    ACPRequestContext("session/prompt", 4),
-                    {"sessionId": sid, "prompt": [{"type": "text", "text": f"Run {cname} shim"}]},
-                )
-            )
+            loop = asyncio.get_running_loop()
+            loop_thread = threading.get_ident()
+            spawn_progress: asyncio.Future[bool] = loop.create_future()
+            adapter_class = type(adapter_registry.get_adapter(cname))
+            real_spawn = adapter_class.spawn
 
-            t0 = time.monotonic()
-            for _ in range(40):
-                if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip():
-                    gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
-                    break
-                await asyncio.sleep(0.05)
-            elapsed_to_observe = time.monotonic() - t0
-            assert elapsed_to_observe < 2.0, f"Event loop blocked during {cname}.spawn(): {elapsed_to_observe:.2f}s"
+            def measured_spawn(adapter: CLIAdapter, *args: Any, **kwargs: Any) -> SpawnResult:
+                acknowledged = threading.Event()
+                loop.call_soon_threadsafe(acknowledged.set)
+                # An inline spawn cannot service its own pending callback. Refuse it before starting the shim.
+                responsive = threading.get_ident() != loop_thread and acknowledged.wait(timeout=10)
+                loop.call_soon_threadsafe(spawn_progress.set_result, responsive)
+                if not responsive:
+                    raise AssertionError(f"Event loop did not acknowledge the outstanding {cname}.spawn()")
+                return real_spawn(adapter, *args, **kwargs)
+
+            with monkeypatch.context() as probe:
+                probe.setattr(adapter_class, "spawn", measured_spawn)
+                prompt_task = asyncio.create_task(
+                    srv.registry.dispatch(
+                        ACPRequestContext("session/prompt", 4),
+                        {"sessionId": sid, "prompt": [{"type": "text", "text": f"Run {cname} shim"}]},
+                    )
+                )
+                responsive = await asyncio.wait_for(asyncio.shield(spawn_progress), timeout=15)
+                assert responsive, f"Event loop did not acknowledge the outstanding {cname}.spawn()"
+
+            # The shim publishes the grandchild PID on its own schedule, independently of loop progress.
+            async with asyncio.timeout(30):
+                while gc_pid is None:
+                    if pid_file.is_file():
+                        contents = pid_file.read_text(encoding="utf-8").strip()
+                        if contents:
+                            gc_pid = int(contents)
+                            break
+                    await asyncio.sleep(0.05)
             assert gc_pid is not None and _pid_alive(gc_pid)
 
             await srv.registry.dispatch(ACPRequestContext("session/cancel", None), {"sessionId": sid})

@@ -169,7 +169,7 @@ Tiến trình thực thi đang diễn ra có thể được theo dõi từ một
 Nếu máy chủ yêu cầu xác thực, hãy đặt `BERNSTEIN_AUTH_TOKEN` cho terminal và nhập token được cấp quyền trên màn hình đăng nhập của trình duyệt. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### chứng minh một phiên chạy
-<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
+<!-- l10n: en="prove a run" hash="sha256:3d244b20720f" -->
 
 Tính tất định ở đây là điều bạn có thể tự kiểm chứng, không phải điều bạn chấp nhận dựa trên niềm tin. Chạy một lần với tính năng kiểm toán được bật, sau đó xác minh những gì đã ghi lại:
 
@@ -194,6 +194,8 @@ Trong giao diện web, mở **Governance** và dùng **Verify a receipt** để 
 Đối với các sản phẩm đã công bố, [gói bằng chứng cho Điều 50](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) thu thập các chứng thư nguồn gốc nội dung đã được cấp cho khoảng ngày đã chọn theo UTC và chỉ ra những chỗ còn thiếu bằng chứng. Kiểm toán viên có thể xác minh tệp ZIP và các chữ ký của tệp khi ngoại tuyến.
 
 Khả năng kiểm chứng tương tự cũng áp dụng cho các chỉ số đánh giá. `bernstein bench run <suite> --reliability k` (còn viết là `bernstein eval --reliability k`) chạy mỗi nhiệm vụ `k` lần dưới sự điều phối cố định, sau đó báo cáo mức sàn `pass^k` (tất cả `k` lần thử phải thành công) bên cạnh mức trần `pass@1`. Kết quả đó được niêm phong trong biên lai có chữ ký mà `bernstein bench reliability-verify` tính toán lại ngoại tuyến, khiến mọi mức sàn giả mạo đều không vượt qua kiểm định. Chi tiết: [mức sàn độ tin cậy pass^k](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
+
+`bernstein model admit` chỉ có thể ghi nhận quyết định chấp thuận mô hình của người vận hành sau khi một đánh giá có chữ ký đáng tin cậy ràng buộc đúng mô hình và các lớp tác vụ, đồng thời vượt qua bộ kiểm thử được người vận hành thẩm định. Các gói cũ vẫn đọc được; chế độ định tuyến mặc định không thay đổi. Xem [chấp thuận mô hình dựa trên bằng chứng đã xác minh](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/model-admission.md).
 
 Dùng `bernstein govern audit --format json` hoặc `--format sarif` để xuất kết quả kiểm tra cho máy đọc, và `--strict --quiet` làm điều kiện vượt qua CI. Xem [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). Gói bằng chứng `cosai` bao gồm các lớp mối đe dọa MCP từ phiên bản được cố định của tài liệu ngày 2026-01-08 và nêu rõ những khoảng trống còn lại trong phạm vi bao phủ.
 

@@ -169,7 +169,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 หากเซิร์ฟเวอร์ต้องการการยืนยันตัวตน ให้ตั้งค่า `BERNSTEIN_AUTH_TOKEN` สำหรับเทอร์มินัล และป้อนโทเค็นที่ได้รับอนุญาตในหน้าลงชื่อเข้าใช้ของเบราว์เซอร์ [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### พิสูจน์รอบการทำงาน
-<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
+<!-- l10n: en="prove a run" hash="sha256:3d244b20720f" -->
 
 การกำหนดผลลัพธ์แน่นอนในที่นี้คือสิ่งที่คุณตรวจสอบได้จริง ไม่ใช่สิ่งที่ต้องยอมรับด้วยความเชื่อ รันหนึ่งครั้งโดยเปิดใช้งานการตรวจสอบ แล้วตรวจดูสิ่งที่บันทึกไว้:
 
@@ -194,6 +194,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 สำหรับชิ้นงานที่เผยแพร่แล้ว [ชุดหลักฐานตามมาตรา 50](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) จะรวบรวมข้อมูลรับรองแหล่งที่มาของเนื้อหาที่ออกไว้แล้วสำหรับช่วงวันที่ตามเวลา UTC และระบุว่าส่วนใดขาดหลักฐาน ผู้ตรวจสอบสามารถตรวจสอบไฟล์ ZIP และลายเซ็นของไฟล์ได้แบบออฟไลน์
 
 ความสามารถในการตรวจสอบแบบเดียวกันนี้ใช้กับตัวเลขการประเมินผล `bernstein bench run <suite> --reliability k` (เขียนว่า `bernstein eval --reliability k` ได้เช่นกัน) จะรันแต่ละงาน `k` ครั้งภายใต้การประสานงานคงที่ จากนั้นรายงานขอบเขตล่าง `pass^k` (การทดสอบทั้ง `k` ครั้งต้องผ่านทั้งหมด) ควบคู่กับขอบเขตบน `pass@1` ผลลัพธ์นี้จะถูกประทับตราในใบเสร็จที่มีลายเซ็นกำกับซึ่ง `bernstein bench reliability-verify` คำนวณใหม่แบบออฟไลน์ ทำให้ขอบเขตล่างที่สร้างขึ้นปลอมๆ ไม่ผ่านการตรวจสอบ รายละเอียด: [ขอบเขตล่างความน่าเชื่อถือ pass^k](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md)
+
+`bernstein model admit` จะบันทึกการอนุมัติให้ใช้โมเดลโดยผู้ควบคุมได้ก็ต่อเมื่อผลการประเมินที่ลงนามและเชื่อถือได้ผูกกับโมเดลที่ระบุอย่างตรงกันและประเภทงาน พร้อมทั้งผ่านชุดทดสอบที่ผู้ควบคุมรับรองแล้ว แพ็กเกจเก่ายังคงอ่านได้ และโหมดการเลือกเส้นทางเริ่มต้นไม่เปลี่ยนแปลง ดู [การอนุมัติโมเดลตามหลักฐานที่ตรวจสอบแล้ว](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/model-admission.md)
 
 ใช้ `bernstein govern audit --format json` หรือ `--format sarif` เพื่อแสดงผลการตรวจสอบที่เครื่องอ่านได้ และใช้ `--strict --quiet` เป็นเงื่อนไขผ่าน CI ดู [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). แพ็กหลักฐาน `cosai` รวมหมวดหมู่ภัยคุกคาม MCP จากเอกสารฉบับที่ตรึงไว้ลงวันที่ 2026-01-08 และระบุส่วนที่ยังครอบคลุมไม่ครบ
 

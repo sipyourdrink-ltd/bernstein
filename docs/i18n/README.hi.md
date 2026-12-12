@@ -169,7 +169,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 सर्वर पर प्रमाणीकरण चालू हो तो टर्मिनल के लिए `BERNSTEIN_AUTH_TOKEN` सेट करें और ब्राउज़र की लॉगिन स्क्रीन पर अधिकृत टोकन डालें। [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### रन को साबित कीजिए
-<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
+<!-- l10n: en="prove a run" hash="sha256:3d244b20720f" -->
 
 यहाँ डिटर्मिनिज़्म भरोसे की चीज़ नहीं, जाँचने की चीज़ है। ऑडिट चालू करके एक बार चलाइए, फिर जो दर्ज हुआ उसे सत्यापित कीजिए:
 
@@ -194,6 +194,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 प्रकाशित आर्टिफ़ैक्ट के लिए [अनुच्छेद 50 का साक्ष्य पैक](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) UTC की चुनी हुई तारीख़ों के दायरे में पहले से जारी सामग्री के मूल-स्रोत संबंधी प्रमाणपत्र इकट्ठा करता है और बताता है कि कहाँ साक्ष्य उपलब्ध नहीं हैं। ऑडिटर ZIP फ़ाइल और उसके हस्ताक्षरों का ऑफ़लाइन सत्यापन कर सकता है।
 
 यही जाँच-योग्यता मूल्यांकन के आँकड़ों पर भी लागू होती है। `bernstein bench run <suite> --reliability k` (जिसे `bernstein eval --reliability k` भी लिखा जाता है) हर टास्क को तय कोऑर्डिनेशन के तहत `k` बार चलाता है, फिर `pass@1` की ऊपरी सीमा के साथ-साथ `pass^k` निचली सीमा (सभी `k` कोशिशें पास होनी चाहिए) बताता है। वह नतीजा एक हस्ताक्षरित रसीद में सील होता है जिसे `bernstein bench reliability-verify` ऑफ़लाइन दोबारा गिनता है, इसलिए गढ़ी हुई निचली सीमा सत्यापन में गिर जाती है। विवरण: [pass^k विश्वसनीयता की निचली सीमा](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md)।
+
+`bernstein model admit` ऑपरेटर की मॉडल-स्वीकृति तभी दर्ज कर सकता है, जब कोई विश्वसनीय हस्ताक्षरित मूल्यांकन सटीक मॉडल और कार्य श्रेणियों को बाँधता हो और ऑपरेटर द्वारा योग्य ठहराए गए परीक्षण सूट में सफल हो। पुराने बंडल पढ़े जा सकते हैं; डिफ़ॉल्ट रूटिंग मोड अपरिवर्तित रहता है। देखें [सत्यापित साक्ष्य के आधार पर मॉडल-स्वीकृति](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/model-admission.md)।
 
 मशीन द्वारा पढ़े जा सकने वाले जाँच परिणामों के लिए `bernstein govern audit --format json` या `--format sarif` और CI में पास या फ़ेल तय करने के लिए `--strict --quiet` इस्तेमाल करें। देखें: [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). `cosai` साक्ष्य पैक में 2026-01-08 के दस्तावेज़ के निश्चित संस्करण से MCP खतरों की श्रेणियाँ शामिल हैं और कवरेज में बची कमियाँ बताई गई हैं।
 
