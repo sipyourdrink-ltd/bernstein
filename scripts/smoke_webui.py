@@ -915,11 +915,55 @@ def check_approvals(
     with page.expect_response(queue_url) as queue_error:
         nav.get_by_role("link", name="Approvals").click()
     assert queue_error.value.status == 503
+    # Keep the outage in place through an automatic retry. Background recovery
+    # may remove Retry, so check the endpoint-local manual path separately.
+    with page.expect_response(queue_url, timeout=25_000) as retry_error:
+        page.keyboard.press("a")
+    assert retry_error.value.status == 503
+    assert len(attempts) == 2
+    with page.expect_response(lambda r: r.url == queue_url and r.ok, timeout=25_000):
+        page.unroute(queue_url)
+    expect(approve).to_be_visible()
+
+    # Start with a fresh cache, away from any recovery refetch still in flight.
+    # Load the selected row before inducing the queue-local error.
+    page.reload()
+    expect(queue_row(stale)).to_have_attribute("aria-current", "true")
+    nav.get_by_role("link", name="Tasks", exact=True).click()
+    page.route(queue_url, lambda route: route.fulfill(status=500, json={"detail": "Queue unavailable"}))
+    page.evaluate("() => { const now = Date.now; Date.now = () => now() + 6_000; }")
+    with page.expect_response(lambda r: r.url == queue_url and r.status == 500) as local_error:
+        nav.get_by_role("link", name="Approvals").click()
+    assert local_error.value.request.method == "GET"
     expect(page.get_by_text("Could not load approvals", exact=True)).to_be_visible(timeout=25_000)
     page.keyboard.press("a")
     assert len(attempts) == 2
+    retry = page.get_by_role("button", name="Retry", exact=True)
+    # Observe the fetch started during this trusted click. A later poll must
+    # never satisfy this assertion, even if its response restores the queue.
+    retry.evaluate(
+        """(button, queueUrl) => {
+            const fetch = window.fetch.bind(window);
+            button.addEventListener('click', event => {
+                window.fetch = (url, init) => {
+                    const response = fetch(url, init);
+                    if (event.isTrusted && event.eventPhase !== Event.NONE &&
+                        new URL(url, location.href).href === queueUrl && (init?.method ?? 'GET') === 'GET') {
+                        window.manualRetry = { status: null };
+                        response.then(reply => { window.manualRetry.status = reply.status; });
+                        window.fetch = fetch;
+                    }
+                    return response;
+                };
+            }, { once: true, capture: true });
+        }""",
+        queue_url,
+    )
     page.unroute(queue_url)
     page.get_by_role("button", name="Retry", exact=True).click()
+    assert page.evaluate("() => !!window.manualRetry"), "Retry must start a queue GET"
+    page.wait_for_function("() => window.manualRetry.status !== null")
+    assert page.evaluate("() => window.manualRetry.status") == 200, "Retry must fetch the queue successfully"
     expect(approve).to_be_visible()
 
     url = f"{base}/api/v1/approvals/{stale.id}/resolve"
