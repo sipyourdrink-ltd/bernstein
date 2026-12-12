@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from defusedxml import ElementTree
 from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -190,6 +191,50 @@ def test_alt_text_on_every_front_page_render_is_a_sentence(page: FrontPage) -> N
         )
 
 
+def _check_svg_paper(asset: Path) -> None:
+    """Check the SVG directly. Pillow only decodes the raster assets.
+
+    Accept a standalone plate with an opaque first layer covering the viewport.
+    Restrict the SVG vocabulary so styles, masks or embedded bitmaps cannot
+    change that layer after these checks.
+    """
+    root = ElementTree.parse(asset).getroot()
+    svg = "{http://www.w3.org/2000/svg}"
+    assert root.tag == svg + "svg", asset
+    assert set(root.attrib) <= {"width", "height", "viewBox", "role", "aria-labelledby"}, asset
+    allowed = {
+        svg + "title": {"id"},
+        svg + "desc": {"id"},
+        svg + "rect": {"width", "height", "fill"},
+        svg + "g": {"fill-rule", "transform"},
+        svg + "path": {"id", "d", "fill"},
+    }
+    for node in root.iter():
+        if node is not root:
+            assert node.tag in allowed and set(node.attrib) <= allowed[node.tag], asset
+    layers = [node for node in root if node.tag not in {svg + "title", svg + "desc"}]
+    assert layers and layers[0].tag == svg + "rect", f"{asset} needs a paper layer"
+    paper = layers[0]
+    assert paper.get("width") == paper.get("height") == "100%", asset
+    assert re.fullmatch(r"#[0-9a-fA-F]{6}", paper.get("fill", "")), f"{asset} needs an opaque fill"
+
+
+@pytest.mark.parametrize(
+    "paper",
+    [
+        "",
+        '<rect width="99%" height="100%" fill="#ffffff"/>',
+        '<rect width="100%" height="100%" fill="none"/>',
+        '<rect width="100%" height="100%" fill="#ffffff" opacity=".5"/>',
+    ],
+)
+def test_svg_paper_rejects_transparency(tmp_path: Path, paper: str) -> None:
+    asset = tmp_path / "plate.svg"
+    asset.write_text(f'<svg xmlns="http://www.w3.org/2000/svg">{paper}</svg>', encoding="utf-8")
+    with pytest.raises(AssertionError):
+        _check_svg_paper(asset)
+
+
 @pytest.mark.parametrize("page", FRONT_PAGES, ids=PAGE_IDS)
 def test_no_front_page_render_shows_the_page_through_it(page: FrontPage) -> None:
     """A transparent render inherits the page background and inverts between themes.
@@ -216,6 +261,9 @@ def test_no_front_page_render_shows_the_page_through_it(page: FrontPage) -> None
     for _, target in page.images():
         asset = page.resolve(target)
         if asset is None or asset.name in IDENTITY_MARKS or not asset.exists():
+            continue
+        if asset.suffix.lower() == ".svg":
+            _check_svg_paper(asset)
             continue
         with Image.open(asset) as image:
             # The first frame is the one composited against the page; later
