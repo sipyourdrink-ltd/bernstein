@@ -1,6 +1,7 @@
 // Agents - grid of agent cards + drawer with token meter and live log tail.
 // Source: design_handoff_bernstein_phase1/design-source/screens/screen-agents.jsx + README §6.02 / §8.
 
+import * as Dialog from '@radix-ui/react-dialog';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { X } from 'lucide-react';
@@ -707,12 +708,7 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
           </Pill>
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            className="rounded-md border border-border bg-card px-2.5 py-1.5 text-[11.5px] text-foreground hover:bg-secondary"
-          >
-            Open log full
-          </button>
+          <AgentLogDialog key={agent.session_id} agent={agent} />
           <button
             type="button"
             onClick={onKill}
@@ -835,6 +831,92 @@ function AgentDrawer({ agent, reduceMotion, killing, onKill, onClose }: AgentDra
         </ul>
       </div>
     </aside>
+  );
+}
+
+function AgentLogDialog({ agent }: { agent: Agent }) {
+  return (
+    <Dialog.Root>
+      <Dialog.Trigger
+        type="button"
+        disabled={agent.synthetic}
+        className="rounded-md border border-border bg-card px-2.5 py-1.5 text-[11.5px] text-foreground hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        Open log full
+      </Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-background/75" />
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 flex h-[min(80dvh,48rem)] w-[calc(100%-2rem)] max-w-5xl -translate-x-1/2 -translate-y-1/2 flex-col gap-3 rounded-md border border-border bg-card p-4 text-foreground shadow-lg">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <Dialog.Title className="text-h2">Full agent log</Dialog.Title>
+              <Dialog.Description className="break-all font-mono text-xs text-muted-foreground">
+                {agent.name} · {agent.session_id}
+              </Dialog.Description>
+            </div>
+            <Dialog.Close
+              type="button"
+              className="shrink-0 rounded-md border border-border px-2.5 py-1.5 text-xs hover:bg-secondary"
+            >
+              Close
+            </Dialog.Close>
+          </div>
+          <AgentLogContent sessionId={agent.session_id} />
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+function AgentLogContent({ sessionId }: { sessionId: string }) {
+  const [copyStatus, setCopyStatus] = useState('');
+  const log = useQuery({
+    queryKey: ['agent-log', sessionId],
+    queryFn: ({ signal }) =>
+      apiGet<{ content: string }>(`/agents/${encodeURIComponent(sessionId)}/logs`, { signal }),
+    refetchOnWindowFocus: false,
+  });
+
+  const content = log.data?.content ?? '';
+
+  const copyLog = async () => {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopyStatus('Log copied.');
+    } catch {
+      setCopyStatus('Could not copy the log. You can select and copy the text.');
+    }
+  };
+
+  return (
+    <>
+      {log.isError ? (
+        <ErrorState message="Could not load the agent log." retry={() => void log.refetch()} />
+      ) : log.isPending ? (
+        <p role="status" className="text-sm text-muted-foreground">Loading agent log…</p>
+      ) : content ? (
+        <pre
+          tabIndex={0}
+          aria-label="Log content"
+          className="min-h-0 flex-1 overflow-auto overscroll-contain rounded-md border border-border bg-background p-3 font-mono text-log"
+        >
+          {content}
+        </pre>
+      ) : (
+        <p className="text-sm text-muted-foreground">This log is empty.</p>
+      )}
+      <div className="mt-auto flex items-center gap-3">
+        <button
+          type="button"
+          disabled={!content || log.isError}
+          onClick={() => void copyLog()}
+          className="shrink-0 rounded-md border border-border px-2.5 py-1.5 text-xs hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Copy log
+        </button>
+        <span role="status" className="text-xs text-muted-foreground">{copyStatus}</span>
+      </div>
+    </>
   );
 }
 
