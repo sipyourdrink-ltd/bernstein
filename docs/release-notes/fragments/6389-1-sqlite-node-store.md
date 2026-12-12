@@ -1,1 +1,6 @@
-Replace full-file `nodes.json` cluster registry rewrites with a WAL-mode SQLite store (`nodes.db`), preserving operator `cordoned`/`draining` state across restarts and automatically migrating an existing sibling `nodes.json` to `nodes.json.migrated`.
+## Cluster registrations keep a single worker ID across retries
+
+The cluster registry now stores workers in SQLite and imports the legacy
+`nodes.json` snapshot once. Cordoned and draining workers keep their status
+across restarts. Overlapping registrations with the same nonempty name and
+URL count the worker's capacity only once (#8239).

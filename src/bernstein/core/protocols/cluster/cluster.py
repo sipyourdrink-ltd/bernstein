@@ -95,7 +95,7 @@ class NodeRegistry:
         try:
             legacy = sqlite_node_store.prepare_legacy_node_file(db_path)
             self._store = sqlite_node_store.SQLiteNodeStore(db_path)
-            if legacy.exists() and self._store.count() == 0:
+            if legacy.exists():
                 self._store.migrate_from_json(legacy)
         except Exception as exc:
             logger.warning("Failed to open node store: %s", exc)
@@ -115,18 +115,25 @@ class NodeRegistry:
         except Exception as exc:
             logger.warning("Failed to load persisted nodes: %s", exc)
 
-    def _persist(self, node: NodeInfo) -> None:
-        """Write one node row while the caller holds the mutation lock."""
-        if self._store is None:
-            return
-        try:
-            self._store.upsert(node)
-            self._last_persisted[node.id] = time.time()
-        except Exception as exc:
-            logger.warning("Failed to persist node %s: %s", node.id, exc)
+    def _write_store(self) -> sqlite_node_store.SQLiteNodeStore | None:
+        if self._store is None and self._persist_path is not None:
+            raise RuntimeError("Configured node store is unavailable")
+        return self._store
+
+    def _commit_node(self, live: NodeInfo, pending: NodeInfo, *, persist: bool = True) -> None:
+        """Publish only after a required write commits, keeping existing NodeInfo references live."""
+        if persist and (store := self._write_store()) is not None:
+            store.upsert(pending)
+            self._last_persisted[pending.id] = time.time()
+        # Readers may hold the original object while SQLite waits for its write lock.
+        vars(live).update(vars(pending))
 
     def _persist_many(self, nodes: list[NodeInfo]) -> None:
-        """Write several node rows in one transaction while holding the mutation lock."""
+        """Best-effort snapshot of stale observations.
+
+        The reaper must still release claims on timeout if SQLite is busy.
+        These nodes also load offline after a restart.
+        """
         if self._store is None or not nodes:
             return
         try:
@@ -137,38 +144,43 @@ class NodeRegistry:
         except Exception as exc:
             logger.warning("Failed to persist %d nodes: %s", len(nodes), exc)
 
-    def register(self, node: NodeInfo) -> NodeInfo:
+    def register(self, node: NodeInfo, *, resolve_identity: bool = False) -> NodeInfo:
         """Register or re-register a node.
 
-        If the node ID already exists, update its info (preserving
+        REST and gRPC callers mint a fresh ID for each attempt. They request
+        name and URL resolution under the same lock as persistence and
+        publication so overlapping restarts cannot double-count a worker.
+
+        If the node already exists, update its info (preserving
         registered_at, and any status the operator set). Otherwise create a new
         entry, which starts ``ONLINE``.
         """
         with self._mutation_lock:
             existing = self._nodes.get(node.id)
+            if existing is None and resolve_identity:
+                existing = self.find_by_identity(node.name, node.url)
             if existing is not None:
-                existing.name = node.name or existing.name
-                existing.url = node.url or existing.url
-                self._update_capacity(existing, node.capacity)
-                # Not unconditionally ONLINE: a cordon is an operator's instruction
-                # and a restart is not an answer to it. See
-                # _status_after_reregistration.
-                existing.status = _status_after_reregistration(existing.status, existing)
-                existing.last_heartbeat = time.time()
-                existing.labels = node.labels or existing.labels
-                existing.cell_ids = node.cell_ids or existing.cell_ids
-                logger.info("Re-registered node %s (%s)", node.id, node.name)
-                self._persist(existing)
+                pending = replace(
+                    existing,
+                    name=node.name or existing.name,
+                    url=node.url or existing.url,
+                    last_heartbeat=time.time(),
+                    labels=node.labels or existing.labels,
+                    cell_ids=node.cell_ids or existing.cell_ids,
+                )
+                self._update_capacity(pending, replace(node.capacity))
+                pending.status = _status_after_reregistration(existing.status, pending)
+                self._commit_node(existing, pending)
+                logger.info("Re-registered node %s (%s)", existing.id, existing.name)
                 self._sync_node_count_metrics()
                 return existing
 
-            node.registered_at = time.time()
-            node.last_heartbeat = time.time()
-            node.status = NodeStatus.ONLINE
-            self._update_capacity(node, node.capacity)
+            now = time.time()
+            pending = replace(node, registered_at=now, last_heartbeat=now, status=NodeStatus.ONLINE)
+            self._update_capacity(pending, pending.capacity)
+            self._commit_node(node, pending)
             self._nodes[node.id] = node
             logger.info("Registered new node %s (%s) at %s", node.id, node.name, node.url)
-            self._persist(node)
             self._sync_node_count_metrics()
             _audit.record_node_registered(
                 node.id,
@@ -200,24 +212,22 @@ class NodeRegistry:
             if node is None:
                 _metrics.record_heartbeat("rejected_unknown_node")
                 return None
-            node.last_heartbeat = time.time()
-            status_flipped = False
-            # Don't override CORDONED/DRAINING status
-            if node.status == NodeStatus.OFFLINE:
-                node.status = NodeStatus.ONLINE
-                status_flipped = True
+            pending = replace(node, last_heartbeat=time.time())
+            status_flipped = node.status == NodeStatus.OFFLINE
+            if status_flipped:
+                pending.status = NodeStatus.ONLINE
             cap = replace(capacity or node.capacity)
             cap.disk_free_mb = disk_free_mb if disk_free_mb is not None else cap.disk_free_mb
             cap.mem_used_pct = mem_used_pct if mem_used_pct is not None else cap.mem_used_pct
             cap.mesh_rtt_ms = mesh_rtt_ms if mesh_rtt_ms is not None else cap.mesh_rtt_ms
             cap.platform = platform if platform is not None else cap.platform
-            readings_changed = self._update_capacity(node, cap)
-            if persist and (
+            readings_changed = self._update_capacity(pending, cap)
+            write = persist and (
                 status_flipped
                 or readings_changed
-                or node.last_heartbeat - self._last_persisted.get(node.id, 0.0) >= _HEARTBEAT_PERSIST_INTERVAL_S
-            ):
-                self._persist(node)
+                or pending.last_heartbeat - self._last_persisted.get(node.id, 0.0) >= _HEARTBEAT_PERSIST_INTERVAL_S
+            )
+            self._commit_node(node, pending, persist=write)
             if status_flipped:
                 self._sync_node_count_metrics()
             _metrics.record_heartbeat("accepted")
@@ -276,9 +286,8 @@ class NodeRegistry:
             node = self._nodes.get(node_id)
             if node is None:
                 return None
-            node.status = NodeStatus.CORDONED
+            self._commit_node(node, replace(node, status=NodeStatus.CORDONED))
             logger.info("Cordoned node %s (%s)", node.id, node.name)
-            self._persist(node)
             self._sync_node_count_metrics()
             _audit.record_node_cordoned(node.id)
             return node
@@ -290,9 +299,8 @@ class NodeRegistry:
             if node is None:
                 return None
             if node.status in (NodeStatus.CORDONED, NodeStatus.DRAINING):
-                node.status = NodeStatus.ONLINE
+                self._commit_node(node, replace(node, status=NodeStatus.ONLINE))
                 logger.info("Uncordoned node %s (%s)", node.id, node.name)
-                self._persist(node)
                 self._sync_node_count_metrics()
             return node
 
@@ -302,9 +310,8 @@ class NodeRegistry:
             node = self._nodes.get(node_id)
             if node is None:
                 return None
-            node.status = NodeStatus.DRAINING
+            self._commit_node(node, replace(node, status=NodeStatus.DRAINING))
             logger.info("Started draining node %s (%s)", node.id, node.name)
-            self._persist(node)
             self._sync_node_count_metrics()
             _audit.record_node_drained(node.id)
             return node
@@ -316,10 +323,8 @@ class NodeRegistry:
     def find_by_identity(self, name: str, url: str) -> NodeInfo | None:
         """Look up a node by its operator-visible identity (name + url).
 
-        ``register`` keys on the node id, which a caller that mints a fresh
-        ``NodeInfo`` per attempt does not carry across a restart. Registration
-        surfaces use this to resolve the id an already-known worker was given,
-        so a restarting worker updates its entry instead of adding one.
+        For registration use ``register(node, resolve_identity=True)`` so this
+        lookup and the write are serialized with other registrations.
 
         A blank ``name`` or ``url`` never matches: those carry no identity, so
         collapsing them would merge unrelated anonymous nodes into one entry.

@@ -33,6 +33,8 @@ logger = logging.getLogger(__name__)
 type _JsonList = list[object]
 type _JsonObject = dict[str, Any]
 
+_CLAIM_LEGACY = "INSERT OR IGNORE INTO node_store_migrations(name) VALUES ('legacy-json')"
+
 _SCHEMA = """\
 CREATE TABLE IF NOT EXISTS nodes (
     id              TEXT PRIMARY KEY,
@@ -369,6 +371,8 @@ class SQLiteNodeStore:
         conn = self._conn()
         with conn:
             cur = conn.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
+            if not cur.rowcount and conn.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone():
+                raise sqlite3.IntegrityError(f"Node {node_id} was not deleted")
         return cur.rowcount > 0
 
     def update_status(self, node_id: str, status: NodeStatus) -> bool:
@@ -441,6 +445,15 @@ class SQLiteNodeStore:
         """One-time migration from the legacy JSON node file."""
         if not json_path.exists():
             return 0
+        conn = self._conn()
+        if conn.execute("SELECT 1 FROM node_store_migrations WHERE name = 'legacy-json'").fetchone():
+            return 0
+        if self.count():
+            # Older importers could commit rows before failing to archive the
+            # file. Retire that snapshot before the last row can be deleted.
+            with conn:
+                conn.execute(_CLAIM_LEGACY)
+            return 0
         try:
             raw_data: Any = json.loads(json_path.read_text(encoding="utf-8"))
         except Exception:
@@ -487,11 +500,10 @@ class SQLiteNodeStore:
                     cell_ids=list(entry.get("cell_ids", [])),
                 )
             )
-        conn = self._conn()
         with conn:
             # Commit the marker and rows together. An unarchived snapshot must
             # never resurrect nodes after the last one has been removed.
-            marker = conn.execute("INSERT OR IGNORE INTO node_store_migrations(name) VALUES ('legacy-json')")
+            marker = conn.execute(_CLAIM_LEGACY)
             if not marker.rowcount or self.count():
                 return 0
             for node in migrated:

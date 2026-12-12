@@ -674,8 +674,15 @@ through `SQLiteNodeStore` in WAL mode:
 - A legacy JSON snapshot at a custom path such as `workers` is staged as
   `workers.legacy.json` before SQLite opens `workers`. On success the archive
   is `workers.legacy.json.migrated`.
-- If SQLite cannot delete a node, it remains registered. Retry the removal
-  after resolving the database error.
+- REST and gRPC registrations with the same nonempty name and URL reuse
+  the existing worker ID, even when the requests overlap. The registration
+  response and the log refer to that same ID. A missing name or URL
+  prevents matching by identity.
+- If SQLite rejects a registration, removal, cordon, uncordon or drain,
+  the registry reports the error and keeps its previous state. Resolve the
+  database error before retrying the operation.
+- A failed write of stale worker status produces a warning. The reaper
+  still excludes timed-out workers and releases their claims in memory.
 
 
 This partitions storage inside one process and makes no distributed-scaling
