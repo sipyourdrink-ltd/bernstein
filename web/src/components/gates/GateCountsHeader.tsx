@@ -23,7 +23,7 @@ interface Entry {
 // last because it's the least actionable bucket.
 const ORDER: Entry[] = [
   { bucket: 'failing', kind: 'danger', symbol: '✗' },
-  { bucket: 'pending', kind: 'warning', symbol: '⏳' },
+  { bucket: 'pending', kind: 'warning', symbol: '…' },
   { bucket: 'passing', kind: 'success', symbol: '✓' },
   { bucket: 'skipped', kind: 'default', symbol: '–' },
 ];
