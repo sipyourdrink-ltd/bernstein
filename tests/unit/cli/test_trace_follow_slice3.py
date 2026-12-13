@@ -533,12 +533,15 @@ def test_json_resume_rejects_incompatible_capture_without_writing(
     assert out.read_bytes() == capture
 
 
-def test_live_cli_waits_for_the_active_run_of_a_reused_task_id(sdd_dir: Path, traces_dir: Path, tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_live_cli_waits_for_the_active_run_of_a_reused_task_id(
+    sdd_dir: Path, traces_dir: Path, tmp_path: Path
+) -> None:
     """A separate CLI process follows fresh ledger writes after historical closure."""
+    import asyncio
     import os
-    import queue
-    import subprocess
     import sys
+    from contextlib import suppress
     from pathlib import Path
 
     with WorkLedger.open(_ledger_dir(sdd_dir, "old-process")) as ledger:
@@ -551,50 +554,48 @@ def test_live_cli_waits_for_the_active_run_of_a_reused_task_id(sdd_dir: Path, tr
     env.pop("BERNSTEIN_TELEMETRY_DSN", None)
     root = Path(__file__).resolve().parents[3]
     env["PYTHONPATH"] = os.pathsep.join([str(root / "src"), str(root)])
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "bernstein",
-            "trace",
-            "--traces-dir",
-            str(traces_dir),
-            "follow",
-            "T-process",
-            "--since",
-            "active-process:0",
-            "--as-json",
-            "--live",
-            "--poll-interval",
-            "0.01",
-        ],
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "bernstein",
+        "trace",
+        "--traces-dir",
+        str(traces_dir),
+        "follow",
+        "T-process",
+        "--since",
+        "active-process:0",
+        "--as-json",
+        "--live",
+        "--poll-interval",
+        "0.01",
         cwd=tmp_path,
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
     )
-    stderr_stream = process.stderr
-    assert stderr_stream is not None
-    notice: queue.Queue[str] = queue.Queue()
-    reader = threading.Thread(target=lambda: notice.put(stderr_stream.readline()), daemon=True)
-    reader.start()
     try:
-        # Wait for actual loop entry, not a timing guess: closing before CLI
-        # startup would let the historical-terminal bug pass accidentally.
-        assert "following" in notice.get(timeout=15)
-        reader.join(timeout=1)
+        # Read the real loop-entry notice before touching the active ledger.
+        # A separate reader thread can miss its scheduling window on a busy runner.
+        assert process.stderr is not None
+        try:
+            notice = await asyncio.wait_for(process.stderr.readline(), timeout=15)
+        except TimeoutError:
+            pytest.fail(f"trace follow produced no startup notice in 15s (exit={process.returncode})")
+        assert notice, "trace follow closed stderr before reporting readiness"
+        assert notice.startswith(b"--- following "), notice
+        assert process.returncode is None, "trace follow exited before the active run completed"
         with WorkLedger.open(current) as ledger:
             ledger.append(kind="task.completed", task_id="T-process", payload={})
             ledger.append(kind="run.closed", task_id="", payload={})
-        stdout, stderr = process.communicate(timeout=15)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=15)
         assert process.returncode == 0, stderr
         rows = [json.loads(line) for line in stdout.splitlines() if line.strip()]
         assert [row["kind"] for row in rows] == ["task.completed"]
         assert all(row["run_id"] == "active-process" for row in rows)
-        assert "run terminated." in stderr
+        assert b"run terminated." in stderr
     finally:
-        if process.poll() is None:
-            process.kill()  # Only the subprocess created by this test.
-            process.communicate(timeout=5)
-        reader.join(timeout=1)
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await asyncio.wait_for(process.communicate(), timeout=5)
