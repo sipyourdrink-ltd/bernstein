@@ -45,9 +45,10 @@ wait_healthy() {
 # the rate limit when set). Any error, a pending run or a missing run is "not
 # green", so the demo never moves to an unverified commit.
 ci_green() {
-    local sha="$1" auth=()
-    [[ -n "${GITHUB_TOKEN:-}" ]] && auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-    curl -fsS -m 15 "${auth[@]}" -H 'Accept: application/vnd.github+json' \
+    # Bash 3.2 treats an empty array as unset under nounset.
+    local sha="$1" headers=(-H 'Accept: application/vnd.github+json')
+    [[ -n "${GITHUB_TOKEN:-}" ]] && headers+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+    curl -fsS -m 15 "${headers[@]}" \
         "https://api.github.com/repos/${REPO_SLUG}/commits/${sha}/check-runs?check_name=${CHECK// /%20}&per_page=20" \
         2>/dev/null \
         | python3 -c '
