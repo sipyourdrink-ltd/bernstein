@@ -58,8 +58,10 @@ docker network create --subnet 10.254.253.208/28 \
 
 `update.sh` fetches the branch (default `main`) and deploys the newest
 first-parent commit, looking back at most `BERNSTEIN_DEMO_CI_LOOKBACK` (10)
-commits, whose `CI gate` check run succeeded (public GitHub API; set
-`GITHUB_TOKEN` to raise the rate limit). It tags the image
+commits, whose `CI gate` check run succeeded. The public GitHub API check
+works without a token, including on Bash 3.2. Set `GITHUB_TOKEN` only if you
+need a higher rate limit. If none of the checked commits has a passing
+gate, the running build stays in place. The script tags the image
 `bernstein-demo-ui:<sha>` and swaps the container. If the new build does not
 pass `/health` within two minutes, the previous image is started again. A tip
 without `docker/demo-ui/` is skipped and the running build stays. Run it from
