@@ -10,8 +10,9 @@ bernstein govern audit --list --only INS
 
 The doctor's JSON retains `checks` and `runtime` and adds `findings`. That array
 uses exactly the same schema and producers as the installation audit's JSON
-array. The text report, display order, readiness calculation, exit behavior and
-`--fix` workflow remain unchanged. Use `bernstein govern audit --only INS` to select the installation checks
+array. The text report names each legacy row's result as `PASS` or `FAIL`.
+Display order, readiness calculation, exit behavior and the `--fix` workflow
+remain unchanged. Use `bernstein govern audit --only INS` to select the installation checks
 and measure the host.
 The audit CLI explicitly composes the installation catalog into its runner;
 the core default registry remains independent of CLI doctor implementations.
@@ -76,6 +77,19 @@ BERNSTEIN_OFFLINE=1 bernstein doctor extended         # skip every network probe
 
 Exit code: `1` if any check fails, `0` otherwise. Warnings do not
 trigger a non-zero exit but are echoed to stderr.
+
+## Reading output without color
+
+Doctor's `PASS` and `FAIL` labels remain readable with `NO_COLOR=1`,
+`TERM=dumb`, redirected output and legacy terminal encodings. They label the
+existing check result; they do not change a probe, readiness decision or exit
+code. `--json` retains its existing fields.
+
+`bernstein status --no-color` also disables banner color. Plain status output includes alert
+messages, task states and agent states as text. Standard mode keeps the urgent
+task selection; `--mode expert` lists all tasks. Literal task titles are kept
+whole, including square brackets, without interpreting them as display markup.
+These terminal checks do not establish website or dashboard accessibility.
 
 ## Documentation gap hints
 
