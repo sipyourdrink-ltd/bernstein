@@ -2,6 +2,15 @@
 
 Strategies for reducing API spend and compute costs when running Bernstein.
 
+## Codex usage at completion
+
+When a Codex CLI session ends, Bernstein can recover the input and output
+token totals from the terminal JSON event (`turn.completed`) if the session
+has no token sidecar yet. Cached input and reasoning output are already
+included in those totals. This recovery runs at completion. Check your
+provider's bill for actual charges, including cache discounts and rates
+for your plan.
+
 ## Model selection
 
 Model cost is typically the dominant expense. Bernstein selects models per-task based on complexity.
