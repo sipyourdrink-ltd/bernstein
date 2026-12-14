@@ -335,6 +335,15 @@ sandbox eval, policy engine, compliance policies, audit pack) and gates
 on a per-module kill rate. The module list, per-module thresholds,
 and wall-clock budgets live in `scripts/mutmut_critical.py:MODULES`.
 
+The `journal_verify` entry opts into `sample_across_file`. It takes up to
+120 evenly spaced mutation sites in source order, including both ends of
+the file. This keeps the file-opening code and the verification functions
+in the same sample as the journal grows. Python tokens separate operators
+in f-string expressions from message text, comments and docstrings.
+The sample is deterministic for a given source file. Adding code can
+change which sites appear, so compare the survivor locations as well as
+the score. The other modules keep their existing prefix selection.
+
 The gate enforces per module: `continue-on-error` in the workflow's
 matrix `include` is `false` for every module that holds its threshold
 with real margin, so a regression there fails the weekly audit run.
