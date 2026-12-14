@@ -12,7 +12,7 @@ import {
   FileEdit,
   FileBox,
   Files,
-} from 'lucide-react';
+} from '@/components/icons';
 import { useMemo } from 'react';
 
 import { cn } from '@/lib/utils';

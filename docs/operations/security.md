@@ -42,9 +42,11 @@ issue #1482.
 | pipx in `adapter-contract-drift.yml` | `.github/requirements/pipx-requirements.txt` | `uv pip compile --generate-hashes --universal --python-version 3.12 .github/requirements/pipx-requirements.in -o .github/requirements/pipx-requirements.txt` |
 | wheel dependencies in `spiffe-extra-e2e.yml` | `uv export --frozen` from `uv.lock` at run time | follows `uv.lock` |
 
-The adapter CLI that `adapter-contract-drift.yml` installs (`npm install -g`
-or `pipx install` of the contract's spec) is not hash-pinned: the job exists
-to exercise the upstream release the contract names.
+The npm rows of `adapter-contract-drift.yml` use `npm ci` with the SHA-512
+integrities in `.github/adapter-clis/package-lock.json`. Each row runs install
+hooks for its selected CLI and dependencies. The pipx bootstrap is hash-pinned.
+Pipx resolves each adapter's contract spec, which may omit a version.
+See the [adapter contract guide](../contributing/adapter-contracts.md) when updating a CLI.
 
 ## CII Best Practices badge (operator pickup)
 
@@ -79,7 +81,7 @@ existing artefacts in this repository.
 | Project website and discussion channel | `https://bernstein.run`, GitHub Issues, GitHub Discussions. |
 | Documented contribution process | `CONTRIBUTING.md`. |
 | OSI-approved license, license file present | `LICENSE` (Apache-2.0). |
-| Documented build instructions | `README.md` "install in 30 seconds" section; `docs/getting-started/install.md`. |
+| Documented build instructions | [Install and run](https://github.com/sipyourdrink-ltd/bernstein/blob/main/README.md#install-and-run) and `docs/getting-started/install.md`. |
 | Cryptographically signed releases | Tag-based `.github/workflows/auto-release.yml` hands off to `publish.yml` (Sigstore build-provenance attestation) + signed PyPI uploads; `SECURITY.md`. |
 | Vulnerability reporting process | `SECURITY.md`. |
 | Documented secure development knowledge for at least one committer | `docs/operations/security-and-identity.md`; CONTRIBUTING checklist. |

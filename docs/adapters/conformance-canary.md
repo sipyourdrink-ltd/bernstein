@@ -39,9 +39,22 @@ chain (`adapter.canary_receipt` events) by the nightly entrypoint
 offline rather than living only in a CI log. The chain segment is
 written under the run's `receipts/audit-chain/` directory and uploaded
 with the receipts artifact, so the receipt-to-chain binding survives the
-ephemeral runner: recompute a receipt file's SHA-256 and match it
-against the `receipt_sha256` of the persisted `adapter.canary_receipt`
-entry.
+ephemeral runner. Hash the canonical UTF-8 JSON of the nested `receipt`
+object. Compare the digest with the file's `receipt_sha256` and with
+`details.receipt_sha256` on the persisted `adapter.canary_receipt` entry.
+
+```bash
+python - path/to/receipt.json <<'PYTHON'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+receipt = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["receipt"]
+canonical = json.dumps(receipt, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+print(hashlib.sha256(canonical.encode("utf-8")).hexdigest())
+PYTHON
+```
 
 ## The projection is re-derived, not trusted
 
@@ -74,7 +87,8 @@ has no such limit; it never touches the artifact store.
 ## The proposal carries only what the canary regenerates
 
 The regeneration reaches `main` through a long-lived pull request on
-`bot/adapter-canary-last-green`. That branch is rebuilt each night by
+`bot/adapter-canary-last-green`. Its generated commits use `github-actions[bot]`,
+which the quorum check recognises as a project member. The branch is rebuilt each night by
 `scripts/canary_propose_branch.py` on `origin/main` **as fetched at commit
 time**, not on the workflow checkout.
 
@@ -214,15 +228,15 @@ covered under *Chronic-skip handling*.
 | Adapter | Binary | Last-green version | Verified | Receipt |
 |---|---|---|---|---|
 | agy | `agy` | 1.0.0 | 2026-07-11T05:57:23Z (not probed) | `006fb946868d` |
-| aider | `aider` | 0.86.2 | 2026-11-18T13:32:33Z | `9bc5471d5e6b` |
-| claude | `claude` | 2.1.327 | 2026-11-18T13:32:33Z | `10f45027949e` |
-| codex | `codex` | 0.170.0 | 2026-11-18T13:32:33Z | `61221d576c58` |
-| copilot | `copilot` | 1.0.114 | 2026-11-18T13:32:33Z | `33803d6d147d` |
-| gemini | `gemini` | 0.68.0 | 2026-11-18T13:32:33Z | `b541b210423c` |
-| kimi | `kimi` | 1.51.0 | 2026-11-18T13:32:33Z | `8a60ce53eda4` |
-| opencode | `opencode` | 1.19.6 | 2026-11-18T13:32:33Z | `16991139bb7f` |
-| pydantic_ai | `clai` | 2.70.0 | 2026-11-18T13:32:33Z | `e8a20bec81e4` |
-| qwen | `qwen` | 0.28.0 | 2026-11-18T13:32:33Z | `692c1c8651ef` |
+| aider | `aider` | 0.86.2 | 2026-12-13T19:39:46Z | `058e2e9b751f` |
+| claude | `claude` | 2.1.328 | 2026-12-13T19:39:46Z | `c44a229ea18f` |
+| codex | `codex` | 0.171.0 | 2026-12-13T19:39:46Z | `2df48e50822d` |
+| copilot | `copilot` | 1.0.125 | 2026-12-13T19:39:46Z | `0730cec2003b` |
+| gemini | `gemini` | 0.70.0 | 2026-12-13T19:39:46Z | `e566b87f34a5` |
+| kimi | `kimi` | 1.51.0 | 2026-12-13T19:39:46Z | `a8c6ad75c7ea` |
+| opencode | `opencode` | 1.19.6 | 2026-12-13T19:39:46Z | `fbd4f11b9887` |
+| pydantic_ai | `clai` | 2.81.0 | 2026-12-13T19:39:46Z | `5c24683a5a7d` |
+| qwen | `qwen` | 0.28.0 | 2026-12-13T19:39:46Z | `1b36fbf913a9` |
 <!-- last-green:end -->
 
 ## Operator knobs

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from bernstein.adapters.base import RateLimitError, SpawnError, StandingCapError
 from bernstein.core.agents.container import ContainerError
+from bernstein.core.security.role_adapter_policy import RoleAdapterDenied
 from bernstein.core.worktree import WorktreeError
 
 if TYPE_CHECKING:
@@ -33,6 +34,8 @@ class SpawnAnalyzer:
         if isinstance(error, StandingCapError):
             reason_code = getattr(error, "reason_code", "standing_cap_exceeded")
             return SpawnFailureAnalysis(reason_code, False, 0.0, "abort", str(error))
+        if isinstance(error, RoleAdapterDenied):
+            return SpawnFailureAnalysis("role_adapter_denied", False, 0.0, "abort", str(error))
         if isinstance(error, RateLimitError):
             return SpawnFailureAnalysis("rate_limit", True, 60.0, "wait", str(error))
         if isinstance(error, SpawnError) and "adapter not found" in lowered:

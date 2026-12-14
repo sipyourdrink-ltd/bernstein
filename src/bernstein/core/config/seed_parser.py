@@ -105,7 +105,7 @@ type _CAST_DICT_STR_ANY = dict[str, Any]
 type _CAST_STR_INT_FLOAT_NONE = str | int | float | None
 
 
-def _parse_budget(raw: str | int | float | None) -> float | None:
+def _parse_budget(raw: object) -> float | None:
     """Extract a numeric dollar amount from a budget value.
 
     Args:
@@ -121,7 +121,8 @@ def _parse_budget(raw: str | int | float | None) -> float | None:
         return None
     if isinstance(raw, (int, float)):
         return float(raw)
-    # At this point raw must be str (the only remaining type).
+    if not isinstance(raw, str):
+        raise SeedError("Invalid budget format. Expected '$N' or a number.")
     m = _BUDGET_RE.match(raw.strip())
     if m:
         return float(m.group(1))
@@ -2556,6 +2557,26 @@ def parse_seed(path: Path) -> SeedConfig:
     return _parse_seed(path, apply_tuning=True)
 
 
+def validate_seed_syntax(path: Path) -> bool:
+    """Validate a seed file while tolerating an unset starter ``goal``.
+
+    ``bernstein init`` generates a valid ``bernstein.yaml`` with ``goal``
+    commented out until the user sets one. Returns ``True`` when ``goal``
+    is present (and validates it strictly), or ``False`` when ``goal`` is
+    omitted from the starter template while still validating all other fields.
+
+    Raises:
+        SeedError: If the file is missing, unreadable, or has invalid fields
+            or an explicitly empty/non-string ``goal``.
+    """
+    data = _load_seed_mapping(path)
+    if "goal" not in data:
+        _parse_seed(path, apply_tuning=False, mapping={**data, "goal": "__config_validate_placeholder__"})
+        return False
+    _parse_seed(path, apply_tuning=False, mapping=data)
+    return True
+
+
 def _load_seed_mapping(path: Path, *, validate_layers: bool = True) -> dict[str, object]:
     """Read the effective seed mapping without validating unrelated sections."""
     if not path.exists():
@@ -2593,9 +2614,9 @@ def _load_seed_mapping(path: Path, *, validate_layers: bool = True) -> dict[str,
     return data
 
 
-def _parse_seed(path: Path, *, apply_tuning: bool) -> SeedConfig:
+def _parse_seed(path: Path, *, apply_tuning: bool, mapping: dict[str, object] | None = None) -> SeedConfig:
     """Share parsing with launch validation without rebinding parent tuning."""
-    data = _load_seed_mapping(path)
+    data = _load_seed_mapping(path) if mapping is None else mapping
     _warn_unknown_top_level_keys(data)
 
     # --- Required fields ---
@@ -2604,7 +2625,7 @@ def _parse_seed(path: Path, *, apply_tuning: bool) -> SeedConfig:
         raise SeedError("Seed file must contain a non-empty 'goal' string.")
 
     # --- Optional fields ---
-    budget_usd = _parse_budget(cast(_CAST_STR_INT_FLOAT_NONE, data.get("budget")))
+    budget_usd = _parse_budget(data.get("budget"))
     team = _parse_team(data.get("team"))
 
     # ``team_manifest: <name>[@sha256]`` expands deterministically into the
@@ -2696,7 +2717,7 @@ def _parse_seed(path: Path, *, apply_tuning: bool) -> SeedConfig:
     rate_limit = _parse_rate_limit_config(data.get("rate_limit"))
     tenants = _parse_tenants(data.get("tenants"))
 
-    internal_llm_provider_raw = _validate_optional_str(data, "internal_llm_provider", "openrouter_free")
+    internal_llm_provider_raw = _validate_optional_str(data, "internal_llm_provider", "none")
     internal_llm_model_raw = _validate_optional_str(data, "internal_llm_model", "nvidia/nemotron-3-super-120b-a12b")
     evolution_enabled_raw = _validate_optional_bool(data, "evolution_enabled", True)
     gate_repair_enabled_raw = _validate_optional_bool(data, "gate_repair_enabled", True)

@@ -319,7 +319,7 @@ class TestSSEBusMemoryLeak:
     def test_subscribe_unsubscribe(self) -> None:
         """Subscribe/unsubscribe should manage subscriber list."""
         bus = SSEBus()
-        q = bus.subscribe()
+        q = bus.subscribe(tenant_id="default")
         assert bus.subscriber_count == 1
         bus.unsubscribe(q)
         assert bus.subscriber_count == 0
@@ -327,7 +327,7 @@ class TestSSEBusMemoryLeak:
     def test_mark_read_updates_timestamp(self) -> None:
         """mark_read should update the last-read timestamp."""
         bus = SSEBus()
-        q = bus.subscribe()
+        q = bus.subscribe(tenant_id="default")
         old_ts = bus._subscriber_last_read[id(q)]
         time.sleep(0.01)
         bus.mark_read(q)
@@ -337,7 +337,7 @@ class TestSSEBusMemoryLeak:
     def test_cleanup_stale_removes_old_subscribers(self) -> None:
         """cleanup_stale should remove subscribers past timeout."""
         bus = SSEBus(stale_timeout_s=0.01)
-        bus.subscribe()
+        bus.subscribe(tenant_id="default")
         assert bus.subscriber_count == 1
         time.sleep(0.02)
         removed = bus.cleanup_stale()
@@ -347,7 +347,7 @@ class TestSSEBusMemoryLeak:
     def test_cleanup_stale_keeps_active_subscribers(self) -> None:
         """cleanup_stale should keep recently-active subscribers."""
         bus = SSEBus(stale_timeout_s=10.0)
-        q = bus.subscribe()
+        q = bus.subscribe(tenant_id="default")
         bus.mark_read(q)
         removed = bus.cleanup_stale()
         assert removed == 0
@@ -357,24 +357,24 @@ class TestSSEBusMemoryLeak:
     def test_publish_drops_when_queue_full(self) -> None:
         """Publishing to a full queue should not raise."""
         bus = SSEBus(max_buffer=2)
-        q = bus.subscribe()
-        bus.publish("test", '{"a":1}')
-        bus.publish("test", '{"a":2}')
+        q = bus.subscribe(tenant_id="default")
+        bus.publish("test", '{"a":1}', tenant_id="default")
+        bus.publish("test", '{"a":2}', tenant_id="default")
         # Queue is now full (maxsize=2)
-        bus.publish("test", '{"a":3}')  # Should not raise
+        bus.publish("test", '{"a":3}', tenant_id="default")  # Should not raise
         assert q.qsize() == 2
 
     def test_max_buffer_respected(self) -> None:
         """Queue maxsize should match SSEBus max_buffer."""
         bus = SSEBus(max_buffer=16)
-        q = bus.subscribe()
+        q = bus.subscribe(tenant_id="default")
         assert q.maxsize == 16
         bus.unsubscribe(q)
 
     def test_unsubscribe_cleans_up_last_read(self) -> None:
         """Unsubscribe should remove the last_read tracking entry."""
         bus = SSEBus()
-        q = bus.subscribe()
+        q = bus.subscribe(tenant_id="default")
         q_id = id(q)
         assert q_id in bus._subscriber_last_read
         bus.unsubscribe(q)
@@ -383,7 +383,7 @@ class TestSSEBusMemoryLeak:
     def test_double_unsubscribe_safe(self) -> None:
         """Double unsubscribe should not raise."""
         bus = SSEBus()
-        q = bus.subscribe()
+        q = bus.subscribe(tenant_id="default")
         bus.unsubscribe(q)
         bus.unsubscribe(q)  # Should not raise
         assert bus.subscriber_count == 0

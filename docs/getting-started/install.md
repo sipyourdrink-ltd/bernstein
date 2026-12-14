@@ -15,14 +15,14 @@ to follow the [first-run walkthrough](first-run.md).
 
 ## Requirements
 
-- **Python 3.12 or later**. `python3 --version` to check.
+- **Python 3.12 or later**. Check with `python3 --version` or `py -3 --version` on Windows.
 - **Git** (any recent version). Bernstein uses git worktrees to isolate agents.
 - **macOS, Linux, or Windows**.
 
-That's it for installing. Before your **first run** you will also need at least one
-CLI coding agent (Claude Code, Codex CLI, Gemini CLI, ...) and its API key - the
-[first-run walkthrough](first-run.md) covers that. You do **not** need them to
-complete this page.
+You can install Bernstein and [try the local demo](first-run.md#try-the-demo-first-no-api-key-needed)
+without a provider account or API key. To work in your own repository, the
+[first-run walkthrough](first-run.md) uses a CLI coding agent authenticated
+with an eligible account or a provider API key.
 
 ### Supported platforms
 
@@ -47,18 +47,27 @@ Windows notes:
 
 ## Recommended: `uv tool install`
 
-`uv` installs Bernstein into an isolated tool environment. Single command, no venv to manage.
+`uv` installs Bernstein into an isolated tool environment. The second command
+prints the installed version.
 
 ```bash
 uv tool install bernstein
+bernstein --version
 ```
 
-If you don't have `uv`:
+If you need `uv`, run the installer for your shell first, then retry the commands above.
 
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh   # macOS / Linux
-irm https://astral.sh/uv/install.ps1 | iex        # Windows PowerShell
-```
+=== "macOS / Linux"
+
+    ```bash
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+    ```
+
+=== "Windows PowerShell"
+
+    ```powershell
+    irm https://astral.sh/uv/install.ps1 | iex
+    ```
 
 ---
 
@@ -71,6 +80,8 @@ irm https://astral.sh/uv/install.ps1 | iex        # Windows PowerShell
     ```
 
 === "pip"
+
+    Activate a virtual environment first.
 
     ```bash
     pip install bernstein
@@ -87,10 +98,10 @@ irm https://astral.sh/uv/install.ps1 | iex        # Windows PowerShell
 
 === "Fedora / RHEL (dnf)"
 
-    **Not yet available.** The COPR repository exists but does not serve a
-    `bernstein` package yet. Tracked in
-    [#3558](https://github.com/sipyourdrink-ltd/bernstein/issues/3558).
-    Use `uv tool install bernstein` or `pipx install bernstein` in the meantime.
+    The `alexchernysh/bernstein` Copr project builds RPMs for Fedora and EPEL.
+    Follow the [dnf instructions](install-linux.md#fedora-rhel-via-copr).
+    If no package is available for your release and architecture, use
+    `uv tool install bernstein` or `pipx install bernstein`.
 
 === "Debian / Ubuntu"
 
@@ -99,16 +110,20 @@ irm https://astral.sh/uv/install.ps1 | iex        # Windows PowerShell
 
 === "Docker"
 
+    Check the CLI inside the image without mounting a project.
+
     ```bash
-    docker run -v "$(pwd)":/workspace -v "$(pwd)/.sdd":/workspace/.sdd \
-      -p 8052:8052 ghcr.io/sipyourdrink-ltd/bernstein -g "your goal"
+    docker run --rm ghcr.io/sipyourdrink-ltd/bernstein --version
     ```
+
+    For a project run, [choose a working branch and configure a worker](first-run.md).
+    Make the worker available inside the container and mount your repository at
+    `/workspace` and its `.sdd` directory at `/workspace/.sdd`.
 
     The explicit `.sdd` mount keeps run state in your project directory. On
     images up to 3.14.159 it is **required**: without it the container creates
     a root-owned volume at `/workspace/.sdd` and the run fails with
-    `Permission denied`. Run from a non-default git branch
-    ([first run](first-run.md) explains why).
+    `Permission denied`.
 
 === "From source"
 
@@ -137,9 +152,9 @@ irm https://astral.sh/uv/install.ps1 | iex        # Windows PowerShell
 
 - `uvx bernstein` - downloads the latest release into a temporary environment
   and runs it. Needs [`uv`](https://docs.astral.sh/uv/).
-- `npx bernstein-orchestrator` - Node wrapper that delegates to an existing
-  Python setup. It does **not** install Bernstein: it requires Python 3.12+
-  **and** `pipx` or `uv` on `$PATH`, then runs Bernstein through them.
+- `npx bernstein-orchestrator` - Node wrapper for the Python CLI. It looks for
+  `pipx`, then `uvx`, then a Python interpreter with Bernstein already installed.
+  Run `npx bernstein-orchestrator --version` to check the CLI version it launches.
 
 ---
 
@@ -149,10 +164,17 @@ On a machine that already has Python 3.12+, the install scripts set up pipx and
 Bernstein in one step. They **check** for Python 3.12+ and stop with an error if
 it is missing - they do not install Python itself.
 
-```bash
-curl -fsSL https://bernstein.run/install.sh | sh           # macOS / Linux
-irm https://bernstein.run/install.ps1 | iex                # Windows PowerShell
-```
+=== "macOS / Linux"
+
+    ```bash
+    curl -fsSL https://bernstein.run/install.sh | sh
+    ```
+
+=== "Windows PowerShell"
+
+    ```powershell
+    irm https://bernstein.run/install.ps1 | iex
+    ```
 
 Script source: [install.sh](https://github.com/sipyourdrink-ltd/bernstein/blob/main/scripts/install.sh)
 · [install.ps1](https://github.com/sipyourdrink-ltd/bernstein/blob/main/scripts/install.ps1).
@@ -191,7 +213,8 @@ Combine extras with brackets: `pip install 'bernstein[openai,docker,s3]'`.
 bernstein --version
 ```
 
-You should see the current release version. Then run the pre-flight check:
+If you see a version number, the CLI is installed. For a project run, check
+your setup inside the repository.
 
 ```bash
 bernstein doctor
@@ -200,12 +223,10 @@ bernstein doctor
 `doctor` checks your setup end to end: installed agent CLIs (adapters), API keys,
 port availability, the `.sdd` workspace, and supporting tools.
 
-Straight after an install - before you have configured an agent CLI or an API
-key - **expect red rows** for adapters, auth, the workspace, and "Ready to run",
-and a non-zero exit code. Those clear as you work through the
-[first run](first-run.md). At this stage you only need `bernstein --version`
-working and the Python and port checks green. Each failing row names the step
-to fix.
+Before you configure a workspace and sign in to a worker, `doctor` can exit
+with code 1 and show red rows for adapters, authentication and **Ready to run**.
+Follow the [first-run walkthrough](first-run.md) for your chosen worker.
+Unused adapters can still show warnings.
 
 > **`command not found: bernstein`**
 > Your tool bin directory is not on `$PATH`. Add it:
@@ -218,8 +239,11 @@ to fix.
 
 ## Next
 
-Now that `bernstein --version` works, head to **[First run](first-run.md)** to take it from
-"installed" to "your first orchestrated task complete" in about 5 minutes.
+Run [`bernstein demo`](first-run.md#try-the-demo-first-no-api-key-needed) to see
+mock agents fix four bugs in a temporary Flask project. A successful run
+shows **Bugs fixed** with **4 / 4** and exits with code 0.
+
+For a task in your own repository, follow **[First run](first-run.md)**.
 
 For platform-specific notes, see also:
 

@@ -1,7 +1,7 @@
 ---
-title: Bernstein - The Open-Source Governance Layer for AI Agents
+title: Bernstein - an open-source governance layer for AI agents
 description: >-
-  The open-source governance layer for AI agents. No model in the coordination
+  An open-source governance layer for AI agents. No model in the coordination
   loop, so replaying a plan reproduces its task graph byte-identically.
   Signed lineage plus an opt-in HMAC audit chain a reviewer checks offline,
   without rerunning it. Run Claude Code, Codex, Gemini CLI and others behind
@@ -17,7 +17,7 @@ hide:
   - toc
 ---
 
-<div class="bn-hero" markdown>
+<div class="bn-hero bn-illustrated" markdown>
 
 <p class="bn-eyebrow">Bernstein documentation</p>
 
@@ -31,6 +31,10 @@ hide:
 [Read the architecture](architecture/ARCHITECTURE.md){ .md-button }
 </div>
 
+<figure class="syd-illustration syd-illustration--section" markdown>
+  ![A spectacled owl perches on an open book in a library.](assets/illustrations/owl.svg){ width="1448" height="1086" decoding=async }
+</figure>
+
 </div>
 
 <figure markdown>
@@ -40,7 +44,7 @@ hide:
 
 ## What it does
 
-Bernstein is the open-source governance layer for AI agents: it applies declared controls and records verifiable results. Its deterministic orchestration takes a goal, breaks it into tasks, assigns them to AI agents running in parallel, verifies the output, and merges code changes when the gates allow. You come back to working code, passing tests, and a clean git history - or, when a task declares an artifact contract, to a signed deliverable: a research dossier, a dataset, an audit evidence pack.
+Bernstein is an open-source governance layer for AI agents: it applies declared controls and records verifiable results. Its deterministic orchestration takes a goal, breaks it into tasks, assigns them to AI agents running in parallel, verifies the output, and merges code changes when the gates allow. You come back to working code, passing tests, and a clean git history - or, when a task declares an artifact contract, to a signed deliverable: a research dossier, a dataset, an audit evidence pack.
 
 No framework to learn. No vendor lock-in. Supported agent integrations are replaceable through registered adapters, subject to task capabilities and role requirements; see the [adapter catalog](adapters/ADAPTER_GUIDE.md). The orchestrator itself is deterministic Python code. Zero LLM tokens on scheduling.
 
@@ -49,6 +53,15 @@ Results stay checkable after the run ends: an always-on lineage spine and replay
 What "offline" means, precisely. `bernstein artifact verify` and `bernstein audit verify --merkle-only` need only the on-disk artefacts: the Ed25519 signature on every lineage entry, the parent-hash chain, the re-derived content hash, and the Merkle seal over the daily audit files all check without any secret. Replaying the per-line HMAC chain is different: `bernstein audit verify`, `--hmac-only`, `audit verify-hmac` and `audit verify --receipt` all need the install's audit key, which by design lives outside the audit volume. To hand a reviewer who does not hold that key something they can still authenticate, export a pack with `bernstein audit export --signature-kind hmac-chain+pubkey`; it signs the chain head with the lineage Ed25519 key, so the bundle verifies against a public key alone.
 
 ## Install
+
+With Python 3.12+ and Git, start with `uv` for an isolated install.
+Choose one method below or see the [install guide](getting-started/install.md) for setup and platform options.
+
+=== "uv"
+
+    ```bash
+    uv tool install bernstein
+    ```
 
 === "pip"
 
@@ -62,12 +75,6 @@ What "offline" means, precisely. `bernstein artifact verify` and `bernstein audi
     pipx install bernstein
     ```
 
-=== "uv"
-
-    ```bash
-    uv tool install bernstein
-    ```
-
 === "brew"
 
     ```bash
@@ -75,11 +82,18 @@ What "offline" means, precisely. `bernstein artifact verify` and `bernstein audi
     brew install bernstein
     ```
 
-Then run:
+Check the installed version and try the local demo. It uses mock agents
+in a temporary Flask project and needs no provider account or API key.
 
 ```bash
-bernstein -g "Add JWT auth with refresh tokens, tests, and API docs"
+bernstein --version
+bernstein demo
 ```
+
+Look for a version number and **Bugs fixed** showing **4 / 4**.
+See [demo limits and receipt verification](getting-started/first-run.md#try-the-demo-first-no-api-key-needed).
+For your own repository, [set up a worker and a working branch](getting-started/first-run.md)
+before running a goal.
 
 To watch an existing run in a browser, open that task server's `/ui/`
 address when bundled UI assets are available (for example,
@@ -88,7 +102,7 @@ address when bundled UI assets are available (for example,
 workspace; launching it in another directory selects that other workspace.
 Use the running task server's UI address to watch its live run.
 
-| ![A three-column terminal dashboard: agents with their live logs on the left, the task board on the right, an activity feed and a cost line underneath](assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](assets/webui-agents-diffs.png) |
+| ![A three-column terminal dashboard: agents with their live logs on the left, the task board on the right, an activity feed and a cost line underneath](assets/tui-agents.png) | ![Browser Tasks page with the Diff drawer showing working-tree changes](assets/webui-agents-diffs.png) |
 |:---:|:---:|
 | `bernstein live` — the terminal dashboard | `bernstein gui serve` — browser dashboard for its selected workspace |
 
@@ -164,6 +178,7 @@ for offline client compliance review.
 | :material-history: [Release notes](release-notes/unreleased.md) | One page per tagged version, plus what has landed since the newest tag |
 | :material-shield-lock: [Air-gap installation](installation/air-gap.md) | Wheelhouse build, signed verification, `--profile airgap`, deny-all egress |
 | :material-table-check: [Governance coverage](governance/coverage.md) | Which failure class each control prevents, the test that proves it, and what is left uncovered |
+| :material-check-decagram: [Enforced invariants](invariants.md) | Falsifiable enforced properties paired with enforcing code paths, tests, and known limits |
 
 ## Links
 

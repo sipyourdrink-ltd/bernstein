@@ -167,6 +167,27 @@ async def test_routes_without_rules_config_are_behavior_identical(client: AsyncC
 
 
 @pytest.mark.anyio
+async def test_operator_guide_push_rule_only_cools_down_main(client: AsyncClient, sdd_dir: Path) -> None:
+    """Run the documented triggers.yaml example through the receiving route."""
+    guide = Path(__file__).resolve().parents[2] / "docs" / "operations" / "trigger-sources.md"
+    _, marker, example = guide.read_text(encoding="utf-8").partition("```yaml\n# .sdd/config/triggers.yaml\n")
+    assert marker, "The operator guide must include the example triggers.yaml"
+    policy, fence, _ = example.partition("\n```")
+    assert fence, "The example triggers.yaml needs a closing code fence"
+    config_path = sdd_dir / "config" / "triggers.yaml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(policy, encoding="utf-8")
+
+    first = await _post_push(client, after="main-first")
+    assert first.json()["tasks_created"] == 1
+    second = await _post_push(client, after="main-second")
+    assert second.json()["tasks_created"] == 0
+    assert "cooldown" in second.json()["skipped_reason"]
+    other = await _post_push(client, ref="refs/heads/topic", after="topic-first")
+    assert other.json()["tasks_created"] == 1
+
+
+@pytest.mark.anyio
 async def test_push_on_unfiltered_branch_is_not_governed(client: AsyncClient, sdd_dir: Path) -> None:
     """A trigger scoped to `branches: [main]` does not gate pushes to other
     branches - `no_filter_match` is not a suppression of the direct task."""
@@ -176,3 +197,59 @@ async def test_push_on_unfiltered_branch_is_not_governed(client: AsyncClient, sd
     assert first.json()["tasks_created"] == 1
     second = await _post_push(client, ref="refs/heads/feature-x", after="sha-two")
     assert second.json()["tasks_created"] == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("sender", ["alice", "bernstein[bot]", "github-actions[bot]"])
+async def test_push_cooldown_governs_builtin_bot_senders_and_bernstein_commits(
+    client: AsyncClient, sdd_dir: Path, sender: str
+) -> None:
+    """B1 regression on github_push: bot senders and [bernstein] commits do not bypass push cooldown/dedup."""
+    _write_triggers_config(sdd_dir, cooldown_s=300, branch="main")
+
+    first = await _post_push(client, after="sha-bot-1", sender=sender, message="fix: format [bernstein]")
+    assert first.status_code == 200
+    assert first.json()["tasks_created"] == 1
+
+    second = await _post_push(client, after="sha-bot-2", sender=sender, message="fix: lint [bernstein]")
+    assert second.status_code == 200
+    body = second.json()
+    assert body["tasks_created"] == 0
+    assert "cooldown" in body["skipped_reason"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "raw_yaml",
+    [
+        "triggers: {}\n",
+        "triggers:\n  - name: push-bad\n    source: github_push\n    conditions:\n      cooldown_s: abc\n",
+    ],
+)
+async def test_push_corrupt_or_bad_type_triggers_yaml_returns_503_not_200_drop(
+    client: AsyncClient, sdd_dir: Path, raw_yaml: str
+) -> None:
+    """N1 regression: corrupt or invalid-typed triggers.yaml returns 503 on push instead of a silent 200 drop."""
+    config_path = sdd_dir / "config" / "triggers.yaml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(raw_yaml, encoding="utf-8")
+
+    resp = await _post_push(client, after="sha-corrupt")
+    assert resp.status_code == 503
+    assert "trigger policy unavailable" in resp.json()["detail"]
+
+
+@pytest.mark.anyio
+async def test_push_gate_does_not_swallow_programming_type_error(
+    client: AsyncClient, sdd_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N1 regression: programming TypeError inside gate_direct_task propagates rather than masquerading as 503."""
+    _write_triggers_config(sdd_dir, cooldown_s=300, branch="main")
+
+    def buggy_gate(_self: TriggerManager, _event: Any) -> Any:
+        raise TypeError("unexpected signature bug")
+
+    monkeypatch.setattr(TriggerManager, "gate_direct_task", buggy_gate)
+    resp = await _post_push(client, after="sha-type-err")
+    assert resp.status_code == 500
+    assert (await client.get("/tasks?status=open")).json() == []
