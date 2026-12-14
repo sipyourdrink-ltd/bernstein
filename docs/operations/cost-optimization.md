@@ -107,6 +107,30 @@ drains live agents, persists state, and exits. Non-positive values
 normalise to `0.0` (unlimited); invalid env values are logged at
 warning level so a typo never silently disables the guard.
 
+### How token estimates affect the cap
+
+The pre-spawn estimate, live tracker and runner's `.tokens` recovery path
+use the longest matching key in the built-in price table, ignoring case.
+For example, `openai/gpt-5.4-mini` matches `gpt-5.4-mini`. A matching name
+alone cannot confirm the provider, version, service tier or invoice price.
+
+Before dispatch, `estimate_spawn_cost` prices predicted input and output
+counts without a cache breakdown. An unmatched model contributes zero
+dollars to that estimate. Its usage can still count against the live cap.
+
+A sidecar supplies total input and output counts. The tracker can also
+accept separate cache counts when the caller excludes them from ordinary
+input. It uses the input rate for a missing or null cache rate and honors
+an explicit zero. A sidecar without a cache breakdown cannot apply cache
+discounts.
+
+If no price matches, the runner keeps the tokens, records `priced=False`
+and zero dollars, and warns once per model name per process. For budget
+checks without an explicit dollar amount, the tracker uses its blended
+rate table, then USD 0.005 per 1,000 tokens if no blended rate matches.
+An unknown model with 1,100 tokens can therefore count as USD 0.0055
+against the run cap. A lower later report never refunds recorded spend.
+
 ### Model fallback after provider errors
 
 Configure an ordered `model_fallback.fallback_chain` for supported provider

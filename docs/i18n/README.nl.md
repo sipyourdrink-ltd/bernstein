@@ -204,7 +204,7 @@ Gebruik `bernstein govern audit --format json` of `--format sarif` voor machinel
 `self-conformance-bench-v1` meet vijf manipulatieproeven voor benchmarkbundels met ondertekende controlevoorbeelden en offline herhaling; zie de [handleiding](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### hoe het werkt
-<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
+<!-- l10n: en="how it works" hash="sha256:85299c28d3d8" -->
 
 Elk doel doorloopt vier fasen:
 
@@ -216,6 +216,8 @@ Elk doel doorloopt vier fasen:
 Waarom de planner in puur Python is geschreven en welke afwegingen daarbij horen: [waarom deterministisch](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 De controle `can_spawn()` van de kostenregistratie geeft `False` terug wanneer de gecorrigeerde totale uitgaven de ingestelde stopgrens voor het budget bereiken of overschrijden, ook als er geen nieuwe tokens zijn gemeld. Na een herstart zijn de opgeslagen tokenaantallen alleen niet voldoende om de exacte cumulatieve kosten te reconstrueren die eerder voor een bepaalde combinatie van agent, taak en model zijn gemeld.
+
+Zowel de live budgetbewaking als de `.tokens`-lezer gebruikt het eigen tarief van `gpt-5.4-mini`.
 
 Wanneer een worker die in hetzelfde proces draait uit zichzelf stopt, legt het register voor modelaanroepen vast of de uitvoering is geslaagd of mislukt en bewaart het het beschikbare laatste deel van de log. [Een modelaanroep bekijken](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
