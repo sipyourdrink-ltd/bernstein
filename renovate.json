@@ -66,6 +66,31 @@
         "mkdocs-redirects"
       ],
       "allowedVersions": "<1.2.3"
+    },
+    {
+      "description": "Hold agent-manifest at 0.12.x until 0.15 compatibility is checked. Both pyproject.toml (optional extra manifest) and the agent-manifest-conformance workflow pin 0.12.0; lift this cap together with those pins once 0.15 compatibility is verified.",
+      "matchDatasources": [
+        "pypi"
+      ],
+      "matchPackageNames": [
+        "agent-manifest"
+      ],
+      "allowedVersions": "<0.13"
+    },
+    {
+      "description": "Hold Node on 24 in the two self-hosted VPS workflows: Node 26 fails with exit 127 during actions/setup-node on the VPS runner container image. Scoped strictly to those two workflows so GitHub-hosted workflows stay on Node 26+. Lift once the VPS runner image supports Node 26.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchFileNames": [
+        ".github/workflows/adapter-contract-drift.yml",
+        ".github/workflows/adapter-conformance-canary.yml"
+      ],
+      "matchPackageNames": [
+        "node",
+        "actions/node-versions"
+      ],
+      "allowedVersions": "<25"
     }
   ]
 }

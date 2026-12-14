@@ -287,10 +287,11 @@ class A2ATask:
     artifacts: list[A2AArtifact] = field(default_factory=list)  # type: ignore[reportUnknownVariableType]
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    tenant_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialise to a JSON-compatible dict."""
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "bernstein_task_id": self.bernstein_task_id,
             "sender": self.sender,
@@ -300,6 +301,9 @@ class A2ATask:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+        if self.tenant_id is not None:
+            payload["tenant_id"] = self.tenant_id
+        return payload
 
 
 def _artifact_from_dict(data: dict[str, Any]) -> A2AArtifact:
@@ -315,6 +319,7 @@ def _artifact_from_dict(data: dict[str, Any]) -> A2AArtifact:
 def _task_from_dict(data: dict[str, Any]) -> A2ATask:
     """Rebuild a task from its persisted form."""
     bernstein_task_id = data.get("bernstein_task_id")
+    raw_tenant_id = data.get("tenant_id")
     return A2ATask(
         id=str(data["id"]),
         bernstein_task_id=str(bernstein_task_id) if bernstein_task_id else None,
@@ -324,6 +329,7 @@ def _task_from_dict(data: dict[str, Any]) -> A2ATask:
         artifacts=[_artifact_from_dict(a) for a in data.get("artifacts", [])],
         created_at=float(data.get("created_at", 0.0)),
         updated_at=float(data.get("updated_at", 0.0)),
+        tenant_id=str(raw_tenant_id) if isinstance(raw_tenant_id, str) and raw_tenant_id.strip() else None,
     )
 
 
@@ -483,7 +489,14 @@ class A2AHandler:
             provider="bernstein",
         )
 
-    def create_task(self, sender: str, message: str, role: str = "backend") -> A2ATask:
+    def create_task(
+        self,
+        sender: str,
+        message: str,
+        role: str = "backend",
+        *,
+        tenant_id: str | None = None,
+    ) -> A2ATask:
         """Create a new A2A task from an external request.
 
         The caller is responsible for creating the corresponding Bernstein task
@@ -493,6 +506,7 @@ class A2AHandler:
             sender: Identifier of the sending agent/system.
             message: Task description.
             role: Bernstein role hint for routing.
+            tenant_id: Optional tenant scope owning this A2A task.
 
         Returns:
             The newly created A2ATask.
@@ -501,6 +515,7 @@ class A2AHandler:
             id=uuid.uuid4().hex[:12],
             sender=sender,
             message=message,
+            tenant_id=tenant_id,
         )
         with self._state_lock:
             self._tasks[task.id] = task

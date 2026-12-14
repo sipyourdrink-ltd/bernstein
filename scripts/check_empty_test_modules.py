@@ -14,11 +14,10 @@ Boundary (naming convention, not a helper allowlist):
 * ``ALLOWLIST`` is only for the rare in-scope module that is intentionally
   collect-empty; stale entries fail the check.
 
-Collection uses a cheap AST pre-count when the module defines local
-``test_*`` / ``Test*`` methods. Modules that look empty under AST still go
-through ``pytest --collect-only`` so inheritance (conformance bases) and
-Hypothesis ``RuleBasedStateMachine.TestCase`` assignments are not
-false-positives.
+The AST pre-count uses top-level ``test_*`` functions and methods on
+``Test*`` classes without explicit bases. If none qualify, ``pytest
+--collect-only`` handles inherited constructors, inherited tests and
+Hypothesis ``RuleBasedStateMachine.TestCase`` assignments.
 
 AST counting and pytest collection disagree on a module that fails to
 import: pytest reports zero collected items while the AST still sees the
@@ -85,13 +84,16 @@ def discover_test_modules(tests_dir: Path) -> list[Path]:
 
 
 def ast_defined_test_count(source: str) -> int:
-    """Count top-level ``test_*`` functions and ``Test*`` methods in *source*."""
+    """Count top-level tests and test methods on classes without explicit bases."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return 0
     count = 0
     for node in tree.body:
+        # A base can supply __init__ or __new__, causing pytest to skip the class.
+        if isinstance(node, ast.ClassDef) and node.bases:
+            continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
             count += 1
         elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):

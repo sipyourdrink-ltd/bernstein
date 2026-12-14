@@ -215,7 +215,7 @@ def _extract_cost_usd(text: str) -> float:
 
 
 def parse_stream_json_usage(text: str) -> tuple[int, int, str]:
-    """Parse qwen-code stream-json output into ``(in, out, model)`` tokens.
+    """Parse a CLI session log into ``(in, out, model)`` tokens.
 
     Precedence, most authoritative first, so counts are never double-summed:
 
@@ -224,7 +224,8 @@ def parse_stream_json_usage(text: str) -> tuple[int, int, str]:
     1. ``stats.models`` / ``metrics.models`` - the provider's own cumulative
        per-session breakdown (``tokens.prompt`` / ``tokens.completion``).
     2. The terminal ``result`` message's cumulative ``usage`` block.
-    3. The sum of per-call ``usage`` blocks on ``assistant`` messages.
+    3. The Codex exec terminal turn token totals.
+    4. The sum of per-call ``usage`` blocks on ``assistant`` messages.
 
     Args:
         text: Raw session-log text (line-delimited stream-json, or a single
@@ -272,7 +273,26 @@ def parse_stream_json_usage(text: str) -> tuple[int, int, str]:
                 if tokens_in > 0 or tokens_out > 0:
                     return tokens_in, tokens_out, _record_model(rec) or fallback_model
 
-    # 3. Sum per-call assistant usage.
+    # 3. Codex exec --json ends after one completed turn. The input and
+    # output totals already include cached input and reasoning output.
+    for rec in records:
+        if rec.get("type") != "turn.completed":
+            continue
+        usage = _as_dict(rec.get("usage"))
+        if usage is None:
+            continue
+        # Codex emits signed 64-bit integers. Reject the whole turn if
+        # either count is malformed so a later valid event can supply both.
+        tokens_in = usage.get("input_tokens")
+        tokens_out = usage.get("output_tokens")
+        if type(tokens_in) is not int or type(tokens_out) is not int:
+            continue
+        if not (0 <= tokens_in < 2**63 and 0 <= tokens_out < 2**63):
+            continue
+        if tokens_in or tokens_out:
+            return tokens_in, tokens_out, _record_model(rec) or fallback_model
+
+    # 4. Sum per-call assistant usage.
     total_in = 0
     total_out = 0
     model = ""

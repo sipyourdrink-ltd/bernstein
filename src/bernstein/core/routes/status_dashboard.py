@@ -761,7 +761,12 @@ def _load_live_costs(request: Request) -> dict[str, Any]:
         cost_files = sorted(costs_dir.glob("*.json"))
         if not cost_files:
             return _empty
-        tracker = CostTracker.load(sdd_dir, cost_files[-1].stem)
+        tenant_id: str | None = None
+        if hasattr(request, "scope"):
+            from bernstein.core.routes.task_crud import _resolve_request_tenant_scope
+
+            tenant_id = _resolve_request_tenant_scope(request)
+        tracker = CostTracker.load(sdd_dir, cost_files[-1].stem, tenant_id=tenant_id)
         if tracker is None:
             return _empty
         from datetime import datetime

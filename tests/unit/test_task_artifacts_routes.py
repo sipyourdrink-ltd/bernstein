@@ -90,9 +90,9 @@ def _spy_sse(app) -> list[tuple[str, str]]:  # type: ignore[no-untyped-def]
     recorded: list[tuple[str, str]] = []
     original = app.state.sse_bus.publish
 
-    def _record(event_type: str, data: str = "{}") -> None:
+    def _record(event_type: str, data: str = "{}", **kwargs: object) -> None:
         recorded.append((event_type, data))
-        original(event_type, data)
+        original(event_type, data, **kwargs)  # type: ignore[arg-type]
 
     app.state.sse_bus.publish = _record  # type: ignore[method-assign]
     return recorded

@@ -12,7 +12,7 @@ Distributed evolve protocol:
 
 Community evolve protocol:
   1. Community members file issues with ``evolve-candidate`` or ``feature-request`` labels.
-  2. ``bernstein evolve run --community`` scans for these issues.
+  2. The internal community evolution cycle scans for these issues.
   3. Issues are prioritised by 👍 reaction count (community voting).
   4. Trust check: issue author must be a repo collaborator, OR the issue must
      carry the ``maintainer-approved`` label.

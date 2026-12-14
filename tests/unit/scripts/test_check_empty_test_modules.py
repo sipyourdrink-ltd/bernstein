@@ -72,6 +72,47 @@ def test_fixture_module_with_a_test_is_green(check_module: ModuleType, tmp_path:
     assert report.counts["tests/unit/test_still_has_coverage.py"] >= 1
 
 
+@pytest.mark.parametrize("constructor", ["__init__(self)", "__new__(cls)"])
+def test_inherited_constructor_leaves_module_empty(check_module: ModuleType, tmp_path: Path, constructor: str) -> None:
+    path = _write(
+        tmp_path / "test_child.py",
+        f"""
+        class Base:
+            def {constructor}:
+                pass
+
+        class TestChild(Base):
+            def test_local(self):
+                pass
+        """,
+    )
+    assert check_module.collected_test_count(path, cwd=tmp_path) == 0
+    source = path.read_text(encoding="utf-8")
+    assert check_module.ast_defined_test_count(source + "\ndef test_standalone(): pass\n") == 1
+
+
+def test_subclass_collects_local_and_inherited_tests(check_module: ModuleType, tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "test_child.py",
+        """
+        import pytest
+
+        class Base:
+            @pytest.fixture
+            def value(self):
+                return 1
+
+            def test_inherited(self, value):
+                assert value == 1
+
+        class TestChild(Base):
+            def test_local(self, value):
+                assert value == 1
+        """,
+    )
+    assert check_module.collected_test_count(path, cwd=tmp_path) == 2
+
+
 def test_conftest_and_helpers_are_out_of_scope(check_module: ModuleType, tmp_path: Path) -> None:
     """Naming convention excludes legitimately test-free modules."""
     root = tmp_path / "repo"

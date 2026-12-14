@@ -2,12 +2,12 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/readme-banner-dark.webp">
-  <img alt="Bernstein: An open-source governance layer for AI agents. Chords: Gm7, C7, Fmaj7, Fmaj7." src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/readme-banner-light.webp" width="820">
+  <img alt="Bernstein: An open-source governance layer for AI agents. Chords: Gm9, C13(♭9), Fmaj9/A, F6/9." src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/readme-banner-light.webp" width="820">
 </picture>
 
 <br>
 
-> *"To achieve great things, two things are needed: a plan and not quite enough time."* - [attributed to](https://quoteinvestigator.com/2020/08/19/plan-time/) Leonard Bernstein
+> *"To achieve great things, two things are needed: a plan and not quite enough time."* - [attributed to](https://quoteinvestigator.com/2020/08/19/plan-time/) Leonard Bernstein (listen to the maestro [here](https://patefona.com/), completely free)
 
 ### an open-source governance layer for AI agents
 
@@ -18,7 +18,7 @@
 [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/sipyourdrink-ltd/bernstein?label=openssf%20scorecard)](https://scorecard.dev/viewer/?uri=github.com/sipyourdrink-ltd/bernstein)
 ![built with Bernstein](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/built-with-bernstein.svg)
 
-[website](https://bernstein.run) &middot; [docs](https://docs.bernstein.run/) &middot; [deepwiki](https://deepwiki.com/sipyourdrink-ltd/bernstein) &middot; [install](https://docs.bernstein.run/en/latest/getting-started/install/) &middot; [first run](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/getting-started/first-run.md) &middot; [glossary](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/GLOSSARY.md) &middot; [limitations](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/KNOWN_LIMITATIONS.md) &middot; [name policy](https://github.com/sipyourdrink-ltd/bernstein/blob/main/TRADEMARKS.md) &middot; [discord](https://discord.gg/wawKsdTtJ)
+[website](https://bernstein.run) &middot; [demo](https://demo.bernstein.run) &middot; [docs](https://docs.bernstein.run/) &middot; [deepwiki](https://deepwiki.com/sipyourdrink-ltd/bernstein) &middot; [install](https://docs.bernstein.run/en/latest/getting-started/install/) &middot; [first run](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/getting-started/first-run.md) &middot; [plugins](https://github.com/sipyourdrink-ltd/bernstein-addons) &middot; [org-kit](https://github.com/sipyourdrink-ltd/bernstein-addons/tree/main/plugins/org-kit) &middot; [glossary](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/GLOSSARY.md) &middot; [limitations](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/KNOWN_LIMITATIONS.md) &middot; [name policy](https://github.com/sipyourdrink-ltd/bernstein/blob/main/TRADEMARKS.md) &middot; [discord](https://discord.gg/wawKsdTtJ)
 
 [简体中文](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.zh-Hans.md) &middot; [繁體中文](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.zh-TW.md) &middot; [日本語](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.ja.md) &middot; [한국어](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.ko.md) &middot; [हिन्दी](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.hi.md) &middot; [বাংলা](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.bn.md) &middot; [Русский](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.ru.md) &middot; [Español](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.es.md) &middot; [Português](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.pt.md) &middot; [Deutsch](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.de.md) &middot; [Français](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.fr.md) &middot; [Italiano](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.it.md) &middot; [Nederlands](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.nl.md) &middot; [Polski](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.pl.md) &middot; [Svenska](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.sv.md) &middot; [Suomi](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.fi.md) &middot; [Українська](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.uk.md) &middot; [Türkçe](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.tr.md) &middot; [العربية](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.ar.md) &middot; [עברית](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.he.md) &middot; [Bahasa Indonesia](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.id.md) &middot; [Tiếng Việt](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.vi.md) &middot; [ไทย](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.th.md)
 
@@ -26,7 +26,7 @@
 
 ---
 
-> **Status: beta.** Solo-maintained, under active development. The version number counts releases, not maturity - minor versions may change interfaces. Pin the version for anything you depend on. [Report regressions](https://github.com/sipyourdrink-ltd/bernstein/issues).
+> **Status: beta.** Bernstein has one maintainer. Minor releases can change interfaces. Pin the version you use. [Report regressions](https://github.com/sipyourdrink-ltd/bernstein/issues).
 
 Bernstein is an open-source governance layer for AI agents. It runs on policy as code: you write the policy - who may do what, what needs approval, what must be recorded - and Bernstein enforces it and produces the verifiable record. A deterministic scheduler - no model in the coordination loop - runs agents in parallel, gates what they produce, and records every step, so a run can be verified after the fact, offline, from the artifacts alone. CLI coding agents work out of the box (Claude Code, Codex, Gemini CLI and others), and the same layer governs any agent workload: the deliverable can be a diff, a research report, a dataset, or an audit evidence pack. Air-gap install profile included. Apache-2.0.
 
@@ -34,65 +34,51 @@ Bernstein is an open-source governance layer for AI agents. It runs on policy as
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
-bernstein init
-# Set goal, cli, model and budget in bernstein.yaml. Use internal_llm_provider: none for the single-worker example.
-git switch -c bernstein/first-run  # skip if already on a working branch
-bernstein doctor             # shows setup steps for the current project
-bernstein run --worker backend
+bernstein demo               # zero-key local run (4 mock tasks); prints project path & run_id
+# Inside the printed demo directory, sign and verify your own receipt offline:
+openssl genpkey -algorithm ED25519 -out demo.key && openssl pkey -in demo.key -pubout -out demo.pub
+bernstein verify run <run_id> --signing-key-path demo.key
+bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json --public-key demo.pub
 ```
 
-Run the goal from a working branch. Bernstein merges verified changes back into
-the checked-out branch and refuses merge-capable runs from the default branch. Review the changes there before opening a pull request.
+To run against your own repository with an installed CLI agent, run `bernstein init`, set `goal:`, `cli:`, and `internal_llm_provider: none` in `bernstein.yaml`, switch to a working branch (`git switch -c bernstein/first-run`), check `bernstein doctor`, and run `bernstein run --worker backend`. Bernstein merges verified changes into the working branch and refuses merge-capable runs from the default branch.
 
-`bernstein doctor --json` also exposes audit-contract `findings`, identical to
-`bernstein govern audit --only INS --json` for the same installation observations.
-The normal doctor report keeps its existing display. See the
-[doctor operations guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/doctor.md) for stable check IDs.
-
-Doctor reports aged leaked lanes in JSON and fails when leak evidence cannot be verified; it removes nothing.
-
-pipx, pip, brew, dnf, npm, and Docker are covered in the [install guide](https://docs.bernstein.run/en/latest/getting-started/install/); the air-gapped wheelhouse has its own [air-gap guide](https://docs.bernstein.run/en/latest/installation/air-gap/).
-
-`bernstein worktrees sweep` previews worktrees and sandbox sessions left behind
-by finished tasks, with age and disk usage. Only worktrees can be removed, using
-`--apply` and a separate removal approval. Sandboxes are report-only (removal:
-#6571); `doctor` warns about aged leaks. See the
-[lane cleanup workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/worktrees.md#task-terminal-lane-sweep).
-
-Skill initialization failures are [quarantined](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/declaration-quarantine.md) with a persisted reason and audit event. `bernstein status` shows the count; `doctor` and `govern audit` report the disabled declarations. After fixing the cause, explicitly release the marker with `bernstein quarantine re-enable DECLARATION_ID`.
+pipx, pip, brew, dnf, npm, and Docker are covered in the [install guide](https://docs.bernstein.run/en/latest/getting-started/install/); the air-gapped wheelhouse has its own [air-gap guide](https://docs.bernstein.run/en/latest/installation/air-gap/). Operational checks (`doctor --json`, `worktrees sweep`, and declaration quarantine) live in the [doctor](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/doctor.md), [worktrees](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/worktrees.md#task-terminal-lane-sweep), and [quarantine](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/declaration-quarantine.md) guides.
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
 <img alt="Mock agents fix four seeded bugs, then the operator verifies the demo receipt offline" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
 
-The recording script signs the demo run receipt with a demo key. The [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run) directory contains the recording, receipt, and public key. Use the included key to verify the recorded run offline.
+The recording, receipt and public key are in [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run). This command verifies the recorded run offline using the demo key.
 
 ```bash
 bernstein verify receipt docs/assets/demo-run/run-receipt.json \
     --public-key docs/assets/demo-run/run-receipt.pub.pem
 ```
 
-`scripts/record_demo.sh` regenerates the recording, receipt, and key from a fresh run. The script joins the demo and verification recordings and adjusts the playback timing.
+`scripts/record_demo.sh` signs the receipt, joins the demo and verification clips and adjusts playback speed. If verification detects tampering, it returns `2` (`TAMPER DETECTED`).
 
-A run in flight is watchable from either operator surface. Both read from the same task API. In `bernstein live`, the left and right columns scroll independently as whole panes, so widgets below the fold remain reachable in shorter terminals.
+Both dashboards read the task API. In `bernstein live`, the two columns scroll independently.
 
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
-| `BERNSTEIN_SERVER_URL="<task-server-url>"` `bernstein live` — the terminal dashboard, including remote cluster workers | `<task-server-url>/ui/` — browser dashboard of the running task server when GUI assets are installed. `bernstein gui serve` starts a standalone server in the current workspace. |
+| `BERNSTEIN_SERVER_URL="<task-server-url>"` `bernstein live` — the terminal dashboard, including remote cluster workers | `<task-server-url>/ui/` — browser dashboard already served by `bernstein run` when GUI assets are installed. Use `bernstein gui serve` only as a standalone server when no run is active on port 8052. |
 
-For an authenticated server, set `BERNSTEIN_AUTH_TOKEN` for the terminal and enter an authorized token on the browser login screen. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
+On a [phone](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/mobile.md#layout-on-a-phone), open the menu to switch views. Tap a task to inspect its progress, logs or trace.
+
+For an authenticated server, set `BERNSTEIN_AUTH_TOKEN` for `bernstein live` and `/api/v1/*` requests, or sign in via the browser login screen. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### at a glance
 
-You can run the scheduler on your own machine and keep the run record locally.
+You can run the scheduler and keep the run record locally.
 
-- **No LLM in the coordination loop.** The Python scheduler decides which tasks are ready from the plan and current task state.
+- **No LLM in the coordination loop.** The Python scheduler uses the plan and current task state to decide which tasks are ready.
 - **Hardware key evidence.** Offline PIV custody and FIDO2 approval verifiers share the receipt protocol, with pinned trust and explicit time. Token custody does not raise TRACE trust levels. See [hardware key evidence](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
-- **Checkable after the fact.** The replay journal records every run, and the always-on lineage spine records every lineage-bearing step; the opt-in HMAC-chained audit log (`BERNSTEIN_AUDIT=1`) adds receipts you verify offline. Replay verification reports where the recorded journal first diverges. An artifact task can declare a report, dataset, or action log as its output. When its completion checks pass, Bernstein records a lineage receipt.
-- **Separate session workspaces.** With worktrees enabled (the default), a session that includes coding tasks gets a git worktree. An artifact-only session gets a directory under `.sdd/workspaces/`. Agents claim tasks atomically from a shared backlog. Stricter filesystem enforcement is opt-in, from the [sandbox backends](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). Disabling worktrees puts both kinds of session in the shared checkout.
-- **Adapter selection.** Choose from 55 selectable CLI agent adapter names, including the generic `--prompt` wrapper.
+- **Checkable after the fact.** Replay verification reports the first journal mismatch it finds. Set `BERNSTEIN_AUDIT=1` to add an HMAC-chained audit log.
+- **Session workspaces.** By default, a batch with coding tasks gets a Git worktree. An artifact-only batch gets a directory under `.sdd/workspaces/`. Disabling worktrees shares the checkout. See [sandbox options](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Adapter selection.** Run `bernstein adapters list` to see 55 selectable CLI agent adapter names, including the `--prompt` wrapper.
 
-The [capabilities page](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) and [feature matrix](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) describe these features in detail.
+The full list is on the [capabilities page](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); the [feature matrix](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) is the exhaustive index.
 
 The task server supports a persistent operator-controlled gate for new task claims; see the [guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/claim-admission.md).
 
@@ -100,7 +86,7 @@ Role-adapter policy supports an optional default allow-list for unlisted roles; 
 
 ### what a run looks like
 
-This excerpt illustrates a workflow design for an audit evidence pack. The YAML declares phases, roles, dependencies, and conditions for running a node. To inspect the graph, run `bernstein workflow run audit-evidence-pack --dry-run` from the repository root. The full manifest is in [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml).
+Inspect the phases, roles and dependencies in [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml). From the repository root, preview the plan with `bernstein workflow run audit-evidence-pack --dry-run`.
 
 ```yaml
 name: audit-evidence-pack
@@ -176,13 +162,13 @@ flowchart LR
     gate -->|done| sign[sign-and-deliver]
 ```
 
-The graph includes a role mismatch. The task `assemble-pack` has the `docs` role, but `validate` allows only `qa` and `security`. A scheduler applying the phase role filter excludes that task during validation. Coding sessions use merge gates for changes made in their worktrees. For a task in artifact mode, an [artifact contract](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md) names the deliverable and its completion checks. The resulting lineage receipt identifies the artifact that passed those checks. Ready-made graphs for software, research, docs, enterprise, and contributor workflows live in [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios).
+The preview lists `assemble-pack` in `validate`. Its `docs` role falls outside the phase’s allowed roles, `qa` and `security`. Applying the role filter excludes this task. An [artifact contract](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md) specifies the output and its checks. More examples are in [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios).
 
 Retries preserve `dispatch_tier`; reopening a task can explicitly select a tier. See the [dispatch-tier contract](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen).
 
 ### prove a run
 
-Run once with audit enabled, then verify what Bernstein recorded.
+Determinism here is something you check, not something you take on faith. Run once with audit enabled, then verify what was recorded:
 
 ```bash
 BERNSTEIN_AUDIT=1 bernstein -g "fix the failing test in tests/test_foo.py"
@@ -198,11 +184,13 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 
 The journal is written on every run; the lineage spine is always on and gains an entry for each lineage-bearing step, so a short run can finish with a valid, empty spine. `bernstein audit verify` only has a chain to check when the run was started with `BERNSTEIN_AUDIT=1`, a compliance preset, or `bernstein run --audit`. The `--audit` flag belongs to `bernstein run`; on the `bernstein -g` form above, set the environment variable.
 
-Bernstein produces a signed run receipt when a signing key is configured. The receipt binds the journal head, the lineage-spine head when the run wrote spine entries, and an optional audit-chain range. It embeds the Ed25519 public key. With the operator's public key, a reviewer can verify the signature and the authenticated contents offline. Detected tampering returns exit code `2`. If the verifier locates a divergent journal entry, it also reports the first divergent step. Proving that the embedded journal is complete requires an independent seal of its head and event count. Without a `--public-key` pin, the verifier reports integrity only and the signer's identity remains unverified. See [deterministic replay](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification).
+When you configure a signing key, Bernstein signs a [run receipt](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification) containing the journal head, the lineage head when present and an optional audit range. Pin the operator’s Ed25519 public key with `--public-key` to verify the signature offline. Without that pin the check establishes integrity only. The verifier returns `2` for detected tampering and reports the first divergent step when it can locate one. Proving completeness also requires an independent seal of the journal head and event count.
 
 In the web UI, open **Governance** and use **Verify a receipt** to check a run receipt with the server. The browser shows the integrity-only verdict and the key source. See the [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
 
-To try a [reliability receipt](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md), run `bernstein bench run golden-v1 --reliability 3 --stub-signer --out reliability.json`. Reliability mode uses a mock adapter that passes every task on every attempt. The test receipt reports the fraction of tasks that passed all three attempts (`pass^3`) and the fraction that passed at least once (labelled `pass@1`). Run `bernstein bench reliability-verify reliability.json` to recompute those values offline. The `bernstein eval --reliability` alias uses the same mock adapter and requires `--stub-signer`.
+For published artifacts, the [Article 50 evidence pack](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) collects pre-emitted content credentials for a UTC date range and reports gaps. An auditor can verify the ZIP and its signatures offline.
+
+Try a [reliability receipt](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md) with `bernstein bench run golden-v1 --reliability 3 --stub-signer --out reliability.json`. This example uses a mock adapter that passes every attempt. `pass^3` reports the fraction of tasks that pass all three attempts. `pass@1` reports the fraction that pass at least once. Verify offline with `bernstein bench reliability-verify reliability.json`. The `bernstein eval --reliability` alias also requires `--stub-signer`.
 
 Use `bernstein govern audit --format json` or `--format sarif` for machine-readable findings and `--strict --quiet` for a CI gate. See [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). The `cosai` evidence pack includes the MCP threat classes from the pinned 2026-01-08 paper and states the remaining coverage gaps.
 
@@ -214,18 +202,22 @@ never valid. This does not detect replay of an older authentic snapshot or prote
 against a writer holding the audit key. See the
 [delegation verification workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/delegation-verify.md).
 
+`self-conformance-bench-v1` measures five benchmark-envelope tamper probes with signed controls and offline replay; see the [guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
+
 ### how it works
 
-A typical goal-based coding run follows these four stages.
+Each goal moves through four stages:
 
-1. **Decompose**. The manager breaks your goal into tasks with roles, owned files, and completion signals. The scheduler uses the resulting plan to dispatch work.
-2. **Spawn**. By default, an agent session uses a [git worktree](https://git-scm.com/docs/git-worktree) when its batch includes coding tasks. An artifact-only batch uses a plain working directory.
-3. **Verify**. The janitor checks the configured completion signals, such as passing tests or required files.
-4. **Merge**. Work that passes the merge gates can land in the target branch. The retry policy determines how failed tasks are handled.
+1. **Decompose**. The manager splits a goal into tasks with roles, files and completion criteria.
+2. **Spawn**. A coding session normally gets a [Git worktree](https://git-scm.com/docs/git-worktree). An artifact-only session gets a directory.
+3. **Verify**. The janitor checks the configured conditions, such as passing tests or required files.
+4. **Merge**. Changes can reach the target branch after the merge gates pass. The retry policy governs failed tasks.
 
 Why the scheduler is plain Python, and what that trades away: [why deterministic](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 The cost tracker’s `can_spawn()` check returns `False` when corrected cumulative spending reaches or exceeds the configured budget stop threshold, even if no new tokens were reported. After a restart, saved token counts alone cannot reconstruct the exact cumulative cost previously reported for a given agent, task and model.
+
+For an in-process worker that exits naturally, the model-call ledger records whether it succeeded or failed and retains the available log tail. [Inspect a model-call record](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### everyday commands
 
@@ -240,7 +232,7 @@ bernstein stop                    # graceful shutdown with drain
 
 If a task in a detached SSH run exits with a nonzero code, the task and the run fail. The task receipt records the exit code, and later tasks stay pending.
 
-For PR automation, schedules, chat bridges, and the autofix daemon, see [operator commands](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md).
+The full operator surface (PR automation, schedules, chat bridges, the autofix daemon) is in [operator commands](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md).
 
 `bernstein workflow` runs declarative YAML DAGs of agent, command, and loop nodes - with resume support for interrupted runs:
 
@@ -249,7 +241,9 @@ bernstein workflow run idea-to-pr -g "Add JWT auth"   # prints run_id
 bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non-completed node
 ```
 
-Run state checkpoints to `.sdd/runs/<run_id>/` on every node. Resume validates the manifest digest at run start, so a spec change is refused rather than silently executing a different manifest. See [workflow manifests](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md). Supply the same `-g` value again on resume so `{goal}` is substituted in prompts for unfinished nodes.
+The direct workflow CLI saves checkpoints in `runs/<run_id>/` relative to the current working directory. Resume validates the original manifest digest. For a run with a recorded goal digest, pass the exact original `-g` value, including with `-m`. You can omit `-g` for an originally empty goal or for an older run if no remaining agent prompt can use `{goal}`. See [workflow manifests](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md). Cleanup nodes may set `always_run: true` to execute after a command or dispatch failure without turning an aborted run into a success (agent completion gating is tracked in [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639)).
+
+A command loop resumes from its last checkpoint within the original iteration limit. If a command or condition may have run without a saved outcome, resume stops. A missing checkpoint also stops recovery if the loop could already have started. Review its effects before starting a new run.
 
 `bernstein compliance controls` lists benchmark suites for each control and shows the latest complete measurement, when available. [Benchmark coverage](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/compliance/regulator-mapped-packs.md#cli-inspection)
 
@@ -259,26 +253,17 @@ Repository hygiene gates: `bernstein readme-l10n verify` fails a PR whose transl
 
 Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Muse Code, OpenAI Agents SDK, Amp, Cody, Continue, Devin Terminal, Junie, Kilo, Kiro, AWS Q Developer, Ollama, OpenCode, OpenHands, Open Interpreter, gptme, Plandex, AIChat, Letta Code, Qwen, and more. The [adapter index](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/adapters/index.md) carries install commands for 30 of them. `bernstein integrations list` enumerates all 57 wired-in integrations from `src/bernstein/adapters/registry.py`, the single source of truth for what resolves. 55 of them are selectable agent adapters; the other two rows are the `mock` test stub and the `self-hosted-endpoints` endpoint profile. `bernstein adapters list` prints `Selectable CLI agent adapter names: 55`. This counts selectable registry names, including the `agy`/`antigravity` alias pair and `generic`; it does not count unique upstream tools or prove that binaries are installed or admitted. Anything else with a `--prompt` flag works through the generic wrapper.
 
-You can use local and cloud models for different tasks in the same run. `bernstein integrations list --installed` lists adapters whose binaries it finds on your `PATH`.
+Mix local and cloud models in one run. `bernstein integrations list --installed` lists adapters whose binaries are on `PATH`.
 
-### volunteer compute
-
-A project can mark issues as open to volunteers. Donors can browse participating projects and verify a project's manifest locally. The project declares what a task is allowed to do in a `volunteer.json` manifest - sandbox backend, network allowlist, wall-clock and memory ceilings - and a donor's own limits can only narrow that, never widen it. The receipt a finished task produces binds the result to the containment decision it ran under, so a maintainer can inspect the recorded limits later.
-
-```bash
-bernstein volunteer verify .
-bernstein volunteer browse --budget 60
-```
-
-The [donor guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/volunteer/donor-guide.md) covers running a worker and the budget you set, the [project guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/volunteer/project-guide.md) covers declaring a manifest, and the [threat model](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/volunteer/threat-model.md) states what each boundary does and does not protect. The one-command runner is not shipped yet: `verify`, `browse`, `budget`, `verify-bundle` and `hub` are the working subcommands today. `autopilot` is registered but refuses to run until a `TaskSource` is implemented.
+With Codex, use `--model` to select a model available to your account. After a Codex task completes, Bernstein can recover token counts from the session log.
 
 ### beyond the front page
 
-Explore the [documentation](https://docs.bernstein.run/) by topic.
+Everything deep lives on the [docs site](https://docs.bernstein.run/):
 
 | page | what it covers |
 |---|---|
-| [capabilities](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | capability reference covering MCP server mode, signed agent cards, sandbox backends, artifact sinks, regulatory mappings |
+| [capabilities](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | the full capability list: MCP server mode, signed agent cards, sandbox backends, artifact sinks, regulatory mappings |
 | [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `agent-manifest==0.12.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [MCP server](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mcp/server.md) | local stdio server, plus a hosted read-only endpoint at `mcp.bernstein.run` for receipt verification with no install; questions about this repo can be asked over MCP through [DeepWiki](https://deepwiki.com/sipyourdrink-ltd/bernstein) |
@@ -286,42 +271,20 @@ Explore the [documentation](https://docs.bernstein.run/) by topic.
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | declarative YAML DAGs of agent / command / loop nodes |
 | [web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | browser dashboard with task creation and review on the same API the TUI uses |
 | [cluster worker health](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | workers pause new task claims while their reported disk space, memory use or mesh latency is outside the configured thresholds |
-| [cloud execution](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/cloudflare/cloudflare-overview.md) | experimental: run agents on Cloudflare Workers with R2 workspace sync against your own account. The hosted `api.bernstein.run` service is not yet available |
 | [datasources](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | read-only query receipts, plus a query driver that binds each result to the schema snapshot it was derived against |
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | point roles at agent definitions outside the built-in templates - a generic YAML/SKILL.md directory, or a Claude Code plugin-layout tree |
 | [integrations](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/integrations.md) | what Bernstein bridges to, by the name you call it: SCIM, OIDC, Vault, OPA/Cedar, SPIFFE, OpenTelemetry, MCP, A2A - with what is shipped, what is wired, and what is not planned |
+| [companion plugins (`bernstein-addons`)](https://github.com/sipyourdrink-ltd/bernstein-addons) | optional companion plugins (`role-pack`, `sandcastle`, `brand-gate`) installed from source after trying core Bernstein |
 | [plugins](https://github.com/sipyourdrink-ltd/bernstein/blob/main/community/awesome-bernstein-plugins.md) | plugin list and installation instructions |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, fuzzing, hardening |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | how it works under the hood |
+| [Tracked mentions](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Directories, newsletters and citations |
 
 ### why the name?
 
 Bernstein is named after Leonard Bernstein, the American conductor and composer. The orchestrator coordinates a crew of AI agents the way Bernstein conducted the New York Philharmonic: every player on cue, the score deterministic, the conductor accountable for the result. The conductor metaphor describes Bernstein's orchestration capability for agent workloads that produce code, research reports, or datasets.
 
-i wrote bernstein because i was paying $400/month in claude bills running three coding agents in parallel and getting nondeterministic merges. Apache 2.0, solo maintained. Live stats: [bernstein.run](https://bernstein.run).
-
-### mentioned in
-
-Covered in Augment Code's [open-source agent orchestrators](https://www.augmentcode.com/tools/open-source-agent-orchestrators) roundup and listed in [Python Weekly #742](https://www.pythonweekly.com/p/python-weekly-issue-742-april-23-2026). We also wrote up the approach as the [deterministic zero-LLM orchestration](https://github.com/nibzard/awesome-agentic-patterns/blob/main/patterns/deterministic-zero-llm-orchestration.md) pattern in awesome-agentic-patterns.
-
-<details>
-<summary>Tracked mentions</summary>
-<br>
-
-Find the awesome lists, catalogs, prior-art citations, and newsletters we track in [docs/mentions.md](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md). Entries are added as they appear; corrections welcome by issue or PR.
-
-</details>
-
-### Administrative runs
-
-These are MCP bridge tool calls. Reuse the returned `runId` value as `run_id` in
-later calls. Use `bernstein_run(template="administrative", goal="Weekly sprint")` to create an
-empty, audited container without a planner or agent process. Add manual work with
-`bernstein_create_task(title="Review brief", description="...", run_id="<returned runId>")`
-and poll `bernstein_run_status(run_id="<returned runId>")`. Members are claimable through
-the usual claim API and excluded from automatic orchestration. A nonempty run
-completes when every member has status `done`, `closed`, or `cancelled`; an empty run
-stays open. See [the operator workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/administrative-runs.md).
+Bernstein started as a deterministic harness to prevent nondeterministic merges and unverified state across parallel coding agents. Apache-2.0. Releases and documentation: [bernstein.run](https://bernstein.run).
 
 ### contributing, support, license
 

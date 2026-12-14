@@ -81,7 +81,7 @@ existing artefacts in this repository.
 | Project website and discussion channel | `https://bernstein.run`, GitHub Issues, GitHub Discussions. |
 | Documented contribution process | `CONTRIBUTING.md`. |
 | OSI-approved license, license file present | `LICENSE` (Apache-2.0). |
-| Documented build instructions | `README.md` "install in 30 seconds" section; `docs/getting-started/install.md`. |
+| Documented build instructions | [Install and run](https://github.com/sipyourdrink-ltd/bernstein/blob/main/README.md#install-and-run) and `docs/getting-started/install.md`. |
 | Cryptographically signed releases | Tag-based `.github/workflows/auto-release.yml` hands off to `publish.yml` (Sigstore build-provenance attestation) + signed PyPI uploads; `SECURITY.md`. |
 | Vulnerability reporting process | `SECURITY.md`. |
 | Documented secure development knowledge for at least one committer | `docs/operations/security-and-identity.md`; CONTRIBUTING checklist. |
