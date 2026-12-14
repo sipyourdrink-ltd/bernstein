@@ -30,6 +30,8 @@ services:
     image: bernstein-demo-ui:${BERNSTEIN_BUILD_SHA:-local}
     container_name: bernstein-demo
     restart: unless-stopped
+    # Reap orphaned Git and shell processes before they fill the PID limit.
+    init: true
     entrypoint: ["/bin/sh", "/opt/bernstein-demo/entrypoint.sh"]
     command: []
     ports:
