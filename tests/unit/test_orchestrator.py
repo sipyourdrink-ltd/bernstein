@@ -6885,6 +6885,232 @@ class TestSelfStopOrderingDrain:
         )
         return _build_orchestrator(tmp_path, transport, config=cfg)
 
+    @pytest.mark.parametrize("passes", [True, False])
+    def test_refetch_records_each_verdict_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, passes: bool
+    ) -> None:
+        """The final refetch repeats an earlier result and adds a newly done task."""
+        monkeypatch.setenv("BERNSTEIN_QUIESCENCE_SETTLE_S", "0")
+        monkeypatch.setenv("BERNSTEIN_JANITOR_REOPEN_MAX", "0")
+        early = _task_as_dict(_make_task(id="early", status="done"))
+        late = _task_as_dict(_make_task(id="late", status="done"))
+        late["completion_signals"] = [{"type": "path_exists", "value": "result.txt"}]
+        if passes:
+            (tmp_path / "result.txt").write_text("done")
+        failed = _task_as_dict(_make_task(id="failed", status="failed"))
+        initial = iter([[early]])
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path == "/tasks":
+                return _tasks_response(request.url, next(initial, [early, late, failed]))
+            if request.method == "POST" and request.url.path == "/tasks/late/fail":
+                late["status"] = "failed"
+            return httpx.Response(200, json={})
+
+        cfg = OrchestratorConfig(server_url="http://testserver", evolve_mode=False, evolution_enabled=False)
+        orch = _build_orchestrator(tmp_path, httpx.MockTransport(handler), config=cfg)
+        result = orch.tick()
+
+        expected = ["early", "late"] if passes else ["early"]
+        assert result.verified == expected
+        assert [tid for tid, _ in result.verification_failures] == ([] if passes else ["late"])
+        events = [json.loads(line) for line in orch._recorder.path.read_text().splitlines()]
+        assert [e["task_id"] for e in events if e["event"] == "task_completed"] == expected
+        failures = [(e["task_id"], e["failed_signals"]) for e in events if e["event"] == "task_verification_failed"]
+        assert failures == result.verification_failures
+        if not passes:
+            assert "result.txt" in failures[0][1][0]
+        assert "failed" in orch._processed_done_tasks
+
+    @pytest.mark.parametrize(
+        ("case", "action", "failure"),
+        [
+            ("gate_error", "reopen", "verification_gate_exception"),
+            ("merge_reopen", "reopen", "merge_back_failed"),
+            ("merge_exhausted", "fail", "merge_back_failed"),
+            ("merge_success", "close", None),
+            ("review", None, None),
+        ],
+    )
+    def test_late_completion_waits_for_verification_and_merge(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, action: str | None, failure: str | None
+    ) -> None:
+        """A provisional pass must not survive an interrupted gate or a rejected merge."""
+        from bernstein.core.git.git_pr import MergeResult
+
+        monkeypatch.setenv("BERNSTEIN_QUIESCENCE_SETTLE_S", "0")
+        monkeypatch.setenv("BERNSTEIN_JANITOR_REOPEN_MAX", "0" if case == "merge_exhausted" else "1")
+        early, accepted, late = [
+            _task_as_dict(_make_task(id=tid, status="done")) for tid in ("early", "accepted", "late")
+        ]
+        first = iter([[early]])
+        posts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path == "/tasks":
+                return _tasks_response(request.url, next(first, [early, accepted, late]))
+            if request.method == "POST" and request.url.path.startswith("/tasks/late/"):
+                posts.append(request.url.path.split("/")[-1])
+                late["status"] = {"reopen": "open", "fail": "failed", "close": "closed"}[posts[-1]]
+            return httpx.Response(200, json={})
+
+        cfg = OrchestratorConfig(server_url="http://testserver", merge_strategy="direct", evolution_enabled=False)
+        orch = _build_orchestrator(tmp_path, httpx.MockTransport(handler), config=cfg)
+        session = AgentSession(id="worker", role="backend", task_ids=["late"], status="dead", exit_code=0)
+        orch._agents[session.id] = session
+        orch._task_to_session["late"] = session.id
+        if case == "gate_error":
+            orch._quality_gate_config = MagicMock()
+            monkeypatch.setattr(orch._gate_coalescer, "run", MagicMock(side_effect=OSError("unavailable input")))
+        if case == "review":
+            orch._approval_gate = MagicMock()
+            orch._approval_gate.evaluate.return_value = SimpleNamespace(approved=False, rejected=False)
+        merge = MergeResult(success=case == "merge_success", conflicting_files=[])
+        with (
+            patch.object(orch._spawner, "reap_completed_agent", return_value=merge) as reap,
+            patch.object(orch._spawner, "cleanup_worktree"),
+        ):
+            result = orch.tick()
+
+        expected = ["early", "accepted"] if failure else ["early", "accepted", "late"]
+        assert result.verified == expected
+        assert result.verification_failures == ([("late", [failure])] if failure else [])
+        assert posts == ([action] if action else [])
+        assert reap.call_count == (0 if case == "gate_error" else 1)
+        events = [json.loads(line) for line in orch._recorder.path.read_text().splitlines()]
+        assert [e["task_id"] for e in events if e["event"] == "task_completed"] == expected
+        assert [e["task_id"] for e in events if e["event"] == "task_merged"] == (["late"] if action == "close" else [])
+        assert [e["failed_signals"] for e in events if e["event"] == "task_verification_failed"] == (
+            [[failure]] if failure else []
+        )
+
+    @pytest.mark.parametrize("case", ["fail", "reopen", "approved", "held"])
+    @pytest.mark.parametrize("marker", [False, True])
+    def test_active_verification_interruption_reaps_without_merging(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, marker: bool
+    ) -> None:
+        """A marker arriving during verification cannot turn a failed check into a merge."""
+        from bernstein.core.agents import agent_lifecycle
+        from bernstein.core.git.git_pr import MergeResult
+        from bernstein.core.quality.quality_gates import QualityGatesConfig
+        from bernstein.core.tasks import task_lifecycle
+
+        interrupted = case in {"fail", "reopen"}
+        action = {"fail": "fail", "reopen": "reopen", "approved": "close", "held": None}[case]
+        monkeypatch.setenv("BERNSTEIN_JANITOR_REOPEN_MAX", "0" if case == "fail" else "1")
+        monkeypatch.setenv("BERNSTEIN_QUIESCENCE_SETTLE_S", "0")
+        early, active = [_task_as_dict(_make_task(id=tid, status="done", max_retries=0)) for tid in ("early", "active")]
+        posts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path == "/tasks":
+                return _tasks_response(request.url, [early, active])
+            if request.method == "POST" and request.url.path.startswith("/tasks/active/"):
+                posts.append(request.url.path.split("/")[-1])
+                active["status"] = {"reopen": "open", "fail": "failed", "close": "closed"}[posts[-1]]
+            return httpx.Response(200, json={})
+
+        cfg = OrchestratorConfig(
+            server_url="http://testserver", merge_strategy="direct", evolve_mode=False, evolution_enabled=False
+        )
+        orch = _build_orchestrator(tmp_path, httpx.MockTransport(handler), config=cfg)
+        session = AgentSession(
+            id="active-worker", role="backend", task_ids=["active"], status="working", isolation="worktree", pid=4242
+        )
+        orch._agents[session.id] = session
+        orch._task_to_session["active"] = session.id
+        assert orch._spawner.check_alive(session)
+        orch._quality_gate_config = QualityGatesConfig(enabled=True)
+        order: list[str] = []
+
+        def gate_result(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+            order.append("gate")
+            if marker:
+                completed = tmp_path / ".sdd" / "runtime" / "completed" / session.id
+                completed.parent.mkdir(parents=True, exist_ok=True)
+                completed.write_text("finished")
+            if interrupted:
+                raise TimeoutError("verification unavailable")
+            return SimpleNamespace(passed=True, gate_results=[])
+
+        monkeypatch.setattr(orch._gate_coalescer, "run", gate_result)
+        if case == "held":
+            orch._approval_gate = MagicMock()
+            orch._approval_gate.evaluate.return_value = SimpleNamespace(approved=False, rejected=False)
+        worktree = tmp_path / "synthetic-worker"
+        worktree.mkdir()
+        no_git = MagicMock()
+        no_git.run.return_value.returncode = 1
+
+        def reap_result(_session: AgentSession, *, skip_merge: bool, defer_cleanup: bool) -> MergeResult | None:
+            order.append("reap" if skip_merge else "merge")
+            return None if skip_merge else MergeResult(success=True, conflicting_files=[])
+
+        try:
+            with (
+                patch.object(orch._spawner, "get_worktree_path", return_value=worktree),
+                patch.object(orch._spawner, "reap_completed_agent", side_effect=reap_result) as reap,
+                patch.object(orch._spawner, "cleanup_worktree") as cleanup,
+                patch.object(orch._spawner, "kill", side_effect=lambda s: setattr(s, "status", "dead")),
+                patch.object(agent_lifecycle, "subprocess", no_git),
+                patch.object(agent_lifecycle, "_capture_salvage_diff"),
+                patch.object(task_lifecycle, "_capture_review_diff"),
+                patch.object(task_lifecycle, "_get_git_diff_line_count_in_worktree", return_value=1),
+                patch.object(task_lifecycle, "_create_approval_pr"),
+            ):
+                result = orch.tick()
+
+            assert order == ["gate", "merge" if case == "approved" else "reap"]
+            assert posts == ([action] if action else [])
+            assert result.verified == (["early"] if interrupted else ["early", "active"])
+            assert result.verification_failures == (
+                [("active", ["verification_gate_exception"])] if interrupted else []
+            )
+            rows = [json.loads(line) for line in orch._recorder.path.read_text().splitlines()]
+            events = [
+                (row["event"], row["task_id"])
+                for row in rows
+                if row["event"] in {"task_completed", "task_merged", "task_verification_failed"}
+            ]
+            assert events.count(("task_completed", "early")) == 1
+            assert events.count(("task_completed", "active")) == (0 if interrupted else 1)
+            assert events.count(("task_merged", "active")) == (1 if case == "approved" else 0)
+            assert reap.call_count == 1
+            assert reap.call_args.kwargs["skip_merge"] is (case != "approved")
+            assert session.status == "dead"
+            if interrupted:
+                assert reap.call_args.kwargs["defer_cleanup"] is True
+                cleanup.assert_not_called()
+        finally:
+            orch._executor.shutdown(wait=True, cancel_futures=True)
+            orch._client.close()
+
+    def test_failed_refetch_does_not_retry_a_verdict_on_a_stale_snapshot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Reopening clears the processed marker, but the old done row is still stale."""
+        monkeypatch.setenv("BERNSTEIN_QUIESCENCE_SETTLE_S", "0")
+        monkeypatch.setenv("BERNSTEIN_JANITOR_REOPEN_MAX", "1")
+        task = _task_as_dict(_make_task(id="retry", status="done"))
+        task["completion_signals"] = [{"type": "path_exists", "value": "missing.txt"}]
+        reopens: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path == "/tasks":
+                if reopens:
+                    return httpx.Response(503)
+                return _tasks_response(request.url, [task])
+            if request.method == "POST" and request.url.path == "/tasks/retry/reopen":
+                reopens.append(request.url.path)
+            return httpx.Response(200, json={})
+
+        cfg = OrchestratorConfig(server_url="http://testserver", evolve_mode=False, evolution_enabled=False)
+        orch = _build_orchestrator(tmp_path, httpx.MockTransport(handler), config=cfg)
+        result = orch.tick()
+
+        assert [tid for tid, _ in result.verification_failures] == ["retry"]
+        assert reopens == ["/tasks/retry/reopen"]
+
     def test_summary_defers_when_post_complete_chain_not_yet_run(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

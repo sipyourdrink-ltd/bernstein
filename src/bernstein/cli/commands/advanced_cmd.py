@@ -2400,7 +2400,7 @@ def _replay_find_run_dirs(runs_dir: Path) -> list[Path]:
 
     def _has_journal(d: Path) -> bool:
         journal = contained_run_journal(runs_dir, d.name, _REPLAY_JSONL)
-        return journal is not None and journal.exists()
+        return journal is not None and journal.is_file()
 
     return sorted(
         (d for d in runs_dir.iterdir() if d.is_dir() and _has_journal(d)),
@@ -2447,14 +2447,24 @@ def _replay_list_runs(runs_dir: Path) -> None:
     console.print(table)
 
 
-def _replay_resolve_latest(runs_dir: Path) -> str:
-    """Resolve 'latest' to the most recent run ID or exit."""
+def _replay_resolve_latest(runs_dir: Path, *, as_json: bool) -> str:
+    """Prefer orchestration runs over task checkpoints, as the demo does."""
     run_dirs = _replay_find_run_dirs(runs_dir)
     if not run_dirs:
-        console.print("[red]No replay logs found.[/red]")
-        raise SystemExit(1)
-    latest = run_dirs[0].name
-    console.print(f"[dim]Replaying latest run:[/dim] {latest}")
+        from bernstein.cli.commands.replay_cmd import _fail
+
+        raise SystemExit(
+            _fail(
+                as_json=as_json,
+                error="journal_not_found",
+                prose="[red]No replay logs found.[/red]",
+                detail="No replay logs found.",
+                code=1,
+            )
+        )
+    latest = next((d.name for d in run_dirs if not d.name.startswith("task-")), run_dirs[0].name)
+    if not as_json:
+        console.print(f"[dim]Replaying latest run:[/dim] {latest}")
     return latest
 
 
@@ -2553,11 +2563,7 @@ def _replay_run_impl(
         _replay_list_runs(runs_dir)
         return
 
-    # Resolve "latest"
-    if run_id == "latest":
-        run_id = _replay_resolve_latest(runs_dir)
-
-    replay_path = _resolve_journal_path(run_id, runs_dir)
+    run_id, replay_path = _resolve_run_journal(run_id, runs_dir, as_json=as_json)
     if not replay_path.exists():
         console.print(f"[red]Replay log not found:[/red] {replay_path}")
         console.print("[dim]Use 'bernstein replay list' to see available runs.[/dim]")
@@ -2678,16 +2684,16 @@ def _replay_run_impl(
     console.print("[dim]This fingerprint proves the exact sequence of events in this run.[/dim]")
 
 
-def _resolve_journal_path(run_id: str, runs_dir: Path) -> Path:
-    """Resolve a run id (or ``latest``) to its canonical journal path.
+def _resolve_run_journal(run_id: str, runs_dir: Path, *, as_json: bool) -> tuple[str, Path]:
+    """Resolve the ID and journal together so the seal and output refer to the same run.
 
     Contained under ``runs_dir``: the id reaches here straight from argv.
     """
     from bernstein.core.security.path_containment import contained_path
 
     if run_id == "latest":
-        run_id = _replay_resolve_latest(runs_dir)
-    return contained_path(runs_dir, run_id, _REPLAY_JSONL, label="run id")
+        run_id = _replay_resolve_latest(runs_dir, as_json=as_json)
+    return run_id, contained_path(runs_dir, run_id, _REPLAY_JSONL, label="run id")
 
 
 def _replay_sealed_journal_head(*, run_id: str, sdd_dir: str) -> str | None:
@@ -2725,13 +2731,12 @@ def _replay_verify_journal(*, run_id: str, sdd_dir: str, as_json: bool) -> None:
     from bernstein.core.replay.journal import JournalIdentityStatus, JournalSeal, verify_journal
 
     runs_dir = Path(sdd_dir) / "runs"
-    journal_path = _resolve_journal_path(run_id, runs_dir)
+    run_id, journal_path = _resolve_run_journal(run_id, runs_dir, as_json=as_json)
     if not journal_path.exists():
         console.print(f"[red]Journal not found:[/red] {journal_path}")
         raise SystemExit(1)
 
-    resolved_run_id = _replay_resolve_latest(runs_dir) if run_id == "latest" else run_id
-    sealed_head = _replay_sealed_journal_head(run_id=resolved_run_id, sdd_dir=sdd_dir)
+    sealed_head = _replay_sealed_journal_head(run_id=run_id, sdd_dir=sdd_dir)
     seal = None
     if sealed_head is not None:
         # The seal records only the head (in the spine entry's step_id), not
@@ -2905,7 +2910,7 @@ def _replay_rederive(*, run_id: str, sdd_dir: str, as_json: bool) -> None:
     )
 
     runs_dir = Path(sdd_dir) / "runs"
-    journal_path = _resolve_journal_path(run_id, runs_dir)
+    run_id, journal_path = _resolve_run_journal(run_id, runs_dir, as_json=as_json)
     if not journal_path.exists():
         if as_json:
             console.print_json(
@@ -2963,7 +2968,7 @@ def _replay_from_step(*, run_id: str, sdd_dir: str, from_step: int, as_json: boo
     from bernstein.core.replay.journal import rebuild_state
 
     runs_dir = Path(sdd_dir) / "runs"
-    journal_path = _resolve_journal_path(run_id, runs_dir)
+    run_id, journal_path = _resolve_run_journal(run_id, runs_dir, as_json=as_json)
     if not journal_path.exists():
         console.print(f"[red]Journal not found:[/red] {journal_path}")
         raise SystemExit(1)

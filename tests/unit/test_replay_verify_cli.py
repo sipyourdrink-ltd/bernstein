@@ -47,6 +47,55 @@ def _sealed_journal(sdd_dir: Path, run_id: str) -> EventJournal:
     return journal
 
 
+def test_latest_verifies_newest_run_and_its_seal_instead_of_a_task_checkpoint(tmp_path: Path) -> None:
+    sdd_dir = tmp_path / ".sdd"
+    latest = "20261214-103006"
+    _sealed_journal(sdd_dir, latest)
+    _make_journal(sdd_dir, "20261213-160000")
+    EventJournal("task-abc", sdd_dir).record("retry.checkpoint", task_id="abc")
+    args = ["latest", "--sdd-dir", str(sdd_dir), "--verify"]
+
+    result = CliRunner().invoke(replay_cmd, [*args, "--as-json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["run_id"] == latest
+    assert payload["count"] == 4
+    assert payload["identity"] == "verified"
+
+    text = CliRunner().invoke(replay_cmd, args)
+    assert text.exit_code == 0, text.output
+    assert text.output.count("Replaying latest run:") == 1
+    assert f"CHAIN INTACT for {latest}" in text.output
+
+
+@pytest.mark.parametrize("target", ["latest", "task-abc"])
+def test_latest_falls_back_to_task_journals_and_explicit_ids_still_work(tmp_path: Path, target: str) -> None:
+    sdd_dir = tmp_path / ".sdd"
+    for name in ("task-xyz", "task-abc"):
+        EventJournal(name, sdd_dir).record("retry.checkpoint", task_id=name)
+    result = CliRunner().invoke(replay_cmd, [target, "--sdd-dir", str(sdd_dir), "--as-json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    expected = "task-xyz" if target == "latest" else target
+    assert payload["run_id"] == expected
+    assert [event["task_id"] for event in payload["events"]] == [expected]
+
+
+def test_latest_from_step_emits_just_the_rebuilt_state(tmp_path: Path) -> None:
+    sdd_dir = tmp_path / ".sdd"
+    _make_journal(sdd_dir, "20261214-103006")
+    EventJournal("task-abc", sdd_dir).record("retry.checkpoint", task_id="abc")
+    result = CliRunner().invoke(replay_cmd, ["latest", "--sdd-dir", str(sdd_dir), "--from-step", "3", "--as-json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["step_count"] == 3
+
+
+def test_latest_without_a_journal_returns_a_json_error(tmp_path: Path) -> None:
+    result = CliRunner().invoke(replay_cmd, ["latest", "--sdd-dir", str(tmp_path), "--verify", "--as-json"])
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.output)["error"] == "journal_not_found"
+
+
 def test_verify_reports_chain_consistency_without_overclaiming_identity(tmp_path: Path) -> None:
     """An unsealed journal reports an intact chain and unverifiable identity."""
     sdd_dir = tmp_path / ".sdd"
