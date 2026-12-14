@@ -81,6 +81,30 @@ def test_task_quota_sits_above_the_reset_threshold(tmp_path: Path, monkeypatch: 
     assert not manager.check_quota(DEFAULT_TENANT_ID, cap)[0]
 
 
+@pytest.mark.parametrize("reset_after_s", [21_600, 43_200])
+def test_run_wait_covers_the_configured_reset_window(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reset_after_s: int
+) -> None:
+    monkeypatch.setenv("DEMO_RESET_AFTER_S", str(reset_after_s))
+    module = _load(monkeypatch, tmp_path / "demo")
+    child = _FakeRun(None)
+    commands: list[list[str]] = []
+
+    def popen(cmd: list[str], **_kwargs: object) -> _FakeRun:
+        commands.append(cmd)
+        return child
+
+    monkeypatch.setattr(module, "fleet_config", lambda: tmp_path / "fleet.yaml")
+    monkeypatch.setattr(module, "healthy", lambda: True)
+    monkeypatch.setattr(module.subprocess, "Popen", popen)
+
+    assert module.start_run() is child
+    (cmd,) = commands
+    assert "--quiet" in cmd
+    assert "--wait" in cmd, "quiet mode otherwise stops waiting after one hour"
+    assert int(cmd[cmd.index("--wait") + 1]) > reset_after_s + 120
+
+
 def test_supervisor_restarts_the_container_when_the_run_process_exits(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

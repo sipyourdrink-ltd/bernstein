@@ -94,8 +94,11 @@ Run the Vitest and Testing Library component tests with
 `cd web && npm run test:components`.
 
 The Playwright smoke starts a real GUI server in a temporary project and
-exercises the shipped bundle, including token recovery and task cancellation
-with backend readback. From the repository root, install Chromium and run it:
+exercises the shipped bundle, including token recovery, task cancellation
+with backend readback and the phone layout. It checks all routes at 375 px,
+then checks task titles and drawer controls at 320, 390 and 768 px.
+From the repository root, install
+Chromium and run it:
 
 ```bash
 uv run --locked --extra gui python -m playwright install chromium

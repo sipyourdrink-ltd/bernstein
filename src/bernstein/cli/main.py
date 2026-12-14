@@ -922,6 +922,8 @@ def cli(
         # Bot-added: drift autofix (regen_contract_drift.py)
         refresh_cache=False,
         force_fresh=force_fresh,
+        # Bot-added: drift autofix (regen_contract_drift.py)
+        open_ui=False,
     )
 
 

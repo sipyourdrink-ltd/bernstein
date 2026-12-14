@@ -19,22 +19,22 @@ If `bernstein --version` doesn't work yet, finish the [install page](install.md)
 
 This walkthrough uses a CLI coding agent; Bernstein also supports other adapter types. See the [adapter catalog](../adapters/index.md) for the other options.
 
-Install and sign in to one worker. For example, if your Claude account includes Claude Code access, run:
+To try Bernstein without a provider account, [run the local demo](#try-the-demo-first-no-api-key-needed).
+For the project walkthrough, install and sign in to one worker. The example
+configuration in Step 3 uses Codex with an eligible account.
 
 ```bash
-npm install -g @anthropic-ai/claude-code
-claude auth login
+npm install -g @openai/codex
+codex login
 ```
 
-Other worker installs:
+If you prefer a different worker, change `cli` and `model` in Step 3 to match it.
 
-```bash
-npm install -g @openai/codex          # Codex CLI (OpenAI)
-npm install -g @google/gemini-cli     # Gemini CLI (Google)
-pip install aider-chat                # Aider (any provider)
-```
+- For Claude Code, run `npm install -g @anthropic-ai/claude-code` and `claude auth login` with an eligible account.
+- For Gemini CLI, run `npm install -g @google/gemini-cli`.
+- For Aider, run `pip install aider-chat`.
 
-For Codex, run `codex login` to use your eligible account. API billing is a separate option: configure the provider key for the worker you selected. To try a local fixture without a provider account, see **Try the demo first** below.
+For separate API billing, configure the provider key for the worker you selected.
 
 ---
 
@@ -87,10 +87,16 @@ A minimal `bernstein.yaml` looks like:
 ```yaml
 goal: "Add a hello() function to src/greeting.py that returns Hello, world!"
 cli: codex                      # choose the worker you installed and signed in to
-model: gpt-5.4                  # use a model supported by the chosen worker
+model: gpt-6.2-sol              # use a model available in your signed-in Codex CLI
 internal_llm_provider: none     # leave optional internal LLM calls disabled
-budget: 5                       # run budget cap (numeric limit)
 ```
+
+Before running this example, open `codex` and use `/model` to confirm that the
+configured model is available to your account. Replace `model` with an available
+model ID if needed; see the [Codex model guide](https://developers.openai.com/codex/models/).
+Real worker calls consume your provider's quota or incur its charges. Bernstein's
+recorded spend can be incomplete for models without pricing metadata, so it is
+not a guarantee of a provider spending limit.
 
 `cli` selects the installed coding agent used for worker tasks. The separate
 `internal_llm_provider` setting configures Bernstein's internal LLM calls, such as
@@ -195,15 +201,22 @@ journal), and re-run `bernstein verify receipt` against the modified copy — it
 
 ## Try the demo first (no API key needed)
 
+> **Preview:** Windows native verification is still pending. The recorded
+> `UnicodeEncodeError` on legacy code-page consoles needs a native end-to-end
+> check; the Linux mock demo does not validate that platform. See the
+> [feature matrix](../reference/FEATURE_MATRIX.md) for the remaining limitations.
+
 If you do not have an API key or CLI agent set up, run the zero-config demo instead. It creates a
 temp Flask app with 4 intentional bugs and runs **mock** agents to fix them — no external provider
 calls.
 
 ```bash
-bernstein demo            # mock agents (about a minute)
-bernstein demo --dry-run  # preview the plan without spawning
-bernstein demo --real     # use real agents (requires an authenticated CLI agent)
+bernstein demo
 ```
+
+Use `bernstein demo --dry-run` to preview the plan without starting agents.
+Only use `bernstein demo --real` if you want to run an authenticated CLI
+agent and accept any provider charges.
 
 At the end of `bernstein demo`, copy the printed `cd <project-dir>`, `openssl`, `bernstein verify run`,
 and `bernstein verify receipt` commands to sign and verify your own demo run receipt offline.
@@ -223,13 +236,12 @@ Summary and exit contract:
 This is the fastest way to see the orchestrator move tasks through the lifecycle and produce an
 offline-verifiable receipt without configuring a provider.
 
-> **Preview.** Two known first-run failures: a cold run can exceed the task-server
-> readiness budget and exit 1 (tracked from
-> [#3825](https://github.com/sipyourdrink-ltd/bernstein/issues/3825)), and on a
-> Windows console using a legacy code page the command aborts with a
-> `UnicodeEncodeError` on the first `✓` it prints
-> ([#3901](https://github.com/sipyourdrink-ltd/bernstein/issues/3901)). A second
-> run on a warm cache starts in under a second.
+> **If startup times out:** a cold run can exceed the task-server readiness
+> budget and exit 1 (tracked from
+> [#3825](https://github.com/sipyourdrink-ltd/bernstein/issues/3825)). Read the
+> reported startup error and retry after any previous process has stopped.
+> If the failure repeats, inspect the logs before trying again; startup time
+> depends on the environment.
 
 ---
 

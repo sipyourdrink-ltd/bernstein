@@ -42,6 +42,8 @@ BASE = f"http://127.0.0.1:{PORT}"
 MIN_QUEUED = int(os.environ.get("DEMO_MIN_QUEUED", "1"))
 MAX_TASKS = int(os.environ.get("DEMO_MAX_TASKS", "400"))
 RESET_AFTER_S = int(os.environ.get("DEMO_RESET_AFTER_S", str(6 * 3600)))
+# Let the supervisor finish startup and shut down before the CLI wait expires.
+RUN_WAIT_GRACE_S = 300
 TICK_S = float(os.environ.get("DEMO_TICK_S", "4"))
 TOKEN = os.environ.get("DEMO_WRITER_TOKEN") or secrets.token_urlsafe(32)
 # The task server answers POST /tasks with 429 once a tenant holds
@@ -338,7 +340,19 @@ def start_run() -> subprocess.Popen[bytes]:
     """Start ``bernstein run`` (it stays in the foreground) and wait for /health."""
     env = _env()
     env["BERNSTEIN_FLEET_CONFIG"] = str(fleet_config())
-    cmd = ["bernstein", "run", "--idle", "--auto-approve", "--quiet", "--remote", "--port", str(PORT), "plan.yaml"]
+    cmd = [
+        "bernstein",
+        "run",
+        "--idle",
+        "--auto-approve",
+        "--quiet",
+        "--wait",
+        str(RESET_AFTER_S + RUN_WAIT_GRACE_S),
+        "--remote",
+        "--port",
+        str(PORT),
+        "plan.yaml",
+    ]
     log("starting: " + " ".join(cmd))
     proc = subprocess.Popen(cmd, cwd=WORKDIR, env=env)
     deadline = time.monotonic() + 120

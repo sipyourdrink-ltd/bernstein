@@ -23,7 +23,7 @@ demo.example.org {
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
 		Cross-Origin-Opener-Policy "same-origin"
-		Content-Security-Policy "default-src 'self'; script-src 'self' 'sha256-lF3NBI5F6ThJ4kaqcVaRrbA52wQX6MiNag2jRKI3jIQ=' 'sha256-R+ot1ZPbAVdZRsUj7FDal0kUdgQ8uxafLLWEf0S+M/k='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'sha256-5rjmY63yrMIxbpm9vsQa8u4sHWMFhhL5Eouglh0t9R8=' 'sha256-R+ot1ZPbAVdZRsUj7FDal0kUdgQ8uxafLLWEf0S+M/k='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
 		-Server
 		-Via
 		defer

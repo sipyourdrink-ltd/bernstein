@@ -27,12 +27,17 @@ provider key.
 3. Starts `bernstein run --idle` with the read-only guard on. The mock adapter
    sleeps for `BERNSTEIN_MOCK_IDLE_MIN_S`-`BERNSTEIN_MOCK_IDLE_MAX_S` seconds
    and commits one note file per task, so merges, diffs and the review board
-   have real content.
+   have real content. The CLI wait is `DEMO_RESET_AFTER_S` plus five minutes
+   for startup and shutdown, so the supervisor controls the timed reset.
 4. Keeps one task queued (`DEMO_MIN_QUEUED`) so the run does not end when the
    plan drains. Three consecutive HTTP 429 responses during feeding trigger
    a fresh board. A successful feed or any other feed error clears the count.
 
 Every title, note, approval and cost figure is invented for the demo.
+
+Compose runs Docker's init as PID 1. It forwards signals to the supervisor
+and reaps orphaned Git and shell processes. Without it, zombies can fill
+the 512 PID slots while the HTTP server still answers `/health`.
 
 ## Run it
 
@@ -57,8 +62,10 @@ docker network create --subnet 10.254.253.208/28 \
 
 `update.sh` fetches the branch (default `main`) and deploys the newest
 first-parent commit, looking back at most `BERNSTEIN_DEMO_CI_LOOKBACK` (10)
-commits, whose `CI gate` check run succeeded (public GitHub API; set
-`GITHUB_TOKEN` to raise the rate limit). It tags the image
+commits, whose `CI gate` check run succeeded. The public GitHub API check
+works without a token, including on Bash 3.2. Set `GITHUB_TOKEN` only if you
+need a higher rate limit. If none of the checked commits has a passing
+gate, the running build stays in place. The script tags the image
 `bernstein-demo-ui:<sha>` and swaps the container. If the new build does not
 pass `/health` within two minutes, the previous image is started again. A tip
 without `docker/demo-ui/` is skipped and the running build stays. Run it from
