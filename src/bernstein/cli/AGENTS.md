@@ -9,7 +9,7 @@ The top-level `bernstein` command (`pyproject.toml` `[project.scripts]` maps it 
 | `main.py` | Root click group; registers top-level commands and groups. Nested subcommands are registered on their parent group |
 | `commands/` | Command and group implementations |
 | `helpers.py` | Shared console and utility helpers |
-| `run_cmd.py`, `run_bootstrap.py`, `run_confirm.py` | `bernstein run` entry, startup and confirmation. For locally owned foreground runs, `--wait` checks the journal for `run_completed` and waits for any pending finalization |
+| `run_cmd.py`, `run_bootstrap.py`, `run_preflight.py` | `bernstein run` entry, confirmation and final output. For locally owned foreground runs, `--wait` checks the journal for `run_completed` and waits for any pending finalization |
 | `commands/resume_cmd.py` | `bernstein resume` derives the request ID from the task and checkpoint digest. Only a `resumed` dispatch status sets `runtime_acknowledged` |
 | `commands/acp_cmd.py` | `bernstein acp serve` defaults to stdio with an embedded workspace runner unless a task server URL is configured |
 | `commands/advanced_cmd.py`, `commands/status_cmd.py` | The `doctor` group delegates standard diagnostics to the status module. `--unattended` uses the spawner environment for adapter, last-green, version and auth probes. Repairs require `--fix` |
@@ -36,4 +36,4 @@ The top-level `bernstein` command (`pyproject.toml` `[project.scripts]` maps it 
 
 Single files only, e.g. `uv run pytest tests/unit/test_agents_md_cmd.py -x -q`; most commands have a matching `test_<name>_cmd.py` under `tests/unit/`, and newer ones sit under `tests/unit/cli/`.
 
-<!-- Reviewed 2026-12-14 against main 22391d280f82. -->
+<!-- Reviewed 2026-12-14 against main b6a78d61f45f. -->

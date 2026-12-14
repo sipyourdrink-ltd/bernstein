@@ -25,7 +25,7 @@ uv run python scripts/run_tests.py --affected origin/main  # only tests the chan
 - `unit/test_token_orphans.py` fails on caller-less `core/tokens/` modules; `KNOWN_ORPHANS_TOKENS` only shrinks.
 - `unit/test_orphan_security_modules.py` is the same ratchet for `core/security/`; each `KNOWN_ORPHAN_REASONS` entry needs a machine-checkable `#NNNN` or `remove-by:YYYY-MM-DD` (#5505).
 - `unit/test_context_staleness.py` loads the checker via importlib and tests history-dependent behavior in synthetic Git repositories.
-- A file with no executed tests (all skipped, or nothing collected) is reported as `no-tests`, totalled apart from `passed`; it stays non-fatal.
+- When pytest skips every test or collects none, `scripts/run_tests.py` reports `no-tests` separately from passes without failing the run. In CI, `scripts/check_empty_test_modules.py` rejects modules it finds empty unless they are on its allowlist.
 
 ## Gotchas
 
@@ -33,4 +33,4 @@ uv run python scripts/run_tests.py --affected origin/main  # only tests the chan
 - A change under `src/`, `scripts/`, `tests/` or `.github/workflows/` with an empty affected set fails closed, except changes confined to `contract/`, `property/` or `snapshot/` (covered by full jobs), or deleted test files.
 - Live adapter conformance tests are opt-in via the `--live` flag registered in `conftest.py`.
 
-<!-- Reviewed 2026-12-14 against main 22391d280f82. -->
+<!-- Reviewed 2026-12-14 against main b6a78d61f45f. -->

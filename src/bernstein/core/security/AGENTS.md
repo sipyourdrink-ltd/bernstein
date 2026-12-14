@@ -8,7 +8,7 @@ The HMAC-chained audit log, Ed25519 install identity, and approval / policy enfo
 |---|---|
 | `audit.py` | Immutable HMAC-chained audit log; daily JSONL rotation; chain crosses file boundaries |
 | `audit_chain.py` | `AuditChainStore` facade plus the `EVENT_*` type constants; the three `mcp.*` signing-gate events are shape-checked on write and a malformed one raises (#6913) |
-| `audit_receipt.py`, `result_receipt_bundle.py` | Offline verification of chain-range receipts (COSE, in-toto or transparency proofs) and result bundles (DSSE) |
+| `audit_receipt.py`, `result_receipt_bundle.py` | Offline-verifiable chain-range receipts (COSE, in-toto or transparency proofs) and DSSE result bundles |
 | `agent_card_keystore.py` | Persistent Ed25519 keystore for A2A agent-card signing |
 | `intent_capsule.py`, `approval_decision.py` | Signed goals with drift escalation and authenticated task approval records bound to a request nonce |
 | `sigstore_attestation.py` | Rekor attestation with a local Ed25519 fallback; verifies local bundles |
@@ -37,4 +37,4 @@ The HMAC-chained audit log, Ed25519 install identity, and approval / policy enfo
 
 Single files only: `uv run pytest tests/unit/test_audit.py -x -q`.
 
-<!-- Reviewed 2026-12-14 against main 22391d280f82. -->
+<!-- Reviewed 2026-12-14 against main b6a78d61f45f. -->

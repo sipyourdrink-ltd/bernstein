@@ -29,11 +29,11 @@ Per-artifact provenance in two layers: Lineage v1 (Sigstore-style transparency l
 - The spine's HMAC tag uses a per-store key derived from the audit-chain master key with HKDF-SHA256 (`../security/key_derivation.py`): v2 MACs the derived key over a domain-tagged preimage, v1 keeps the raw key untagged. `../security/audit.py`'s key rules apply.
 - A new `LineageEntry` field must be optional, default `None`, dropped from `_canonical_body` when `None`, and read back in `_entry_from_dict` (cf. `attachment_digests`) - that is what keeps every historical entry's bytes, HMAC and JWS valid.
 - `parent_hashes` is the artefact's ancestry only: tip projection reads two or more as a *fork merge*, so other inputs need their own field.
-- Appends preserve the profile in `spine.head`. A new spine inherits the first nonempty journal row's `hash_profile`. Standalone spines default to `py-json-v1` unless `jcs-v2` is requested. Writers reject conflicts and `verify()` rejects unknown profiles. Keep existing hash formats stable.
+- Appends preserve the profile in `spine.head`. A new spine inherits the first nonempty journal row's `hash_profile`. Standalone spines default to `py-json-v1` unless `jcs-v2` is requested. Writers reject conflicts and `verify()` rejects unknown profiles. Add a profile; never change what an existing one hashes.
 - Design rationale: `docs/decisions/009-lineage-v1.md`.
 
 ## Testing
 
 Single files only, e.g. `uv run pytest tests/unit/test_lineage_record.py -x -q`; the `test_lineage_*.py` files cover entries, stores, signing, and gates. Merge recording is tested against real git repositories, not a stub - what it asserts is that a row's `content_hash` is the blob git stored (`tests/unit/lineage/test_merge_provenance.py`).
 
-<!-- Reviewed 2026-12-14 against main 22391d280f82. -->
+<!-- Reviewed 2026-12-14 against main b6a78d61f45f. -->

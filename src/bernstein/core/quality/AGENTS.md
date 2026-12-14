@@ -22,7 +22,7 @@ The verification layer between a worker's diff and merge or human review: a conf
 
 ## Invariants
 
-- Pipeline steps require a dispatchable name in `VALID_GATE_NAMES` or a registered gate plugin (`gate_runner.py`, #6156).
+- Gate names are a closed set: a step name must be in `VALID_GATE_NAMES` or come from a registered gate plugin; anything else is rejected (`gate_runner.py`). A name goes in the set only when `GateRunner` can dispatch it (#6156).
 - The eval bundle (`../../eval/bench/collusion_bundle.py`) calls `run_cross_task_gate` directly. `cross_task_collusion` has no per-task dispatch or live merge admission hook (#5463).
 - Defaults are deliberate: `lint`, `pii_scan`, `dlp_scan`, `run_config` on; `tests`, `type_check`, heavier gates off (`quality_gates.py`). Never flip one as a side effect; `run_config` is a safety invariant (`../config/run_overlay.py`).
 - Blocking vs advisory semantics are per-gate; a new gate declares which. No package-level `__getattr__` re-export magic here (`__init__.py` explains why).
