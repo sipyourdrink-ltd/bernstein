@@ -30,26 +30,19 @@ class ModelUsdPer1MTokens(TypedDict, total=False):
     cache_write: float | None
 
 
-# Per-model input/output pricing per 1M tokens (USD). Keys match substring checks in ``_model_cost``.
-# Updated 2026-05-05 from official API pricing pages - GPT-5.5 added (announced
-# 2026-04-23, generally available in API on 2026-04-24).
+# Updated 2026-05-05 (base table, mirrored in scheduling.price_table).
+# Built-in estimates per million tokens (USD). A substring match can select
+# an older rate or a family default. See docs/operations/cost-optimization.md.
 MODEL_COSTS_PER_1M_TOKENS: dict[str, ModelUsdPer1MTokens] = {
     "haiku": {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25},
-    # claude-sonnet-5 (2026-07-02): Shane's Claude legs now run this model via
-    # a local gateway on the openai_agents path, so it is priced by THIS
-    # table rather than Anthropic's own billing. Introductory launch price
-    # (anthropic.com/news/claude-sonnet-5) is $2/$10 per 1M in/out through
-    # 2026-08-31, reverting to standard $3/$15 (== the generic "sonnet" row
-    # below) on 2026-09-01 - revisit this entry then. MUST precede the bare
-    # "sonnet" row below: substring matching in ``price_model_usage`` takes
-    # the first dict-order match, and "sonnet" is a substring of
-    # "claude-sonnet-5" - without this ordering every claude-sonnet-5 call
-    # would silently price at the wrong (generic sonnet) rate.
+    # Gateway estimate for claude-sonnet-5, distinct from generic "sonnet".
+    # Anthropic made the introductory rate permanent on 2026-08-10.
+    # https://www.anthropic.com/news/claude-sonnet-5
     "claude-sonnet-5": {"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.5},
     "sonnet": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75},
     "opus": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25},
-    # GPT-5.5: launched 2026-04-24 at GPT-5.4 input parity with cheaper
-    # output (per OpenAI pricing page); GPT-5.4 retained as pinned fallback.
+    # The legacy GPT-5.5 estimate differs from Standard API pricing.
+    # https://developers.openai.com/api/docs/models/gpt-5.5
     MODEL_GPT_5_5: {"input": 2.5, "output": 12.0},
     "gpt-5.5-mini": {"input": 0.6, "output": 3.0},
     MODEL_GPT_5_4: {"input": 2.5, "output": 15.0},
@@ -95,9 +88,7 @@ MODEL_COSTS_PER_1M_TOKENS: dict[str, ModelUsdPer1MTokens] = {
     # openai_agents provider path metered spent_usd=0.0 because no entry
     # existed here AND the runner never priced/emitted usage at all - see
     # price_model_usage() below for the fix that makes unpriced models
-    # visible instead of silently vanishing). Keep "minimax-m3" ahead of any
-    # future bare "minimax" stem so substring matching cannot land on the
-    # wrong SKU.
+    # visible instead of silently vanishing).
     #
     # Rates refreshed 2026-07-23 from MiniMax's published API pricing: the
     # earlier entries under-priced both SKUs by half and carried no cache
@@ -154,6 +145,15 @@ def _reset_unpriced_model_warnings() -> None:
     _UNPRICED_MODELS_WARNED.clear()
 
 
+def _pricing_for_model(model: str, prices: dict[str, ModelUsdPer1MTokens] | None = None) -> ModelUsdPer1MTokens | None:
+    """Select the longest matching key, keeping table order for ties."""
+    table = MODEL_COSTS_PER_1M_TOKENS if prices is None else prices
+    name = model.lower()
+    matches = (key for key in table if key in name)
+    key = max(matches, key=len, default=None)
+    return table[key] if key is not None else None
+
+
 def model_has_pricing_entry(model: str) -> bool:
     """Return ``True`` when *model* matches an entry in the pricing table.
 
@@ -163,8 +163,7 @@ def model_has_pricing_entry(model: str) -> bool:
     the word ``unpriced`` for such a name instead of quoting ``$0.00`` as if
     the route were free.
     """
-    model_lower = model.lower()
-    return any(key in model_lower for key in MODEL_COSTS_PER_1M_TOKENS)
+    return _pricing_for_model(model) is not None
 
 
 def model_cost_is_known(model: str) -> bool:
@@ -212,25 +211,18 @@ def price_model_usage(
         A :class:`UsagePriceResult` with the computed cost and whether the
         model had a pricing-table entry.
     """
-    model_lower = model.lower()
-    # Match longest key first so a specific variant (e.g. "gpt-5-mini") wins
-    # over its parent stem ("gpt-5"). Dict-order matching would return the
-    # parent for any variant whose stem is listed first, over-pricing the
-    # variant at the parent rate.
-    for key in sorted(MODEL_COSTS_PER_1M_TOKENS, key=len, reverse=True):
-        pricing = MODEL_COSTS_PER_1M_TOKENS[key]
-        if key in model_lower:
-            cost = (input_tokens / 1_000_000.0) * pricing.get("input", 0.0) + (
-                output_tokens / 1_000_000.0
-            ) * pricing.get("output", 0.0)
-            return UsagePriceResult(
-                model=model,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cost_usd=cost,
-                priced=True,
-                model_call_id=model_call_id,
-            )
+    pricing = _pricing_for_model(model)
+    if pricing is not None:
+        cost = (input_tokens / 1_000_000.0) * pricing.get("input", 0.0)
+        cost += (output_tokens / 1_000_000.0) * pricing.get("output", 0.0)
+        return UsagePriceResult(
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_usd=cost,
+            priced=True,
+            model_call_id=model_call_id,
+        )
     # Warn once per distinct model name per process. A gateway/alias route
     # with no table entry is priced at $0 on every call; without this guard
     # the warning repeats for every call and every cost estimate in a

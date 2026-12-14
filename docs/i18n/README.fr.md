@@ -204,7 +204,7 @@ Utilisez `bernstein govern audit --format json` ou `--format sarif` pour des ré
 `self-conformance-bench-v1` mesure cinq tests de falsification du paquet de résultats, avec des témoins signés et une vérification hors ligne ; voir le [guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### comment ça marche
-<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
+<!-- l10n: en="how it works" hash="sha256:85299c28d3d8" -->
 
 Chaque objectif franchit quatre étapes :
 
@@ -216,6 +216,8 @@ Chaque objectif franchit quatre étapes :
 Pourquoi l'ordonnanceur est en pur Python et quels sont les compromis associés : [pourquoi déterministe](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 La vérification `can_spawn()` du module de suivi des coûts renvoie `False` lorsque les dépenses cumulées après correction atteignent ou dépassent le seuil d’arrêt budgétaire configuré, même si aucun nouveau jeton n’a été signalé. Après un redémarrage, les compteurs de jetons enregistrés ne suffisent pas à reconstituer le coût cumulé exact précédemment déclaré pour une combinaison donnée d’agent, de tâche et de modèle.
+
+Le suivi du budget en temps réel et le lecteur de fichiers `.tokens` utilisent tous deux le tarif propre à `gpt-5.4-mini`.
 
 Lorsqu’un worker exécuté dans le même processus se termine de lui-même, le journal des appels au modèle consigne sa réussite ou son échec et conserve la fin disponible de son journal d’exécution. [Consulter un enregistrement d’appel au modèle](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 

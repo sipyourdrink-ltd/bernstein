@@ -13,6 +13,8 @@ from bernstein.core.cost_tracker import (
     estimate_cost,
 )
 
+from bernstein.core.cost.model_prices import MODEL_COSTS_PER_1M_TOKENS, price_model_usage
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -23,6 +25,49 @@ if TYPE_CHECKING:
 
 
 class TestEstimateCost:
+    @pytest.mark.parametrize("key", MODEL_COSTS_PER_1M_TOKENS)
+    def test_tracker_and_runner_use_the_specific_model_row(self, key: str) -> None:
+        model = f"gateway/{key.upper()}"
+        row = MODEL_COSTS_PER_1M_TOKENS[key]
+        expected = (1_000 * row["input"] + 100 * row["output"]) / 1_000_000
+        assert price_model_usage(model, 1_000, 100).cost_usd == pytest.approx(expected)
+        assert estimate_cost(model, 1_000, 100) == pytest.approx(expected)
+
+    def test_cache_cost_and_savings_use_the_same_variant(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setitem(MODEL_COSTS_PER_1M_TOKENS, "fixture", {"input": 8.0, "cache_read": 1.0})
+        monkeypatch.setitem(
+            MODEL_COSTS_PER_1M_TOKENS, "fixture-mini", {"input": 2.0, "cache_read": 0.0, "cache_write": None}
+        )
+        tracker = CostTracker("cache")
+        tracker.record("a", "t", "fixture-mini", 0, 0, cache_read_tokens=1_000_000, cache_write_tokens=500_000)
+        # A zero rate is free. An absent or null tier uses ordinary input pricing.
+        assert tracker.spent_usd == pytest.approx(1.0)
+        assert tracker.cache_savings_usd() == pytest.approx(2.0)
+
+    def test_specific_sidecar_estimate_survives_late_report_and_restart(self, tmp_path: Path) -> None:
+        from bernstein.core.models import AgentSession, ModelConfig
+
+        from bernstein.core.agents.agent_lifecycle import _read_runner_cost_usd
+
+        model = "gpt-5.4-mini"
+        session = AgentSession(id="a", role="backend", task_ids=["t"], model_config=ModelConfig(model, "high"))
+        runtime = tmp_path / ".sdd" / "runtime"
+        runtime.mkdir(parents=True)
+        (runtime / "a.tokens").write_text('{"ts": 1, "in": 1000, "out": 100}\n', encoding="utf-8")
+        price, tokens_in, tokens_out = _read_runner_cost_usd(tmp_path, session, "t")
+        assert price > 0
+        tracker = CostTracker("live", budget_usd=price * 1.5)
+        args = ("a", "t", model, tokens_in, tokens_out)
+        assert tracker.record_cumulative(*args, runner_sidecar=True) == pytest.approx(price)
+        assert tracker.record_cumulative(*args, total_cost_usd=price, runner_sidecar=True) == 0
+        assert tracker.can_spawn()
+        tracker.save(tmp_path / ".sdd")
+        restored = CostTracker.load(tmp_path / ".sdd", "live")
+        assert restored is not None
+        assert restored.record_cumulative(*args, runner_sidecar=True) == 0
+        assert restored.spent_usd == pytest.approx(price)
+        assert len(restored.usages) == 1
+
     def test_known_model_sonnet(self) -> None:
         cost = estimate_cost("sonnet", input_tokens=1000, output_tokens=1000)
         # sonnet = $3/$15 per 1M tokens => 0.003 + 0.015 = 0.018

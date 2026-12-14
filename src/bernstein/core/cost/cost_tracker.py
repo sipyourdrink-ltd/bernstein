@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 from bernstein.core.cost.cost import _MODEL_COST_USD_PER_1K  # pyright: ignore[reportPrivateUsage]
+from bernstein.core.cost.model_prices import _pricing_for_model  # pyright: ignore[reportPrivateUsage]
 from bernstein.core.cost.principal_attribution import (
     UNATTRIBUTED,
     PrincipalAttribution,
@@ -509,27 +510,20 @@ def estimate_cost(
     Returns:
         Estimated cost in USD.
     """
-    from bernstein.core.cost.cost import MODEL_COSTS_PER_1M_TOKENS
-
-    model_lower = model.lower()
-    pricing = None
-    for key, costs in MODEL_COSTS_PER_1M_TOKENS.items():
-        if key in model_lower:
-            pricing = costs
-            break
-
-    if pricing:
-        cost: float = 0.0
-        # pricing is in $/1M tokens
-        cost += (input_tokens / 1_000_000.0) * pricing.get("input", 0.0)
+    pricing = _pricing_for_model(model)
+    if pricing is not None:
+        input_rate = pricing.get("input", 0.0)
+        read_rate = pricing.get("cache_read")
+        write_rate = pricing.get("cache_write")
+        # Missing and null tiers have no separate price. Preserve explicit zero rates.
+        cost = (input_tokens / 1_000_000.0) * input_rate
         cost += (output_tokens / 1_000_000.0) * pricing.get("output", 0.0)
-        cost += (cache_read_tokens / 1_000_000.0) * cast("float", pricing.get("cache_read", pricing.get("input", 0.0)))
-        cost += (cache_write_tokens / 1_000_000.0) * cast(
-            "float", pricing.get("cache_write", pricing.get("input", 0.0))
-        )
+        cost += (cache_read_tokens / 1_000_000.0) * (input_rate if read_rate is None else read_rate)
+        cost += (cache_write_tokens / 1_000_000.0) * (input_rate if write_rate is None else write_rate)
         return cost
 
     # Fallback to blended rate
+    model_lower = model.lower()
     rate: float = 0.005  # safe fallback
     for key, blended_cost in _MODEL_COST_USD_PER_1K.items():
         if key in model_lower:
@@ -1795,18 +1789,10 @@ class CostTracker:
 
         # Running cache-read savings
         if usage.cache_read_tokens > 0:
-            from bernstein.core.cost.cost import MODEL_COSTS_PER_1M_TOKENS
-
-            model_lower = usage.model.lower()
-            pricing: dict[str, float] | None = None
-            for key, costs in MODEL_COSTS_PER_1M_TOKENS.items():
-                if key in model_lower:
-                    pricing = cast("dict[str, float]", costs)
-                    break
-            if pricing is not None:
+            pricing = _pricing_for_model(usage.model)
+            if pricing is not None and (read_rate := pricing.get("cache_read")) is not None:
                 input_price = pricing.get("input", 0.0)
-                cache_read_price = pricing.get("cache_read", input_price)
-                self._cache_savings_usd += (usage.cache_read_tokens / 1_000_000.0) * (input_price - cache_read_price)
+                self._cache_savings_usd += (usage.cache_read_tokens / 1_000_000.0) * (input_price - read_rate)
 
         # Running "vs all-Opus" baseline savings
         if "opus" not in usage.model.lower():
