@@ -201,6 +201,11 @@ journal), and re-run `bernstein verify receipt` against the modified copy — it
 
 ## Try the demo first (no API key needed)
 
+> **Preview:** Windows native verification is still pending. The recorded
+> `UnicodeEncodeError` on legacy code-page consoles needs a native end-to-end
+> check; the Linux mock demo does not validate that platform. See the
+> [feature matrix](../reference/FEATURE_MATRIX.md) for the remaining limitations.
+
 If you do not have an API key or CLI agent set up, run the zero-config demo instead. It creates a
 temp Flask app with 4 intentional bugs and runs **mock** agents to fix them — no external provider
 calls.
