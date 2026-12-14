@@ -4658,12 +4658,19 @@ class AgentSpawner:
                     dispatch_tier.value,
                     tier_cli,
                 )
+        # A task's `auto` is also passed in as the preferred provider.
+        # Treat it like an omitted CLI so role and tier choices still apply.
+        task_cli = tasks[0].cli
+        if task_cli and task_cli.strip() == _AUTO_CLI_SENTINEL:
+            task_cli = None
+            preferred_provider = role_policy.get("provider")
+        # The seed parser mirrors the role CLI into the provider field.
+        if preferred_provider == _AUTO_CLI_SENTINEL and role_policy.get("cli") == _AUTO_CLI_SENTINEL:
+            preferred_provider = None
         # Per-step `cli:` is treated as a synthetic pinned adapter so the
         # router-skip decision matches the role_model_policy cli case.
         effective_role_policy: dict[str, Any] = role_policy.copy()
-        # Tier adapter takes precedence over task.cli but not over
-        # role_model_policy cli (operator always wins).
-        effective_cli = tasks[0].cli or tier_cli
+        effective_cli = task_cli or tier_cli
         if effective_cli and "cli" not in effective_role_policy:
             effective_role_policy["cli"] = effective_cli
         configured_cli = self._resolve_configured_cli(effective_role_policy.get("cli"))
@@ -4974,12 +4981,9 @@ class AgentSpawner:
             preferred_provider,
         )
 
-        # When the run-level adapter is non-Claude and no model was pinned by the
-        # operator, the heuristic/batch selector may still have produced a Claude
-        # tier name (opus/sonnet/haiku). Substitute the adapter's own default so
-        # the model recorded here matches what the adapter actually runs (e.g.
-        # Codex gets gpt-5.4, not `codex exec -m opus`). Claude-compatible
-        # adapters are returned unchanged.
+        # Resolve an unpinned Claude tier against the run model or adapter
+        # default before recording the selection. A step that repeats the
+        # run adapter must keep the same run pin for role-template tiers.
         #
         # ``tasks[0].model`` is normally an operator pin and must be left
         # alone. But retry escalation (see defaults.py's escalation map) and
@@ -4999,10 +5003,17 @@ class AgentSpawner:
         # ``task_model_is_tier_name`` are computed above, before the
         # role-policy model application.)
         if (
-            provider_name is None
-            and not role_policy.get("model")
+            not role_policy.get("model")
             and (not tasks[0].model or task_model_is_tier_name)
             and not task_model_is_pinned
+            and (
+                provider_name is None
+                or (
+                    self._default_model
+                    and self._adapter_registry_name is not None
+                    and adapter_name_for_provider(provider_name, "") == self._adapter_registry_name
+                )
+            )
         ):
             model_config = _coerce_model_for_non_claude_adapter(
                 model_config,
@@ -6544,7 +6555,16 @@ class AgentSpawner:
         # mapping) are applied to the resume session's model_config too.
         _task_metadata = tasks[0].metadata or {}
         _task_model_is_pinned = bool(_task_metadata.get("pinned_model"))
-        _task_model_blocks_role_policy = bool(tasks[0].model) and _task_model_is_pinned
+        # Resume uses the run adapter even if the original task selected a
+        # different CLI. Keep the resume role model in that case unless the
+        # task carries an explicit metadata pin.
+        _task_cli = (tasks[0].cli or "").strip()
+        _same_adapter = (
+            _task_cli in ("", _AUTO_CLI_SENTINEL) or adapter_name_for_provider(_task_cli, "") == resume_adapter_name
+        )
+        _task_model_blocks_role_policy = bool(tasks[0].model) and (
+            _task_model_is_pinned or (_same_adapter and tasks[0].model not in _CLAUDE_TIER_MODELS)
+        )
         _effective_role_model, _tier_decision_record = self._resolve_tier_model(tasks[0], _policy_preview)
         if not _task_model_blocks_role_policy and _effective_role_model:
             model_config = ModelConfig(
@@ -6559,6 +6579,14 @@ class AgentSpawner:
                 effort=_policy_preview["effort"],
                 max_tokens=model_config.max_tokens,
                 is_batch=model_config.is_batch,
+            )
+        # Resolve a retry or template tier against the run pin before the
+        # session and model-call ledger capture it, just as on first spawn.
+        if self._default_model and not _effective_role_model and not _task_model_is_pinned:
+            model_config = _coerce_model_for_non_claude_adapter(
+                model_config,
+                adapter_name=resume_adapter_name,
+                adapter_default_model=self._default_model,
             )
         self._notify_cost_anomaly_spawn(tasks, model_config)
         role = tasks[0].role

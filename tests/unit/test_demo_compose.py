@@ -42,6 +42,14 @@ def test_host_port_is_published_on_loopback_only(service: dict[str, Any]) -> Non
         assert str(mapping).startswith("127.0.0.1:"), mapping
 
 
+def test_orphaned_helpers_are_reaped_within_the_pid_limit(service: dict[str, Any]) -> None:
+    # The supervisor waits for the CLI. Orphaned git and shell helpers go to
+    # namespace PID 1 and can exhaust the cap while HTTP health stays green.
+    assert service.get("pid") is None, "the demo needs its own PID namespace"
+    assert service.get("init") is True, "run a reaper as PID 1"
+    assert service["pids_limit"] == 512
+
+
 def test_workspace_leaves_the_orchestrators_spawn_floor_free(service: dict[str, Any]) -> None:
     # The orchestrator refuses to spawn an agent while less than the floor is
     # free on the workspace filesystem; a tmpfs at or below it fails every task
