@@ -255,6 +255,8 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 
 Mix agents in the same run: cheap local models for boilerplate, heavier cloud models for architecture. `bernstein integrations list --installed` shows what is available on your machine.
 
+With Codex, use `--model` to select a model available to your account. After a Codex task completes, Bernstein can recover token counts from the session log.
+
 ### beyond the front page
 
 Everything deep lives on the [docs site](https://docs.bernstein.run/):

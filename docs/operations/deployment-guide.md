@@ -323,6 +323,15 @@ weekly-refactor:
 
 ## Docker single-host
 
+### Read-only dashboard demo
+
+For the mock-only demo, follow [the demo deployment guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docker/demo-ui/README.md).
+Keep `init: true` in its Compose service so orphaned helpers are reaped.
+After recreating the container, check that `docker inspect -f '{{.HostConfig.Init}}' bernstein-demo`
+prints `true`. Watch the PIDS column in `docker stats --no-stream bernstein-demo`
+over several task completions. A steady rise toward 512 can signal
+process exhaustion even when `/health` succeeds.
+
 ### .env file
 
 Copy the example and fill in your keys:
