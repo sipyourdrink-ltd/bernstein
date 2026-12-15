@@ -62,8 +62,15 @@ from bernstein.core.telemetry import start_span
 #: Matched on the message as well as the code, because those two shapes are what a caller's
 #: `dead_code_command` can produce, and neither of them is a finding about the code under test.
 _MISSING_COMMAND = re.compile(
-    r"No module named |command not found|is not recognized as an internal",
-    re.IGNORECASE,
+    # `<interp>: No module named <name>` -- `python -m <missing>`, which exits
+    # 1 with the unquoted name on a line prefixed by the interpreter path.
+    # Distinguished from `ModuleNotFoundError: No module named '<name>'`,
+    # which is an import failure *inside* a script that did run; that one is
+    # a finding about the code, not about whether the tool exists.
+    r"^(?!ModuleNotFoundError)\S.*: No module named [\w.]+[ \t\r]*$"
+    r"|command not found"
+    r"|is not recognized as an internal",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -570,13 +577,13 @@ class GateRunner:
         if detail.startswith(_TIMED_OUT_PREFIX):
             status = "timeout"
             blocked = step.required
+        elif ok:
+            status = "pass"
+            normalized_detail = pass_detail or detail
         elif _command_is_missing(exit_code, detail):
             status = "command_not_found"
             blocked = step.required
             normalized_detail = f"Command not found: {detail}"
-        elif ok:
-            status = "pass"
-            normalized_detail = pass_detail or detail
         else:
             status = "fail"
             blocked = step.required

@@ -108,7 +108,7 @@ def test_command_is_missing_recognizes_posix_command_not_found() -> None:
     assert _command_is_missing(127, "/bin/sh: line 1: foo: command not found") is True
     # The regex is the fallback for tools that exit with their own code
     # (e.g. `python -m <missing>`, which exits 1 with `No module named` on stderr).
-    assert _command_is_missing(1, "No module named 'vulture'") is True
+    assert _command_is_missing(1, "/usr/bin/python3: No module named vulture") is True
 
 
 def test_command_is_missing_does_not_fire_on_real_failures() -> None:
@@ -118,3 +118,52 @@ def test_command_is_missing_does_not_fire_on_real_failures() -> None:
     assert _command_is_missing(1, "ruff: 3 errors found") is False
     assert _command_is_missing(2, "tests/test_foo.py::test_bar FAILED") is False
     assert _command_is_missing(1, "assertion failed: 5 != 7") is False
+
+
+def test_command_is_missing_does_not_fire_on_a_module_not_found_traceback() -> None:
+    """An import failure inside a script that ran is not "the tool is absent"."""
+    from bernstein.core.quality.gate_runner import _command_is_missing
+
+    traceback = (
+        "Traceback (most recent call last):\n"
+        '  File "<string>", line 1, in <module>\n'
+        "ModuleNotFoundError: No module named 'not_there_yet'\n"
+    )
+    assert _command_is_missing(1, traceback) is False
+
+
+def test_gate_runner_does_not_classify_a_passing_command_as_missing(tmp_path: Path) -> None:
+    """An exit-0 command is `pass`, even if its output mentions `No module named`."""
+    from bernstein.core.quality.gate_pipeline import GatePipelineStep
+    from bernstein.core.quality.gate_runner import GateRunner
+    from bernstein.core.quality.quality_gates import QualityGatesConfig
+
+    runner = GateRunner(QualityGatesConfig(), tmp_path)
+    step = GatePipelineStep(name="lint", required=True)
+
+    script = tmp_path / "lint.py"
+    script.write_text("print('All checks passed (optional plugin skipped: No module named foo)')\n")
+    result = asyncio.run(runner._run_command_gate(step, f'{sys.executable} "{script}"', tmp_path, 30))
+
+    assert result.status == "pass", (
+        f"a passing command was reported as {result.status!r}; the classifier preempted the success branch"
+    )
+    assert result.blocked is False
+
+
+def test_gate_runner_does_not_classify_a_module_not_found_traceback_as_command_not_found(
+    tmp_path: Path,
+) -> None:
+    """A tool that ran and hit a broken import is `fail`, not `command_not_found`."""
+    from bernstein.core.quality.gate_pipeline import GatePipelineStep
+    from bernstein.core.quality.gate_runner import GateRunner
+    from bernstein.core.quality.quality_gates import QualityGatesConfig
+
+    runner = GateRunner(QualityGatesConfig(), tmp_path)
+    step = GatePipelineStep(name="coverage", required=False)
+
+    result = asyncio.run(runner._run_command_gate(step, f'{sys.executable} -c "import not_there_yet"', tmp_path, 30))
+
+    assert result.status == "fail", (
+        f"a real import failure was reported as {result.status!r}; the operator would be told the tool was absent"
+    )
