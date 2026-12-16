@@ -165,3 +165,18 @@ jobs:
       - name: Type check
         working-directory: ${{ matrix.package }}
         run: ${{ matrix.command }}
+
+      - name: Test and reproduce the VSIX
+        if: matrix.package == 'packages/vscode'
+        working-directory: packages/vscode
+        env:
+          TZ: UTC
+        run: |
+          npm test -- --runInBand
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          npm run package
+          mv ./*.vsix "$RUNNER_TEMP/first.vsix"
+          npm run package
+          cmp "$RUNNER_TEMP/first.vsix" ./*.vsix
+          sha256sum ./*.vsix

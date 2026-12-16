@@ -25,12 +25,11 @@ ln -s /path/to/bernstein/packages/cursor-plugin ~/.cursor/plugins/local/bernstei
 
 Restart Cursor or run `Developer: Reload Window`.
 
-### From GitHub
-
-In Cursor Settings → Rules → Add Rule → Remote Rule (GitHub) → paste:
-```
-https://github.com/sipyourdrink-ltd/bernstein
-```
+A remote rule alone does not install these skills. Review the shell scripts
+and keep task creation, approvals and agent controls disabled during a
+read-only evaluation. If your client cannot restrict script execution,
+inspect the Markdown offline. To uninstall a development link, remove
+only the link you created and reload the window.
 
 ## Configuration
 
