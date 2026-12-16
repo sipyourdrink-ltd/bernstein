@@ -31,7 +31,7 @@ Both stores installed identical `dist/extension.js` bytes with SHA-256
 `529ad8b0c9292917b0ab83138a4e784a41ebd3ad0d44af790ffaa1934de7d164`.
 The checkout produced `482fd9a4b4c19508c2377dc45677ed6db772a8cea80d720d02702955f7515f90`.
 The current build differs from the stores despite sharing a version.
-Both downloaded license files say MIT. See the [release hold](../../packages/vscode/PUBLISH.md).
+Both downloaded license files say MIT. See the [release hold](https://github.com/sipyourdrink-ltd/bernstein/blob/main/packages/vscode/PUBLISH.md).
 
 Only the local upgrade was activated. An extension-host test called
 `activate()`, observed `isActive=true` and executed `bernstein.refresh`.
@@ -73,7 +73,7 @@ url = "https://mcp.bernstein.run/mcp"
 enabled_tools = ["server_info", "verify_receipt"]
 ```
 
-Copy the [public journal](../../tests/fixtures/runs/trust-record-vector-solo.jsonl)
+Copy the [public journal](https://github.com/sipyourdrink-ltd/bernstein/blob/main/tests/fixtures/runs/trust-record-vector-solo.jsonl)
 to `.sdd/runs/solo/journal.jsonl` in the isolated package directory.
 Bind a GET-only synthetic coordinator at 127.0.0.1:8052 before starting
 the local bridge. Stop if the port is occupied. Return
