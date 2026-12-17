@@ -260,7 +260,7 @@ Kết hợp mô hình cục bộ và đám mây trong một lần chạy. `berns
 Khi dùng Codex, hãy dùng `--model` để chọn mô hình có sẵn cho tài khoản của bạn. Sau khi tác vụ Codex hoàn tất, Bernstein có thể lấy số lượng token từ nhật ký phiên.
 
 ### xa hơn trang nhất
-<!-- l10n: en="beyond the front page" hash="sha256:2eca785456ae" -->
+<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
 
 Mọi tài liệu chuyên sâu đều có tại [trang tài liệu](https://docs.bernstein.run/):
 
@@ -278,6 +278,7 @@ Mọi tài liệu chuyên sâu đều có tại [trang tài liệu](https://docs
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | bảng điểm đánh giá, kiểm thử ngẫu nhiên (fuzzing), tăng cường bảo mật |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | nguyên lý hoạt động chi tiết bên trong |
 | [Nguồn nhắc đến dự án](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Danh mục, bản tin và trích dẫn |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | giao diện tác vụ A2A 1.0 được bật tùy chọn, giữ khả năng tương thích với 0.3 |
 
 ### nguồn gốc tên gọi?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

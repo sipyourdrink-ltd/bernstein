@@ -260,7 +260,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 เมื่อใช้ Codex ให้ใช้ `--model` เพื่อเลือกโมเดลที่บัญชีของคุณใช้งานได้ เมื่องาน Codex เสร็จสิ้น Bernstein สามารถอ่านจำนวนโทเคนจากบันทึกเซสชันได้
 
 ### เนื้อหาเชิงลึกนอกเหนือจากหน้าแรก
-<!-- l10n: en="beyond the front page" hash="sha256:2eca785456ae" -->
+<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
 
 เนื้อหาเชิงลึกทั้งหมดอยู่ใน [เว็บไซต์เอกสารคู่มือ](https://docs.bernstein.run/):
 
@@ -278,6 +278,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | ตารางคะแนนความปลอดภัย, การทดสอบฟัซซิ่ง (fuzzing), การเสริมความปลอดภัย |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | การทำงานเชิงลึกภายในระบบ |
 | [การกล่าวถึงที่รวบรวมไว้](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | สารบบ จดหมายข่าว และการอ้างอิง |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | อินเทอร์เฟซงาน A2A 1.0 ที่เลือกเปิดใช้งานได้ โดยยังเข้ากันได้กับ 0.3 |
 
 ### ที่มาของชื่อ?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

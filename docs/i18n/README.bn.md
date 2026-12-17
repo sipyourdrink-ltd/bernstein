@@ -260,7 +260,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 Codex ব্যবহার করলে আপনার অ্যাকাউন্টে উপলভ্য মডেল বেছে নিতে `--model` ব্যবহার করুন। Codex-এর কাজ শেষ হলে Bernstein সেশন লগ থেকে টোকেনের সংখ্যা পুনরুদ্ধার করতে পারে।
 
 ### প্রথম পাতার বাইরে
-<!-- l10n: en="beyond the front page" hash="sha256:2eca785456ae" -->
+<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
 
 গভীরের সবকিছু থাকে [ডকুমেন্টেশন সাইটে](https://docs.bernstein.run/):
 
@@ -278,6 +278,7 @@ Codex ব্যবহার করলে আপনার অ্যাকাউ�
 | [নিরাপত্তা](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | স্কোরকার্ড, ফাজিং, হার্ডেনিং |
 | [আর্কিটেকচার](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | ভিতরে এটি কীভাবে কাজ করে |
 | [সংগৃহীত উল্লেখ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | ডিরেক্টরি, নিউজলেটার ও উদ্ধৃতি |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | ঐচ্ছিক A2A 1.0 টাস্ক ইন্টারফেস, 0.3 সামঞ্জস্য বজায় থাকে |
 
 ### নামটি কেন?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

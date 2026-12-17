@@ -51,6 +51,7 @@ __all__ = [
     "AGENT_CARD_V1_TYP",
     "ConformanceCheck",
     "ConformanceReport",
+    "agent_card_profile",
     "canonical_report_bytes",
     "check_agent_card_v1_conformance",
     "check_card_conformance",
@@ -59,7 +60,7 @@ __all__ = [
     "resolve_jwk",
 ]
 
-#: The A2A v1.0 ``protocolVersion`` string a conformant agent card must carry.
+#: A2A protocol version carried by each modern ``supportedInterfaces`` entry.
 AGENT_CARD_V1_PROTOCOL_VERSION: str = "1.0"
 
 
@@ -212,13 +213,14 @@ def check_card_conformance(
 # A2A v1.0 agent-card conformance profile (#2525)
 # ---------------------------------------------------------------------------
 # The self-check above audits Bernstein's own ``a2a-capability+jws`` profile.
-# The v1.0 *agent-card* profile is a different artefact: the card served at
-# ``/.well-known/agent.json`` carries a ``signatures[]`` array of detached JWS
-# objects (RFC 7515 A.5) over the JCS-canonical body with ``signatures``
-# stripped (RFC 8785), each resolvable to a JWK at
-# ``/.well-known/agent.json/keys``. This suite pins that profile in both
-# directions: it proves the card *we* emit verifies the way a peer will check
-# it, and it verifies an *inbound* v1.0 card produced by any implementation.
+# The canonical A2A card at ``/.well-known/agent-card.json`` uses ProtoJSON
+# interfaces and {protected, signature} JWS entries. The historical
+# ``/.well-known/agent.json`` is a Bernstein service manifest with a custom
+# detached-JWS shape, retained for existing verifiers and archived receipts.
+# Both attest the original JCS body with ``signatures`` stripped; the checker
+# identifies the profile explicitly and never rewrites that signing input.
+# This is Bernstein's Ed25519 trust profile, not an exhaustive protocol or
+# signature-algorithm conformance suite for every A2A implementation.
 #
 # The report is a deterministic projection of ``(card_bytes, jwks_bytes, now)``:
 # two operators on two hosts feeding identical inputs obtain a byte-identical
@@ -228,6 +230,83 @@ def check_card_conformance(
 
 #: Fields the v1.0 agent-card body must carry (beyond ``name``/``url``).
 _REQUIRED_V1_LIST_FIELDS: tuple[str, ...] = ("supportedInterfaces", "securitySchemes")
+
+
+def agent_card_profile(payload: dict[str, Any]) -> str:
+    """Distinguish the standard card from the archived Bernstein wire shape."""
+    if not isinstance(payload, dict):
+        return "a2a-agent-card-v1"
+    interfaces = payload.get("supportedInterfaces")
+    historical = (
+        payload.get("protocolVersion") == "1.0"
+        and isinstance(interfaces, list)
+        and bool(interfaces)
+        and all(isinstance(item, str) for item in interfaces)
+    )
+    if payload.get("protocolVersion") == "bernstein-service/1.0" or historical:
+        return "bernstein-service-card-v1"
+    return "a2a-agent-card-v1"
+
+
+def _signature_entry(sig: dict[str, Any], *, modern: bool) -> dict[str, Any]:
+    """Project a standard signature for verification without mutating its body."""
+    if not modern:
+        return sig
+    protected, signature = sig.get("protected"), sig.get("signature")
+    if not isinstance(protected, str) or not protected or not isinstance(signature, str) or not signature:
+        return {}
+    detached = f"{protected}..{signature}"
+    header = _parse_jws_header(detached)
+    if header is None:
+        return {}
+    return {"jws": detached, "kid": header.get("kid"), "alg": header.get("alg"), "typ": header.get("typ")}
+
+
+def _modern_card_field_failures(payload: dict[str, Any]) -> list[str]:
+    failures: list[str] = []
+    for scalar in ("name", "description", "version"):
+        if not isinstance(payload.get(scalar), str) or not payload[scalar]:
+            failures.append(f"missing/empty {scalar!r}")
+    interfaces = payload.get("supportedInterfaces")
+    if not isinstance(interfaces, list) or not interfaces:
+        failures.append("supportedInterfaces must be a non-empty list")
+    else:
+        for interface in interfaces:
+            if (
+                not isinstance(interface, dict)
+                or not isinstance(interface.get("url"), str)
+                or not interface["url"]
+                or interface.get("protocolBinding") not in ("JSONRPC", "GRPC", "HTTP+JSON")
+                or not _is_v1_interface_version(interface.get("protocolVersion"))
+            ):
+                failures.append("each interface must identify a URL, A2A binding, and protocolVersion 1.0")
+    if not isinstance(payload.get("capabilities"), dict):
+        failures.append("capabilities must be an object")
+    for field_name in ("defaultInputModes", "defaultOutputModes"):
+        modes = payload.get(field_name)
+        if not isinstance(modes, list) or not modes or any(not isinstance(mode, str) or not mode for mode in modes):
+            failures.append(f"{field_name} must be a non-empty string list")
+    skills = payload.get("skills")
+    if not isinstance(skills, list) or not skills:
+        failures.append("skills must be a non-empty list")
+    else:
+        for skill in skills:
+            if not isinstance(skill, dict) or any(
+                not isinstance(skill.get(name), str) or not skill[name] for name in ("id", "name", "description")
+            ):
+                failures.append("each skill must carry id, name, and description")
+            elif not isinstance(skill.get("tags"), list) or any(not isinstance(tag, str) for tag in skill["tags"]):
+                failures.append("skill tags must be a string list")
+    if "securitySchemes" in payload and not isinstance(payload["securitySchemes"], dict):
+        failures.append("securitySchemes must be an object")
+    return failures
+
+
+def _is_v1_interface_version(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    parts = value.split(".")
+    return parts[:2] == ["1", "0"] and (len(parts) == 2 or (len(parts) == 3 and parts[2].isdigit()))
 
 
 def canonical_report_bytes(report: ConformanceReport) -> bytes:
@@ -287,14 +366,19 @@ def check_agent_card_v1_conformance(
     jwks: dict[str, Any],
     now: float | None = None,
 ) -> ConformanceReport:
-    """Run the full A2A v1.0 agent-card conformance profile over ``payload``.
+    """Verify Bernstein's Ed25519 profile for modern or historical signed cards.
+
+    Modern cards use the A2A 1.0 AgentCard shape. Historical Bernstein
+    manifests retain their separate schema and original signing bytes;
+    ``agent_card_profile`` and the required-fields check identify that
+    compatibility profile instead of claiming it is a standard AgentCard.
 
     Checks performed, in fixed evaluation order (a stable order keeps the
     report deterministic):
 
-    1. ``required_v1_fields`` - ``protocolVersion == "1.0"``, non-empty
-       ``name`` and ``url``, and non-empty ``supportedInterfaces`` /
-       ``securitySchemes`` lists.
+    1. ``required_v1_fields`` - required fields of the identified profile:
+       modern interfaces, capabilities, skills, and input/output modes, or
+       the historical Bernstein manifest fields.
     2. ``signatures_present`` - ``signatures`` is a non-empty list and every
        entry carries non-empty ``kid``, ``alg``, ``typ``, ``jws`` fields.
     3. ``jcs_canonical`` - the body with ``signatures`` stripped
@@ -312,8 +396,8 @@ def check_agent_card_v1_conformance(
     failed check. ``report.ok`` is the AND of every check.
 
     Args:
-        payload: The parsed agent-card JSON (the bytes served at
-            ``/.well-known/agent.json``).
+        payload: The original parsed JSON from ``/.well-known/agent-card.json``
+            or the historical Bernstein ``/.well-known/agent.json``.
         jwks: The parsed JWKS (``{"keys": [...]}``) served at
             ``/.well-known/agent.json/keys``.
         now: Optional current-time override for deterministic replay.
@@ -330,22 +414,28 @@ def check_agent_card_v1_conformance(
         return ConformanceReport(ok=False, checks=checks)
 
     # --- 1. Required v1.0 fields ------------------------------------------
+    profile = agent_card_profile(payload)
+    modern = profile == "a2a-agent-card-v1"
     field_failures: list[str] = []
-    if str(payload.get("protocolVersion", "")) != AGENT_CARD_V1_PROTOCOL_VERSION:
-        field_failures.append(f"protocolVersion must be {AGENT_CARD_V1_PROTOCOL_VERSION!r}")
-    for scalar in ("name", "url"):
-        if not str(payload.get(scalar, "")):
-            field_failures.append(f"missing/empty {scalar!r}")
-    for list_field in _REQUIRED_V1_LIST_FIELDS:
-        value = payload.get(list_field)
-        if not isinstance(value, list) or not value:
-            field_failures.append(f"{list_field!r} must be a non-empty list")
+    if modern:
+        field_failures = _modern_card_field_failures(payload)
+    else:
+        for scalar in ("name", "url"):
+            if not isinstance(payload.get(scalar), str) or not payload[scalar]:
+                field_failures.append(f"missing/empty {scalar!r}")
+        for list_field in _REQUIRED_V1_LIST_FIELDS:
+            value = payload.get(list_field)
+            empty_allowed = (
+                list_field == "supportedInterfaces" and payload.get("protocolVersion") == "bernstein-service/1.0"
+            )
+            if not isinstance(value, list) or (not value and not empty_allowed):
+                field_failures.append(f"{list_field!r} must be a {'list' if empty_allowed else 'non-empty list'}")
     fields_ok = not field_failures
     checks.append(
         ConformanceCheck(
             "required_v1_fields",
             fields_ok,
-            "all v1.0 fields present" if fields_ok else "; ".join(field_failures),
+            f"{profile}: required fields present" if fields_ok else "; ".join(field_failures),
         )
     )
 
@@ -363,7 +453,8 @@ def check_agent_card_v1_conformance(
                 sigs_ok = False
                 sigs_detail = f"signatures[{idx}] is not an object"
                 break
-            missing = [k for k in ("kid", "alg", "typ", "jws") if not str(sig.get(k, ""))]
+            sig = _signature_entry(sig, modern=modern)
+            missing = [k for k in ("kid", "alg", "typ", "jws") if not isinstance(sig.get(k), str) or not sig[k]]
             if missing:
                 sigs_ok = False
                 sigs_detail = f"signatures[{idx}] missing/empty {', '.join(missing)}"

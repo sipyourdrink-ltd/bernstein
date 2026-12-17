@@ -260,7 +260,7 @@ Gunakan model lokal dan cloud dalam satu eksekusi. `bernstein integrations list 
 Untuk Codex, gunakan `--model` untuk memilih model yang tersedia bagi akun Anda. Setelah tugas Codex selesai, Bernstein dapat mengambil jumlah token dari log sesi.
 
 ### di luar halaman utama
-<!-- l10n: en="beyond the front page" hash="sha256:2eca785456ae" -->
+<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
 
 Semua dokumentasi mendalam tersedia di [situs dokumentasi](https://docs.bernstein.run/):
 
@@ -278,6 +278,7 @@ Semua dokumentasi mendalam tersedia di [situs dokumentasi](https://docs.bernstei
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | kartu skor, fuzzing, pengerasan keamanan |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | cara kerja arsitektur di balik layar |
 | [Penyebutan tercatat](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Direktori, buletin, dan kutipan |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | antarmuka tugas A2A 1.0 yang diaktifkan secara opsional, tetap kompatibel dengan 0.3 |
 
 ### mengapa dinamai bernstein?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->
