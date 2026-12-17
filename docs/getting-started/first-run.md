@@ -20,8 +20,16 @@ If `bernstein --version` doesn't work yet, finish the [install page](install.md)
 This walkthrough uses a CLI coding agent; Bernstein also supports other adapter types. See the [adapter catalog](../adapters/index.md) for the other options.
 
 To try Bernstein without a provider account, [run the local demo](#try-the-demo-first-no-api-key-needed).
-For the project walkthrough, install and sign in to one worker. The example
-configuration in Step 3 uses Codex with an eligible account.
+For your first project run, we recommend Claude Code. You can also use another
+supported coding assistant. Install and sign in to the one you choose.
+
+```bash
+npm install -g @anthropic-ai/claude-code
+claude auth login
+```
+
+For Codex, use the following commands. The example configuration in Step 3
+uses Codex with an eligible account.
 
 ```bash
 npm install -g @openai/codex
@@ -30,7 +38,6 @@ codex login
 
 If you prefer a different worker, change `cli` and `model` in Step 3 to match it.
 
-- For Claude Code, run `npm install -g @anthropic-ai/claude-code` and `claude auth login` with an eligible account.
 - For Gemini CLI, run `npm install -g @google/gemini-cli`.
 - For Aider, run `pip install aider-chat`.
 
@@ -57,6 +64,9 @@ Bernstein needs a git repo because each coding agent works in its own git worktr
 ```bash
 bernstein init
 ```
+
+Use `bernstein init --wizard` to choose the worker interactively. For Claude Code,
+set `cli: claude` and choose a `model` available in your Claude Code session.
 
 Expected output:
 
