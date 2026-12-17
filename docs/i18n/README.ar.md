@@ -260,7 +260,7 @@ Claude Code وCodex CLI وGemini CLI وGitHub Copilot CLI وCursor وAider وGoo
 مع Codex، استخدم `--model` لاختيار نموذج متاح لحسابك. بعد اكتمال مهمة Codex، يستطيع Bernstein استعادة أعداد رموز الإدخال والإخراج من سجل الجلسة.
 
 ### ما وراء الصفحة الرئيسية
-<!-- l10n: en="beyond the front page" hash="sha256:41b61514e7a1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:9ccefa62a832" -->
 
 كل التفاصيل المعمقة متوفرة على [موقع التوثيق](https://docs.bernstein.run/):
 

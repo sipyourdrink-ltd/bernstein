@@ -260,7 +260,7 @@ Yerel ve bulut modellerini aynı çalıştırmada kullanın. `bernstein integrat
 Codex kullanırken hesabınızda kullanılabilen bir modeli `--model` ile seçin. Codex görevi tamamlandığında Bernstein, oturum günlüğünden token sayılarını alabilir.
 
 ### ön sayfanın ötesinde
-<!-- l10n: en="beyond the front page" hash="sha256:41b61514e7a1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:9ccefa62a832" -->
 
 Daha derinlemesine tüm konular [belgelendirme sitesinde](https://docs.bernstein.run/) yer alır:
 

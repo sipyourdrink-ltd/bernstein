@@ -260,7 +260,7 @@ Gunakan model lokal dan cloud dalam satu eksekusi. `bernstein integrations list 
 Untuk Codex, gunakan `--model` untuk memilih model yang tersedia bagi akun Anda. Setelah tugas Codex selesai, Bernstein dapat mengambil jumlah token dari log sesi.
 
 ### di luar halaman utama
-<!-- l10n: en="beyond the front page" hash="sha256:41b61514e7a1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:9ccefa62a832" -->
 
 Semua dokumentasi mendalam tersedia di [situs dokumentasi](https://docs.bernstein.run/):
 

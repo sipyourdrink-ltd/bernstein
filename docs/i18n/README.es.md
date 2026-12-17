@@ -260,7 +260,7 @@ Combina modelos locales y en la nube en una ejecución. `bernstein integrations 
 Con Codex, usa `--model` para elegir un modelo disponible en tu cuenta. Al finalizar una tarea de Codex, Bernstein puede recuperar el recuento de tokens del registro de la sesión.
 
 ### más allá de la portada
-<!-- l10n: en="beyond the front page" hash="sha256:41b61514e7a1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:9ccefa62a832" -->
 
 Todo lo profundo vive en el [sitio de documentación](https://docs.bernstein.run/):
 

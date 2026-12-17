@@ -260,7 +260,7 @@ Yhdistä paikallisia ja pilvimalleja samassa ajossa. `bernstein integrations lis
 Valitse Codexissa tililläsi käytettävissä oleva malli valitsimella `--model`. Kun Codex-tehtävä on valmis, Bernstein voi lukea tokenien määrät istunnon lokista.
 
 ### etusivun lisäksi
-<!-- l10n: en="beyond the front page" hash="sha256:41b61514e7a1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:9ccefa62a832" -->
 
 Kaikki syvällisempi materiaali löytyy [dokumentaatiosivustolta](https://docs.bernstein.run/):
 

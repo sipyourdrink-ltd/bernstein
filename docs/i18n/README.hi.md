@@ -260,7 +260,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 Codex के साथ अपने खाते में उपलब्ध मॉडल चुनने के लिए `--model` का उपयोग करें। Codex का काम पूरा होने पर Bernstein सत्र के लॉग से टोकन की संख्या प्राप्त कर सकता है।
 
 ### पहले पन्ने से आगे
-<!-- l10n: en="beyond the front page" hash="sha256:41b61514e7a1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:9ccefa62a832" -->
 
 गहराई की हर चीज़ [डॉक्स साइट](https://docs.bernstein.run/) पर रहती है:
 

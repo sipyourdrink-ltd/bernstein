@@ -260,7 +260,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 Codex ব্যবহার করলে আপনার অ্যাকাউন্টে উপলভ্য মডেল বেছে নিতে `--model` ব্যবহার করুন। Codex-এর কাজ শেষ হলে Bernstein সেশন লগ থেকে টোকেনের সংখ্যা পুনরুদ্ধার করতে পারে।
 
 ### প্রথম পাতার বাইরে
-<!-- l10n: en="beyond the front page" hash="sha256:41b61514e7a1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:9ccefa62a832" -->
 
 গভীরের সবকিছু থাকে [ডকুমেন্টেশন সাইটে](https://docs.bernstein.run/):
 
