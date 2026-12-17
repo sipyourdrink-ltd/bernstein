@@ -6242,7 +6242,7 @@
     "/.well-known/acp.json": {
       "get": {
         "summary": "Acp Discovery",
-        "description": "ACP discovery document - editors poll this to find ACP-compatible agents.",
+        "description": "Discovery document for Bernstein's legacy ACP REST v0 clients.",
         "operationId": "acp_discovery__well_known_acp_json_get",
         "responses": {
           "200": {
@@ -6327,7 +6327,7 @@
     "/acp/v0/runs": {
       "post": {
         "summary": "Create Acp Run",
-        "description": "Create an ACP run - creates a Bernstein task and links it.\n\nEditors call this when the user submits a goal via the ACP sidebar.",
+        "description": "Create a legacy REST v0 run backed by a Bernstein task.",
         "operationId": "create_acp_run_acp_v0_runs_post",
         "requestBody": {
           "content": {
@@ -6456,7 +6456,7 @@
           "approvals"
         ],
         "summary": "List Approvals",
-        "description": "List all pending approval requests across task-review and pre-spawn gates.",
+        "description": "List pending approval requests visible in the caller's tenant scope.",
         "operationId": "list_approvals_approvals_get",
         "responses": {
           "200": {
@@ -6616,7 +6616,7 @@
           "approvals"
         ],
         "summary": "List Queued Approvals",
-        "description": "List pending tool-call approvals (op-002).\n\nArgs:\n    session_id: Optional filter; when given only approvals for that\n        session are returned.",
+        "description": "List pending tool-call approvals (op-002) visible in the caller's tenant scope.\n\nArgs:\n    request: Active HTTP request carrying the authenticated tenant scope.\n    session_id: Optional filter; when given only approvals for that\n        session are returned.",
         "operationId": "list_queued_approvals_approvals_queue_get",
         "parameters": [
           {
@@ -8444,7 +8444,7 @@
           "graduation"
         ],
         "summary": "Graduation Status",
-        "description": "Return graduation stage and metrics for all tracked sessions.\n\nReturns:\n    JSON with ``sessions`` list and ``total`` count.",
+        "description": "Return graduation stage and metrics for tracked sessions in the caller's tenant.\n\nReturns:\n    JSON with ``sessions`` list and ``total`` count.",
         "operationId": "graduation_status_graduation_status_get",
         "responses": {
           "200": {
@@ -8704,7 +8704,7 @@
     "/team": {
       "get": {
         "summary": "Team Summary",
-        "description": "Return a summary of the current team state.\n\nIncludes total members, active/finished counts, role distribution,\nand full per-member metadata.",
+        "description": "Return a summary of the current team state scoped to the caller's tenant.\n\nIncludes total members, active/finished counts, role distribution,\nand full per-member metadata.",
         "operationId": "team_summary_team_get",
         "responses": {
           "200": {
@@ -8721,7 +8721,7 @@
     "/team/active": {
       "get": {
         "summary": "Team Active",
-        "description": "Return only active team members.",
+        "description": "Return only active team members scoped to the caller's tenant.",
         "operationId": "team_active_team_active_get",
         "responses": {
           "200": {
@@ -15813,7 +15813,7 @@
     "/api/v1/.well-known/acp.json": {
       "get": {
         "summary": "Acp Discovery",
-        "description": "ACP discovery document - editors poll this to find ACP-compatible agents.",
+        "description": "Discovery document for Bernstein's legacy ACP REST v0 clients.",
         "operationId": "acp_discovery_api_v1__well_known_acp_json_get",
         "responses": {
           "200": {
@@ -15898,7 +15898,7 @@
     "/api/v1/acp/v0/runs": {
       "post": {
         "summary": "Create Acp Run",
-        "description": "Create an ACP run - creates a Bernstein task and links it.\n\nEditors call this when the user submits a goal via the ACP sidebar.",
+        "description": "Create a legacy REST v0 run backed by a Bernstein task.",
         "operationId": "create_acp_run_api_v1_acp_v0_runs_post",
         "requestBody": {
           "content": {
@@ -16027,7 +16027,7 @@
           "approvals"
         ],
         "summary": "List Approvals",
-        "description": "List all pending approval requests across task-review and pre-spawn gates.",
+        "description": "List pending approval requests visible in the caller's tenant scope.",
         "operationId": "list_approvals_api_v1_approvals_get",
         "responses": {
           "200": {
@@ -16187,7 +16187,7 @@
           "approvals"
         ],
         "summary": "List Queued Approvals",
-        "description": "List pending tool-call approvals (op-002).\n\nArgs:\n    session_id: Optional filter; when given only approvals for that\n        session are returned.",
+        "description": "List pending tool-call approvals (op-002) visible in the caller's tenant scope.\n\nArgs:\n    request: Active HTTP request carrying the authenticated tenant scope.\n    session_id: Optional filter; when given only approvals for that\n        session are returned.",
         "operationId": "list_queued_approvals_api_v1_approvals_queue_get",
         "parameters": [
           {
@@ -18015,7 +18015,7 @@
           "graduation"
         ],
         "summary": "Graduation Status",
-        "description": "Return graduation stage and metrics for all tracked sessions.\n\nReturns:\n    JSON with ``sessions`` list and ``total`` count.",
+        "description": "Return graduation stage and metrics for tracked sessions in the caller's tenant.\n\nReturns:\n    JSON with ``sessions`` list and ``total`` count.",
         "operationId": "graduation_status_api_v1_graduation_status_get",
         "responses": {
           "200": {
@@ -18275,7 +18275,7 @@
     "/api/v1/team": {
       "get": {
         "summary": "Team Summary",
-        "description": "Return a summary of the current team state.\n\nIncludes total members, active/finished counts, role distribution,\nand full per-member metadata.",
+        "description": "Return a summary of the current team state scoped to the caller's tenant.\n\nIncludes total members, active/finished counts, role distribution,\nand full per-member metadata.",
         "operationId": "team_summary_api_v1_team_get",
         "responses": {
           "200": {
@@ -18292,7 +18292,7 @@
     "/api/v1/team/active": {
       "get": {
         "summary": "Team Active",
-        "description": "Return only active team members.",
+        "description": "Return only active team members scoped to the caller's tenant.",
         "operationId": "team_active_api_v1_team_active_get",
         "responses": {
           "200": {

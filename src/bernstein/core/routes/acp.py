@@ -1,7 +1,8 @@
-"""ACP (Agent Communication Protocol) HTTP routes.
+"""Bernstein's legacy ACP REST v0 compatibility routes.
 
-Exposes Bernstein as an ACP-compatible agent so it is auto-discoverable
-in editors that support the protocol (JetBrains Air, Zed, Neovim, Emacs).
+These routes retain the historical run API. They do not implement the
+Agent Client Protocol used by editors; use ``bernstein acp serve --stdio``
+for ACP v1 JSON-RPC, or the separate A2A endpoint for agent interoperability.
 
 Endpoints:
   GET  /.well-known/acp.json          - discovery (public, no auth)
@@ -109,7 +110,7 @@ def _get_acp_handler(request: Request) -> ACPHandler:
 
 @router.get("/.well-known/acp.json")
 def acp_discovery(request: Request) -> ACPDiscoveryResponse:
-    """ACP discovery document - editors poll this to find ACP-compatible agents."""
+    """Discovery document for Bernstein's legacy ACP REST v0 clients."""
     doc = _get_acp_handler(request).discovery_doc()
     return ACPDiscoveryResponse(
         protocol=doc["protocol"],
@@ -167,10 +168,7 @@ def get_acp_agent(agent_id: str, request: Request) -> ACPAgentResponse:
     responses={400: {"description": "Unknown ACP agent"}},
 )
 async def create_acp_run(body: ACPRunCreateRequest, request: Request) -> ACPRunResponse:
-    """Create an ACP run - creates a Bernstein task and links it.
-
-    Editors call this when the user submits a goal via the ACP sidebar.
-    """
+    """Create a legacy REST v0 run backed by a Bernstein task."""
     if body.agent_id != "bernstein":
         raise HTTPException(status_code=400, detail=f"Unknown ACP agent '{body.agent_id}'")
 
