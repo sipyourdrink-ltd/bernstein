@@ -18,6 +18,8 @@ receipt and the bytes the receipt covers, so it verifies the answer offline.
 
 from __future__ import annotations
 
+import copy
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,7 +37,11 @@ __all__ = [
     "extract_message_text",
     "jsonrpc_error_response",
     "jsonrpc_result_response",
+    "negotiated_version",
+    "normalize_v1_params",
     "parse_jsonrpc_request",
+    "task_v1",
+    "validate_v1_params",
 ]
 
 # JSON-RPC 2.0 reserved error codes (§5.1).
@@ -265,3 +271,127 @@ def build_completed_artifact(
             },
         ],
     }
+
+
+def negotiated_version(value: str | None) -> str:
+    """Select the wire contract; absent versions retain A2A 0.3 semantics."""
+    value = (value or "").strip()
+    if not value:
+        return "0.3"
+    if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", value):
+        version = ".".join(value.split(".")[:2])
+        if version in {"0.3", "1.0"}:
+            return version
+    raise JSONRPCError(-32009, "Unsupported A2A version; supported versions are 1.0 and 0.3")
+
+
+def normalize_v1_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Treat ProtoJSON null fields as unset without altering arbitrary metadata."""
+    result = {key: value for key, value in params.items() if value is not None}
+    for key in ("message", "configuration"):
+        if isinstance(result.get(key), dict):
+            result[key] = {name: value for name, value in result[key].items() if value is not None}
+    message = result.get("message")
+    if isinstance(message, dict) and isinstance(message.get("parts"), list):
+        message["parts"] = [
+            {key: value for key, value in part.items() if value is not None or key == "data"}
+            if isinstance(part, dict)
+            else part
+            for part in message["parts"]
+        ]
+    for container in (result, result.get("configuration", {})):
+        if not isinstance(container, dict):
+            continue
+        for key in ("historyLength", "pageSize"):
+            value = container.get(key)
+            if (isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,10}", value)) or (
+                type(value) is float and value.is_integer()
+            ):
+                container[key] = int(value)
+    return result
+
+
+def validate_v1_params(method: str, params: dict[str, Any]) -> None:
+    """Validate the supported A2A 1.0 inputs before any task is created."""
+    for key in ("tenant", "id", "contextId", "pageToken", "statusTimestampAfter"):
+        if key in params and not isinstance(params[key], str):
+            raise JSONRPCError(JSONRPC_INVALID_PARAMS, f"{key} must be a string")
+    for key in ("metadata", "configuration"):
+        if key in params and not isinstance(params[key], dict):
+            raise JSONRPCError(JSONRPC_INVALID_PARAMS, f"{key} must be an object")
+    history = params.get("historyLength")
+    if history is not None and (type(history) is not int or not 0 <= history <= 2**31 - 1):
+        raise JSONRPCError(JSONRPC_INVALID_PARAMS, "historyLength must be a non-negative int32")
+    if method in {"GetTask", "CancelTask"} and not params.get("id"):
+        raise JSONRPCError(JSONRPC_INVALID_PARAMS, "id is required")
+    if method == "ListTasks":
+        page_size = params.get("pageSize", 50)
+        if type(page_size) is not int or not 1 <= page_size <= 100:
+            raise JSONRPCError(JSONRPC_INVALID_PARAMS, "pageSize must be an integer from 1 to 100")
+        if "includeArtifacts" in params and type(params["includeArtifacts"]) is not bool:
+            raise JSONRPCError(JSONRPC_INVALID_PARAMS, "includeArtifacts must be a boolean")
+        states = {f"TASK_STATE_{state.upper().replace('-', '_')}" for state in _BERNSTEIN_TO_A2A_STATE.values()}
+        states.update({"TASK_STATE_UNSPECIFIED", "TASK_STATE_REJECTED", "TASK_STATE_AUTH_REQUIRED"})
+        if "status" in params and (not isinstance(params["status"], str) or params["status"] not in states):
+            raise JSONRPCError(JSONRPC_INVALID_PARAMS, "status must be an A2A 1.0 TaskState")
+    if method != "SendMessage":
+        return
+    message = params.get("message")
+    if not isinstance(message, dict):
+        raise JSONRPCError(JSONRPC_INVALID_PARAMS, "message is required")
+    if not isinstance(message.get("messageId"), str) or not message["messageId"]:
+        raise JSONRPCError(JSONRPC_INVALID_PARAMS, "message.messageId is required")
+    if message.get("role") not in ("ROLE_USER", "ROLE_AGENT"):
+        raise JSONRPCError(JSONRPC_INVALID_PARAMS, "message.role must be ROLE_USER or ROLE_AGENT")
+    for key in ("taskId", "contextId"):
+        if key in message and not isinstance(message[key], str):
+            raise JSONRPCError(JSONRPC_INVALID_PARAMS, f"message.{key} must be a string")
+    if "metadata" in message and not isinstance(message["metadata"], dict):
+        raise JSONRPCError(JSONRPC_INVALID_PARAMS, "message.metadata must be an object")
+    for key in ("extensions", "referenceTaskIds"):
+        if key in message and (
+            not isinstance(message[key], list) or any(not isinstance(value, str) for value in message[key])
+        ):
+            raise JSONRPCError(JSONRPC_INVALID_PARAMS, f"message.{key} must be an array of strings")
+    if message.get("referenceTaskIds"):
+        raise JSONRPCError(-32004, "referenceTaskIds are not supported by this task adapter")
+    parts = message.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise JSONRPCError(JSONRPC_INVALID_PARAMS, "message.parts must be a non-empty array")
+    for part in parts:
+        if (
+            not isinstance(part, dict)
+            or sum(key in part for key in ("text", "raw", "url", "data")) != 1
+            or "kind" in part
+        ):
+            raise JSONRPCError(JSONRPC_INVALID_PARAMS, "each part must contain exactly one A2A 1.0 content field")
+        if "text" not in part or part.get("mediaType", "text/plain") != "text/plain":
+            raise JSONRPCError(-32005, "this agent accepts text/plain message parts")
+        if not isinstance(part["text"], str):
+            raise JSONRPCError(JSONRPC_INVALID_PARAMS, "part.text must be a string")
+        if "metadata" in part and not isinstance(part["metadata"], dict):
+            raise JSONRPCError(JSONRPC_INVALID_PARAMS, "part.metadata must be an object")
+    config = params.get("configuration", {})
+    validate_v1_params("Configuration", config)
+    if "returnImmediately" in config and type(config["returnImmediately"]) is not bool:
+        raise JSONRPCError(JSONRPC_INVALID_PARAMS, "returnImmediately must be a boolean")
+    if "taskPushNotificationConfig" in config:
+        raise JSONRPCError(-32003, "push notifications are not supported")
+    modes = config.get("acceptedOutputModes", [])
+    if not isinstance(modes, list) or any(not isinstance(mode, str) for mode in modes):
+        raise JSONRPCError(JSONRPC_INVALID_PARAMS, "acceptedOutputModes must be an array of media types")
+    if modes and not any(mode in {"text/plain", "application/json", "*/*"} for mode in modes):
+        raise JSONRPCError(-32005, "supported output modes are text/plain and application/json")
+
+
+def task_v1(task: dict[str, Any], *, history_length: int | None = None) -> dict[str, Any]:
+    """Project the existing task/receipt payload into normative A2A ProtoJSON."""
+    result = copy.deepcopy(task)
+    result.pop("kind", None)
+    result["status"]["state"] = "TASK_STATE_" + result["status"]["state"].upper().replace("-", "_")
+    for artifact in result.get("artifacts", []):
+        for part in artifact.get("parts", []):
+            part.pop("kind", None)
+    if history_length == 0:
+        result.pop("history", None)
+    return result

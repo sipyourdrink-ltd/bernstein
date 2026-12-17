@@ -280,6 +280,11 @@ Everything deep lives on the [docs site](https://docs.bernstein.run/):
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | how it works under the hood |
 | [Tracked mentions](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Directories, newsletters and citations |
 
+The opt-in [A2A JSON-RPC server](docs/operations/a2a-server.md) supports the
+A2A 1.0 request and discovery formats, caller-scoped task polling/listing and
+cancellation, and signed completion receipts. Existing 0.3 callers retain their
+wire format; the standard card advertises only enabled capabilities.
+
 ### why the name?
 
 Bernstein is named after Leonard Bernstein, the American conductor and composer. The orchestrator coordinates a crew of AI agents the way Bernstein conducted the New York Philharmonic: every player on cue, the score deterministic, the conductor accountable for the result. The conductor metaphor describes Bernstein's orchestration capability for agent workloads that produce code, research reports, or datasets.
