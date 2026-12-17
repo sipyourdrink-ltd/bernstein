@@ -53,6 +53,13 @@ card, identifies its format as `bernstein-service/1.0`, and links to standard
 A2A discovery when enabled. Its generic `/tasks` REST API is not advertised as
 an A2A HTTP+JSON binding. The two documents have different schemas and signatures.
 
+`bernstein interop a2a conformance --agent-card card.json --jwks keys.json`
+verifies Bernstein's Ed25519 signed-card profile over the original canonical
+body. The report identifies standard cards as `a2a-agent-card-v1` and retained
+service manifests as `bernstein-service-card-v1`; archived signatures remain
+verifiable without relabeling their old wire format as standard A2A. This
+offline trust check does not certify every optional A2A operation or JWS algorithm.
+
 ## Authentication
 
 Send `X-API-Key: <key>` or exchange OAuth client credentials:
@@ -83,6 +90,11 @@ patch components do not affect negotiation.
  "params":{"message":{"role":"ROLE_USER","parts":[{"text":"review the auth module"}],"messageId":"m1"},
            "configuration":{"returnImmediately":true}}}
 ```
+
+ProtoJSON enum numbers are also accepted (`role: 1` is `ROLE_USER`), as are
+integral numeric forms for int32 fields such as `pageSize: "1e2"`. Responses
+use enum names. Boolean, fractional, and out-of-range values are rejected
+before a task is created.
 
 The result is `{"task": {...}}`. The task contains a stable `id`, `contextId`,
 and a status such as `TASK_STATE_SUBMITTED`. Supplying `message.contextId`

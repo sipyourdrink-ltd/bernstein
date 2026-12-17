@@ -293,3 +293,30 @@ async def test_modern_transport_requires_json_content_type(client, app):
     assert response.status_code == 415
     assert response.json()["id"] == 1
     assert not app.state.a2a_handler.list_tasks()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("role", [1, 2])
+async def test_protojson_numeric_enums_and_int32_exponents(client, role):
+    params = send_params()
+    params["message"]["role"] = role
+    params["configuration"]["historyLength"] = "0e0"
+    task = (await call(client, "SendMessage", params)).json()["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_SUBMITTED"
+    listed = (await call(client, "ListTasks", {"status": 1, "pageSize": "1e2", "historyLength": 1e0})).json()["result"]
+    assert listed["pageSize"] == 100
+    assert [row["id"] for row in listed["tasks"]] == [task["id"]]
+    assert (await call(client, "ListTasks", {"status": 3})).json()["result"]["tasks"] == []
+
+
+@pytest.mark.anyio
+async def test_protojson_numeric_normalization_rejects_booleans_fractions_and_int32_overflow(client, app):
+    for value in (True, "0.5", "2147483648", "1e100", "1e-100"):
+        params = send_params()
+        params["configuration"]["historyLength"] = value
+        assert (await call(client, "SendMessage", params)).json()["error"]["code"] == -32602
+    params = send_params()
+    params["message"]["role"] = True
+    assert (await call(client, "SendMessage", params)).json()["error"]["code"] == -32602
+    assert (await call(client, "ListTasks", {"status": True})).json()["error"]["code"] == -32602
+    assert not app.state.a2a_handler.list_tasks()

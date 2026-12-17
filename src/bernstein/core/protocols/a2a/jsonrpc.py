@@ -22,6 +22,7 @@ import copy
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 __all__ = [
@@ -300,15 +301,36 @@ def normalize_v1_params(params: dict[str, Any]) -> dict[str, Any]:
             else part
             for part in message["parts"]
         ]
+    if isinstance(message, dict) and type(message.get("role")) in (int, float):
+        message["role"] = {1: "ROLE_USER", 2: "ROLE_AGENT"}.get(message["role"], message["role"])
+    states = (
+        "UNSPECIFIED",
+        "SUBMITTED",
+        "WORKING",
+        "COMPLETED",
+        "FAILED",
+        "CANCELED",
+        "INPUT_REQUIRED",
+        "REJECTED",
+        "AUTH_REQUIRED",
+    )
+    status = result.get("status")
+    if type(status) in (int, float) and status in range(len(states)):
+        result["status"] = "TASK_STATE_" + states[int(status)]
     for container in (result, result.get("configuration", {})):
         if not isinstance(container, dict):
             continue
         for key in ("historyLength", "pageSize"):
             value = container.get(key)
-            if (isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,10}", value)) or (
-                type(value) is float and value.is_integer()
-            ):
-                container[key] = int(value)
+            if (isinstance(value, str) and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", value)) or type(
+                value
+            ) is float:
+                try:
+                    number = Decimal(str(value))
+                    if number.is_finite() and -(2**31) <= number <= 2**31 - 1 and number == number.to_integral_value():
+                        container[key] = int(number)
+                except (InvalidOperation, ValueError, OverflowError):
+                    pass  # The validator rejects values outside the int32 contract.
     return result
 
 
