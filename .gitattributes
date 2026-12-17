@@ -30,6 +30,10 @@ tests/fixtures/agent-card-utf16-vector/*.json -text
 tests/fixtures/agent-card-utf16-vector/*.pem -text
 tests/fixtures/agent-card-utf16-vector/*.sha256 -text
 
+# Historical Agent Manifest evidence retains its original signed bytes.
+tests/fixtures/agent_manifest/v01/*.json -text
+tests/fixtures/agent_manifest/v01/*.pem -text
+
 # Evidence-envelope vectors: same byte-exact rule as the three vector sets
 # above. The RFC 8785 canonicalisation, its detached signature and the
 # `.sha256` sidecar are all compared as raw bytes, so no checkout may
