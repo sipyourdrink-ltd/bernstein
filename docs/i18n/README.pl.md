@@ -260,7 +260,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 W przypadku Codex użyj `--model`, aby wybrać model dostępny na Twoim koncie. Po zakończeniu zadania w Codex narzędzie Bernstein może odczytać liczbę tokenów z dziennika sesji.
 
 ### poza stroną główną
-<!-- l10n: en="beyond the front page" hash="sha256:5d1033ee607b" -->
+<!-- l10n: en="beyond the front page" hash="sha256:9ccefa62a832" -->
 
 Szczegółowa dokumentacja znajduje się w [serwisie dokumentacji](https://docs.bernstein.run/):
 
@@ -278,6 +278,7 @@ Szczegółowa dokumentacja znajduje się w [serwisie dokumentacji](https://docs.
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, fuzzing, utwardzanie |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | zasada działania od strony technicznej |
 | [Zebrane wzmianki](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Katalogi, biuletyny i cytowania |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | opcjonalnie włączany interfejs zadań A2A 1.0 z zachowaniem zgodności z 0.3 |
 
 ### skąd taka nazwa?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

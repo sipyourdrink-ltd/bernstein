@@ -260,7 +260,7 @@ Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goo
 使用 Codex 时，请通过 `--model` 选择你的账户可用的模型。Codex 任务完成后，Bernstein 可以从会话日志中获取令牌用量。
 
 ### 首页之外
-<!-- l10n: en="beyond the front page" hash="sha256:5d1033ee607b" -->
+<!-- l10n: en="beyond the front page" hash="sha256:9ccefa62a832" -->
 
 所有深入内容都在[文档站点](https://docs.bernstein.run/)上：
 
@@ -278,6 +278,7 @@ Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goo
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard、模糊测试、加固 |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | 底层工作原理 |
 | [收录的提及](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | 目录、通讯和引文 |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | 可选启用的 A2A 1.0 任务接口，保留对 0.3 的兼容性 |
 
 ### 为什么叫这个名字？
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->
