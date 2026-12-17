@@ -279,11 +279,7 @@ Everything deep lives on the [docs site](https://docs.bernstein.run/):
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, fuzzing, hardening |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | how it works under the hood |
 | [Tracked mentions](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Directories, newsletters and citations |
-
-The opt-in [A2A JSON-RPC server](docs/operations/a2a-server.md) supports the
-A2A 1.0 request and discovery formats, caller-scoped task polling/listing and
-cancellation, and signed completion receipts. Existing 0.3 callers retain their
-wire format; the standard card advertises only enabled capabilities.
+| [A2A JSON-RPC](docs/operations/a2a-server.md) | opt-in A2A 1.0 task interface with retained 0.3 compatibility |
 
 ### why the name?
 
