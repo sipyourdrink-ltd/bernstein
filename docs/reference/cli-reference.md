@@ -1625,7 +1625,9 @@ Use `--json` to return the two paths and the working directory as JSON. A
 configuration file that is missing appears as `null`. When
 `BERNSTEIN_SEED_PATH` names an existing file, that file is the reported
 config file, the same one the seed resolver selects; otherwise it is
-`bernstein.yaml` or `bernstein.yml` in the current directory.
+`bernstein.yaml` or `bernstein.yml` in the current directory. For the
+standalone `bernstein run` command, seed selection is separate. It uses
+`--seed` when provided, then searches `.bernstein/` and the workspace root.
 
 ---
 

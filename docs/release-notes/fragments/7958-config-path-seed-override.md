@@ -1,4 +1,4 @@
-## `config-path` reports the seed file a run would load
+## `config-path` reports an existing seed resolver override
 
 With `BERNSTEIN_SEED_PATH` naming another file, `bernstein config-path`
 reported `bernstein.yaml` while the seed resolver selected the override. The

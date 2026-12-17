@@ -1,6 +1,6 @@
 """Config path display in help output.
 
-Show where bernstein.yaml is loaded from.
+Show the resolved project and workspace configuration paths.
 
 Adds a ``bernstein config path`` subcommand and a helper that resolves
 the active configuration file path.
@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 
 import click
+from rich.text import Text
 
 from bernstein.cli.helpers import console
 
@@ -24,11 +25,10 @@ _SEED_PATH_ENV = "BERNSTEIN_SEED_PATH"
 
 
 def resolve_config_path() -> Path | None:
-    """Find the seed config file that a run in the current directory would load.
+    """Find the local seed config file reported by config-path.
 
-    ``BERNSTEIN_SEED_PATH`` comes first when it names an existing file, through the seed resolver
-    itself, so this reports the file the resolver selects (#7958). It reported ``bernstein.yaml``
-    while the resolver selected the override.
+    An existing ``BERNSTEIN_SEED_PATH`` override follows the shared seed resolver (#7958).
+    With no usable override, use the existing current-directory lookup.
 
     Returns:
         Path to the config file, or None if not found.
@@ -67,7 +67,7 @@ def resolve_sdd_config_path() -> Path | None:
 @click.command("config-path")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON.")
 def config_path_cmd(as_json: bool) -> None:
-    """Show where bernstein.yaml and .sdd/config.yaml are loaded from.
+    """Show the project and workspace configuration paths.
 
     \b
     Displays the resolved paths for the project configuration file
@@ -98,7 +98,7 @@ def config_path_cmd(as_json: bool) -> None:
     console.print("[bold]Bernstein configuration paths:[/bold]\n")
 
     if seed_path:
-        console.print(f"  [green]Config file:[/green]  {seed_path}")
+        console.print(Text.assemble("  ", ("Config file:", "green"), "  ", str(seed_path)), soft_wrap=True)
     else:
         console.print("  [yellow]Config file:[/yellow]  not found (bernstein.yaml / bernstein.yml)")
         console.print("  [dim]Run 'bernstein init' to create one.[/dim]")

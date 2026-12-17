@@ -50,3 +50,22 @@ def test_the_table_names_the_override_too(workspace: Path, monkeypatch: pytest.M
     monkeypatch.setenv("BERNSTEIN_SEED_PATH", str(workspace / "garden.yaml"))
     result = CliRunner().invoke(config_path_cmd, [], terminal_width=300)
     assert "garden.yaml" in result.output
+
+
+def test_the_table_prints_a_long_literal_path(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rich.console import Console
+
+    from bernstein.cli.commands import config_path_cmd as module
+
+    path = workspace / ("nested-" * 10 + "[draft].yaml")
+    path.write_text("goal: garden\n")
+    monkeypatch.setenv("BERNSTEIN_SEED_PATH", path.name)
+    monkeypatch.setattr(module, "console", Console(width=32))
+    result = CliRunner().invoke(config_path_cmd, [])
+    assert result.exit_code == 0, result.output
+    assert str(path.resolve()) in result.output
+
+
+def test_json_falls_back_for_a_missing_override(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BERNSTEIN_SEED_PATH", "missing.yaml")
+    assert _json()["config_file"] == str((workspace / "bernstein.yaml").resolve())
