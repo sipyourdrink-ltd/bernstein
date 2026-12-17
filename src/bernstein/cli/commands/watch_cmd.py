@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import fnmatch
+import ntpath
 import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
 import click
@@ -61,41 +62,60 @@ def _is_ignored(path: Path, workdir: Path) -> bool:
     return bool(rel.parts and rel.parts[0] in _IGNORED_DIRS)
 
 
-def _matches_glob(path: Path, workdir: Path, glob_pattern: str | None) -> bool:
-    """Return True if *path* matches *glob_pattern* (or no pattern was given).
-
-    Args:
-        path: Absolute path of the changed file.
-        workdir: Root directory being watched.
-        glob_pattern: Optional glob string, e.g. ``"src/**/*.py"``.
-
-    Returns:
-        True when the path is accepted by the pattern filter.
-    """
+def _matches_glob(path: PurePath, workdir: PurePath, glob_pattern: str | None) -> bool:
+    """Return whether a changed path matches the optional watch filter."""
     if not glob_pattern:
         return True
     try:
-        rel = path.relative_to(workdir).as_posix()
+        relative = path.relative_to(workdir)
     except ValueError:
-        rel = path.as_posix()
-    return any(fnmatch.fnmatch(rel, variant) for variant in _double_star_variants(glob_pattern))
+        relative = path
+
+    name = str(relative)
+    separator = "/"
+    if isinstance(relative, PureWindowsPath):
+        name = ntpath.normcase(name)
+        glob_pattern = ntpath.normcase(glob_pattern)
+        separator = "\\"
+
+    segments = _glob_segments(glob_pattern, separator)
+    if "**" not in segments[:-1]:
+        return fnmatch.fnmatchcase(name, glob_pattern)
+
+    parts = name.split(separator)
+    positions = {0}
+    for index, segment in enumerate(segments):
+        if segment == "**" and index < len(segments) - 1:
+            # Starting at the earliest match also covers every later start.
+            positions = set(range(min(positions), len(parts) + 1))
+        else:
+            positions = {pos + 1 for pos in positions if pos < len(parts) and fnmatch.fnmatchcase(parts[pos], segment)}
+        if not positions:
+            return False
+    return len(parts) in positions
 
 
-_DOUBLE_STAR = "**/"
-
-
-def _double_star_variants(pattern: str) -> set[str]:
-    """Return *pattern* with each ``**/`` segment kept or removed, in every combination.
-
-    ``fnmatch`` lets ``*`` cross ``/``, so ``src/**/*.py`` already matches one or more directories
-    between ``src`` and the file. It did not match zero: ``src/root.py`` was missed (#7875). Removing a
-    ``**/`` segment is its zero-directory case. A pattern without ``**/`` is returned unchanged.
-    """
-    head, sep, tail = pattern.partition(_DOUBLE_STAR)
-    if not sep:
-        return {pattern}
-    rest = _double_star_variants(tail)
-    return {f"{head}{sep}{r}" for r in rest} | {f"{head}{r}" for r in rest}
+def _glob_segments(pattern: str, separator: str) -> list[str]:
+    """Split at path separators outside a valid fnmatch character class."""
+    segments: list[str] = []
+    start = cursor = 0
+    while cursor < len(pattern):
+        if pattern[cursor] == "[":
+            end = cursor + 1
+            if end < len(pattern) and pattern[end] == "!":
+                end += 1
+            if end < len(pattern) and pattern[end] == "]":
+                end += 1
+            close = pattern.find("]", end)
+            if close != -1:
+                cursor = close + 1
+                continue
+        elif pattern[cursor] == separator:
+            segments.append(pattern[start:cursor])
+            start = cursor + 1
+        cursor += 1
+    segments.append(pattern[start:])
+    return segments
 
 
 def _query_open_tasks() -> list[dict[str, Any]]:
