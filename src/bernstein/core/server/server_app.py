@@ -43,6 +43,7 @@ from bernstein.core.security.tenanting import (
 )
 from bernstein.core.server.access_log import StructuredAccessLogMiddleware
 from bernstein.core.server.json_logging import setup_json_logging
+from bernstein.core.server.orphan_watchdog import orphan_watchdog_loop, watchdog_enabled
 from bernstein.core.server.server_middleware import (
     CrashGuardMiddleware,
     IPAllowlistMiddleware,
@@ -1344,8 +1345,15 @@ def create_app(
             )
         )
         fleet_aggregator = await _start_fleet_aggregator(app)
+        orphan_watchdog: asyncio.Task[None] | None = None
+        if watchdog_enabled():
+            orphan_watchdog = asyncio.create_task(orphan_watchdog_loop(workdir / ".sdd" / "runtime" / "spawner.pid"))
         yield
         # Shutdown
+        if orphan_watchdog is not None:
+            orphan_watchdog.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await orphan_watchdog
         if fleet_aggregator is not None:
             app.state.fleet_aggregator = None
             await fleet_aggregator.stop()

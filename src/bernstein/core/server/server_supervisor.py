@@ -155,6 +155,8 @@ def _launch_server(state: _SupervisorState) -> int:
     if state.cluster_enabled:
         env["BERNSTEIN_CLUSTER_ENABLED"] = "1"
     env["BERNSTEIN_BIND_HOST"] = bind_host
+    if not state.cluster_enabled:
+        env["BERNSTEIN_SERVER_ORPHAN_WATCHDOG"] = "1"
     env["BERNSTEIN_LOOPBACK_HOST_GUARD"] = "1" if is_loopback_host(bind_host) else "0"
     if state.auth_token:
         env["BERNSTEIN_AUTH_TOKEN"] = state.auth_token
