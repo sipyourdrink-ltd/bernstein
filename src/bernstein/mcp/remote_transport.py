@@ -49,6 +49,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from datetime import date
 
+    from starlette.types import Message, Scope
+
     from bernstein.core.replay.journal import EventJournal
     from bernstein.core.security.audit_chain import AuditChainStore
 
@@ -92,15 +94,10 @@ def _header_checks_enabled() -> bool:
 
 
 def _supported_protocol_versions() -> tuple[str, ...]:
-    """The handshake-era revisions this handwritten transport implements.
+    """Revisions served by the legacy handlers and the SDK modern runner."""
+    from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
 
-    SDK2's union also includes the modern per-request envelope. This transport
-    does not use its version-aware runner, so accepting that era would return
-    legacy shapes for a protocol requiring different response metadata.
-    """
-    from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
-
-    return tuple(HANDSHAKE_PROTOCOL_VERSIONS)
+    return (*HANDSHAKE_PROTOCOL_VERSIONS, *MODERN_PROTOCOL_VERSIONS)
 
 
 def _origin_allowed(origin: str, allowed: list[str]) -> bool:
@@ -625,6 +622,8 @@ class StreamableHTTPTransport:
         path: str,
         headers: dict[str, str],
         body: bytes,
+        *,
+        raw_headers: list[tuple[bytes, bytes]] | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         """Route incoming HTTP request to appropriate MCP handler.
 
@@ -695,8 +694,12 @@ class StreamableHTTPTransport:
                 json.dumps({"error": message}).encode(),
             )
 
+        from mcp_types.version import MODERN_PROTOCOL_VERSIONS
+
+        if negotiated_version in MODERN_PROTOCOL_VERSIONS:
+            return await self._handle_modern_request(method, path, headers, body, raw_headers=raw_headers)
         if method == "POST":
-            return await self._handle_post(body, negotiated_version=negotiated_version)
+            return await self._handle_post(body, negotiated_version=negotiated_version, headers=headers)
         if method == "GET":
             return self._handle_get()
         if method == "DELETE":
@@ -710,11 +713,112 @@ class StreamableHTTPTransport:
 
     # -- HTTP method handlers ------------------------------------------------
 
+    async def _handle_modern_request(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes,
+        *,
+        raw_headers: list[tuple[bytes, bytes]] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Serve a modern exchange with the SDK's public HTTP manager.
+
+        Each exchange owns a fresh stateless server/manager. The SDK owns
+        envelope/header validation, discovery, response metadata and cache
+        hints; the existing handlers retain tool policy, cost and audit work.
+        Origin and bearer authentication have already run above.
+        """
+        from mcp import types
+        from mcp.server import Server
+        from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+        from mcp.shared.exceptions import MCPError
+
+        server: Server[Any] = Server(_SERVER_INFO["name"], version=_SERVER_INFO["version"])
+
+        def register(rpc_method: str, params_type: Any, result_type: Any) -> None:
+            async def dispatch(ctx: Any, params: Any) -> Any:
+                response = await self._handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": ctx.request_id,
+                        "method": rpc_method,
+                        "params": params.model_dump(mode="json", by_alias=True, exclude_none=True),
+                    },
+                    negotiated_version=ctx.protocol_version,
+                )
+                assert response is not None
+                if "error" in response:
+                    raise MCPError.from_error_data(types.ErrorData.model_validate(response["error"]))
+                return result_type.model_validate(response["result"])
+
+            server.add_request_handler(rpc_method, params_type, dispatch)
+
+        register("tools/list", types.PaginatedRequestParams, types.ListToolsResult)
+        register("tools/call", types.CallToolRequestParams, types.CallToolResult)
+        register("prompts/list", types.PaginatedRequestParams, types.ListPromptsResult)
+        register("prompts/get", types.GetPromptRequestParams, types.GetPromptResult)
+        register("resources/list", types.PaginatedRequestParams, types.ListResourcesResult)
+        register("resources/templates/list", types.PaginatedRequestParams, types.ListResourceTemplatesResult)
+        register("resources/read", types.ReadResourceRequestParams, types.ReadResourceResult)
+
+        scope: Scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "query_string": b"",
+            "headers": raw_headers
+            if raw_headers is not None
+            else [(key.encode("latin-1"), value.encode("latin-1")) for key, value in headers.items()],
+        }
+        status = 500
+        response_headers: dict[str, str] = {}
+        chunks: list[bytes] = []
+        body_sent = False
+
+        async def receive() -> dict[str, Any]:
+            nonlocal body_sent
+            if body_sent:
+                # A request body is delivered once. An SDK SSE error path
+                # may wait for disconnect until its response task completes.
+                await asyncio.Event().wait()
+            body_sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                response_headers.update(
+                    (key.decode("latin-1"), value.decode("latin-1")) for key, value in message["headers"]
+                )
+            elif message["type"] == "http.response.body":
+                chunks.append(message.get("body", b""))
+
+        manager = StreamableHTTPSessionManager(server, stateless=True, json_response=True)
+        async with manager.run():
+            await manager.handle_request(scope, receive, send)
+        payload = b"".join(chunks)
+        if response_headers.get("content-type", "").startswith(_CONTENT_TYPE_JSON):
+            parsed_response = json.loads(payload)
+            response = cast("dict[str, Any]", parsed_response) if isinstance(parsed_response, dict) else {}
+            if "error" in response and response.get("id") is None:
+                # SDK 2.3 still serializes unknown error ids as null. The
+                # modern schema requires an omitted id in that case.
+                response.pop("id", None)
+                payload = json.dumps(response).encode()
+                response_headers["content-length"] = str(len(payload))
+        return status, response_headers, payload
+
     async def _handle_post(
         self,
         body: bytes,
         *,
         negotiated_version: str = _DEFAULT_PROTOCOL_VERSION,
+        headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         """Handle POST: JSON-RPC request/notification.
 
@@ -743,23 +847,40 @@ class StreamableHTTPTransport:
             return (200, resp_headers, json.dumps(err).encode())
 
         message_dict = cast("dict[str, Any]", message)
+        params = message_dict.get("params")
+        meta = cast("dict[str, Any]", params).get("_meta") if isinstance(params, dict) else None
+        if isinstance(meta, dict) and "io.modelcontextprotocol/protocolVersion" in meta:
+            # A per-request envelope with a missing/legacy HTTP version is
+            # modern too. Refuse the mismatch instead of serving old shapes.
+            from mcp.shared.inbound import ERROR_CODE_HTTP_STATUS, InboundLadderRejection, classify_inbound_request
+
+            verdict = classify_inbound_request(message_dict, headers=headers or {})
+            if isinstance(verdict, InboundLadderRejection):
+                error: dict[str, Any] = {"code": verdict.code, "message": verdict.message}
+                if verdict.data is not None:
+                    error["data"] = verdict.data
+                response: dict[str, Any] = {"jsonrpc": "2.0", "error": error}
+                req_id = message_dict.get("id")
+                if isinstance(req_id, (str, int)) and not isinstance(req_id, bool):
+                    response["id"] = req_id
+                return ERROR_CODE_HTTP_STATUS.get(verdict.code, 400), resp_headers, json.dumps(response).encode()
         result = await self._handle_jsonrpc(message_dict, negotiated_version=negotiated_version)
         if result is None:
             # Notification - no response.
-            return (204, resp_headers, b"")
+            return (202, resp_headers, b"")
         return (200, resp_headers, json.dumps(result).encode())
 
     def _handle_get(self) -> tuple[int, dict[str, str], bytes]:
-        """Handle GET: server-initiated SSE stream endpoint (stub - 501).
+        """Refuse standalone GET streams with the protocol's 405 response.
 
         Client-to-server streaming, cancellation, and partial-result
         preservation are handled over POST (``tools/call`` plus
         ``notifications/cancelled``). A server-initiated SSE push channel is
-        not implemented, so GET still returns 501 with a pointer to POST.
+        not implemented, so GET returns 405 with a pointer to POST.
         """
         return (
-            501,
-            {"content-type": _CONTENT_TYPE_JSON},
+            405,
+            {"content-type": _CONTENT_TYPE_JSON, "allow": "POST"},
             b'{"error":"server-initiated SSE not implemented - use POST and notifications/cancelled"}',
         )
 
@@ -901,7 +1022,9 @@ class StreamableHTTPTransport:
         from bernstein.mcp.capability import build_capability_card
 
         requested = params.get("protocolVersion") if isinstance(params, dict) else None
-        if isinstance(requested, str) and requested in _supported_protocol_versions():
+        from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
+
+        if isinstance(requested, str) and requested in HANDSHAKE_PROTOCOL_VERSIONS:
             negotiated = requested
         elif requested is not None:
             negotiated = _DEFAULT_PROTOCOL_VERSION
@@ -1764,7 +1887,9 @@ def create_asgi_app(
             await _send_response(send, 204, cors_headers, b"")
             return
 
-        status, resp_headers, resp_body = await transport.handle_request(method, path, headers, body)
+        status, resp_headers, resp_body = await transport.handle_request(
+            method, path, headers, body, raw_headers=raw_headers
+        )
         resp_headers.update(_cors_headers(cfg))
         await _send_response(send, status, resp_headers, resp_body)
 
@@ -1783,7 +1908,9 @@ def _cors_headers(config: RemoteMCPConfig) -> dict[str, str]:
     return {
         "access-control-allow-origin": origin,
         "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-        "access-control-allow-headers": f"content-type, authorization, {LEGACY_SESSION_HEADER}",
+        "access-control-allow-headers": (
+            f"content-type, authorization, {LEGACY_SESSION_HEADER}, mcp-protocol-version, mcp-method, mcp-name"
+        ),
     }
 
 
