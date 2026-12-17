@@ -50,8 +50,8 @@ class AwaySummary:
 # ---------------------------------------------------------------------------
 
 
-def _read_jsonl(filepath: Path, since_ts: float) -> list[dict[str, Any]]:
-    """Return JSONL records whose 'timestamp' field is >= since_ts.
+def _read_jsonl(filepath: Path, since_ts: float | None = None) -> list[dict[str, Any]]:
+    """Return JSONL object records with an optional timestamp cutoff.
 
     Returns an empty list when the file does not exist or is empty.
     """
@@ -67,7 +67,10 @@ def _read_jsonl(filepath: Path, since_ts: float) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             logger.warning("Skipping malformed JSONL line in %s", filepath)
             continue
-        if record.get("timestamp", 0.0) >= since_ts:
+        if not isinstance(record, dict):
+            continue
+        timestamp = record.get("timestamp", 0.0)
+        if since_ts is None or (isinstance(timestamp, (int, float)) and timestamp >= since_ts):
             records.append(record)
     return records
 
@@ -104,12 +107,22 @@ def _estimate_cost_from_api_usage(usage_records: list[dict[str, Any]]) -> float:
 
 
 def _fetch_task_completion_events(workdir: Path, since_ts: float) -> list[dict[str, Any]]:
-    """Read task completion events from the main JSONL store."""
+    """Read final task outcomes from the append-only task store."""
     tasks_jsonl = workdir / ".sdd" / "runtime" / "tasks.jsonl"
-    if not tasks_jsonl.exists():
-        return []
-    terminal = [rec for rec in _read_jsonl(tasks_jsonl, float("-inf")) if rec.get("status") in {"done", "failed"}]
-    return [rec for rec in terminal if (when := _completion_time(rec)) is not None and when >= since_ts]
+    latest: dict[object, dict[str, Any]] = {}
+    for record in _read_jsonl(tasks_jsonl):
+        task_id = record.get("id")
+        # Legacy rows without an ID represent separate events.
+        key = task_id if isinstance(task_id, str) and task_id else object()
+        latest[key] = record
+
+    return [
+        record
+        for record in latest.values()
+        if record.get("status") in ("done", "failed")
+        and (completed_at := _completion_time(record)) is not None
+        and completed_at >= since_ts
+    ]
 
 
 def _completion_time(record: dict[str, Any]) -> float | None:

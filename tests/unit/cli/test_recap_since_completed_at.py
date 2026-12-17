@@ -57,3 +57,37 @@ def test_a_historical_timestamp_row_is_still_counted(tmp_path: Path) -> None:
     out = _recap(workdir)
     assert out["completed_tasks"] == 1
     assert out["failed_tasks"] == 0
+
+
+def test_a_reopened_task_is_currently_incomplete(tmp_path: Path) -> None:
+    workdir = _workspace(
+        tmp_path,
+        [
+            {"id": "reopened", "status": "done", "completed_at": NOW - 120},
+            {"id": "reopened", "status": "open", "completed_at": None},
+        ],
+    )
+
+    assert _recap(workdir)["completed_tasks"] == 0
+
+
+def test_a_task_completed_again_counts_only_once(tmp_path: Path) -> None:
+    workdir = _workspace(
+        tmp_path,
+        [
+            {"id": "retried", "status": "done", "completed_at": NOW - 180},
+            {"id": "retried", "status": "open", "completed_at": None},
+            {"id": "retried", "status": "done", "completed_at": NOW - 60},
+        ],
+    )
+
+    assert _recap(workdir)["completed_tasks"] == 1
+
+
+def test_completion_time_takes_precedence_over_a_null_legacy_field(tmp_path: Path) -> None:
+    workdir = _workspace(
+        tmp_path,
+        [{"id": "done", "status": "done", "completed_at": NOW - 60, "timestamp": None}],
+    )
+
+    assert _recap(workdir)["completed_tasks"] == 1
