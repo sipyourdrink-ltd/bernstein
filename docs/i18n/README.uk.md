@@ -260,7 +260,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 У Codex виберіть доступну для вашого облікового запису модель за допомогою `--model`. Після завершення завдання Codex Bernstein може відновити кількість токенів із журналу сеансу.
 
 ### за межами головної сторінки
-<!-- l10n: en="beyond the front page" hash="sha256:5d1033ee607b" -->
+<!-- l10n: en="beyond the front page" hash="sha256:5ff87be12368" -->
 
 Усі докладні відомості розміщено на [сайті документації](https://docs.bernstein.run/):
 

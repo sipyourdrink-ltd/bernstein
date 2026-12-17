@@ -260,7 +260,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 ב־Codex אפשר לבחור מודל שזמין בחשבון שלך באמצעות `--model`. לאחר השלמת משימה ב־Codex, אפשר לשחזר באמצעות Bernstein את מספר הטוקנים מיומן ההפעלה.
 
 ### מעבר לעמוד הראשי
-<!-- l10n: en="beyond the front page" hash="sha256:5d1033ee607b" -->
+<!-- l10n: en="beyond the front page" hash="sha256:5ff87be12368" -->
 
 כל החומר המעמיק נמצא ב[אתר התיעוד](https://docs.bernstein.run/):
 

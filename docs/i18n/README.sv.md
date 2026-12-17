@@ -260,7 +260,7 @@ Blanda lokala modeller och molnmodeller i en körning. `bernstein integrations l
 Välj en modell som är tillgänglig för ditt konto med `--model` när du använder Codex. När en Codex-uppgift är klar kan Bernstein läsa av antalet token i sessionsloggen.
 
 ### bortom förstasidan
-<!-- l10n: en="beyond the front page" hash="sha256:5d1033ee607b" -->
+<!-- l10n: en="beyond the front page" hash="sha256:5ff87be12368" -->
 
 All fördjupad information finns på [dokumentationswebbplatsen](https://docs.bernstein.run/):
 

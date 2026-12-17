@@ -260,7 +260,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 Codex에서는 `--model`로 계정에서 사용할 수 있는 모델을 선택하세요. Codex 작업이 완료되면 Bernstein은 세션 로그에서 토큰 수를 가져올 수 있습니다.
 
 ### 표지 너머
-<!-- l10n: en="beyond the front page" hash="sha256:5d1033ee607b" -->
+<!-- l10n: en="beyond the front page" hash="sha256:5ff87be12368" -->
 
 깊이 들어가는 내용은 모두 [문서 사이트](https://docs.bernstein.run/)에 있다:
 

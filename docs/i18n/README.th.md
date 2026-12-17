@@ -260,7 +260,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 เมื่อใช้ Codex ให้ใช้ `--model` เพื่อเลือกโมเดลที่บัญชีของคุณใช้งานได้ เมื่องาน Codex เสร็จสิ้น Bernstein สามารถอ่านจำนวนโทเคนจากบันทึกเซสชันได้
 
 ### เนื้อหาเชิงลึกนอกเหนือจากหน้าแรก
-<!-- l10n: en="beyond the front page" hash="sha256:5d1033ee607b" -->
+<!-- l10n: en="beyond the front page" hash="sha256:5ff87be12368" -->
 
 เนื้อหาเชิงลึกทั้งหมดอยู่ใน [เว็บไซต์เอกสารคู่มือ](https://docs.bernstein.run/):
 

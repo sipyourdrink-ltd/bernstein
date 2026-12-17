@@ -260,7 +260,7 @@ Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goo
 Codex では、`--model` でお使いのアカウントで利用できるモデルを選択してください。Codex のタスクが完了すると、Bernstein はセッションログからトークン数を取得できます。
 
 ### 表紙の先へ
-<!-- l10n: en="beyond the front page" hash="sha256:5d1033ee607b" -->
+<!-- l10n: en="beyond the front page" hash="sha256:5ff87be12368" -->
 
 踏み込んだ内容はすべて[ドキュメントサイト](https://docs.bernstein.run/)にある:
 
