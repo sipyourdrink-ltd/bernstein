@@ -260,14 +260,14 @@ Yhdistä paikallisia ja pilvimalleja samassa ajossa. `bernstein integrations lis
 Valitse Codexissa tililläsi käytettävissä oleva malli valitsimella `--model`. Kun Codex-tehtävä on valmis, Bernstein voi lukea tokenien määrät istunnon lokista.
 
 ### etusivun lisäksi
-<!-- l10n: en="beyond the front page" hash="sha256:6296a3e62b6b" -->
+<!-- l10n: en="beyond the front page" hash="sha256:7eebb59cc15e" -->
 
 Kaikki syvällisempi materiaali löytyy [dokumentaatiosivustolta](https://docs.bernstein.run/):
 
 | sivu | aihealue |
 |---|---|
 | [capabilities](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | koko ominaisuuslista: MCP-palvelintila, allekirjoitetut agenttikortit, hiekkalaatikkotaustat, artefaktinielut, sääntelykartoitukset |
-| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `agent-manifest==0.12.0` |
+| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [MCP-palvelin](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mcp/server.md) | paikallinen stdio ja ylläpitäjän isännöimä Streamable HTTP MCP-versiolle `2026-07-28` ja vanhemmille asiakkaille; kuittien tarkistus vain luku -tilassa osoitteessa `mcp.bernstein.run`; kysymykset tietovarastosta [DeepWikin](https://deepwiki.com/sipyourdrink-ltd/bernstein) kautta |
 | [who this is for](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | missä arvo syntyy ja milloin Bernstein ei ole oikea työkalu |

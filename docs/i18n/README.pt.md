@@ -260,14 +260,14 @@ Combine modelos locais e na nuvem em uma execução. `bernstein integrations lis
 Com o Codex, use `--model` para escolher um modelo disponível na sua conta. Quando uma tarefa do Codex termina, o Bernstein pode recuperar a contagem de tokens no registro da sessão.
 
 ### além da página inicial
-<!-- l10n: en="beyond the front page" hash="sha256:6296a3e62b6b" -->
+<!-- l10n: en="beyond the front page" hash="sha256:7eebb59cc15e" -->
 
 Tudo aprofundado reside no [site de documentação](https://docs.bernstein.run/):
 
 | página | o que aborda |
 |---|---|
 | [capabilities](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | lista completa de capacidades: modo MCP server, cartões de agente assinados, backends sandbox, sinks de artefatos, mapeamentos regulatórios |
-| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `agent-manifest==0.12.0` |
+| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [servidor MCP](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mcp/server.md) | stdio local e Streamable HTTP hospedado pelo operador para MCP `2026-07-28` e clientes antigos; verificação de recibos somente leitura em `mcp.bernstein.run`; perguntas sobre o repositório pelo [DeepWiki](https://deepwiki.com/sipyourdrink-ltd/bernstein) |
 | [who this is for](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | onde está o valor e onde Bernstein não é a ferramenta certa |

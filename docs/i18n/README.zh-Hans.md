@@ -260,14 +260,14 @@ Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goo
 使用 Codex 时，请通过 `--model` 选择你的账户可用的模型。Codex 任务完成后，Bernstein 可以从会话日志中获取令牌用量。
 
 ### 首页之外
-<!-- l10n: en="beyond the front page" hash="sha256:6296a3e62b6b" -->
+<!-- l10n: en="beyond the front page" hash="sha256:7eebb59cc15e" -->
 
 所有深入内容都在[文档站点](https://docs.bernstein.run/)上：
 
 | 页面 | 内容 |
 |---|---|
 | [capabilities](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | 完整能力列表：MCP 服务器模式、签署的智能体卡片、沙箱后端、产物存储、监管映射 |
-| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `agent-manifest==0.12.0` |
+| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [MCP 服务器](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mcp/server.md) | 适用于 MCP `2026-07-28` 和旧客户端的本地 stdio 与运营者托管的 Streamable HTTP；在 `mcp.bernstein.run` 只读验证回执；通过 [DeepWiki](https://deepwiki.com/sipyourdrink-ltd/bernstein) 提问仓库相关问题 |
 | [who this is for](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | 价值落在哪里，以及 Bernstein 何时是错误工具 |
