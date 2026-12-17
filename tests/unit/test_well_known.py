@@ -105,12 +105,12 @@ def test_agent_card_payload_supports_custom_base_url() -> None:
 def test_agent_json_advertises_protocol_v1(client: TestClient) -> None:
     """A2A v1.0 conformance flag - verifiers route off this string."""
     data = client.get("/.well-known/agent.json").json()
-    assert data["protocolVersion"] == "1.0"
+    assert data["protocolVersion"] == "bernstein-service/1.0"
 
 
 def test_agent_json_supported_interfaces(client: TestClient) -> None:
     data = client.get("/.well-known/agent.json").json()
-    assert "HTTP+JSON" in data["supportedInterfaces"]
+    assert data["supportedInterfaces"] == []
 
 
 def test_agent_json_security_schemes_include_bearer(client: TestClient) -> None:
@@ -119,9 +119,7 @@ def test_agent_json_security_schemes_include_bearer(client: TestClient) -> None:
     assert "bearer-jwt" in schemes
     assert schemes["bearer-jwt"]["scheme"] == "Bearer"
     assert schemes["bearer-jwt"]["required"] is True
-    # mTLS is declared as a forward-compat stub (deferred).
-    assert "mtls" in schemes
-    assert schemes["mtls"]["required"] is False
+    assert "mtls" not in schemes
 
 
 def test_agent_json_signature_present(client: TestClient) -> None:

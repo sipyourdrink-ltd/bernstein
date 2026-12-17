@@ -29,7 +29,12 @@ The heavy lifting lives in pure modules (:mod:`..protocols.a2a.jsonrpc`,
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import hashlib
+import json
 import logging
+import math
 import os
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
@@ -51,7 +56,11 @@ from bernstein.core.protocols.a2a.jsonrpc import (
     extract_message_text,
     jsonrpc_error_response,
     jsonrpc_result_response,
+    negotiated_version,
+    normalize_v1_params,
     parse_jsonrpc_request,
+    task_v1,
+    validate_v1_params,
 )
 from bernstein.core.protocols.a2a.server_auth import A2AAuthError, A2AServerAuth
 from bernstein.core.security.auth_rate_limiter import check_auth_backoff, check_auth_rate_limit, record_auth_result
@@ -78,6 +87,7 @@ _TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 #: Handler key suffix for the completion receipt, kept distinct from the
 #: acceptance receipt stored under the bare task id.
 _COMPLETED_RECEIPT_SUFFIX: Final[str] = "::completed"
+_V1_WAIT_SECONDS: Final[float] = 60.0
 
 
 def a2a_server_enabled() -> bool:
@@ -89,8 +99,8 @@ def a2a_server_enabled() -> bool:
     return os.environ.get(_ENABLE_ENV_VAR, "").strip().lower() in _TRUTHY
 
 
-def _now_iso() -> str:
-    return datetime.now(UTC).isoformat()
+def _reject_non_json_number(value: str) -> None:
+    raise ValueError(f"invalid JSON number: {value}")
 
 
 def _context_id(task_id: str) -> str:
@@ -236,7 +246,7 @@ async def a2a_jsonrpc(request: Request) -> Any:
 
     # 2. Parse the JSON body into a JSON-RPC request.
     try:
-        body = await request.json()
+        body = json.loads(await request.body(), parse_constant=_reject_non_json_number)
     except Exception:  # intentional-broad-except: malformed JSON body returns a JSON-RPC parse error
         return JSONResponse(
             status_code=200,
@@ -245,14 +255,29 @@ async def a2a_jsonrpc(request: Request) -> Any:
     try:
         rpc = parse_jsonrpc_request(body)
     except JSONRPCError as exc:
-        return JSONResponse(status_code=200, content=jsonrpc_error_response(None, exc.code, exc.message))
-
-    # 3. Dispatch.
-    if rpc.method == "message/stream":
-        return _stream_message(request, rpc.id, rpc.params, caller_id=caller.caller_id)
+        error_id = body.get("id") if isinstance(body, dict) else None
+        if type(error_id) not in (str, int):
+            error_id = None
+        return JSONResponse(status_code=200, content=jsonrpc_error_response(error_id, exc.code, exc.message))
 
     try:
-        if rpc.method == "message/send":
+        version = negotiated_version(request.headers.get("a2a-version") or request.query_params.get("A2A-Version"))
+        if version == "1.0":
+            if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+                return JSONResponse(
+                    status_code=415,
+                    content=jsonrpc_error_response(
+                        rpc.id if type(rpc.id) in (str, int) else None,
+                        -32600,
+                        "Content-Type must be application/json",
+                    ),
+                )
+            if type(rpc.id) not in (str, int):
+                raise JSONRPCError(-32600, "A2A requests require a string or integer id")
+            result = await _handle_v1(request, rpc.method, rpc.params, caller_id=caller.caller_id)
+        elif rpc.method == "message/stream":
+            return _stream_message(request, rpc.id, rpc.params, caller_id=caller.caller_id)
+        elif rpc.method == "message/send":
             result = await _handle_message_send(request, rpc.params, caller_id=caller.caller_id)
         elif rpc.method == "tasks/get":
             result = _handle_tasks_get(request, rpc.params)
@@ -262,7 +287,15 @@ async def a2a_jsonrpc(request: Request) -> Any:
                 content=jsonrpc_error_response(rpc.id, JSONRPC_METHOD_NOT_FOUND, f"unknown method '{rpc.method}'"),
             )
     except JSONRPCError as exc:
-        return JSONResponse(status_code=200, content=jsonrpc_error_response(rpc.id, exc.code, exc.message))
+        return JSONResponse(
+            status_code=200,
+            content=jsonrpc_error_response(
+                rpc.id if type(rpc.id) in (str, int) else None,
+                exc.code,
+                exc.message,
+                data=exc.data,
+            ),
+        )
     except Exception as exc:  # pragma: no cover  # intentional-broad-except: dispatch failure -> JSON-RPC error
         logger.warning("A2A JSON-RPC %s failed: %s", rpc.method, exc)
         return JSONResponse(
@@ -270,7 +303,9 @@ async def a2a_jsonrpc(request: Request) -> Any:
             content=jsonrpc_error_response(rpc.id, JSONRPC_INTERNAL_ERROR, "internal error handling the request"),
         )
 
-    return JSONResponse(status_code=200, content=jsonrpc_result_response(rpc.id, result))
+    return JSONResponse(
+        status_code=200, content=jsonrpc_result_response(rpc.id, result), headers={"A2A-Version": version}
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -297,12 +332,18 @@ async def _handle_message_send(request: Request, params: dict[str, Any], *, call
     from bernstein.core.server import TaskCreate
 
     try:
-        tenant = resolve_request_effective_tenant(request)
+        tenant = resolve_request_effective_tenant(request, params.get("tenant") or None)
     except PermissionError as exc:
         raise JSONRPCError(-32003, str(exc)) from None
     except LookupError as exc:
         raise JSONRPCError(-32001, str(exc)) from None
-    a2a_task = handler.create_task(sender=caller_id or "a2a-caller", message=text, role=role, tenant_id=tenant)
+    a2a_task = handler.create_task(
+        sender=caller_id or "a2a-caller",
+        message=text,
+        role=role,
+        tenant_id=tenant,
+        context_id=(params.get("message") or {}).get("contextId") or None,
+    )
 
     bernstein_task = await store.create(
         TaskCreate(
@@ -319,9 +360,9 @@ async def _handle_message_send(request: Request, params: dict[str, Any], *, call
     metadata = _attest_acceptance(request, a2a_task_id=a2a_task.id, text=text, caller_id=caller_id)
     return build_task_object(
         task_id=a2a_task.id,
-        context_id=_context_id(a2a_task.id),
+        context_id=a2a_task.context_id or _context_id(a2a_task.id),
         state=state,
-        timestamp=_now_iso(),
+        timestamp=datetime.fromtimestamp(a2a_task.updated_at, UTC).isoformat(),
         metadata=metadata,
     )
 
@@ -350,7 +391,13 @@ def _attest_acceptance(request: Request, *, a2a_task_id: str, text: str, caller_
     return metadata
 
 
-def _handle_tasks_get(request: Request, params: dict[str, Any]) -> dict[str, Any]:
+def _handle_tasks_get(
+    request: Request,
+    params: dict[str, Any],
+    *,
+    caller_id: str | None = None,
+    include_artifacts: bool = True,
+) -> dict[str, Any]:
     """Return the current A2A ``Task`` for a task id, projecting Bernstein state.
 
     When the underlying task is done, the returned task carries an ``Artifact``
@@ -365,14 +412,14 @@ def _handle_tasks_get(request: Request, params: dict[str, Any]) -> dict[str, Any
     handler = _get_handler(request)
     store = _get_store(request)
     a2a_task = handler.get_task(task_id)
-    if a2a_task is None:
+    if a2a_task is None or (caller_id is not None and a2a_task.sender != caller_id):
         # A2A surfaces an unknown task as an error, not a 404 - the transport
         # stays JSON-RPC. -32001 is a server-defined "task not found".
         raise JSONRPCError(-32001, f"task '{task_id}' not found")
     from bernstein.core.security.tenant_gate import a2a_task_accessible_in_tenant, resolve_request_effective_tenant
 
     try:
-        effective_tenant = resolve_request_effective_tenant(request)
+        effective_tenant = resolve_request_effective_tenant(request, params.get("tenant") or None)
     except PermissionError as exc:
         raise JSONRPCError(-32003, str(exc)) from None
     except LookupError as exc:
@@ -396,17 +443,185 @@ def _handle_tasks_get(request: Request, params: dict[str, Any]) -> dict[str, Any
 
     state = a2a_state_for_bernstein(bernstein_status)
     artifacts: list[dict[str, Any]] = []
-    if state == "completed":
+    if state == "completed" and include_artifacts:
         receipt = _completion_receipt(request, a2a_task_id=task_id, result=result_summary)
         artifacts.append(build_completed_artifact(task_id=task_id, result=result_summary, receipt=receipt))
 
     return build_task_object(
         task_id=task_id,
-        context_id=_context_id(task_id),
+        context_id=a2a_task.context_id or _context_id(task_id),
         state=state,
-        timestamp=_now_iso(),
+        timestamp=datetime.fromtimestamp(a2a_task.updated_at, UTC).isoformat(),
         artifacts=artifacts,
     )
+
+
+async def _handle_v1(request: Request, method: str, params: dict[str, Any], *, caller_id: str) -> dict[str, Any]:
+    """Serve the 1.0 contract while keeping the 0.3 adapter unchanged."""
+    from bernstein.core.security.tenant_gate import resolve_request_effective_tenant
+
+    params = normalize_v1_params(params)
+    validate_v1_params(method, params)
+    try:
+        resolve_request_effective_tenant(request, params.get("tenant") or None)
+    except (PermissionError, LookupError):
+        raise JSONRPCError(-32001, "tenant is not accessible") from None
+    except ValueError:
+        raise JSONRPCError(JSONRPC_INVALID_PARAMS, "invalid tenant") from None
+    if method in {"SendStreamingMessage", "SubscribeToTask", "GetExtendedAgentCard"}:
+        raise JSONRPCError(-32004, "this capability is not enabled; use SendMessage and GetTask")
+    if method in {
+        "CreateTaskPushNotificationConfig",
+        "GetTaskPushNotificationConfig",
+        "ListTaskPushNotificationConfigs",
+        "DeleteTaskPushNotificationConfig",
+    }:
+        raise JSONRPCError(-32003, "push notifications are not supported")
+    if method == "GetTask":
+        return task_v1(
+            _handle_tasks_get(request, params, caller_id=caller_id), history_length=params.get("historyLength")
+        )
+    if method == "ListTasks":
+        return _list_tasks_v1(request, params, caller_id=caller_id)
+    if method == "CancelTask":
+        task = _handle_tasks_get(request, params, caller_id=caller_id)
+        if task["status"]["state"] == "canceled":
+            return task_v1(task)
+        a2a_task = _get_handler(request).get_task(task["id"])
+        if a2a_task is None or a2a_task.bernstein_task_id is None:
+            raise JSONRPCError(-32002, "task cannot be canceled")
+        try:
+            await _get_store(request).cancel(
+                a2a_task.bernstein_task_id, reason=f"A2A cancellation requested by {caller_id}"
+            )
+        except (KeyError, ValueError):
+            raise JSONRPCError(-32002, "task cannot be canceled in its current state") from None
+        return task_v1(_handle_tasks_get(request, params, caller_id=caller_id))
+    if method != "SendMessage":
+        raise JSONRPCError(JSONRPC_METHOD_NOT_FOUND, f"unknown method '{method}'")
+    message = params["message"]
+    if message.get("taskId"):
+        # Follow-ups are optional; never create unrelated work for a task ID.
+        _handle_tasks_get(request, {"id": message["taskId"], "tenant": params.get("tenant")}, caller_id=caller_id)
+        raise JSONRPCError(-32004, "additional messages to existing tasks are not supported")
+    legacy_params = {
+        "tenant": params.get("tenant"),
+        "message": {**message, "parts": [{"kind": "text", "text": part["text"]} for part in message["parts"]]},
+    }
+    accepted = await _handle_message_send(request, legacy_params, caller_id=caller_id)
+    config = params.get("configuration", {})
+    if config.get("returnImmediately", False):
+        return {"task": task_v1(accepted, history_length=config.get("historyLength"))}
+    # A2A 1.0 is blocking by default. A bounded transport timeout is an error,
+    # never a successful submitted/completed response or a task cancellation.
+    deadline = asyncio.get_running_loop().time() + _V1_WAIT_SECONDS
+    while True:
+        task = _handle_tasks_get(request, {"id": accepted["id"], "tenant": params.get("tenant")}, caller_id=caller_id)
+        if task["status"]["state"] in {
+            "completed",
+            "failed",
+            "canceled",
+            "rejected",
+            "input-required",
+            "auth-required",
+        }:
+            return {"task": task_v1(task, history_length=config.get("historyLength"))}
+        if asyncio.get_running_loop().time() >= deadline:
+            raise JSONRPCError(
+                -32000,
+                "task is still running; poll GetTask or send with returnImmediately=true",
+                data=[
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "TASK_WAIT_TIMEOUT",
+                        "domain": "bernstein.run",
+                        "metadata": {"taskId": accepted["id"]},
+                    }
+                ],
+            )
+        await asyncio.sleep(0.25)
+
+
+def _list_tasks_v1(request: Request, params: dict[str, Any], *, caller_id: str) -> dict[str, Any]:
+    """List caller-owned tasks in authorized tenant scope using a stable cursor."""
+    from bernstein.core.security.tenant_gate import resolve_request_effective_tenant
+
+    try:
+        tenant = resolve_request_effective_tenant(request, params.get("tenant") or None)
+    except (PermissionError, LookupError, ValueError):
+        raise JSONRPCError(-32001, "tenant is not accessible") from None
+    after = None
+    if params.get("statusTimestampAfter"):
+        try:
+            instant = datetime.fromisoformat(params["statusTimestampAfter"].replace("Z", "+00:00"))
+            if instant.tzinfo is None:
+                raise ValueError("timezone is required")
+            after = instant.timestamp()
+        except ValueError:
+            raise JSONRPCError(
+                JSONRPC_INVALID_PARAMS, "statusTimestampAfter must be an ISO 8601 timestamp with timezone"
+            ) from None
+    # Bind the cursor to its caller, tenant, and filters. A client cannot use a
+    # cursor to replace the authorization predicates applied on every page.
+    scope = {
+        key: value
+        for key, value in params.items()
+        if key not in {"pageToken", "pageSize", "historyLength", "includeArtifacts"}
+    }
+    scope.update(tenant=tenant, caller=caller_id)
+    fingerprint = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+    cursor = None
+    if params.get("pageToken"):
+        try:
+            token = params["pageToken"]
+            decoded = json.loads(base64.b64decode(token + "=" * (-len(token) % 4), altchars=b"-_", validate=True))
+            stamp, task_id, binding = decoded
+            if (
+                type(stamp) not in (int, float)
+                or not math.isfinite(stamp)
+                or not isinstance(task_id, str)
+                or binding != fingerprint
+            ):
+                raise ValueError("invalid cursor")
+            cursor = (stamp, task_id)
+        except (ValueError, TypeError, UnicodeError):
+            raise JSONRPCError(JSONRPC_INVALID_PARAMS, "invalid pageToken for these filters") from None
+    rows = []
+    for record in _get_handler(request).list_tasks(sender=caller_id):
+        try:
+            task = task_v1(
+                _handle_tasks_get(
+                    request,
+                    {"id": record.id, "tenant": tenant},
+                    caller_id=caller_id,
+                    include_artifacts=params.get("includeArtifacts", False),
+                ),
+                history_length=params.get("historyLength"),
+            )
+        except JSONRPCError as exc:
+            if exc.code == -32001:
+                continue
+            raise
+        if params.get("contextId") and task["contextId"] != params["contextId"]:
+            continue
+        if params.get("status") not in (None, "TASK_STATE_UNSPECIFIED", task["status"]["state"]):
+            continue
+        stamp = datetime.fromisoformat(task["status"]["timestamp"]).timestamp()
+        if after is not None and stamp < after:
+            continue
+        if not params.get("includeArtifacts", False):
+            task.pop("artifacts", None)
+        rows.append(((stamp, task["id"]), task))
+    rows.sort(key=lambda row: row[0], reverse=True)
+    total = len(rows)
+    if cursor is not None:
+        rows = [row for row in rows if row[0] < cursor]
+    page_size = params.get("pageSize", 50)
+    page = rows[:page_size]
+    next_token = ""
+    if len(rows) > page_size:
+        next_token = base64.urlsafe_b64encode(json.dumps([*page[-1][0], fingerprint]).encode()).rstrip(b"=").decode()
+    return {"tasks": [row[1] for row in page], "nextPageToken": next_token, "pageSize": page_size, "totalSize": total}
 
 
 def _completion_receipt(request: Request, *, a2a_task_id: str, result: str) -> dict[str, Any]:

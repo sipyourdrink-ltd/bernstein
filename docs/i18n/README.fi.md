@@ -260,7 +260,7 @@ Yhdistä paikallisia ja pilvimalleja samassa ajossa. `bernstein integrations lis
 Valitse Codexissa tililläsi käytettävissä oleva malli valitsimella `--model`. Kun Codex-tehtävä on valmis, Bernstein voi lukea tokenien määrät istunnon lokista.
 
 ### etusivun lisäksi
-<!-- l10n: en="beyond the front page" hash="sha256:5ff87be12368" -->
+<!-- l10n: en="beyond the front page" hash="sha256:6296a3e62b6b" -->
 
 Kaikki syvällisempi materiaali löytyy [dokumentaatiosivustolta](https://docs.bernstein.run/):
 
@@ -278,6 +278,7 @@ Kaikki syvällisempi materiaali löytyy [dokumentaatiosivustolta](https://docs.b
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | tulostaulu, sumea testaus (fuzzing), koventaminen |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | miten järjestelmä toimii konepellin alla |
 | [Kootut maininnat](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Hakemistot, uutiskirjeet ja viittaukset |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | erikseen käyttöön otettava A2A 1.0 -tehtävärajapinta, joka säilyttää 0.3-yhteensopivuuden |
 
 ### miksi tämä nimi?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

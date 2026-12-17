@@ -260,7 +260,7 @@ Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goo
 Codex では、`--model` でお使いのアカウントで利用できるモデルを選択してください。Codex のタスクが完了すると、Bernstein はセッションログからトークン数を取得できます。
 
 ### 表紙の先へ
-<!-- l10n: en="beyond the front page" hash="sha256:5ff87be12368" -->
+<!-- l10n: en="beyond the front page" hash="sha256:6296a3e62b6b" -->
 
 踏み込んだ内容はすべて[ドキュメントサイト](https://docs.bernstein.run/)にある:
 
@@ -278,6 +278,7 @@ Codex では、`--model` でお使いのアカウントで利用できるモデ�
 | [セキュリティ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | スコアカード、ファジング、ハードニング |
 | [アーキテクチャ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | 内部の仕組み |
 | [紹介記事と引用](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | ディレクトリ、ニュースレター、引用 |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | 明示的に有効化する A2A 1.0 タスクインターフェース。0.3 との互換性を維持 |
 
 ### 名前の由来
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

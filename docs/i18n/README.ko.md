@@ -260,7 +260,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 Codex에서는 `--model`로 계정에서 사용할 수 있는 모델을 선택하세요. Codex 작업이 완료되면 Bernstein은 세션 로그에서 토큰 수를 가져올 수 있습니다.
 
 ### 표지 너머
-<!-- l10n: en="beyond the front page" hash="sha256:5ff87be12368" -->
+<!-- l10n: en="beyond the front page" hash="sha256:6296a3e62b6b" -->
 
 깊이 들어가는 내용은 모두 [문서 사이트](https://docs.bernstein.run/)에 있다:
 
@@ -278,6 +278,7 @@ Codex에서는 `--model`로 계정에서 사용할 수 있는 모델을 선택�
 | [보안](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | 스코어카드, 퍼징, 하드닝 |
 | [아키텍처](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | 내부 동작 |
 | [프로젝트 언급 기록](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | 디렉터리, 뉴스레터, 인용 |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | 명시적으로 활성화하는 A2A 1.0 작업 인터페이스, 0.3 호환성 유지 |
 
 ### 이름의 유래
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->
