@@ -10,7 +10,7 @@
 > *"To achieve great things, two things are needed: a plan and not quite enough time."* - [attributed to](https://quoteinvestigator.com/2020/08/19/plan-time/) Leonard Bernstein (listen to the maestro [here](https://patefona.com/), completely free)
 
 ### lapisan governance open source untuk agen AI
-<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:69231cdb4aee" -->
+<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:e4e35335c3e2" -->
 
 [![CI](https://img.shields.io/github/actions/workflow/status/sipyourdrink-ltd/bernstein/ci.yml?branch=main&label=CI)](https://github.com/sipyourdrink-ltd/bernstein/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/bernstein)](https://pypi.org/project/bernstein/)
@@ -27,20 +27,20 @@
 
 ---
 
-> **Status: beta.** Dikelola secara mandiri, dalam pengembangan aktif. Nomor versi menghitung rilis, bukan kematangan — versi minor dapat mengubah antarmuka. Kunci versi untuk ketergantungan penting; regresi diperbaiki dengan cepat, [laporkan di sini](https://github.com/sipyourdrink-ltd/bernstein/issues).
+> **Status: beta.** Bernstein dikelola oleh satu orang. Rilis minor dapat mengubah antarmuka. Tetapkan versi yang Anda gunakan. [Laporkan regresi](https://github.com/sipyourdrink-ltd/bernstein/issues).
 
 Bernstein adalah lapisan governance open source untuk agen AI. Berjalan di atas policy as code: kamu menulis kebijakannya - siapa boleh melakukan apa, apa yang butuh persetujuan, apa yang harus dicatat - dan Bernstein menegakkannya serta menghasilkan catatan yang bisa diverifikasi. Penjadwal deterministik - tanpa model di loop koordinasi - menjalankan agen secara paralel, menyaring hasilnya lewat gate, dan mencatat setiap langkah, sehingga sebuah run bisa diverifikasi setelahnya, offline, hanya dari artefaknya. Agen CLI untuk kode langsung jalan (Claude Code, Codex, Gemini CLI), dan lapisan yang sama menggoverne beban kerja agen apa pun: hasilnya bisa berupa diff, laporan riset, dataset, atau paket bukti audit. Profil instalasi air-gap disertakan. Apache-2.0.
 
 ### sekilas pandang
-<!-- l10n: en="at a glance" hash="sha256:3c95f239d9cf" -->
+<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
 
-Lima hal membedakannya; selebihnya adalah detail.
+Anda dapat menjalankan penjadwal dan menyimpan catatan eksekusi secara lokal.
 
-- **Tanpa LLM dalam loop koordinasi.** Penjadwalan murni menggunakan Python, sehingga eksekusi dapat direproduksi secara menyeluruh dari awal hingga akhir. Jalankan kembali rencana kemarin dan dapatkan graf tugas yang sama persis.
+- **Tanpa LLM dalam loop koordinasi.** Penjadwal Python menentukan tugas yang siap berdasarkan rencana dan status terkini setiap tugas.
 - **Bukti kunci perangkat keras.** Pemverifikasi offline penguasaan PIV dan persetujuan FIDO2 berbagi protokol tanda terima, dengan kepercayaan yang dipatok dan waktu eksplisit. Penguasaan token tidak meningkatkan tingkat kepercayaan TRACE. [Bukti kunci perangkat keras](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
-- **Dapat diaudit setelah selesai.** Jurnal pemutaran ulang (replay journal) mencatat setiap eksekusi, dan tulang punggung asal-usul (lineage spine) yang selalu aktif merekam setiap langkah bernilai silsilah; log audit berantai HMAC opsional (`BERNSTEIN_AUDIT=1`) menambahkan tanda terima (receipts) yang dapat diverifikasi secara offline. Non-determinisme muncul sebagai ketidakcocokan hash pada langkah yang tepat, bukan sebagai kegagalan acak saat eksekusi ulang. Hasil kerja non-kode diperlakukan sama: tugas dapat mendeklarasikan kontrak artefak (laporan, dataset, log tindakan, hasil ops) dan diselesaikan dengan tanda terima silsilah yang ditandatangani, bukan commit git.
-- **Terisolasi secara terstruktur.** Setiap tugas pengodean mendapatkan git worktree terpisah di balik gerbang penggabungan; tugas mode artefak mendapatkan direktori kerja di bawah `.sdd/workspaces/`. Agen secara default tidak berbagi ruang kerja yang dapat diubah; satu-satunya status bersama adalah backlog tugas, yang diklaim secara atomik. Penegakan sistem berkas yang lebih ketat bersifat opsional melalui [backend sandbox](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). Nonaktifkan worktree dan setiap tugas akan berjalan di direktori bersama.
-- **Luas dan lokal.** 55 nama adapter agen CLI yang dapat dipilih, termasuk wrapper generik `--prompt`. status berbasis berkas, tanpa perantara SaaS, tanpa lapisan data pihak ketiga.
+- **Dapat diaudit setelah selesai.** Verifikasi pemutaran ulang melaporkan perbedaan pertama yang ditemukan di jurnal. Tetapkan `BERNSTEIN_AUDIT=1` untuk mencatat log audit berantai HMAC juga.
+- **Ruang kerja sesi** Secara default, kelompok tugas yang mencakup pemrograman mendapat worktree Git. Kelompok yang hanya menghasilkan artefak mendapat direktori di bawah `.sdd/workspaces/`. Jika worktree dinonaktifkan, sesi berbagi salinan kerja. Lihat [opsi isolasi](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Pilihan adaptor** `bernstein adapters list` menampilkan 55 nama yang dapat dipilih, termasuk pembungkus `--prompt`.
 
 Daftar lengkap ada di [halaman kemampuan](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); [matriks fitur](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) adalah indeks lengkapnya.
 
@@ -49,9 +49,9 @@ Server tugas mendukung gerbang pengambilan tugas baru yang dikendalikan operator
 Kebijakan adaptor per peran mendukung daftar adaptor yang diizinkan secara default dan bersifat opsional untuk peran yang tidak tercantum; lihat [panduan](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/role-adapter-policy.md).
 
 ### seperti apa sebuah run
-<!-- l10n: en="what a run looks like" hash="sha256:8279488abf5a" -->
+<!-- l10n: en="what a run looks like" hash="sha256:09e9d6914342" -->
 
-Satu file YAML mendeklarasikan seluruh run: fase, peran, dependensi, dan kondisi kapan sebuah node dijalankan. Penjadwal mengeksekusinya sebagai Python murni - tidak ada yang berupa prompt di file itu, dan tidak ada model yang memutuskan langkah berikutnya. Graf ini menghasilkan paket bukti audit; file lengkapnya ada di [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml).
+Lihat fase, peran, dan dependensi di [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml). Pratinjau rencana dari direktori utama repositori dengan `bernstein workflow run audit-evidence-pack --dry-run`.
 
 ```yaml
 name: audit-evidence-pack
@@ -127,12 +127,12 @@ flowchart LR
     gate -->|done| sign[sign-and-deliver]
 ```
 
-Setiap node diambil oleh agen yang perannya diizinkan fase; pagar peran dan gate persetujuan tetap berlaku apa pun yang dilakukan agen di dalam tugas. Node kode selesai di balik merge gate dalam git worktree-nya sendiri. Node di atas selesai dengan cara lain: [kontrak artefak](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md) menamai hasilnya (laporan, dataset, pemindaian, log aksi), dan node ditutup dengan tanda terima lineage yang ditandatangani, bukan commit. Penjadwal yang sama, journal yang sama, verifikasi offline yang sama - entah graf itu membawa kode, riset, perubahan ops, atau campuran ketiganya. Graf siap pakai untuk software, riset, dokumentasi, enterprise, dan alur kontributor ada di [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios).
+Pada cuplikan ini, `assemble-pack` memiliki peran `docs`. Fase `validate` hanya mengizinkan `qa` dan `security`, sehingga filter peran mengecualikan tugas itu. [Kontrak artefak](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md) menetapkan hasil dan pemeriksaannya. Contoh lain ada di [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios).
 
 Percobaan ulang mempertahankan `dispatch_tier`; saat tugas dibuka kembali, tingkat dapat dipilih secara eksplisit. Lihat [kontrak tingkat dispatch](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen).
 
-### instal dalam 30 detik
-<!-- l10n: en="install in 30 seconds" hash="sha256:5c07d56ff232" -->
+### instalasi dan penggunaan
+<!-- l10n: en="install and run" hash="sha256:d301ca4317a6" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -149,18 +149,18 @@ pipx, pip, brew, dnf, npm, dan Docker dibahas dalam [panduan instalasi](https://
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
-<img alt="A real bernstein demo run: mock agents fix four seeded bugs, ending on the run's signed receipt verifying offline" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
+<img alt="Agen simulasi memperbaiki empat bug yang sengaja disisipkan lalu operator memverifikasi bukti demo secara luring" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
 
-Rekaman di atas adalah eksekusi nyata dan menyertakan buktinya sendiri. Rekaman sesi, tanda terima eksekusi bertanda tangan yang diturunkan dari jurnal eksekusi tersebut, dan kunci publik penyematnya berada di [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run). Verifikasi eksekusi yang baru saja Anda tonton secara offline:
+Rekaman, bukti, dan kunci publik tersedia di [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run). Perintah ini memverifikasi proses yang direkam secara luring dengan kunci demo.
 
 ```bash
 bernstein verify receipt docs/assets/demo-run/run-receipt.json \
     --public-key docs/assets/demo-run/run-receipt.pub.pem
 ```
 
-Tanda terima yang tersimpan dapat diperiksa ulang kapan saja dengan perintah di atas; salinan yang diubah gagal dalam pemeriksaan yang sama. `scripts/record_demo.sh` membuat ulang rekaman, tanda terima, dan kunci dari eksekusi nyata yang baru; tidak ada simulasi di dalam terminal.
+`scripts/record_demo.sh` menandatangani bukti, menyatukan rekaman demo dan verifikasi, serta mengatur kecepatan pemutaran. Verifikasi bukti yang diubah dapat menghasilkan `2` (`TAMPER DETECTED`).
 
-Eksekusi yang sedang berjalan dapat dipantau dari salah satu antarmuka operator. Keduanya membaca API tugas yang sama, sehingga tidak ada tampilan yang tertinggal. Di `bernstein live`, kolom kiri dan kanan bergulir secara independen sebagai panel utuh, menjaga widget tetap terjangkau pada terminal yang lebih pendek.
+Kedua dasbor membaca API tugas. Di `bernstein live`, kedua kolom dapat digulir secara terpisah.
 
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
@@ -171,7 +171,7 @@ Di [ponsel](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/mob
 Jika server memerlukan autentikasi, tetapkan `BERNSTEIN_AUTH_TOKEN` untuk terminal dan masukkan token yang diizinkan pada layar masuk peramban. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### buktikan eksekusi
-<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
+<!-- l10n: en="prove a run" hash="sha256:19086befa83d" -->
 
 Determinisme di sini adalah sesuatu yang Anda buktikan sendiri, bukan diterima atas dasar keyakinan semata. Jalankan sekali dengan audit aktif, lalu verifikasi apa yang tercatat:
 
@@ -182,20 +182,20 @@ bernstein replay latest --verify      # recompute the journal head, name the fir
 bernstein lineage verify <run_id>     # recompute the always-on lineage spine
 bernstein audit verify                # HMAC chain + Merkle seal (written because audit was enabled)
 bernstein audit diagnose <run_id> --signal gate --sign-key KEY
-                                      # name the exact step a failure entered the run, as a signed receipt
+                                      # sign the diagnosis with the supplied key
 bernstein verify run <run_id> --signing-key-path key.pem   # sign one portable run receipt
 bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offline: file only
 ```
 
 Jurnal dicatat pada setiap eksekusi; tulang punggung silsilah selalu aktif dan menambah entri untuk setiap langkah yang memiliki silsilah, sehingga eksekusi singkat dapat berakhir dengan tulang punggung valid yang kosong. `bernstein audit verify` hanya memiliki rantai untuk diperiksa jika eksekusi dimulai dengan `BERNSTEIN_AUDIT=1`, preset kepatuhan, atau `bernstein run --audit`. Flag `--audit` milik `bernstein run`; pada format `bernstein -g` di atas, atur variabel lingkungan.
 
-Tanda terima eksekusi mengikat kepala jurnal, kepala tulang punggung silsilah (jika ada entri tercatat), dan rentang rantai audit opsional di bawah satu subjek bertanda tangan Ed25519 dengan kunci publik tersemat. Peninjau yang memegang berkas tersebut beserta kunci publik operator dapat memastikan tindakan dan rantai tidak diubah: tanpa kunci HMAC, tanpa direktori `.sdd/` aktif, dan kode keluar `2` yang menyebutkan langkah penyimpangan pertama jika terjadi manipulasi. Tanda terima tersebut mengidentifikasi status jurnal di dalamnya; membuktikan status tersebut adalah jurnal lengkap yang selesai membutuhkan segel kepala/jumlah independen. Tanpa menyematkan `--public-key`, pemeriksaan hanya untuk integritas internal. Detail di [pemutaran ulang deterministik](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification).
+Jika tersedia kunci penandatanganan, Bernstein menandatangani [bukti eksekusi](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification) yang memuat nilai akhir jurnal, nilai akhir rantai asal jika ada, dan rentang audit opsional. Gunakan `--public-key` dengan kunci publik Ed25519 operator untuk memverifikasi tanda tangan secara luring. Tanpa acuan itu, hanya integritas yang diperiksa. Manipulasi yang terdeteksi menghasilkan `2`. Bukti kelengkapan juga memerlukan segel independen atas nilai akhir jurnal dan jumlah peristiwa.
 
 Di antarmuka web, buka **Governance** dan gunakan **Verify a receipt** untuk memeriksa tanda terima eksekusi di server. Browser menampilkan hasil pemeriksaan integritas saja dan sumber kunci. Lihat [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
 
 Untuk artefak yang telah dipublikasikan, [paket bukti Pasal 50](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) mengumpulkan kredensial konten yang sudah diterbitkan untuk rentang tanggal UTC tertentu dan melaporkan kesenjangan cakupan. Auditor dapat memverifikasi arsip ZIP dan tanda tangannya secara luring.
 
-Verifikasi yang sama berlaku untuk angka evaluasi. `bernstein bench run <suite> --reliability k` (juga ditulis `bernstein eval --reliability k`) menjalankan setiap tugas `k` kali di bawah koordinasi tetap, lalu melaporkan batas bawah `pass^k` (semua `k` percobaan harus berhasil) di samping batas atas `pass@1`. Hasil tersebut disegel dalam tanda terima bertanda tangan yang dihitung ulang secara offline oleh `bernstein bench reliability-verify`, sehingga batas bawah palsu akan gagal diverifikasi. Detail: [batas keandalan pass^k](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
+Coba [bukti keandalan](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md) dengan `bernstein bench run golden-v1 --reliability 3 --stub-signer --out reliability.json`. Adaptor simulasi berhasil pada setiap percobaan. `pass^3` menunjukkan proporsi tugas yang berhasil tiga kali dan `pass@1` proporsi yang berhasil setidaknya sekali. Verifikasi secara luring dengan `bernstein bench reliability-verify reliability.json`. Alias `bernstein eval --reliability` juga memerlukan `--stub-signer`.
 
 Gunakan `bernstein govern audit --format json` atau `--format sarif` untuk hasil pemeriksaan yang dapat dibaca mesin, dan `--strict --quiet` sebagai syarat kelulusan CI. Lihat [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). Paket bukti `cosai` mencakup kelas ancaman MCP dari versi tetap makalah bertanggal 2026-01-08 dan menjelaskan celah cakupan yang masih ada.
 
@@ -204,14 +204,14 @@ Gunakan `bernstein govern audit --format json` atau `--format sarif` untuk hasil
 `self-conformance-bench-v1` mengukur lima pengujian manipulasi bundel benchmark dengan sampel kontrol bertanda tangan dan pemutaran ulang offline; lihat [panduan](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### cara kerja
-<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
+<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
 
 Setiap target melalui empat tahapan:
 
-1. **Dekomposisi (Decompose)**. Manajer memecah target Anda menjadi tugas-tugas dengan peran, kepemilikan berkas, dan sinyal penyelesaian. Satu panggilan LLM, lalu murni Python seterusnya.
-2. **Inisialisasi (Spawn)**. Agen dimulai di [git worktrees](https://git-scm.com/docs/git-worktree) terisolasi, satu per tugas pengodean; tugas mode artefak mendapatkan direktori kerja standar. Branch utama tetap bersih.
-3. **Verifikasi (Verify)**. Janitor memeriksa sinyal konkret: pengujian lolos, berkas ada, lint bersih, tipe data sesuai.
-4. **Penggabungan (Merge)**. Pekerjaan yang terverifikasi digabungkan ke main. Tugas yang gagal dicoba ulang atau dialihkan ke model lain.
+1. **Dekomposisi (Decompose)**. Pengelola membagi tujuan menjadi tugas dengan peran, berkas, dan kriteria penyelesaian.
+2. **Inisialisasi (Spawn)**. Sesi pemrograman biasanya mendapat [worktree Git](https://git-scm.com/docs/git-worktree). Sesi khusus artefak mendapat direktori.
+3. **Verifikasi (Verify)**. Pemeriksa menilai syarat yang dikonfigurasi, misalnya tes lulus atau berkas wajib tersedia.
+4. **Penggabungan (Merge)**. Perubahan dapat masuk ke cabang tujuan setelah lolos pemeriksaan penggabungan. Kebijakan percobaan ulang mengatur tugas yang gagal.
 
 Mengapa penjadwal menggunakan Python murni dan konsekuensi rancangannya: [mengapa deterministik](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
@@ -251,14 +251,16 @@ Perulangan perintah dilanjutkan dari titik pemeriksaan terakhir dengan batas ite
 Gerbang kebersihan repositori: `bernstein readme-l10n verify` menggagalkan PR yang terjemahan README-nya menyimpang dari sumber bahasa Inggris (menyebutkan bagian yang usang), `bernstein readme-l10n sync` mengikat ulang tautan setelah pengeditan bahasa Inggris. Lihat [readme-l10n](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/playbooks/readme-l10n.md).
 
 ### agen yang didukung
-<!-- l10n: en="supported agents" hash="sha256:d674cd57d15a" -->
+<!-- l10n: en="supported agents" hash="sha256:a485539ca836" -->
 
 Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Muse Code, OpenAI Agents SDK, Amp, Cody, Continue, Devin Terminal, Junie, Kilo, Kiro, AWS Q Developer, Ollama, OpenCode, OpenHands, Open Interpreter, gptme, Plandex, AIChat, Letta Code, Qwen, dan banyak lagi. [Indeks adaptor](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/adapters/index.md) memuat perintah instalasi untuk 30 di antaranya. `bernstein integrations list` menampilkan ke-57 integrasi aktif dari `src/bernstein/adapters/registry.py`, satu-satunya sumber kebenaran. 55 di antaranya adalah adaptor agen yang dapat dipilih; dua baris lainnya adalah stub uji `mock` dan profil endpoint `self-hosted-endpoints`. Alat lain dengan flag `--prompt` dapat berjalan melalui wrapper generik. `bernstein adapters list` → `Selectable CLI agent adapter names: 55` (`generic`; `agy` = `antigravity`).
 
-Gabungkan berbagai agen dalam satu eksekusi: model lokal hemat biaya untuk kode repetitif, model cloud berkapasitas besar untuk arsitektur. `bernstein integrations list --installed` menampilkan apa saja yang tersedia di mesin Anda.
+Gunakan model lokal dan cloud dalam satu eksekusi. `bernstein integrations list --installed` mencantumkan adaptor dengan berkas eksekusi di `PATH`.
+
+Untuk Codex, gunakan `--model` untuk memilih model yang tersedia bagi akun Anda. Setelah tugas Codex selesai, Bernstein dapat mengambil jumlah token dari log sesi.
 
 ### di luar halaman utama
-<!-- l10n: en="beyond the front page" hash="sha256:63d7eefff374" -->
+<!-- l10n: en="beyond the front page" hash="sha256:5d1033ee607b" -->
 
 Semua dokumentasi mendalam tersedia di [situs dokumentasi](https://docs.bernstein.run/):
 
@@ -275,6 +277,7 @@ Semua dokumentasi mendalam tersedia di [situs dokumentasi](https://docs.bernstei
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | arahkan peran ke definisi agen di luar templat bawaan — direktori YAML/SKILL.md generik atau tata letak plugin Claude Code |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | kartu skor, fuzzing, pengerasan keamanan |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | cara kerja arsitektur di balik layar |
+| [Penyebutan tercatat](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Direktori, buletin, dan kutipan |
 
 ### mengapa dinamai bernstein?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

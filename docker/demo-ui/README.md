@@ -35,6 +35,10 @@ provider key.
 
 Every title, note, approval and cost figure is invented for the demo.
 
+Compose runs Docker's init as PID 1. It forwards signals to the supervisor
+and reaps orphaned Git and shell processes. Without it, zombies can fill
+the 512 PID slots while the HTTP server still answers `/health`.
+
 ## Run it
 
 ```bash

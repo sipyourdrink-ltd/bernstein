@@ -2,9 +2,9 @@ site_name: Bernstein
 site_url: https://docs.bernstein.run/
 site_author: Alex Chernysh
 site_description: >-
-  An open-source governance layer for AI agents. No model in the coordination
-  loop, so parallel runs in per-task git worktrees replay byte-identically.
-  Signed lineage and an opt-in HMAC audit chain, air-gap friendly.
+  An open-source governance layer for AI agents. Bernstein schedules tasks
+  without a model in the coordination loop. You can inspect the recorded
+  task graph and verify audit receipts offline.
 repo_url: https://github.com/sipyourdrink-ltd/bernstein
 repo_name: sipyourdrink-ltd/bernstein
 edit_uri: edit/main/docs/

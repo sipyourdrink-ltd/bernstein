@@ -10,7 +10,7 @@
 > *"To achieve great things, two things are needed: a plan and not quite enough time."* - [attributed to](https://quoteinvestigator.com/2020/08/19/plan-time/) Leonard Bernstein (listen to the maestro [here](https://patefona.com/), completely free)
 
 ### a camada de governança open source para agentes de IA
-<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:69231cdb4aee" -->
+<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:e4e35335c3e2" -->
 
 [![CI](https://img.shields.io/github/actions/workflow/status/sipyourdrink-ltd/bernstein/ci.yml?branch=main&label=CI)](https://github.com/sipyourdrink-ltd/bernstein/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/bernstein)](https://pypi.org/project/bernstein/)
@@ -27,20 +27,20 @@
 
 ---
 
-> **Status: beta.** Mantido por uma única pessoa, em desenvolvimento ativo. O número da versão conta lançamentos, não maturidade — versões menores podem alterar interfaces. Fixe a versão para qualquer dependência; regressões são corrigidas rapidamente, [abra uma issue](https://github.com/sipyourdrink-ltd/bernstein/issues).
+> **Status: beta.** Uma pessoa mantém o Bernstein. Versões menores podem alterar as interfaces. Fixe a versão que você usa. [Informe regressões](https://github.com/sipyourdrink-ltd/bernstein/issues).
 
 Bernstein é a camada de governança open source para agentes de IA. Funciona em cima de policy as code: você escreve a política - quem pode fazer o quê, o que precisa de aprovação, o que precisa ser registrado - e o Bernstein a aplica e produz o registro verificável. Um escalonador determinístico - sem modelo no loop de coordenação - executa agentes em paralelo, filtra o que produzem com gates e registra cada passo, de modo que uma execução pode ser verificada depois, offline, apenas com os artefatos. Agentes CLI de código funcionam de fábrica (Claude Code, Codex, Gemini CLI), e a mesma camada governa qualquer carga agêntica: a entrega pode ser um diff, um relatório de pesquisa, um dataset ou um pacote de evidências de auditoria. Perfil de instalação air-gap incluído. Apache-2.0.
 
 ### em resumo
-<!-- l10n: en="at a glance" hash="sha256:3c95f239d9cf" -->
+<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
 
-Cinco coisas o diferenciam; o resto são detalhes.
+Você pode executar o agendador e manter o registro da execução localmente.
 
-- **Sem LLM no loop de coordenação.** O agendamento é em Python puro, então uma execução é reproduzível de ponta a ponta. Reproduza o plano de ontem e obtenha o grafo de tarefas de ontem.
+- **Sem LLM no loop de coordenação.** O agendador em Python usa o plano e o estado atual das tarefas para determinar quais estão prontas.
 - **Evidências de chaves físicas.** Os verificadores offline de custódia PIV e aprovação FIDO2 compartilham o protocolo de recibos, com confiança fixada e tempo explícito. A custódia do token não eleva os níveis de confiança TRACE. [Evidências de chaves físicas](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
-- **Auditável após o fato.** O journal de replay registra cada execução, e a espinha de lineage sempre ativa grava cada etapa geradora de linhagem; o log de auditoria opcional encadeado por HMAC (`BERNSTEIN_AUDIT=1`) adiciona recibos que você verifica offline. O não determinismo surge como divergência de hash na etapa exata, não como uma reexecução instável. Entregáveis que não são código recebem o mesmo tratamento: uma tarefa pode declarar um contrato de artefato (relatório, dataset, log de ações, resultado de ops) e é concluída com um recibo assinado de linhagem em vez de um commit git.
-- **Isolado por construção.** Cada tarefa de código recebe seu próprio git worktree atrás de gates de merge; tarefas em modo artefato recebem um diretório de trabalho sob `.sdd/workspaces/`. Os agentes não compartilham espaço de trabalho mutável por padrão; o único estado compartilhado é o backlog de tarefas, reivindicado atomicamente. Restrições mais rígidas no sistema de arquivos são opcionais, a partir dos [backends de sandbox](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). Desative worktrees e cada tarefa rodará no checkout compartilhado.
-- **Amplo e local.** 55 nomes selecionáveis de adaptadores de agentes CLI, incluindo o wrapper genérico `--prompt`. estado baseado em arquivos, sem dependência de SaaS, sem plano de dados de terceiros.
+- **Auditável após o fato.** A verificação da reprodução aponta a primeira divergência encontrada no diário. Ative `BERNSTEIN_AUDIT=1` para manter também um registro de auditoria encadeado com HMAC.
+- **Espaços de trabalho** Por padrão, um lote com tarefas de programação recebe um worktree do Git. Um lote só de artefatos recebe um diretório em `.sdd/workspaces/`. Desativar os worktrees faz as sessões compartilharem a cópia de trabalho. Veja as [opções de isolamento](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Seleção de adaptadores** `bernstein adapters list` lista 55 nomes disponíveis, incluindo o adaptador genérico `--prompt`.
 
 A lista completa está na [página de capacidades](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); a [matriz de recursos](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) é o índice exaustivo.
 
@@ -49,9 +49,9 @@ O servidor de tarefas oferece um controle persistente do operador para a obtenç
 A política de adaptadores por função permite definir uma lista padrão opcional de adaptadores permitidos para funções não listadas; consulte o [guia](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/role-adapter-policy.md).
 
 ### como é uma execução
-<!-- l10n: en="what a run looks like" hash="sha256:8279488abf5a" -->
+<!-- l10n: en="what a run looks like" hash="sha256:09e9d6914342" -->
 
-Um único arquivo YAML declara a execução: fases, papéis, dependências e as condições sob as quais um nó chega a rodar. O escalonador o executa como Python puro - nada no arquivo é um prompt e nenhum modelo decide o que acontece a seguir. Este grafo produz um pacote de evidências de auditoria; o arquivo completo está em [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml).
+Consulte as fases, funções e dependências em [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml). Na raiz do repositório, visualize o plano com `bernstein workflow run audit-evidence-pack --dry-run`.
 
 ```yaml
 name: audit-evidence-pack
@@ -127,12 +127,12 @@ flowchart LR
     gate -->|done| sign[sign-and-deliver]
 ```
 
-Cada nó é reivindicado por um agente cujo papel a fase permite; cercas de papel e gates de aprovação valem independente do que o agente faça dentro da tarefa. Um nó de código termina atrás de merge gates no seu próprio git worktree. Os nós acima terminam diferente: um [contrato de artefato](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md) nomeia a entrega (relatório, dataset, varredura, log de ações) e o nó fecha com um recibo de lineage assinado em vez de um commit. Mesmo escalonador, mesmo journal, mesma verificação offline - leve o grafo código, pesquisa, uma mudança de ops ou uma mistura dos três. Grafos prontos para software, pesquisa, docs, enterprise e fluxos de contribuição vivem em [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios).
+Neste trecho, `assemble-pack` tem a função `docs`. A fase `validate` só permite `qa` e `security`, portanto o filtro de funções exclui a tarefa. Um [contrato de artefato](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md) define o resultado e as verificações. Mais exemplos em [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios).
 
 As novas tentativas preservam `dispatch_tier`; ao reabrir uma tarefa, é possível selecionar explicitamente o nível. Consulte o [contrato dos níveis de execução](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen).
 
-### instalação em 30 segundos
-<!-- l10n: en="install in 30 seconds" hash="sha256:5c07d56ff232" -->
+### instalar e executar
+<!-- l10n: en="install and run" hash="sha256:d301ca4317a6" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -149,18 +149,18 @@ pipx, pip, brew, dnf, npm e Docker estão documentados no [guia de instalação]
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
-<img alt="A real bernstein demo run: mock agents fix four seeded bugs, ending on the run's signed receipt verifying offline" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
+<img alt="Agentes simulados corrigem quatro erros inseridos para a demonstração e o operador verifica o recibo offline" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
 
-A gravação acima é uma execução real e vem com sua própria prova. O registro, o recibo assinado derivado do journal dessa execução e a chave pública que fixa tudo estão em [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run). Verifique a execução que acabou de assistir, offline:
+A gravação, o recibo e a chave pública estão em [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run). Este comando verifica a execução gravada offline com a chave da demonstração.
 
 ```bash
 bernstein verify receipt docs/assets/demo-run/run-receipt.json \
     --public-key docs/assets/demo-run/run-receipt.pub.pem
 ```
 
-O recibo guardado pode ser verificado novamente a qualquer momento com o comando acima; uma cópia adulterada falha na mesma verificação. `scripts/record_demo.sh` regenera a gravação, o recibo e a chave a partir de uma nova execução real; nada no terminal é sintetizado.
+`scripts/record_demo.sh` assina o recibo, une as gravações da demonstração e da verificação e ajusta a velocidade de reprodução. Verificar um recibo alterado pode retornar `2` (`TAMPER DETECTED`).
 
-Uma execução em andamento pode ser assistida a partir de qualquer uma das interfaces de operador. Ambas leem a mesma API de tarefas, portanto nenhuma é um espelho defasado da outra. No `bernstein live`, as colunas esquerda e direita rolam de forma independente como painéis inteiros, mantendo widgets abaixo da dobra acessíveis em terminais menores.
+Os dois painéis consultam a API de tarefas. Em `bernstein live`, as duas colunas rolam de forma independente.
 
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
@@ -171,7 +171,7 @@ No [celular](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/mo
 Se o servidor exigir autenticação, defina `BERNSTEIN_AUTH_TOKEN` para o terminal e insira um token autorizado na tela de login do navegador. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### comprovar uma execução
-<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
+<!-- l10n: en="prove a run" hash="sha256:19086befa83d" -->
 
 O determinismo aqui é algo que você confere, não algo que você aceita por fé. Execute uma vez com auditoria habilitada e depois verifique o que foi registrado:
 
@@ -182,20 +182,20 @@ bernstein replay latest --verify      # recompute the journal head, name the fir
 bernstein lineage verify <run_id>     # recompute the always-on lineage spine
 bernstein audit verify                # HMAC chain + Merkle seal (written because audit was enabled)
 bernstein audit diagnose <run_id> --signal gate --sign-key KEY
-                                      # name the exact step a failure entered the run, as a signed receipt
+                                      # sign the diagnosis with the supplied key
 bernstein verify run <run_id> --signing-key-path key.pem   # sign one portable run receipt
 bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offline: file only
 ```
 
 O journal é gravado em cada execução; a espinha de lineage está sempre ativa e ganha uma entrada para cada etapa com linhagem, de modo que uma execução curta pode terminar com uma espinha válida e vazia. `bernstein audit verify` só tem uma cadeia para verificar quando a execução foi iniciada com `BERNSTEIN_AUDIT=1`, um preset de conformidade ou `bernstein run --audit`. A flag `--audit` pertence a `bernstein run`; na forma `bernstein -g` acima, defina a variável de ambiente.
 
-Um recibo de execução vincula o cabeçalho do journal, o cabeçalho da espinha de lineage quando a execução gravou entradas e, opcionalmente, um intervalo de cadeia de auditoria, sob um único sujeito assinado por Ed25519 com a chave pública embutida. Um revisor de posse desse arquivo e da chave pública do operador pode confirmar que as ações e cadeias embutidas não foram alteradas: sem chave HMAC, sem `.sdd/` ativo, e saída `2` identificando a primeira etapa divergente em caso de adulteração. Esse recibo identifica o estado do journal nele embutido; provar que esse estado é o journal finalizado completo exige adicionalmente um selo independente de cabeçalho/contagem. Apenas com o arquivo e sem a chave `--public-key`, a verificação é somente de integridade — prova que o recibo é internamente consistente, não quem o assinou, e o veredito deixa isso claro. Detalhes em [replay determinístico](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification).
+Com uma chave de assinatura, o Bernstein assina um [recibo de execução](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification) com a referência final do diário, a da cadeia de proveniência quando presente e um intervalo opcional de auditoria. Use `--public-key` com a chave pública Ed25519 do operador para verificar a assinatura offline. Sem essa referência, só a integridade é verificada. Ao detectar adulteração, o comando retorna `2`. Comprovar a completude exige também um selo independente da referência final do diário e do número de eventos.
 
 Na interface web, abra **Governance** e use **Verify a receipt** para verificar um recibo de execução no servidor. O navegador mostra o resultado da verificação apenas de integridade e a origem da chave. Consulte [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
 
 Para artefatos publicados, o [pacote de evidências do artigo 50](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) reúne as credenciais de conteúdo já emitidas para um intervalo de datas em UTC e indica as lacunas de cobertura. Um auditor pode verificar o arquivo ZIP e suas assinaturas sem conexão com a internet.
 
-A mesma verificabilidade se aplica a números de benchmark. `bernstein bench run <suite> --reliability k` (também escrito `bernstein eval --reliability k`) executa cada tarefa `k` vezes sob coordenação fixa, e então relata um piso `pass^k` (todas as `k` tentativas devem passar) ao lado do teto `pass@1`. Esse resultado é selado em um recibo assinado que `bernstein bench reliability-verify` recalcula offline, de modo que um piso forjado falha na verificação. Detalhes: [piso de confiabilidade pass^k](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
+Teste um [recibo de confiabilidade](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md) com `bernstein bench run golden-v1 --reliability 3 --stub-signer --out reliability.json`. O adaptador simulado passa em todas as tentativas. `pass^3` mostra a proporção de tarefas bem-sucedidas nas três tentativas e `pass@1` a das que passaram pelo menos uma vez. Verifique offline com `bernstein bench reliability-verify reliability.json`. O alias `bernstein eval --reliability` também exige `--stub-signer`.
 
 Use `bernstein govern audit --format json` ou `--format sarif` para obter resultados legíveis por máquina e `--strict --quiet` para determinar a aprovação na CI. Consulte [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). O pacote de evidências `cosai` inclui as classes de ameaças MCP da versão fixada do documento de 2026-01-08 e indica as lacunas de cobertura restantes.
 
@@ -204,14 +204,14 @@ Use `bernstein govern audit --format json` ou `--format sarif` para obter result
 `self-conformance-bench-v1` mede cinco testes de adulteração do pacote de resultados, com controles assinados e reprodução offline; consulte o [guia](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### como funciona
-<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
+<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
 
 Cada objetivo passa por quatro etapas:
 
-1. **Decomposição (Decompose)**. O manager quebra seu objetivo em tarefas com papéis, arquivos atribuídos e sinais de conclusão. Uma chamada a LLM e, a partir daí, apenas Python puro.
-2. **Inicialização (Spawn)**. Agentes iniciam em [git worktrees](https://git-scm.com/docs/git-worktree) isolados, um por tarefa de código; uma tarefa em modo artefato recebe um diretório de trabalho comum. O branch principal permanece limpo.
-3. **Verificação (Verify)**. O janitor verifica sinais concretos: testes passando, arquivos existentes, lint limpo, tipagem correta.
-4. **Mesclagem (Merge)**. Trabalho verificado entra na main. Tarefas que falharam são repetidas ou roteadas para outro modelo.
+1. **Decomposição (Decompose)**. O gerenciador divide o objetivo em tarefas com funções, arquivos e critérios de conclusão.
+2. **Inicialização (Spawn)**. Uma sessão de programação costuma receber um [worktree do Git](https://git-scm.com/docs/git-worktree). Uma sessão só de artefatos recebe um diretório.
+3. **Verificação (Verify)**. O verificador confere as condições configuradas, como testes aprovados ou arquivos necessários.
+4. **Mesclagem (Merge)**. Após as verificações de merge, as alterações podem chegar à branch de destino. A política de novas tentativas trata as falhas.
 
 Por que o agendador é Python puro e quais são os trade-offs: [por que determinístico](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
@@ -251,14 +251,16 @@ Um laço de comandos é retomado a partir do último ponto de verificação e ma
 Gates de higiene do repositório: `bernstein readme-l10n verify` falha um PR cujos READMEs traduzidos divergiram do original em inglês (nomeando a seção desatualizada), `bernstein readme-l10n sync` os reatribui após edições em inglês. Veja [readme-l10n](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/playbooks/readme-l10n.md).
 
 ### agentes suportados
-<!-- l10n: en="supported agents" hash="sha256:d674cd57d15a" -->
+<!-- l10n: en="supported agents" hash="sha256:a485539ca836" -->
 
 Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Muse Code, OpenAI Agents SDK, Amp, Cody, Continue, Devin Terminal, Junie, Kilo, Kiro, AWS Q Developer, Ollama, OpenCode, OpenHands, Open Interpreter, gptme, Plandex, AIChat, Letta Code, Qwen e mais. O [índice de adaptadores](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/adapters/index.md) traz comandos de instalação para 30 deles. `bernstein integrations list` enumera todas as 57 integrações conectadas em `src/bernstein/adapters/registry.py`, a única fonte da verdade para resoluções. 55 são adaptadores de agentes selecionáveis; as outras duas linhas são o stub de teste `mock` e o perfil de endpoints `self-hosted-endpoints`. Qualquer outra ferramenta com flag `--prompt` funciona através do wrapper genérico. `bernstein adapters list` → `Selectable CLI agent adapter names: 55` (`generic`; `agy` = `antigravity`).
 
-Misture agentes na mesma execução: modelos locais econômicos para código repetitivo, modelos em nuvem mais potentes para arquitetura. `bernstein integrations list --installed` mostra o que está disponível na sua máquina.
+Combine modelos locais e na nuvem em uma execução. `bernstein integrations list --installed` lista os adaptadores com executáveis no `PATH`.
+
+Com o Codex, use `--model` para escolher um modelo disponível na sua conta. Quando uma tarefa do Codex termina, o Bernstein pode recuperar a contagem de tokens no registro da sessão.
 
 ### além da página inicial
-<!-- l10n: en="beyond the front page" hash="sha256:63d7eefff374" -->
+<!-- l10n: en="beyond the front page" hash="sha256:5d1033ee607b" -->
 
 Tudo aprofundado reside no [site de documentação](https://docs.bernstein.run/):
 
@@ -275,6 +277,7 @@ Tudo aprofundado reside no [site de documentação](https://docs.bernstein.run/)
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | aponte papéis para definições de agentes fora dos templates embutidos — um diretório genérico YAML/SKILL.md ou árvore de plugin do Claude Code |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, fuzzing, endurecimento |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | como funciona por baixo dos panos |
+| [Menções registradas](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Diretórios, boletins e citações |
 
 ### por que o nome?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

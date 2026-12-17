@@ -10,7 +10,7 @@
 > *"To achieve great things, two things are needed: a plan and not quite enough time."* - [attributed to](https://quoteinvestigator.com/2020/08/19/plan-time/) Leonard Bernstein (listen to the maestro [here](https://patefona.com/), completely free)
 
 ### שכבת הגברנס בקוד פתוח לסוכני AI
-<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:69231cdb4aee" -->
+<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:e4e35335c3e2" -->
 
 [![CI](https://img.shields.io/github/actions/workflow/status/sipyourdrink-ltd/bernstein/ci.yml?branch=main&label=CI)](https://github.com/sipyourdrink-ltd/bernstein/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/bernstein)](https://pypi.org/project/bernstein/)
@@ -27,20 +27,20 @@
 
 ---
 
-> **סטטוס: בטא.** מתוחזק על ידי אדם יחיד, בפיתוח פעיל. מספר הגרסה סופר שחרורים ולא בשלות — גרסאות משניות (minor) עשויות לשנות ממשקים. קבע גרסה עבור תלויות קריטיות; נסיגות (regressions) מתוקנות במהירות, [דווח עליהן](https://github.com/sipyourdrink-ltd/bernstein/issues).
+> **סטטוס: בטא.** אדם אחד מתחזק את Bernstein. גם עדכון גרסה משני עשוי לשנות ממשקים. מומלץ לקבע את הגרסה שבשימוש. [דיווח על תקלות שחזרו](https://github.com/sipyourdrink-ltd/bernstein/issues).
 
 Bernstein הוא שכבת הגברנס בקוד פתוח לסוכני AI. הוא פועל לפי policy as code: אתה כותב את המדיניות - מי רשאי לעשות מה, מה טעון אישור, מה חייב להירשם - ו-Bernstein אוכף אותה ומפיק רשומה שניתנת לאימות. מתזמן דטרמיניסטי - בלי מודל בלולאת התיאום - מריץ סוכנים במקביל, מסנן את התוצרים בשערים ומתעד כל צעד, כך שאפשר לאמת ריצה בדיעבד, אופליין, מהארטיפקטים בלבד. סוכני CLI לקוד עובדים מהקופסה (Claude Code, Codex, Gemini CLI), ואותה שכבה מנהלת כל עומס סוכני: התוצר יכול להיות diff, דוח מחקר, דאטהסט או חבילת ראיות ביקורת. פרופיל התקנה ל-air-gap כלול. Apache-2.0.
 
 ### במבט חטוף
-<!-- l10n: en="at a glance" hash="sha256:3c95f239d9cf" -->
+<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
 
-חמישה דברים מייחדים אותו; כל השאר הוא פרטים.
+אפשר להפעיל את המתזמן ולשמור את יומן ההרצה במחשב המקומי.
 
-- **ללא LLM בלולאת התיאום.** התזמון נכתב ב-Python טהור, כך שריצה ניתנת לשחזור מלא מקצה לקצה. הרץ שוב את התוכנית של אתמול וקבל בדיוק את אותו גרף משימות.
+- **ללא LLM בלולאת התיאום.** המתזמן שכתוב ב־Python קובע אילו משימות מוכנות לפי התוכנית והמצב הנוכחי של המשימות.
 - **ראיות של מפתחות חומרה.** מאמתי החזקה של PIV ואישור FIDO2 פועלים ללא רשת ומשתמשים באותו פרוטוקול קבלות, עם אמון מקובע וזמן מפורש. החזקת הטוקן אינה מעלה את רמות האמון של TRACE. [ראיות של מפתחות חומרה](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
-- **ניתן לבדיקה בדיעבד.** יומן השחזור (replay journal) רושם כל ריצה, ועמוד השדרה של השושלת (lineage spine) הפעיל תמיד מתעד כל שלב נושא שושלת; יומן הביקורת האופציונלי המשורשר ב-HMAC (`BERNSTEIN_AUDIT=1`) מוסיף קבלות (receipts) שניתן לאמת במצב לא מקוון. אי-דטרמיניזם צף כאי-התאמת גיבוב (hash mismatch) בשלב המדויק, ולא כחוסר יציבות אקראי בהרצה חוזרת. תוצרים שאינם קוד זוכים לאותו יחס: משימה יכולה להצהיר על חוזה ארטיפקט (דוח, מערך נתונים, יומן פעולות, תוצאת ops) ומסתיימת בקבלת שושלת חתומה במקום ב-commit של git.
-- **מבודד מעצם המבנה.** כל משימת קידוד מקבלת git worktree משלה מאחורי שערי מיזוג; משימות במצב ארטיפקט מקבלות ספריית עבודה תחת `.sdd/workspaces/`. כברירת מחדל, סוכנים אינם חולקים סביבת עבודה הניתנת לשינוי; המצב המשותף היחיד הוא מאגר המשימות (backlog), הנתבע בצורה אטומית. אכיפה מחמירה יותר של מערכת הקבצים היא אופציונלית דרך [מנועי סביבת החול (sandbox)](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). השבת את ה-worktrees וכל משימה תרוץ בסביבת העבודה המשותפת.
-- **רחב ומקומי.** 55 שמות מתאמים לסוכני CLI שניתן לבחור, כולל מעטפת `--prompt` הגנרית. מצב מבוסס קבצים, ללא תלות ב-SaaS, ללא מישור נתונים של צד שלישי.
+- **ניתן לבדיקה בדיעבד.** אימות השחזור מדווח על אי־ההתאמה הראשונה שנמצאה ביומן. הגדירו `BERNSTEIN_AUDIT=1` כדי לשמור גם יומן ביקורת המשורשר באמצעות HMAC.
+- **סביבות עבודה** כברירת מחדל, קבוצת משימות שכוללת כתיבת קוד מקבלת עץ עבודה של Git. קבוצה שעוסקת בתוצרים בלבד מקבלת תיקייה תחת `.sdd/workspaces/`. כשמבטלים עצי עבודה, כל ההפעלות חולקות עותק עבודה משותף. ראו [אפשרויות בידוד](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **בחירת מתאם** הפקודה `bernstein adapters list` מציגה 55 שמות לבחירה, כולל המעטפת `--prompt`.
 
 הרשימה המלאה נמצאת ב[דף היכולות](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); [מטריצת התכונות](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) מהווה את האינדקס הממצה.
 
@@ -49,9 +49,9 @@ Bernstein הוא שכבת הגברנס בקוד פתוח לסוכני AI. הוא
 מדיניות המתאמים לפי תפקיד מאפשרת להגדיר רשימת מתאמים מותרת כברירת מחדל לתפקידים שלא צוינו בנפרד; ראו את [המדריך](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/role-adapter-policy.md).
 
 ### איך נראית ריצה
-<!-- l10n: en="what a run looks like" hash="sha256:8279488abf5a" -->
+<!-- l10n: en="what a run looks like" hash="sha256:09e9d6914342" -->
 
-קובץ YAML אחד מצהיר על הריצה כולה: פאזות, תפקידים, תלויות והתנאים שבהם צומת בכלל רץ. המתזמן מריץ אותו כ-Python טהור - שום דבר בקובץ אינו פרומפט, ואף מודל לא מחליט מה קורה הלאה. הגרף הזה מייצר חבילת ראיות ביקורת; הקובץ המלא נמצא ב-[`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml).
+השלבים, התפקידים והתלויות מפורטים בקובץ [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml). לתצוגה מקדימה של התוכנית הריצו `bernstein workflow run audit-evidence-pack --dry-run` משורש המאגר.
 
 ```yaml
 name: audit-evidence-pack
@@ -127,12 +127,12 @@ flowchart LR
     gate -->|done| sign[sign-and-deliver]
 ```
 
-כל צומת נלקח על ידי סוכן שתפקידו מותר בפאזה; גדרות תפקידים ושערי אישור מחזיקים לא משנה מה הסוכן עושה בתוך המשימה. צומת קוד מסתיים מאחורי שערי merge ב-git worktree משלו. הצמתים למעלה מסתיימים אחרת: [חוזה ארטיפקט](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md) קורא בשם לתוצר (דוח, דאטהסט, סריקה, לוג פעולות), והצומת נסגר בקבלה חתומה של lineage במקום commit. אותו מתזמן, אותו יומן, אותו אימות אופליין - בין אם הגרף נושא קוד, מחקר, שינוי ops או שילוב של השלושה. גרפים מוכנים לתוכנה, מחקר, תיעוד, ארגונים ותהליכי תורמים נמצאים ב-[`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios).
+בדוגמה זו התפקיד של `assemble-pack` הוא `docs`. השלב `validate` מאפשר רק את התפקידים `qa` ו־`security`, ולכן מסנן התפקידים פוסל את המשימה. [חוזה התוצר](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md) מגדיר את התוצר ואת הבדיקות. דוגמאות נוספות נמצאות בתיקייה [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios).
 
 ניסיונות חוזרים שומרים על `dispatch_tier`; בפתיחה מחדש של משימה אפשר לבחור את הרמה במפורש. ראו את [חוזה רמות השיגור](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen).
 
-### התקנה ב-30 שניות
-<!-- l10n: en="install in 30 seconds" hash="sha256:5c07d56ff232" -->
+### התקנה והרצה
+<!-- l10n: en="install and run" hash="sha256:d301ca4317a6" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -149,18 +149,18 @@ pipx, pip, brew, dnf, npm ו-Docker מכוסים ב[מדריך ההתקנה](htt
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
-<img alt="A real bernstein demo run: mock agents fix four seeded bugs, ending on the run's signed receipt verifying offline" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
+<img alt="סוכנים מדומים מתקנים ארבע תקלות שהוכנסו מראש והמפעיל מאמת את אישור ההרצה ללא חיבור לרשת" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
 
-ההקלטה לעיל מציגה ריצה אמיתית ומגיעה עם הוכחה משלה. ההקלטה, קבלת הריצה החתומה שנגזרה מהיומן של אותה ריצה והמפתח הציבורי שנועל אותה נמצאים כולם ב-[`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run). אמת את הריצה שזה עתה צפית בה, במצב לא מקוון:
+ההקלטה, אישור ההרצה והמפתח הציבורי נמצאים בתיקייה [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run). הפקודה הבאה מאמתת את ההרצה המוקלטת בעזרת מפתח ההדגמה, ללא חיבור לרשת.
 
 ```bash
 bernstein verify receipt docs/assets/demo-run/run-receipt.json \
     --public-key docs/assets/demo-run/run-receipt.pub.pem
 ```
 
-אפשר לבדוק שוב את הקבלה השמורה בכל עת באמצעות הפקודה שלמעלה; עותק ששונה ייכשל באותה בדיקה. `scripts/record_demo.sh` מייצר מחדש את ההקלטה, הקבלה והמפתח מתוך ריצה אמיתית חדשה; שום דבר במסוף אינו מסונתז.
+הסקריפט `scripts/record_demo.sh` חותם על האישור, מחבר את קטעי ההדגמה והאימות ומתאים את מהירות הניגון. אימות אישור ששונה עשוי להחזיר `2` (`TAMPER DETECTED`).
 
-ניתן לצפות בריצה פעילה מכל אחד משני ממשקי המפעיל. שניהם קוראים את אותו API של משימות, כך שאף אחד מהם אינו בבחינת מראה בפיגור. ב-`bernstein live`, העמודות השמאלית והימנית נגללות באופן עצמאי כפאנלים שלמים, כך שווידג'טים בחלק התחתון נשארים נגישים במסופים קצרים.
+שני לוחות הבקרה קוראים נתונים מממשק המשימות. בתצוגת `bernstein live` אפשר לגלול כל עמודה בנפרד.
 
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
@@ -171,7 +171,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 אם השרת דורש אימות, יש להגדיר `BERNSTEIN_AUTH_TOKEN` עבור הטרמינל ולהזין אסימון מורשה במסך הכניסה בדפדפן. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### הוכחת ריצה
-<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
+<!-- l10n: en="prove a run" hash="sha256:19086befa83d" -->
 
 דטרמיניזם כאן הוא מאפיין שאתה בודק בעצמך, לא משהו שמקבלים כמובן מאליו. הרץ פעם אחת עם ביקורת מופעלת, ואז אמת את מה שתועד:
 
@@ -182,20 +182,20 @@ bernstein replay latest --verify      # recompute the journal head, name the fir
 bernstein lineage verify <run_id>     # recompute the always-on lineage spine
 bernstein audit verify                # HMAC chain + Merkle seal (written because audit was enabled)
 bernstein audit diagnose <run_id> --signal gate --sign-key KEY
-                                      # name the exact step a failure entered the run, as a signed receipt
+                                      # sign the diagnosis with the supplied key
 bernstein verify run <run_id> --signing-key-path key.pem   # sign one portable run receipt
 bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offline: file only
 ```
 
 היומן נכתב בכל ריצה; עמוד השדרה של השושלת פועל תמיד וצובר רשומה עבור כל שלב בעל שושלת, כך שריצה קצרה יכולה להסתיים עם עמוד שדרה תקף וריק. ל-`bernstein audit verify` יש שרשרת לבדיקה רק כאשר הריצה הופעלה עם `BERNSTEIN_AUDIT=1`, הגדרת תאימות מראש או `bernstein run --audit`. הדגל `--audit` שייך ל-`bernstein run`; בצורת `bernstein -g` לעיל, הגדר את משתנה הסביבה.
 
-קבלת ריצה כורכת את ראש היומן, ראש עמוד שדרה של השושלת (כאשר נכתבו רשומות) ובאופן אופציונלי טווח שרשרת ביקורת, תחת ישות יחידה חתומה ב-Ed25519 עם מפתח ציבורי מוטמע. בודק המחזיק בקובץ זה ובמפתח הציבורי של המפעיל יכול לאשר שהפעולות והשרשראות לא שונו: אין צורך במפתח HMAC, אין צורך בתיקיית `.sdd/` פעילה, וקוד יציאה `2` מציין את השלב הסוטה הראשון במקרה של חבלה. קבלה זו מזהה את מצב היומן המוטמע בה; הוכחה שמצב זה הוא היומן המלא שהסתיים דורשת בנוסף חותם ראש/ספירה עצמאי. עם הקובץ לבדו וללא קיבוע `--public-key`, הבדיקה היא לשלמות פנימית בלבד. פרטים ב[שחזור דטרמיניסטי](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification).
+כשמוגדר מפתח חתימה, Bernstein חותם על [אישור הרצה](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification) ובו ראש היומן, ראש שרשרת המקור אם קיים וטווח ביקורת אופציונלי. לאימות החתימה ללא רשת השתמשו ב־`--public-key` עם מפתח Ed25519 הציבורי של המפעיל. בלי ציון המפתח נבדקת רק שלמות הנתונים. זיהוי שינוי מחזיר `2`. כדי להוכיח שאין אירועים חסרים דרושה גם חותמת עצמאית על ראש היומן ועל מספר האירועים.
 
 בממשק האינטרנט, פתחו את **Governance** והשתמשו ב-**Verify a receipt** כדי לבדוק קבלת ריצה בשרת. הדפדפן מציג את תוצאת בדיקת השלמות בלבד ואת מקור המפתח. ראו [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
 
 עבור תוצרים שפורסמו, [חבילת הראיות לסעיף 50](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) מרכזת את אישורי מקור התוכן שכבר הונפקו עבור טווח תאריכים לפי UTC ומציינת פערים בכיסוי. מבקר יכול לאמת את קובץ ה־ZIP ואת החתימות שלו ללא חיבור לרשת.
 
-אותה יכולת בדיקה חלה על מספרי הערכה. הפקודה `bernstein bench run <suite> --reliability k` (הנכתבת גם `bernstein eval --reliability k`) מריצה כל משימה `k` פעמים תחת תיאום קבוע, ומדווחת על רצפת `pass^k` (כל `k` הניסיונות חייבים לעבור) לצד תקרת `pass@1`. תוצאה זו נחתמת בקבלה חתומה אותה `bernstein bench reliability-verify` מחשב מחדש באופן לא מקוון, כך שרצפה מפוברקת תיכשל באימות. פרטים: [רצפת מהימנות pass^k](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
+אפשר לנסות להפיק [אישור מהימנות](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md) בעזרת `bernstein bench run golden-v1 --reliability 3 --stub-signer --out reliability.json`. המתאם המדומה מצליח בכל ניסיון. המדד `pass^3` מציג את שיעור המשימות שהצליחו בכל שלושת הניסיונות, ו־`pass@1` מציג את שיעור המשימות שהצליחו לפחות פעם אחת. לאימות ללא רשת השתמשו ב־`bernstein bench reliability-verify reliability.json`. גם הכינוי `bernstein eval --reliability` דורש `--stub-signer`.
 
 לתוצאות בדיקה קריאות למכונה, השתמשו ב־`bernstein govern audit --format json` או ב־`--format sarif`, וב־`--strict --quiet` כתנאי מעבר ב־CI. ראו [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). חבילת הראיות `cosai` כוללת את קטגוריות איומי ה־MCP מהגרסה המקובעת של המסמך מתאריך 2026-01-08, ומציינת את הפערים שנותרו בכיסוי.
 
@@ -204,14 +204,14 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` בודק חמש דרכים לשיבוש חבילת תוצאות של מבחני ביצועים, באמצעות דגימות בקרה חתומות ואימות חוזר ללא חיבור לרשת; ראו [מדריך](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### איך זה עובד
-<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
+<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
 
 כל יעד מתקדם דרך ארבעה שלבים:
 
-1. **פירוק (Decompose)**. המנהל מפרק את היעד שלך למשימות בעלות תפקידים, קבצים מוקצים ואותות סיום. קריאת LLM אחת, ומכאן ואילך Python טהור בלבד.
-2. **הפעלה (Spawn)**. סוכנים מתחילים ב-[git worktrees](https://git-scm.com/docs/git-worktree) מבודדים, אחד לכל משימת קידוד; משימות במצב ארטיפקט מקבלות ספריית עבודה רגילה. הענף הראשי נשאר נקי.
-3. **אימות (Verify)**. הבודק (janitor) בודק אותות קונקרטיים: מבחנים עוברים, קבצים קיימים, lint תקין, טיפוסים נכונים.
-4. **מיזוג (Merge)**. עבודה מאומתת מתמזגת ל-main. משימות שנכשלו מנוסות שוב או מנותבות למודל אחר.
+1. **פירוק (Decompose)**. המנהל מחלק את היעד למשימות עם תפקידים, קבצים ותנאי סיום.
+2. **הפעלה (Spawn)**. הפעלה שכוללת כתיבת קוד מקבלת בדרך כלל [עץ עבודה של Git](https://git-scm.com/docs/git-worktree). הפעלה לתוצרים בלבד מקבלת תיקייה.
+3. **אימות (Verify)**. רכיב הבקרה בודק את התנאים שהוגדרו, למשל הצלחה בבדיקות או קיום הקבצים הנדרשים.
+4. **מיזוג (Merge)**. לאחר מעבר בדיקות המיזוג אפשר למזג את השינויים לענף היעד. מדיניות הניסיונות החוזרים קובעת איך לטפל בכישלונות.
 
 מדוע המתזמן נכתב ב-Python טהור ואילו פשרות נובעות מכך: [מדוע דטרמיניסטי](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
@@ -251,14 +251,16 @@ bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non
 שערי היגיינה של המאגר: `bernstein readme-l10n verify` מכשיל PR שבו קובצי README מתורגמים סטו מהמקור האנגלי (תוך ציון החלק המיושן), ו-`bernstein readme-l10n sync` מצמיד אותם מחדש לאחר עריכה באנגלית. ראה [readme-l10n](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/playbooks/readme-l10n.md).
 
 ### סוכנים נתמכים
-<!-- l10n: en="supported agents" hash="sha256:d674cd57d15a" -->
+<!-- l10n: en="supported agents" hash="sha256:a485539ca836" -->
 
 Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Muse Code, OpenAI Agents SDK, Amp, Cody, Continue, Devin Terminal, Junie, Kilo, Kiro, AWS Q Developer, Ollama, OpenCode, OpenHands, Open Interpreter, gptme, Plandex, AIChat, Letta Code, Qwen ועוד. [אינדקס המתאמים](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/adapters/index.md) כולל פקודות התקנה עבור 30 מהם. הפקודה `bernstein integrations list` מונה את כל 57 האינטגרציות המחוברות מ-`src/bernstein/adapters/registry.py`, מקור האמת היחיד. 55 מהן הן מתאמי סוכנים לבחירה; שתי השורות האחרות הן רכיב הבדיקה `mock` ופרופיל נקודות הקצה `self-hosted-endpoints`. כל כלי אחר עם דגל `--prompt` פועל דרך המעטפת הגנרית. `bernstein adapters list` → `Selectable CLI agent adapter names: 55` (`generic`; `agy` = `antigravity`).
 
-שלב סוכנים באותה ריצה: מודלים מקומיים זולים לקוד שגרתי, מודלי ענן חזקים יותר לארכיטקטורה. הפקודה `bernstein integrations list --installed` מציגה מה זמין במחשבך.
+אפשר לשלב מודלים מקומיים ומודלים בענן באותה הרצה. הפקודה `bernstein integrations list --installed` מציגה מתאמים שקובצי ההפעלה שלהם נמצאים ב־`PATH`.
+
+ב־Codex אפשר לבחור מודל שזמין בחשבון שלך באמצעות `--model`. לאחר השלמת משימה ב־Codex, אפשר לשחזר באמצעות Bernstein את מספר הטוקנים מיומן ההפעלה.
 
 ### מעבר לעמוד הראשי
-<!-- l10n: en="beyond the front page" hash="sha256:63d7eefff374" -->
+<!-- l10n: en="beyond the front page" hash="sha256:5d1033ee607b" -->
 
 כל החומר המעמיק נמצא ב[אתר התיעוד](https://docs.bernstein.run/):
 
@@ -275,6 +277,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | הפנה תפקידים להגדרות סוכנים מחוץ לתבניות המובנות — ספריית YAML/SKILL.md כללית או מבנה תוסף של Claude Code |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | כרטיס ניקוד, בדיקות עמידות (fuzzing), הקשחה |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | כיצד המערכת פועלת מתחת למכסה המנוע |
+| [אזכורים שתועדו](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | מדריכים, עלונים וציטוטים |
 
 ### מדוע השם הזה?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

@@ -101,6 +101,120 @@ class TestCodexAdapterSpawn:
         assert "-m" in inner
         assert inner[inner.index("-m") + 1] == "o3-mini"
 
+    @pytest.mark.parametrize("task_cli", ["codex", "auto"])
+    @pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
+    @pytest.mark.parametrize(
+        ("run_model", "task_model", "role_model", "expected"),
+        [
+            pytest.param("gpt-5.5", "sonnet", None, "gpt-5.5", id="api-retry"),
+            pytest.param("gateway/Exact-v7", None, None, "gateway/Exact-v7", id="role-template"),
+            pytest.param("run-id", "task-id", "role-id", "task-id", id="task-pin"),
+            pytest.param("run-id", "opus", "role-id", "role-id", id="role-pin"),
+        ],
+    )
+    def test_codex_model_reaches_worker_and_ledger(
+        self,
+        tmp_path: Path,
+        task_cli: str,
+        resume: bool,
+        run_model: str,
+        task_model: str | None,
+        role_model: str | None,
+        expected: str,
+    ) -> None:
+        from bernstein.core.models import Complexity, Scope, Task
+        from bernstein.core.spawner import AgentSpawner
+
+        from bernstein.core.cost.model_call_ledger import ModelCallLedger
+
+        templates = tmp_path / "templates"
+        (templates / "backend").mkdir(parents=True)
+        (templates / "backend" / "config.yaml").write_text("default_model: sonnet\ndefault_effort: max\n")
+        spawner = AgentSpawner(
+            CodexAdapter(),
+            templates,
+            tmp_path,
+            default_model=run_model,
+            role_model_policy={"backend": {"model": role_model}} if role_model else {},
+            use_worktrees=False,
+            adapter_pinned=True,
+        )
+        task = Task(
+            id="retry",
+            title="Fix",
+            description="Fix",
+            role="backend",
+            scope=Scope.SMALL,
+            complexity=Complexity.LOW,
+            cli=task_cli,
+            model=task_model,
+            effort="max" if task_model else None,
+        )
+        with patch("bernstein.adapters.codex.subprocess.Popen", return_value=_make_popen_mock(305)) as popen:
+            if resume:
+                session = spawner.spawn_for_resume([task], worktree_path=tmp_path, changed_files=[])
+            else:
+                session = spawner.spawn_for_tasks([task])
+        wrapped = popen.call_args.args[0]
+        inner = _inner_cmd(wrapped)
+        record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+        assert record is not None
+        assert record.model == expected
+        assert session.model_config.model == expected
+        assert session.endpoint_model == expected
+        assert wrapped[wrapped.index("--model") + 1] == expected
+        assert inner[inner.index("-m") + 1] == expected
+        assert inner[inner.index("-c") + 1] == "model_reasoning_effort=xhigh"
+
+    @pytest.mark.parametrize(
+        ("run_cli", "task_cli", "task_model", "role_model", "pinned", "expected"),
+        [
+            ("codex", "gemini", "gemini-3-flash", "gpt-role", False, "gpt-role"),
+            ("gemini", "codex", "gpt-5.5", "gemini-role", False, "gemini-role"),
+            ("codex", "OpenAI", "gpt-task", "gpt-role", False, "gpt-task"),
+            ("gemini", "google", "gemini-task", "gemini-role", False, "gemini-task"),
+            ("codex", None, "gpt-task", "gpt-role", False, "gpt-task"),
+            ("codex", "auto", "gpt-task", "gpt-role", False, "gpt-task"),
+            ("codex", "gemini", "gateway/pin", "gpt-role", True, "gateway/pin"),
+        ],
+    )
+    def test_resume_task_model_precedence_depends_on_adapter(
+        self,
+        tmp_path: Path,
+        run_cli: str,
+        task_cli: str | None,
+        task_model: str,
+        role_model: str,
+        pinned: bool,
+        expected: str,
+    ) -> None:
+        from bernstein.core.models import Task
+        from bernstein.core.spawner import AgentSpawner
+
+        from bernstein.adapters.base import SpawnResult
+        from bernstein.adapters.registry import get_adapter
+        from bernstein.core.cost.model_call_ledger import ModelCallLedger
+
+        adapter = get_adapter(run_cli)
+        spawner = AgentSpawner(
+            adapter,
+            tmp_path / "templates",
+            tmp_path,
+            default_model="run-id",
+            role_model_policy={"backend": {"model": role_model}},
+            use_worktrees=False,
+            adapter_pinned=True,
+        )
+        task = Task(id="t", title="Fix", description="Fix", role="backend", cli=task_cli, model=task_model)
+        if pinned:
+            task.metadata = {"pinned_model": True}
+        result = SpawnResult(pid=0, log_path=tmp_path / "local.log")
+        with patch.object(adapter, "spawn", return_value=result) as spawn:
+            session = spawner.spawn_for_resume([task], worktree_path=tmp_path, changed_files=[])
+        record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+        assert record is not None
+        assert record.model == session.model_config.model == spawn.call_args.kwargs["model_config"].model == expected
+
     def test_sandbox_flag_present(self, tmp_path: Path) -> None:
         adapter = CodexAdapter()
         proc_mock = _make_popen_mock(pid=102)
