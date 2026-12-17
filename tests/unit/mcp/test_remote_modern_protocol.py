@@ -102,6 +102,35 @@ async def test_modern_parse_error_omits_an_unrecoverable_id(transport: Streamabl
     assert "id" not in response
 
 
+async def test_unsupported_modern_version_can_fall_back_to_a_supported_version(
+    transport: StreamableHTTPTransport,
+) -> None:
+    headers, body = request("server/discover")
+    message = json.loads(body)
+    message["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = "2099-01-01"
+    headers["mcp-protocol-version"] = "2099-01-01"
+    status, _, data = await transport.handle_request("POST", "/mcp", headers, json.dumps(message).encode())
+    response = json.loads(data)
+    assert status == 400
+    assert response["id"] == 17
+    assert response["error"]["code"] == -32022
+    assert response["error"]["data"] == {"requested": "2099-01-01", "supported": [VERSION]}
+
+
+@pytest.mark.parametrize("method", ["tools/list", "prompts/list", "resources/list", "resources/templates/list"])
+@pytest.mark.parametrize("cursor", ["", "unknown-cursor"])
+async def test_single_page_catalogs_reject_unissued_cursors(
+    transport: StreamableHTTPTransport, method: str, cursor: str
+) -> None:
+    headers, body = request(method, {"cursor": cursor})
+    status, _, data = await transport.handle_request("POST", "/mcp", headers, body)
+    response = json.loads(data)
+    assert status == 400
+    assert response["id"] == 17
+    assert response["error"]["code"] == -32602
+    assert "result" not in response
+
+
 async def test_modern_tool_call_preserves_journal_and_audit_anchoring(tmp_path, monkeypatch) -> None:
     from bernstein.core.replay.journal import EventJournal, load_events
     from bernstein.core.security.audit_chain import EVENT_MCP_STATELESS_CALL, AuditChainStore

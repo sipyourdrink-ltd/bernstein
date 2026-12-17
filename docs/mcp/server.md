@@ -554,6 +554,9 @@ Handshake clients keep their existing response shapes. A legacy request with
 no version header defaults to `2025-03-26`; a modern envelope missing its
 matching HTTP headers is rejected. Accepted notifications return HTTP 202,
 and standalone GET streams return HTTP 405 with `Allow: POST`.
+An unsupported modern version receives the structured `-32022` error with
+the requested and supported versions so a client can retry. Catalogs return
+one complete page and reject unissued pagination cursors with `-32602`.
 The same bearer/origin checks, tool approval rules, cost meter and journal/audit
 anchoring apply to both protocol eras. No protocol session is allocated.
 

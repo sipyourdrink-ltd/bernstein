@@ -100,6 +100,34 @@ def _supported_protocol_versions() -> tuple[str, ...]:
     return (*HANDSHAKE_PROTOCOL_VERSIONS, *MODERN_PROTOCOL_VERSIONS)
 
 
+def _modern_envelope_rejection(message: Any, headers: dict[str, str]) -> tuple[int, dict[str, str], bytes] | None:
+    """Preserve the SDK's structured errors before a legacy path is selected."""
+    if not isinstance(message, dict):
+        return None
+    message_dict = cast("dict[str, Any]", message)
+    params = message_dict.get("params")
+    meta = cast("dict[str, Any]", params).get("_meta") if isinstance(params, dict) else None
+    if not isinstance(meta, dict) or "io.modelcontextprotocol/protocolVersion" not in meta:
+        return None
+    from mcp.shared.inbound import ERROR_CODE_HTTP_STATUS, InboundLadderRejection, classify_inbound_request
+
+    verdict = classify_inbound_request(message_dict, headers=headers)
+    if not isinstance(verdict, InboundLadderRejection):
+        return None
+    error: dict[str, Any] = {"code": verdict.code, "message": verdict.message}
+    if verdict.data is not None:
+        error["data"] = verdict.data
+    response: dict[str, Any] = {"jsonrpc": "2.0", "error": error}
+    req_id = message_dict.get("id")
+    if isinstance(req_id, (str, int)) and not isinstance(req_id, bool):
+        response["id"] = req_id
+    return (
+        ERROR_CODE_HTTP_STATUS.get(verdict.code, 400),
+        {"content-type": _CONTENT_TYPE_JSON},
+        json.dumps(response).encode(),
+    )
+
+
 def _origin_allowed(origin: str, allowed: list[str]) -> bool:
     """Whether a browser ``Origin`` value is in the configured allow list.
 
@@ -661,6 +689,16 @@ class StreamableHTTPTransport:
                 )
             version = headers.get(_PROTOCOL_VERSION_HEADER)
             if version is not None and version not in _supported_protocol_versions():
+                # A modern client's first supported-version probe must receive
+                # the structured rejection used for automatic fallback. Keep
+                # the historical plain HTTP error for legacy envelopes.
+                try:
+                    message = json.loads(body)
+                except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+                    message = None
+                rejection = _modern_envelope_rejection(message, headers)
+                if rejection is not None:
+                    return rejection
                 message = (
                     f"Unsupported MCP-Protocol-Version {version!r}; "
                     f"supported: {', '.join(_supported_protocol_versions())}"
@@ -738,6 +776,10 @@ class StreamableHTTPTransport:
 
         def register(rpc_method: str, params_type: Any, result_type: Any) -> None:
             async def dispatch(ctx: Any, params: Any) -> Any:
+                if isinstance(params, types.PaginatedRequestParams) and params.cursor is not None:
+                    # These catalogs are returned in one page and never issue
+                    # a cursor, so accepting one would silently replay page 1.
+                    raise MCPError(types.INVALID_PARAMS, "This catalog does not issue pagination cursors")
                 response = await self._handle_jsonrpc(
                     {
                         "jsonrpc": "2.0",
@@ -852,23 +894,11 @@ class StreamableHTTPTransport:
             return (200, resp_headers, json.dumps(err).encode())
 
         message_dict = cast("dict[str, Any]", message)
-        params = message_dict.get("params")
-        meta = cast("dict[str, Any]", params).get("_meta") if isinstance(params, dict) else None
-        if isinstance(meta, dict) and "io.modelcontextprotocol/protocolVersion" in meta:
-            # A per-request envelope with a missing/legacy HTTP version is
-            # modern too. Refuse the mismatch instead of serving old shapes.
-            from mcp.shared.inbound import ERROR_CODE_HTTP_STATUS, InboundLadderRejection, classify_inbound_request
-
-            verdict = classify_inbound_request(message_dict, headers=headers or {})
-            if isinstance(verdict, InboundLadderRejection):
-                error: dict[str, Any] = {"code": verdict.code, "message": verdict.message}
-                if verdict.data is not None:
-                    error["data"] = verdict.data
-                response: dict[str, Any] = {"jsonrpc": "2.0", "error": error}
-                req_id = message_dict.get("id")
-                if isinstance(req_id, (str, int)) and not isinstance(req_id, bool):
-                    response["id"] = req_id
-                return ERROR_CODE_HTTP_STATUS.get(verdict.code, 400), resp_headers, json.dumps(response).encode()
+        # A modern envelope with a missing/legacy HTTP version must not be
+        # served using legacy result shapes.
+        rejection = _modern_envelope_rejection(message_dict, headers or {})
+        if rejection is not None:
+            return rejection
         result = await self._handle_jsonrpc(message_dict, negotiated_version=negotiated_version)
         if result is None:
             # Notification - no response.
