@@ -67,3 +67,33 @@ def test_a_yaml_syntax_error_keeps_its_load_error(tmp_path: Path) -> None:
     code, out, _exc = _validate(plan)
     assert code == 1
     assert "Plan load error" in out
+
+
+def test_the_diagnostic_preserves_a_long_literal_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rich.console import Console
+
+    plan = tmp_path / ("plan-" * 12 + "[draft].yaml")
+    plan.write_bytes(b"name: \xff\n")
+    monkeypatch.setattr(plan_validate_cmd, "console", Console(width=24))
+    code, out, exc = _validate(plan)
+    assert code == 1
+    assert isinstance(exc, SystemExit)
+    assert str(plan) in out
+    assert "could not be read" in out
+
+
+def test_valid_unicode_uses_one_utf8_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plan = tmp_path / "unicode.yaml"
+    plan.write_text(VALID.replace("Plant the beds", "Plant the beds \U0001f4dd"), encoding="utf-8")
+    read_text = Path.read_text
+    encodings: list[str] = []
+
+    def read_with_windows_locale(self: Path, *args: object, encoding: str | None = None, **kwargs: object) -> str:
+        if self == plan:
+            encodings.append(encoding or "cp1252")
+        return read_text(self, *args, encoding=encoding or "cp1252", **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_with_windows_locale)
+    code, out, exc = _validate(plan)
+    assert code == 0, (out, exc)
+    assert encodings == ["utf-8"]

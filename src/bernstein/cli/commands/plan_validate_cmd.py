@@ -7,6 +7,7 @@ from typing import Any, cast
 
 import click
 import yaml
+from rich.text import Text
 
 from bernstein.cli.helpers import console
 from bernstein.core.plan_loader import PlanLoadError, load_plan
@@ -86,7 +87,7 @@ def _check_unknown_roles(
             warnings.append(f"Task {task.title!r} uses unknown role {task.role!r}")
 
 
-def _check_schema(plan_file: Path, errors: list[str], warnings: list[str]) -> None:
+def _check_schema(source: str, errors: list[str], warnings: list[str]) -> None:
     """Append errors for anything the plan schema rejects.
 
     ``load_plan`` parses a plan; it does not judge it. It reads ``stages`` and
@@ -129,12 +130,12 @@ def _check_schema(plan_file: Path, errors: list[str], warnings: list[str]) -> No
     this returns quietly and lets that path speak.
 
     Args:
-        plan_file: The plan being validated.
+        source: The YAML text being validated.
         errors: Accumulator appended to in place.
         warnings: Accumulator appended to in place.
     """
     try:
-        raw = yaml.safe_load(plan_file.read_text())
+        raw = yaml.safe_load(source)
     except yaml.YAMLError:
         return
     if not isinstance(raw, dict) or not raw.get("stages"):
@@ -144,20 +145,20 @@ def _check_schema(plan_file: Path, errors: list[str], warnings: list[str]) -> No
     )
 
 
-def _raw_step_count(plan_file: Path) -> int:
+def _raw_step_count(source: str) -> int:
     """Return the number of steps in the document, for a plan that cannot load."""
     try:
-        raw: dict[str, Any] = yaml.safe_load(plan_file.read_text()) or {}
+        raw: dict[str, Any] = yaml.safe_load(source) or {}
         stages: list[dict[str, Any]] = raw.get("stages", [])
         return sum(len(cast("list[Any]", s.get("steps", []))) for s in stages)
     except Exception:
         return 0
 
 
-def _compute_stage_stats(plan_file: Path) -> tuple[int, int]:
+def _compute_stage_stats(source: str) -> tuple[int, int]:
     """Return (stage_count, max_parallel_width) from raw YAML."""
     try:
-        raw_data: dict[str, Any] = yaml.safe_load(plan_file.read_text()) or {}
+        raw_data: dict[str, Any] = yaml.safe_load(source) or {}
         raw_stages: list[dict[str, Any]] = raw_data.get("stages", [])
         stage_count = len(raw_stages)
         max_parallel = max(
@@ -201,15 +202,16 @@ def _print_validation_results(
         raise SystemExit(1)
 
 
-def _unreadable_reason(plan_file: Path) -> str | None:
-    """Return why *plan_file* cannot be read as UTF-8 text, or ``None`` when it can."""
+def _read_plan_source(plan_file: Path) -> str:
+    """Read the exact UTF-8 snapshot used by every validation check."""
     try:
-        plan_file.read_text(encoding="utf-8")
+        return plan_file.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
-        return f"it is not valid UTF-8 (byte 0x{exc.object[exc.start]:02x} at offset {exc.start})"
+        reason = f"it is not valid UTF-8 (byte 0x{exc.object[exc.start]:02x} at offset {exc.start})"
     except OSError as exc:
-        return exc.strerror or str(exc)
-    return None
+        reason = exc.strerror or str(exc)
+    console.print(Text.assemble(("Plan file could not be read:", "red"), f" {plan_file}: {reason}"), soft_wrap=True)
+    raise SystemExit(1)
 
 
 @click.command("validate")
@@ -223,29 +225,23 @@ def validate_plan(plan_file: Path) -> None:
     errors, and warnings together, in reading order), not a parseable stream,
     so warnings deliberately stay on stdout next to the verdict they qualify.
     """
-    console.print(f"Validating plan: {plan_file}\n")
-
-    # Read once, before any check: every check below reads the file, and an invalid UTF-8 byte or an
-    # I/O error there was a traceback instead of a finding (#7870).
-    unreadable = _unreadable_reason(plan_file)
-    if unreadable is not None:
-        console.print(f"[red]Plan file could not be read:[/red] {plan_file}: {unreadable}")
-        raise SystemExit(1)
+    console.print(f"Validating plan: {plan_file}\n", markup=False, soft_wrap=True)
+    source = _read_plan_source(plan_file)
 
     errors: list[str] = []
     warnings: list[str] = []
 
-    _check_schema(plan_file, errors, warnings)
+    _check_schema(source, errors, warnings)
     if errors:
         # The document does not satisfy its own schema. Loading it now would
         # either raise on the offending field or coerce it into a task that
         # looks fine, so report what is wrong with the document instead.
-        stage_count, max_parallel = _compute_stage_stats(plan_file)
-        _print_validation_results(errors, warnings, _raw_step_count(plan_file), stage_count, max_parallel)
+        stage_count, max_parallel = _compute_stage_stats(source)
+        _print_validation_results(errors, warnings, _raw_step_count(source), stage_count, max_parallel)
         return
 
     try:
-        _plan_config, tasks = load_plan(plan_file)
+        _plan_config, tasks = load_plan(plan_file, source=source)
     except PlanLoadError as exc:
         console.print(f"[red]Plan load error:[/red] {exc}")
         raise SystemExit(1) from exc
@@ -255,7 +251,7 @@ def validate_plan(plan_file: Path) -> None:
     _check_dependency_cycles(tasks, errors)
     _check_unknown_roles(tasks, warnings)
 
-    stage_count, max_parallel = _compute_stage_stats(plan_file)
+    stage_count, max_parallel = _compute_stage_stats(source)
     _print_validation_results(errors, warnings, len(tasks), stage_count, max_parallel)
 
 
