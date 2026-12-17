@@ -260,14 +260,14 @@ Yerel ve bulut modellerini aynı çalıştırmada kullanın. `bernstein integrat
 Codex kullanırken hesabınızda kullanılabilen bir modeli `--model` ile seçin. Codex görevi tamamlandığında Bernstein, oturum günlüğünden token sayılarını alabilir.
 
 ### ön sayfanın ötesinde
-<!-- l10n: en="beyond the front page" hash="sha256:7b4ec53b8e14" -->
+<!-- l10n: en="beyond the front page" hash="sha256:c1fc309cd6f7" -->
 
 Daha derinlemesine tüm konular [belgelendirme sitesinde](https://docs.bernstein.run/) yer alır:
 
 | sayfa | kapsamı |
 |---|---|
 | [capabilities](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | tam yetenek listesi: MCP sunucu modu, imzalı ajan kartları, sandbox arka uçları, yapıt havuzları, düzenleyici eşlemeler |
-| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `agent-manifest==0.12.0` |
+| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [OASF 1.2.0](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md#publish-for-discovery) | isteğe bağlı yerel keşif dışa aktarımı; kaydedilmiş eski yayınlar doğrulanabilir kalır |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [who this is for](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | değerin nerede oluştuğu ve Bernstein'ın nerede yanlış araç olduğu |
