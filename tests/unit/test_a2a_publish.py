@@ -1,14 +1,15 @@
-"""Local publication proof projections for the A2A node (#2609).
+"""Registry publication projections for the A2A node (#2609).
 
 ``bernstein a2a publish`` projects the node's signed capability card into
-private Bernstein records. The historical surface names remain stable for
-saved records; they are not official registry submission contracts.
+agent-registry manifests. Each target surface has its own schema and trust
+root, so each gets its own projection rather than one lowest-common-
+denominator record.
 
 Covered here:
 
-* **a2a-card** - a wrapper for the signed Bernstein capability card.
-* **mcp-registry** - a proof wrapper carrying the ``ed25519/<fp>`` publisher
-  fingerprint the Bernstein MCP verifier already understands.
+* **A2A Agent Card** - the JWS-signed card itself (RFC 7515 + RFC 8785).
+* **MCP Registry** - a ``server.json`` carrying the ``ed25519/<fp>``
+  publisher fingerprint the MCP verifier already understands.
 """
 
 from __future__ import annotations

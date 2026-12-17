@@ -163,24 +163,17 @@ a changed payload fails verification.
 ## Publish for discovery
 
 `bernstein a2a publish --endpoint https://node.example/a2a` projects the node's
-signed capability card into local Bernstein proof records. Each carries a
-verifiable publisher fingerprint for peers that consume this private format.
-The command writes files and does not register the node with an external service.
+signed capability card into agent-registry manifests, each carrying a
+verifiable publisher fingerprint, so peers discover the node by verifiable
+capability rather than by an opaque URL.
 
 Three surfaces are supported; pass `--surface` (repeatable) to select:
 
 | Surface | Record shape | Trust root |
 | --- | --- | --- |
-| `a2a-card` | A Bernstein proof wrapper carrying its signed capability card (JWS per RFC 7515 over RFC 8785 bytes), distinct from the standard A2A AgentCard. | The card's own Ed25519 key. |
-| `mcp-registry` | A historical Bernstein proof wrapper carrying the `ed25519/<fp>` publisher block its MCP verifier parses. This is not an official MCP Registry `server.json`. | The card's own Ed25519 key. |
+| `a2a-card` | The signed capability card (JWS per RFC 7515 over RFC 8785 bytes). | The card's own Ed25519 key. |
+| `mcp-registry` | A `server.json` carrying the `ed25519/<fp>` publisher block the MCP verifier already parses. | The card's own Ed25519 key. |
 | `agntcy-ads` | A local signed wrapper containing an OASF 1.2.0 record in `descriptor`. | A distinct provenance key (Sigstore bundle, or a local Ed25519 fallback). |
-
-For the official MCP Registry, Bernstein's release workflow submits the separate
-[root `server.json`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/server.json).
-That package listing uses the released `2025-12-11` registry schema and is tested
-against its complete pinned schema. Its namespace authentication and package
-ownership checks are independent of these local proof wrappers. The historical
-surface names remain unchanged so saved records keep working.
 
 The default publish emits `a2a-card` and `mcp-registry`. The AGNTCY ADS surface
 is opt-in — it signs its OASF descriptor with a provenance key distinct from the

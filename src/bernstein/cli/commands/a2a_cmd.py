@@ -200,7 +200,7 @@ def verify(
     type=click.Path(file_okay=False, path_type=Path),
     default=Path(".sdd") / "a2a" / "publish",
     show_default=True,
-    help="Directory for local publication proof records.",
+    help="Directory the registry records are written to.",
 )
 @click.option(
     "--card",
@@ -221,9 +221,9 @@ def verify(
     multiple=True,
     type=click.Choice(PUBLISH_SURFACES),
     help=(
-        "Local proof-record format (repeatable). Defaults to 'a2a-card' and "
-        "'mcp-registry' Bernstein wrappers; 'agntcy-ads' includes an OASF "
-        "descriptor with signed provenance. This command does not register a node."
+        "Registry surface to emit (repeatable). Defaults to the A2A card and "
+        "MCP registry surfaces; pass 'agntcy-ads' to also emit an OASF "
+        "descriptor with Sigstore provenance."
     ),
 )
 @click.option("--version", "version", default=None, help="Version to publish. Defaults to the installed version.")
@@ -236,18 +236,12 @@ def publish(
     version: str | None,
     as_json: bool,
 ) -> None:
-    """Write local proof records for this node's signed capability card.
+    """Emit registry records advertising this node's signed capability card.
 
     Each record embeds the full signed card and a publisher fingerprint, so a
     consumer verifies the claim against the node's own key and treats the
     registry as a transport rather than an authority. Records are
     deterministic: republishing an unchanged node rewrites identical bytes.
-
-    The historical 'mcp-registry' format is a private Bernstein wrapper, not
-    an official MCP Registry server.json. The project release workflow
-    submits the separate root server.json; this command performs no registry
-    upload. 'a2a-card' likewise wraps a Bernstein capability card, distinct
-    from the standard A2A AgentCard served by the HTTP binding.
     """
     emit_json = as_json or is_json()
 
@@ -295,13 +289,13 @@ def publish(
             path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             written[surface] = str(path)
     except OSError as exc:
-        _fail(f"could not write local publication proof records: {exc}")
+        _fail(f"could not write registry records: {exc}")
         return
 
     if emit_json:
         print_json({"ok": True, "endpoint": endpoint, "version": version, "records": written})
         return
-    print_success(f"Wrote {len(written)} local publication proof record(s)", soft_wrap=True)
+    print_success(f"Published {len(written)} A2A registry record(s)", soft_wrap=True)
     for surface, record_path in sorted(written.items()):
         console.print(f"  {surface}: {record_path}")
 

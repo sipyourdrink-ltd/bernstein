@@ -1,4 +1,4 @@
-"""Project a signed capability card into local Bernstein proof records (#2609).
+"""Project the node's signed capability card into registry manifests (#2609).
 
 Discovery of an agent node is only useful if what you discover is checkable.
 A registry entry that is just a name and a URL asks the reader to trust the
@@ -8,27 +8,25 @@ with the registry reduced to a transport.
 
 Surfaces
 --------
-The historical surface names are retained for readers of saved records. These
-Bernstein wrappers are not submitted to an external registry by this module:
+Each target registry has its own schema and its own trust root, so each gets
+its own projection rather than one lowest-common-denominator record:
 
 ``a2a-card``
-    The signed Bernstein capability card (JWS per RFC 7515 over RFC 8785
-    canonical bytes), plus endpoint and publisher fingerprint. This private
-    proof record is distinct from the standard A2A AgentCard served over HTTP.
+    The signed capability card itself (JWS per RFC 7515 over RFC 8785
+    canonical bytes), plus the endpoint and the publisher fingerprint.
 
 ``mcp-registry``
-    A private record carrying the ``ed25519/<fp>`` publisher block consumed by
-    :mod:`bernstein.core.protocols.mcp.mcp_verifier`. It is not an official MCP
-    Registry ``server.json``. The release workflow submits the separate root
-    ``server.json`` under the registry's namespace and package ownership rules.
+    A ``server.json``-shaped record carrying the ``ed25519/<fp>`` publisher
+    block that :mod:`bernstein.core.protocols.mcp.mcp_verifier` already
+    parses, so an MCP-side consumer needs no new primitive.
 
 ``agntcy-ads``
-    An OASF descriptor inside a local signed wrapper. The builder can accept a
-    Sigstore bundle; the CLI uses a distinct persisted Ed25519 provenance key.
-    The descriptor and its verifier live in
+    An OASF capability descriptor with Sigstore provenance, a third surface
+    with a different schema and a different trust root again. The descriptor
+    and its verifier live in
     :mod:`bernstein.core.protocols.a2a.agntcy_ads`; this module only routes to
-    them. Building this wrapper needs a provenance signing key distinct from
-    the card key, so it is opt-in rather than part of
+    them. Publishing to ADS needs a provenance signing key (distinct from the
+    card key), so it is opt-in rather than part of
     :data:`DEFAULT_PUBLISH_SURFACES`.
 
 Every emitted record is verifiable offline with
@@ -59,7 +57,7 @@ __all__ = [
     "verify_publication_record",
 ]
 
-#: Historical names of the supported local proof-record formats.
+#: Every registry surface this node can publish to.
 PUBLISH_SURFACES: tuple[str, ...] = ("a2a-card", "mcp-registry", "agntcy-ads")
 
 #: Surfaces emitted by a default publish. ``agntcy-ads`` is opt-in because it
@@ -104,7 +102,7 @@ def _require_publishable(card: SignedCapabilityCard) -> None:
 
 
 def build_a2a_card_record(card: SignedCapabilityCard, *, endpoint: str) -> dict[str, Any]:
-    """Return the private proof wrapper for a Bernstein capability card.
+    """Return the A2A Agent Card registry record.
 
     Args:
         card: The node's signed capability card.
@@ -138,16 +136,13 @@ def build_mcp_registry_record(
     endpoint: str,
     version: str,
 ) -> dict[str, Any]:
-    """Return the historical ``mcp-registry`` private proof wrapper.
+    """Return the MCP-registry record for this node.
 
     The ``publisher`` block mirrors the shape
     :func:`~bernstein.core.protocols.mcp.mcp_verifier.parse_manifest`
     validates (``name`` plus an ``ed25519/`` fingerprint), and
     ``content_hash`` is a ``sha256/`` digest over the canonical signed card -
     so swapping the card behind a published record is detectable.
-
-    This is not the official MCP Registry schema or an ownership proof for
-    that service. Bernstein's release workflow uses the root ``server.json``.
 
     Args:
         card: The node's signed capability card.
