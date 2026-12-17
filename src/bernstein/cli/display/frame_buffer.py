@@ -134,20 +134,19 @@ class FrameBuffer:
 
             changed = True
 
+            # Only printable ASCII has one terminal column per character.
+            # Clear before repainting so text that reaches the right margin stays intact.
+            if not (old_line.isascii() and old_line.isprintable() and new_line.isascii() and new_line.isprintable()):
+                buf.write(f"\033[{row_idx + 1};1H")
+                buf.write(self._CLEAR_EOL)
+                buf.write(new_line)
+                continue
+
             # Find the first cell that differs
             min_len = min(len(new_line), len(old_line))
             first_change = 0
             while first_change < min_len and new_line[first_change] == old_line[first_change]:
                 first_change += 1
-
-            # A character index is a terminal column only when the prefix is ASCII: a double-width
-            # glyph such as `表` takes two columns, so the suffix was written inside it (#8024).
-            # Such a row is repainted from column 1 and its tail cleared.
-            if not new_line[:first_change].isascii():
-                buf.write(f"\033[{row_idx + 1};1H")
-                buf.write(new_line)
-                buf.write(self._CLEAR_EOL)
-                continue
 
             # Move cursor to that cell (ANSI is 1-indexed)
             buf.write(f"\033[{row_idx + 1};{first_change + 1}H")
