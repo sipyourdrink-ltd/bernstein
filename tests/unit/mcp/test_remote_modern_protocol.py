@@ -40,7 +40,7 @@ def request(method: str, params: dict[str, Any] | None = None) -> tuple[dict[str
     }
     headers = {
         "content-type": "application/json",
-        "accept": "application/json",
+        "accept": "application/json, text/event-stream",
         "mcp-protocol-version": VERSION,
         "mcp-method": method,
     }
@@ -78,7 +78,7 @@ async def test_resource_error_keeps_its_protocol_code_and_request_id(transport: 
     _, _, data = await transport.handle_request("POST", "/mcp", headers, body)
     response = json.loads(data)
     assert response["id"] == 17
-    assert response["error"]["code"] == -32002
+    assert response["error"]["code"] == -32602
 
 
 @pytest.mark.parametrize("header", ["mcp-protocol-version", "mcp-method"])

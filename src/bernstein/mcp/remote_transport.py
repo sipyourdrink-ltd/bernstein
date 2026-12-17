@@ -749,7 +749,12 @@ class StreamableHTTPTransport:
                 )
                 assert response is not None
                 if "error" in response:
-                    raise MCPError.from_error_data(types.ErrorData.model_validate(response["error"]))
+                    error = types.ErrorData.model_validate(response["error"])
+                    if error.code == _RESOURCE_NOT_FOUND:
+                        # The modern protocol retired the legacy -32002
+                        # resource error; the requested URI is invalid params.
+                        error.code = types.INVALID_PARAMS
+                    raise MCPError.from_error_data(error)
                 return result_type.model_validate(response["result"])
 
             server.add_request_handler(rpc_method, params_type, dispatch)
