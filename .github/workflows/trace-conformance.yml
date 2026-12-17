@@ -41,7 +41,7 @@ env:
   # wall-clock time, so the suite's freshness check has to be stood down or
   # every run fails on age alone.
   TRACE_MAX_AGE: '999999999999'
-  TRACE_SUITE: 'agentrust-trace-tests==0.5.1'
+  TRACE_SUITE: 'agentrust-trace-tests==0.6.2'
 
 jobs:
   trace-tests:
