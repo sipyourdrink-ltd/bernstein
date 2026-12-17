@@ -3,7 +3,11 @@
 `core/security/agent_manifest_export.py` owns declarations, upstream schema
 validation, prompt hashing, custody signing, availability companion binding
 and fresh per-hop storage. The SDK is imported only by the export operation;
-`agent-manifest==0.12.0` is an optional, hash-locked dependency.
+`agent-manifest==0.15.0` is an optional, hash-locked dependency. New exports
+are version `0.2` COSE Sign1 envelopes; their payload and envelope are checked
+by the pinned SDK. The existing custody `sign(bytes)` API signs the standard
+COSE structure without exporting private keys. Historical `0.1` JSON
+availability companions remain readable.
 
 `AgentSpawner.agent_manifest_exporter` is an optional callback. It receives
 the session ID and composed prompt before backend launch, including on

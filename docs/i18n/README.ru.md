@@ -260,14 +260,14 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 Для Codex укажите через `--model` модель, доступную в вашей учётной записи. После завершения задачи Codex Bernstein может восстановить количество токенов по журналу сеанса.
 
 ### за пределами первой страницы
-<!-- l10n: en="beyond the front page" hash="sha256:9ccefa62a832" -->
+<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
 
 Всё глубокое живёт на [сайте документации](https://docs.bernstein.run/):
 
 | страница | о чём |
 |---|---|
 | [возможности](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | полный список возможностей: режим MCP-сервера, подписанные карточки агентов, sandbox-бэкенды, приёмники артефактов, отображение на регуляторные требования |
-| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `agent-manifest==0.12.0` |
+| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [кому это нужно](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | где польза реальна и где Bernstein — неподходящий инструмент |
 | [workflow](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | декларативные YAML-DAG из узлов agent / command / loop |
