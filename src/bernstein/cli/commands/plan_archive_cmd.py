@@ -96,4 +96,4 @@ def plan_show(plan_id: str) -> None:
     click.echo(f"# state: {found.state.value}")
     click.echo(f"# path:  {found.path}")
     click.echo()
-    click.echo(found.path.read_text(), nl=False)
+    click.echo(found.path.read_bytes(), nl=False)

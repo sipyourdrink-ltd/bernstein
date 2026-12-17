@@ -42,3 +42,21 @@ def test_the_comments_still_name_the_selected_file(plan_file: Path) -> None:
     header = result.output[: -len(BODY)]
     assert "# state: active" in header
     assert "flowers.yaml" in header
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("final_newline", [True, False])
+def test_the_archived_yaml_bytes_are_preserved(plan_file: Path, newline: bytes, final_newline: bool) -> None:
+    body = newline.join(["name: \u2018caf\u00e9 [bold]\u2019".encode(), b"stages: []"])
+    if final_newline:
+        body += newline
+    plan_file.write_bytes(body)
+
+    result = CliRunner().invoke(plan_show, ["flowers"], terminal_width=60)
+
+    assert result.exit_code == 0, result.output
+    header_state, header_path, separator, *payload = result.stdout_bytes.splitlines(keepends=True)
+    assert header_state.rstrip(b"\r\n") == b"# state: active"
+    assert header_path.startswith(b"# path:")
+    assert separator.rstrip(b"\r\n") == b""
+    assert b"".join(payload) == body
