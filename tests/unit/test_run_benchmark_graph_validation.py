@@ -80,3 +80,11 @@ def test_the_command_exits_nonzero_and_writes_no_results(
     assert exc.value.code not in (0, None)
     assert "t-graph" in capsys.readouterr().err
     assert not out.exists() or not any(out.iterdir())
+
+
+def test_a_deep_forward_reference_chain_keeps_its_result(tmp_path: Path) -> None:
+    length = 1200
+    steps = [_step(str(i), 1, [str(i - 1)] if i else []) for i in reversed(range(length))]
+    task = _harness.load_task(_write(tmp_path, _task(steps)))
+    assert _harness.simulate_schedule(task, 1) == length
+    assert _harness.simulate_schedule(task, 3) == length

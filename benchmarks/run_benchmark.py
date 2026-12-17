@@ -49,6 +49,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 import yaml
@@ -491,39 +492,25 @@ def load_task(path: Path) -> BenchmarkTask:
     )
 
 
+class TaskGraphError(ValueError):
+    """Invalid dependency structure in a benchmark task."""
+
+
 def _check_task_graph(task_id: str, subtasks: list[SubTask]) -> None:
-    """Refuse a subtask graph the scheduler cannot finish (#7941).
+    """Refuse an unknown dependency or a cycle before the scheduler runs."""
+    dependencies = {step.id: step.depends_on for step in subtasks}
+    for step in subtasks:
+        for dependency in step.depends_on:
+            if dependency not in dependencies:
+                raise TaskGraphError(
+                    f"task {task_id!r}: subtask {step.id!r} depends on unknown subtask {dependency!r}"
+                )
 
-    An unknown dependency never completes and a cycle never becomes ready, so the scheduler stopped
-    with steps left and the run reported partial times as a result. A forward reference (a step that
-    depends on one listed after it) is valid.
-
-    Raises:
-        ValueError: Naming the task, the step and the graph problem.
-    """
-    ids = {st.id for st in subtasks}
-    for st in subtasks:
-        for dep in st.depends_on:
-            if dep not in ids:
-                raise ValueError(f"task {task_id!r}: subtask {st.id!r} depends on unknown subtask {dep!r}")
-    deps = {st.id: st.depends_on for st in subtasks}
-    done: set[str] = set()
-    visiting: list[str] = []
-
-    def _visit(node: str) -> None:
-        if node in done:
-            return
-        if node in visiting:
-            loop = [*visiting[visiting.index(node) :], node]
-            raise ValueError(f"task {task_id!r}: dependency cycle {' -> '.join(loop)}")
-        visiting.append(node)
-        for dep in deps[node]:
-            _visit(dep)
-        visiting.pop()
-        done.add(node)
-
-    for st in subtasks:
-        _visit(st.id)
+    try:
+        TopologicalSorter(dependencies).prepare()
+    except CycleError as exc:
+        cycle = " -> ".join(exc.args[1])
+        raise TaskGraphError(f"task {task_id!r}: dependency cycle {cycle}") from exc
 
 
 def load_all_tasks(tasks_dir: Path = TASKS_DIR) -> list[BenchmarkTask]:
@@ -1746,7 +1733,7 @@ def main() -> None:
     tasks_dir = Path(args.tasks_dir)
     try:
         tasks = load_all_tasks(tasks_dir)
-    except ValueError as exc:
+    except TaskGraphError as exc:
         # Before any result is written: a graph that cannot finish has no result to report (#7941).
         print(f"Invalid benchmark task graph: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
