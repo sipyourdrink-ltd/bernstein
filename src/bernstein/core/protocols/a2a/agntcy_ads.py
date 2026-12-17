@@ -123,9 +123,9 @@ def build_oasf_descriptor(card: SignedCapabilityCard, *, endpoint: str) -> dict[
         ValueError: If the signed name or description exceeds the schema limit.
     """
     body = card.card
-    for field_name in ("name", "description"):
-        if len(getattr(body, field_name)) > 2000:
-            raise ValueError(f"OASF {field_name} must not exceed 2000 characters")
+    for field_name, limit in (("name", 2000), ("description", 10000)):
+        if len(getattr(body, field_name)) > limit:
+            raise ValueError(f"OASF {field_name} must not exceed {limit} characters")
     skills = [
         {"id": uid, "name": name}
         for uid, name in dict.fromkeys(_TOOL_SKILLS[tool] for tool in body.advertised_tools if tool in _TOOL_SKILLS)

@@ -187,8 +187,8 @@ Other tool names remain in the string-valued `bernstein.advertised_tools`
 annotation, alongside policy and card-identity annotations. A card with no known
 mapping is refused instead of emitting an invalid empty skill list. No arbitrary
 tool names or unregistered extensions are presented as OASF taxonomy entries.
-Signed names or descriptions over the schema's 2,000-character limit are refused;
-they are never silently truncated.
+Signed names over 2,000 characters or descriptions over 10,000 characters exceed
+the schema's limits and are refused; they are never silently truncated.
 The Bernstein capability card is a different document from a standard A2A
 AgentCard, so this projection does not claim an `integration/a2a` module artifact.
 

@@ -116,9 +116,10 @@ def test_descriptor_validates_against_the_official_oasf_1_2_schema(signed_card: 
     jsonschema.Draft7Validator(schema).validate(descriptor)
 
 
-@pytest.mark.parametrize("field", ["name", "description"])
-@pytest.mark.parametrize("length", [2000, 2001])
-def test_signed_card_text_respects_oasf_schema_boundaries(field: str, length: int) -> None:
+@pytest.mark.parametrize(("field", "limit"), [("name", 2000), ("description", 10000)])
+@pytest.mark.parametrize("over_limit", [False, True])
+def test_signed_card_text_respects_oasf_schema_boundaries(field: str, limit: int, over_limit: bool) -> None:
+    length = limit + int(over_limit)
     signed, _private = issue_capability_card(
         issuer="bernstein",
         name="n" * length if field == "name" else "bernstein",
@@ -126,8 +127,8 @@ def test_signed_card_text_respects_oasf_schema_boundaries(field: str, length: in
         advertised_tools=["code_review"],
         policies=CardPolicies(cost_cap_usd=0, redaction_tier="standard", sandbox_profile="container"),
     )
-    if length > 2000:
-        with pytest.raises(ValueError, match=f"OASF {field} must not exceed 2000 characters"):
+    if over_limit:
+        with pytest.raises(ValueError, match=f"OASF {field} must not exceed {limit} characters"):
             build_oasf_descriptor(signed, endpoint="https://node.example/a2a")
         return
     descriptor = build_oasf_descriptor(signed, endpoint="https://node.example/a2a")
