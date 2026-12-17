@@ -1,4 +1,4 @@
-## `retro --archive` refuses a path that is not an archive file
+## `retro --archive` reports missing archive paths and directories
 
 `bernstein retro --archive missing.jsonl` and `--archive <directory>` exited 0
 with "No tasks found in the archive." and wrote no report, the same answer as

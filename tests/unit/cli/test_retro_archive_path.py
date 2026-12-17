@@ -7,6 +7,9 @@ wrote no report, exactly as an empty archive does.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -60,3 +63,26 @@ def test_a_valid_archive_writes_a_report(workspace: Path) -> None:
     code, out = _retro("--archive", "tasks.jsonl", "-o", "report.md")
     assert code == 0, out
     assert (workspace / "report.md").is_file()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires a POSIX FIFO")
+def test_an_existing_archive_stream_is_read(workspace: Path) -> None:
+    stream = workspace / "archive.fifo"
+    os.mkfifo(stream)
+    writer = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            'from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.argv[2], encoding="utf-8")',
+            str(stream),
+            json.dumps(ROW) + "\n",
+        ]
+    )
+    try:
+        code, out = _retro("--archive", str(stream), "-o", "report.md")
+        assert code == 0, out
+        assert (workspace / "report.md").is_file()
+    finally:
+        if writer.poll() is None:
+            writer.terminate()
+        writer.wait(timeout=5)
