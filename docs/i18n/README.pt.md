@@ -260,7 +260,7 @@ Combine modelos locais e na nuvem em uma execução. `bernstein integrations lis
 Com o Codex, use `--model` para escolher um modelo disponível na sua conta. Quando uma tarefa do Codex termina, o Bernstein pode recuperar a contagem de tokens no registro da sessão.
 
 ### além da página inicial
-<!-- l10n: en="beyond the front page" hash="sha256:decac23bee00" -->
+<!-- l10n: en="beyond the front page" hash="sha256:7b4ec53b8e14" -->
 
 Tudo aprofundado reside no [site de documentação](https://docs.bernstein.run/):
 
@@ -279,6 +279,7 @@ Tudo aprofundado reside no [site de documentação](https://docs.bernstein.run/)
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, fuzzing, endurecimento |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | como funciona por baixo dos panos |
 | [Menções registradas](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Diretórios, boletins e citações |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | interface de tarefas A2A 1.0 de ativação opcional, mantendo compatibilidade com 0.3 |
 
 ### por que o nome?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

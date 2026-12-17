@@ -260,7 +260,7 @@ Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goo
 使用 Codex 時，請透過 `--model` 選擇你的帳號可用的模型。Codex 任務完成後，Bernstein 可以從工作階段記錄中取得權杖用量。
 
 ### 首頁之外
-<!-- l10n: en="beyond the front page" hash="sha256:decac23bee00" -->
+<!-- l10n: en="beyond the front page" hash="sha256:7b4ec53b8e14" -->
 
 所有深入內容都在[文件網站](https://docs.bernstein.run/)上：
 
@@ -279,6 +279,7 @@ Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goo
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard、模糊測試、強化 |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | 底層運作原理 |
 | [提及本專案的來源](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | 目錄、電子報和引文 |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | 可選啟用的 A2A 1.0 任務介面，保留對 0.3 的相容性 |
 
 ### 為什麼叫這個名字？
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

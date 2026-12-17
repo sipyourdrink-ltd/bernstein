@@ -260,7 +260,7 @@ Claude Code وCodex CLI وGemini CLI وGitHub Copilot CLI وCursor وAider وGoo
 مع Codex، استخدم `--model` لاختيار نموذج متاح لحسابك. بعد اكتمال مهمة Codex، يستطيع Bernstein استعادة أعداد رموز الإدخال والإخراج من سجل الجلسة.
 
 ### ما وراء الصفحة الرئيسية
-<!-- l10n: en="beyond the front page" hash="sha256:decac23bee00" -->
+<!-- l10n: en="beyond the front page" hash="sha256:7b4ec53b8e14" -->
 
 كل التفاصيل المعمقة متوفرة على [موقع التوثيق](https://docs.bernstein.run/):
 
@@ -279,6 +279,7 @@ Claude Code وCodex CLI وGemini CLI وGitHub Copilot CLI وCursor وAider وGoo
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | بطاقة التقييم الأمني، واختبار العشوائية (fuzzing)، والتحصين |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | كيف يعمل النظام من الداخل |
 | [إشارات إلى المشروع](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | أدلة ونشرات واقتباسات |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | واجهة مهام A2A 1.0 تُفعّل اختياريًا مع الحفاظ على التوافق مع 0.3 |
 
 ### لماذا هذا الاسم؟
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

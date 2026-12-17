@@ -260,7 +260,7 @@ Kombinieren Sie lokale und Cloud-Modelle in einem Lauf. `bernstein integrations 
 Wähle bei Codex mit `--model` ein Modell, das für dein Konto verfügbar ist. Nach Abschluss einer Codex-Aufgabe kann Bernstein die Tokenzahlen aus dem Sitzungsprotokoll auslesen.
 
 ### hinter den Kulissen
-<!-- l10n: en="beyond the front page" hash="sha256:decac23bee00" -->
+<!-- l10n: en="beyond the front page" hash="sha256:7b4ec53b8e14" -->
 
 Alle weiterführenden Details finden sich auf der [Dokumentations-Website](https://docs.bernstein.run/):
 
@@ -279,6 +279,7 @@ Alle weiterführenden Details finden sich auf der [Dokumentations-Website](https
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | Scorecard, Fuzzing, Härtung |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | technische Funktionsweise im Detail |
 | [Erfasste Erwähnungen](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Verzeichnisse, Newsletter und Zitate |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | optional aktivierbare A2A-1.0-Aufgabenschnittstelle mit erhaltener 0.3-Kompatibilität |
 
 ### warum dieser Name?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->
