@@ -21,6 +21,7 @@ from __future__ import annotations
 import copy
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 __all__ = [
@@ -389,6 +390,11 @@ def task_v1(task: dict[str, Any], *, history_length: int | None = None) -> dict[
     result = copy.deepcopy(task)
     result.pop("kind", None)
     result["status"]["state"] = "TASK_STATE_" + result["status"]["state"].upper().replace("-", "_")
+    timestamp = result["status"].get("timestamp")
+    if isinstance(timestamp, str):
+        result["status"]["timestamp"] = (
+            datetime.fromisoformat(timestamp).astimezone(UTC).isoformat().replace("+00:00", "Z")
+        )
     for artifact in result.get("artifacts", []):
         for part in artifact.get("parts", []):
             part.pop("kind", None)

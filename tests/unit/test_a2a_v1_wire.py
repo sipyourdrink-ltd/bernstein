@@ -107,9 +107,11 @@ async def test_send_get_completion_preserve_receipt_in_protojson(client, app):
     assert "kind" not in task
     assert task["contextId"] == "conversation-1"
     assert task["status"]["state"] == "TASK_STATE_SUBMITTED"
+    assert task["status"]["timestamp"].endswith("Z")
     await complete(app, task["id"])
     done = (await call(client, "GetTask", {"id": task["id"], "historyLength": 0})).json()["result"]
     assert done["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert done["status"]["timestamp"].endswith("Z")
     assert "history" not in done
     parts = done["artifacts"][0]["parts"]
     assert parts[0] == {"text": "fixture completed"}
@@ -153,6 +155,7 @@ async def test_list_cursor_filters_scope_and_stable_timestamps(client):
     first = (await call(client, "ListTasks", {"pageSize": 1, "contextId": "c1"})).json()["result"]
     assert first["totalSize"] == 3 and first["pageSize"] == 1 and first["nextPageToken"]
     assert first["tasks"][0]["id"] == ids[-1]
+    assert all(task["status"]["timestamp"].endswith("Z") for task in first["tasks"])
     assert "artifacts" not in first["tasks"][0]
     second = (
         await call(
