@@ -465,8 +465,21 @@ def test_cli_gc_yes_deletes(repo_root: Path) -> None:
     assert not wt.exists()
 
 
-@pytest.mark.parametrize("change", ["untracked", "unmerged", "active", "recent-trace"])
-def test_cli_gc_rechecks_after_confirmation(repo_root: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+@pytest.mark.parametrize(
+    ("change", "force"),
+    [
+        ("untracked", False),
+        ("unmerged", False),
+        ("active", False),
+        ("recent-trace", False),
+        ("untracked", True),
+        ("unmerged", True),
+        ("active", True),
+    ],
+)
+def test_cli_gc_rechecks_after_confirmation(
+    repo_root: Path, monkeypatch: pytest.MonkeyPatch, change: str, force: bool
+) -> None:
     """A real worktree can change while the operator considers the preview."""
     import bernstein.cli.commands.worktrees_cmd as wt_cmd
 
@@ -506,7 +519,10 @@ def test_cli_gc_rechecks_after_confirmation(repo_root: Path, monkeypatch: pytest
         return True
 
     monkeypatch.setattr(wt_cmd.click, "confirm", confirm)
-    result = CliRunner().invoke(worktrees_group, ["gc", "--workdir", str(repo_root), "--apply"])
+    args = ["gc", "--workdir", str(repo_root), "--apply"]
+    if force:
+        args.append("--force-unsaved")
+    result = CliRunner().invoke(worktrees_group, args)
 
     assert result.exit_code == 0, result.output
     assert wt.exists(), "The preview must not authorize deleting newly changed work"

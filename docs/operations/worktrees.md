@@ -92,8 +92,9 @@ During apply, GC rechecks each selected path under its lock immediately
 before recording the removal decision. Edits, unmerged commits, or a
 resumed worker that appeared after the preview cause an audited skip.
 New worktrees created after the preview are never added to that selection.
-`--force-unsaved` can override the content veto, but cannot override an
-active worker or a fresh trace. This is a best-effort recheck: the GC lock
+`--force-unsaved` covers only worktrees already identified as unsaved in
+the confirmed selection. It cannot override the classifier's active state
+(including a dead PID with a recent trace). This is a best-effort recheck: the GC lock
 coordinates GC runs, not arbitrary editors writing during removal.
 
 ## CLI

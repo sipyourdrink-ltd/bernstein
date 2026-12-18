@@ -554,7 +554,10 @@ def run_gc(
             live_corrupt = (
                 row.state is WorktreeState.CORRUPT and _worktree_removal_veto(repo_root, row) == "worker PID is alive"
             )
-            if row.state is WorktreeState.ACTIVE or live_corrupt or (row.has_unsaved_work and not force_unsaved):
+            # Force covers work already identified as unsaved in the selection,
+            # not edits made while the operator considered the preview.
+            force_selected = force_unsaved and selected.has_unsaved_work
+            if row.state is WorktreeState.ACTIVE or live_corrupt or (row.has_unsaved_work and not force_selected):
                 _append_reap_event(log, row, dry_run=dry_run, reaped=False, forced=False)
                 if on_progress is not None:
                     on_progress(row, False)
