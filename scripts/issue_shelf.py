@@ -7,22 +7,21 @@ directions. An issue nobody has taken sits unadvertised and nobody finds it; an 
 somebody *has* taken keeps its labels and the next contributor spends an evening
 colliding with work that already exists.
 
-Both directions are mechanical, so this decides them mechanically -- with one
-deliberate exception.
+Both directions are mechanical where the available evidence proves the decision.
 
 **Three outcomes, not two.** Whether an issue is "being worked on" is not always
 provable. An assignee proves it. An open pull request whose body closes the issue
 proves it. A comment saying "picking this up" does not: the same sentence covers
 someone who started yesterday and someone who asked and never came back. So a recent
-comment from an outside contributor puts the issue in ``UNPROVEN``: nothing is added,
-nothing is removed, and it is printed for a human to settle in five seconds. Acting on
+comment from an outside contributor, a nonclosing reference from an open PR, or a
+pending owner decision puts the issue in ``UNPROVEN``: nothing is added, nothing is
+removed, and it is printed for a human to settle. Acting on
 an unprovable signal in either direction is worse than not acting, and a report that
 mixes "proved free" with "probably free" is the failure this avoids.
 
-**A human veto is permanent.** If someone removed a bait label by hand, re-adding it on
-the next sweep is a bot arguing with a maintainer. The timeline says who removed what;
-a removal by anyone other than this job is recorded as ``no-bait`` and respected from
-then on.
+**An explicit human veto is respected.** Add ``no-bait`` to keep an issue from being
+advertised again. This job does not read label-removal history or create that veto
+automatically; removing an invitation label alone does not prevent a later addition.
 """
 
 from __future__ import annotations
@@ -42,7 +41,7 @@ BAIT = ("help wanted", "up-for-grabs")
 #: Added on top of BAIT only for the smallest, best-briefed issues -- a beginner sent at
 #: a `size/l` epic does not come back.
 BEGINNER_BAIT = ("good first issue", "beginner-friendly")
-#: A human removed a bait label. Never bait again until a human removes this.
+#: Explicit human veto. Never bait again until a human removes this.
 VETO = "no-bait"
 
 #: An issue carrying any of these is spoken for or not shelf-ready. `fleet-running` is
@@ -50,6 +49,8 @@ VETO = "no-bait"
 #: GitHub, so without that label an automated run is invisible here and the shelf would
 #: advertise work already in progress.
 HOLDS = frozenset({"reserved", "blocked", "needs-better-brief", "fleet-blocked", "fleet-running"})
+#: An owner decision is pending. Hold additions without overriding existing labels.
+OWNER_PENDING = "needs-owner"
 #: A tracking issue has no code-shaped deliverable; assigning one hands out a ticket
 #: that cannot be closed.
 TRACKING = "roadmap"
@@ -58,8 +59,14 @@ TRACKING = "roadmap"
 SHELF_SIZES = frozenset({"size/xs", "size/s", "size/m"})
 SMALL_SIZES = frozenset({"size/xs", "size/s"})
 
-_CLOSES = re.compile(
-    r"\b(?:closes|closed|close|fixes|fixed|fix|resolves|resolved|resolve|part of|towards)\b[\s:]*#(\d+)", re.I
+_CLOSES = re.compile(r"\b(?:closes|closed|close|fixes|fixed|fix|resolves|resolved|resolve)\b[\s:]*$", re.I)
+_ISSUE_REFERENCE = re.compile(
+    r"(?<![\w/])(?:"
+    r"https://github\.com/(?P<url_repo>[\w.-]+/[\w.-]+)/issues/(?P<url_number>[1-9]\d*)"
+    r"|(?P<qualified_repo>[\w.-]+/[\w.-]+)#(?P<qualified_number>[1-9]\d*)"
+    r"|#(?P<local_number>[1-9]\d*)"
+    r")(?![\w/])",
+    re.I,
 )
 _ACCEPTANCE = re.compile(r"^#+\s*acceptance criteria|^\s*-\s*\[[ x]\]|definition of done", re.I | re.M)
 _EVIDENCE = re.compile(r"`[^`\n]+`|[\w./-]+\.(?:py|md|ya?ml|toml|sh|json)\b")
@@ -89,6 +96,27 @@ class Repo:
     claimed_by_pr: frozenset[int] = field(default_factory=frozenset)
     vetoed: frozenset[int] = field(default_factory=frozenset)
     unproven_days: float = 14.0
+    referenced_by_pr: frozenset[int] = field(default_factory=frozenset)
+
+
+def pr_issue_references(body: str, repo: str) -> tuple[frozenset[int], frozenset[int]]:
+    """Return closing and all local issue references from one open PR body.
+
+    Tokenize whole references before checking the repository, so another repo's
+    ``owner/name#N`` cannot fall through to a local ``#N`` match. A mention without
+    a closing keyword may be partial work or context; it is not proof of a claim.
+    """
+    claimed: set[int] = set()
+    referenced: set[int] = set()
+    for match in _ISSUE_REFERENCE.finditer(body):
+        target = match.group("url_repo") or match.group("qualified_repo")
+        if target is not None and target.casefold() != repo.casefold():
+            continue
+        number = int(match.group("url_number") or match.group("qualified_number") or match.group("local_number"))
+        referenced.add(number)
+        if _CLOSES.search(body[: match.start()]):
+            claimed.add(number)
+    return frozenset(claimed), frozenset(referenced)
 
 
 def _shelf_ready(issue: Issue) -> str | None:
@@ -132,6 +160,14 @@ def decide(issue: Issue, repo: Repo) -> Decision:
         return Decision(issue.number, "LEAVE", reason="human veto recorded; never re-baited")
 
     # --- unprovable. Add nothing, remove nothing, print it. ---------------------------
+    if OWNER_PENDING in issue.labels:
+        return Decision(issue.number, "UNPROVEN", reason="needs-owner is set; an owner decision is pending")
+    if issue.number in repo.referenced_by_pr:
+        return Decision(
+            issue.number,
+            "UNPROVEN",
+            reason="an open pull request mentions it without a closing keyword; ownership needs review",
+        )
     recent = issue.last_outside_comment_days
     if recent is not None and recent <= repo.unproven_days:
         return Decision(
@@ -219,7 +255,7 @@ def missing_control_labels(repo: str) -> list[str]:
     defined = {
         label["name"] for label in json.loads(_gh("label", "list", "-R", repo, "--limit", "500", "--json", "name"))
     }
-    return sorted((HOLDS | {VETO}) - defined)
+    return sorted((HOLDS | {VETO, OWNER_PENDING}) - defined)
 
 
 def main() -> int:
@@ -236,7 +272,7 @@ def main() -> int:
         print(f"labels that hold an issue back are not defined in {args.repo}: {', '.join(missing)}")
         print("Nothing can carry a label the repo does not define, so the shelf would advertise work these protect.")
         if args.apply:
-            print("Refusing to write. Create the labels first, or drop them from HOLDS/VETO.")
+            print("Refusing to write. Create the control labels before applying.")
             return 2
 
     raw = json.loads(
@@ -254,7 +290,12 @@ def main() -> int:
         )
     )
     prs = json.loads(_gh("pr", "list", "-R", args.repo, "--state", "open", "--limit", "200", "--json", "body"))
-    claimed = {int(m) for pr in prs for m in _CLOSES.findall(pr.get("body") or "")}
+    claimed: set[int] = set()
+    referenced: set[int] = set()
+    for pr in prs:
+        closing, mentions = pr_issue_references(pr.get("body") or "", args.repo)
+        claimed.update(closing)
+        referenced.update(mentions)
 
     issues = [
         Issue(
@@ -267,7 +308,11 @@ def main() -> int:
         )
         for i in raw
     ]
-    repo = Repo(claimed_by_pr=frozenset(claimed), unproven_days=args.unproven_days)
+    repo = Repo(
+        claimed_by_pr=frozenset(claimed),
+        unproven_days=args.unproven_days,
+        referenced_by_pr=frozenset(referenced),
+    )
 
     # Two passes. Comment history is one API call per issue, so it is fetched only for
     # the issues a write would otherwise land on -- the rest are decided by data already
