@@ -60,7 +60,6 @@ bernstein.core.cost.cost_per_line: #4526 audit in flight
 bernstein.core.cost.cost_root_cause: #4526 audit in flight
 bernstein.core.cost.education_tier: #4526 audit in flight
 bernstein.core.cost.free_tier: #4526 audit in flight
-bernstein.core.cost.model_call_ledger: #4526 audit in flight
 bernstein.core.cost.outcome_pricing: #4526 audit in flight
 bernstein.core.cost.planned.cheaper_retry: #4526 audit in flight
 bernstein.core.cost.planned.retry_budget: #4526 audit in flight

@@ -56,7 +56,8 @@ from bernstein.core.protocols.acp.projection import (
     infer_tool_kind,
 )
 from bernstein.core.protocols.acp.schema import INTERNAL_ERROR, ACPSchemaError
-from bernstein.core.replay.journal import EventJournal
+from bernstein.core.protocols.acp.session import resolve_session_journal_target
+from bernstein.core.replay.journal import EventJournal, JournalPathError, UnsafeJournalError
 from bernstein.core.tasks.models import ModelConfig
 from bernstein.core.tasks.task_store_core import TaskStore
 
@@ -313,16 +314,18 @@ class _NotifyingApprovalQueue(ApprovalQueue):
         channel: str | None = None,
     ) -> ResolvedApproval:
         with self._lock:
+            resolution = super().resolve(
+                approval_id,
+                decision,
+                principal=principal,
+                reason=reason,
+                nonce=nonce,
+                source=source,
+                channel=channel,
+            )
+            # Keep the authoritative snapshot protected if publication fails.
             self._in_process_ids.discard(approval_id)
-        return super().resolve(
-            approval_id,
-            decision,
-            principal=principal,
-            reason=reason,
-            nonce=nonce,
-            source=source,
-            channel=channel,
-        )
+            return resolution
 
     def refresh_from_disk(self) -> None:
         """Reload out-of-process pending approvals without letting disk files override in-process items."""
@@ -559,17 +562,44 @@ class EmbeddedOrchestratorRunner:
 
         workdir = Path(session.cwd).resolve()
         if not workdir.is_dir():
-            raise ACPSchemaError(INTERNAL_ERROR, f"workspace directory does not exist: {session.cwd}")
+            raise ACPSchemaError(INTERNAL_ERROR, "workspace directory does not exist")
 
-        session.set_active_task_id(session.session_id)
         prompt_text = extract_prompt_text(blocks).strip() or "(empty prompt)"
         title = prompt_text.splitlines()[0][:120]
 
         sdd_dir = workdir / ".sdd"
+        _jpath, expected_inode, journal_ok = resolve_session_journal_target(sdd_dir, session.run_id)
+        if not journal_ok:
+            raise ACPSchemaError(
+                INTERNAL_ERROR,
+                f"refusing unsafe session journal for {session.session_id}",
+            )
+        expected_run_dir_inode: tuple[int, int] | None = None
+        run_dir_candidate = sdd_dir / "runs" / session.run_id
+        with contextlib.suppress(OSError):
+            dir_st = run_dir_candidate.lstat()
+            if dir_st.st_ino != 0:
+                expected_run_dir_inode = (dir_st.st_dev, dir_st.st_ino)
+        try:
+            journal = EventJournal.resume(
+                session.run_id,
+                sdd_dir,
+                expected_inode=expected_inode,
+                expected_run_dir_inode=expected_run_dir_inode,
+                must_not_exist=expected_inode is None,
+                strict_identity=True,
+            )
+        except (UnsafeJournalError, JournalPathError, ValueError) as exc:
+            logger.warning("acp.run_prompt rejected journal for %s: %s", session.session_id, exc)
+            raise ACPSchemaError(
+                INTERNAL_ERROR,
+                f"refusing unsafe or invalid session journal for {session.session_id}",
+            ) from exc
+
+        session.set_active_task_id(session.session_id)
         (sdd_dir / "runtime").mkdir(parents=True, exist_ok=True)
         store = TaskStore(sdd_dir / "runtime" / "tasks.jsonl")
         store.replay_jsonl()
-        journal = EventJournal.resume(session.run_id, sdd_dir)
 
         projector = JournalACPProjector()
         pending_updates: list[dict[str, Any]] = []
@@ -782,7 +812,8 @@ class EmbeddedOrchestratorRunner:
                     await store.cancel(created_task_id, "transport closed")
                 await store.flush_buffer()
                 settled = True
-                journal.record("task_cancelled", task_id=created_task_id, reason="transport closed")
+                with contextlib.suppress(UnsafeJournalError):
+                    journal.record("task_cancelled", task_id=created_task_id, reason="transport closed")
             raise
         except Exception as exc:
             if created_task_id is not None and not settled:
@@ -794,9 +825,16 @@ class EmbeddedOrchestratorRunner:
                     await store.fail(created_task_id, str(exc))
                 await store.flush_buffer()
                 settled = True
-                journal.record("task_failed", task_id=created_task_id, reason=str(exc))
+                with contextlib.suppress(UnsafeJournalError):
+                    journal.record("task_failed", task_id=created_task_id, reason=str(exc))
                 with contextlib.suppress(Exception):
                     await _flush_updates()
+            if isinstance(exc, (UnsafeJournalError, JournalPathError)):
+                logger.warning("acp.run_prompt journal failure mid-turn for %s: %s", session.session_id, exc)
+                raise ACPSchemaError(
+                    INTERNAL_ERROR,
+                    f"refusing unsafe session journal for {session.session_id}",
+                ) from exc
             raise
         finally:
             self._active_bridges.pop(session.session_id, None)

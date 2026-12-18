@@ -657,6 +657,9 @@ class CostTracker:
     # Existing snapshots contain token baselines only. Preserve their first
     # report's legacy accounting until a fresh explicit cost is observed.
     _restored_cumulative_keys: set[tuple[str, str, str]] = field(default_factory=set, init=False, repr=False)
+    # One runner token file per session. Its accounting key survives changes in
+    # task/model attribution and is saved alongside the existing cumulative totals.
+    _runner_sidecar_accounts: dict[str, tuple[str, str, str]] = field(default_factory=dict, init=False, repr=False)
     # Per-envelope spend totals + invocation counts (issue #1405). Updated
     # under ``_lock`` so envelope rollups stay consistent with ``record()``.
     _spent_by_envelope: dict[str, float] = field(default_factory=dict[str, float], init=False, repr=False)
@@ -964,6 +967,11 @@ class CostTracker:
             except Exception as exc:  # pragma: no cover - belt-and-braces
                 logger.debug("SpendLedger write failed: %s", exc)
 
+    def has_runner_sidecar_account(self, agent_id: str) -> bool:
+        """Whether a runner stream already has a cumulative checkpoint in this run."""
+        with self._lock:
+            return agent_id in self._runner_sidecar_accounts
+
     def record_cumulative(
         self,
         agent_id: str,
@@ -980,6 +988,7 @@ class CostTracker:
         feature_label: str = "",
         cost_tags: dict[str, str] | None = None,
         quota_envelope: str = DEFAULT_QUOTA_ENVELOPE,
+        runner_sidecar: bool = False,
     ) -> float:
         """Record cumulative token usage for one agent/task pair.
 
@@ -1002,12 +1011,15 @@ class CostTracker:
             total_cost_usd: Optional cumulative cost observed so far.
             total_cache_read_tokens: Total prompt cache read tokens.
             total_cache_write_tokens: Total prompt cache write tokens.
+            runner_sidecar: Counts are from this session's shared runner token file.
 
         Returns:
             Newly-recorded delta cost in USD (0.0 when nothing new is charged).
         """
         key = (agent_id, task_id, model)
         with self._lock:
+            if runner_sidecar:
+                key = self._runner_sidecar_accounts.get(agent_id, key)
             previous = self._cumulative_tokens.get(key, (0, 0, 0, 0))
             if len(previous) == 2:
                 previous = (*previous, 0, 0)  # Older snapshots omit the cache buckets.
@@ -1059,10 +1071,14 @@ class CostTracker:
                     quota_envelope=quota_envelope,
                 )
             elif not restored:
+                if runner_sidecar and key in self._cumulative_tokens:
+                    self._runner_sidecar_accounts[agent_id] = key
                 return 0.0
 
             # Publish only accepted progress. An envelope rejection leaves both
             # sets of counters available for a later permitted replay.
+            if runner_sidecar:
+                self._runner_sidecar_accounts[agent_id] = key
             self._cumulative_tokens[key] = tuple(old + delta for old, delta in zip(previous, deltas, strict=True))
             self._cumulative_costs[key] = max(accounted + charge, total_cost_usd or 0.0)
             if total_cost_usd is not None and total_cost_usd >= 0:
@@ -1371,6 +1387,11 @@ class CostTracker:
                 "spent_by_envelope": self._spent_by_envelope.copy(),
                 "calls_by_envelope": self._calls_by_envelope.copy(),
             }
+            if self._runner_sidecar_accounts:
+                data["runner_sidecar_accounts"] = {
+                    agent_id: [task_id, model]
+                    for agent_id, (_, task_id, model) in self._runner_sidecar_accounts.items()
+                }
         return anchored_write_text(costs_dir, f"{self.run_id}.json", json.dumps(data, indent=2))
 
     @classmethod
@@ -1494,6 +1515,18 @@ class CostTracker:
                     if len(key) == 3:
                         tracker._cumulative_tokens[key] = tuple(v_list)  # type: ignore[assignment]
                         tracker._restored_cumulative_keys.add(key)  # type: ignore[arg-type]
+                raw_accounts = data.get("runner_sidecar_accounts", {})
+                if isinstance(raw_accounts, dict):
+                    for agent_id, account in cast("dict[str, Any]", raw_accounts).items():
+                        if (
+                            isinstance(account, list)
+                            and len(account) == 2
+                            and isinstance(account[0], str)
+                            and isinstance(account[1], str)
+                        ):
+                            anchor = (agent_id, account[0], account[1])
+                            if anchor in tracker._cumulative_tokens:
+                                tracker._runner_sidecar_accounts[agent_id] = anchor
 
             # Restore envelope state (issue #1405). Backwards compatible:
             # older snapshots without envelope blocks load as zero-state.

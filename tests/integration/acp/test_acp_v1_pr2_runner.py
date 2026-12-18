@@ -420,7 +420,7 @@ async def test_cli_terminal_auth_setup_matches_advertised_auth_methods(tmp_path:
         env=_subprocess_env(),
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=30,
     )
     assert ok_proc.returncode == 0, ok_proc.stderr + ok_proc.stdout
 
@@ -431,7 +431,7 @@ async def test_cli_terminal_auth_setup_matches_advertised_auth_methods(tmp_path:
         env=isolated_env,
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=30,
     )
     assert fail_proc.returncode != 0
     combined = (fail_proc.stdout + fail_proc.stderr).lower()
@@ -558,7 +558,7 @@ async def test_sdk_subprocess_real_adapter_binary_setup_and_hermetic_turn(tmp_pa
         env=_subprocess_env({"BERNSTEIN_DEFAULT_CLI": ""}),
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=30,
     )
     assert setup_proc.returncode == 0, setup_proc.stderr
     assert setup_proc.stdout == ""

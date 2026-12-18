@@ -7,10 +7,10 @@
 
 <br>
 
-> *"To achieve great things, two things are needed: a plan and not quite enough time."* - [attributed to](https://quoteinvestigator.com/2020/08/19/plan-time/) Leonard Bernstein
+> *"To achieve great things, two things are needed: a plan and not quite enough time."* - [attributed to](https://quoteinvestigator.com/2020/08/19/plan-time/) Leonard Bernstein (listen to the maestro [here](https://patefona.com/), completely free)
 
 ### AI ajanları için açık kaynak governance katmanı
-<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:f988e1e29b9e" -->
+<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:e4e35335c3e2" -->
 
 [![CI](https://img.shields.io/github/actions/workflow/status/sipyourdrink-ltd/bernstein/ci.yml?branch=main&label=CI)](https://github.com/sipyourdrink-ltd/bernstein/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/bernstein)](https://pypi.org/project/bernstein/)
@@ -19,7 +19,7 @@
 [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/sipyourdrink-ltd/bernstein?label=openssf%20scorecard)](https://scorecard.dev/viewer/?uri=github.com/sipyourdrink-ltd/bernstein)
 ![built with Bernstein](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/built-with-bernstein.svg)
 
-[website](https://bernstein.run) &middot; [docs](https://docs.bernstein.run/) &middot; [deepwiki](https://deepwiki.com/sipyourdrink-ltd/bernstein) &middot; [install](https://docs.bernstein.run/en/latest/getting-started/install/) &middot; [first run](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/getting-started/first-run.md) &middot; [plugins](https://github.com/sipyourdrink-ltd/bernstein-addons) &middot; [org-kit](https://github.com/sipyourdrink-ltd/bernstein-addons/tree/main/plugins/org-kit) &middot; [glossary](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/GLOSSARY.md) &middot; [limitations](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/KNOWN_LIMITATIONS.md) &middot; [name policy](https://github.com/sipyourdrink-ltd/bernstein/blob/main/TRADEMARKS.md)
+[website](https://bernstein.run) &middot; [demo](https://demo.bernstein.run) &middot; [docs](https://docs.bernstein.run/) &middot; [deepwiki](https://deepwiki.com/sipyourdrink-ltd/bernstein) &middot; [install](https://docs.bernstein.run/en/latest/getting-started/install/) &middot; [first run](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/getting-started/first-run.md) &middot; [plugins](https://github.com/sipyourdrink-ltd/bernstein-addons) &middot; [org-kit](https://github.com/sipyourdrink-ltd/bernstein-addons/tree/main/plugins/org-kit) &middot; [glossary](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/GLOSSARY.md) &middot; [limitations](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/KNOWN_LIMITATIONS.md) &middot; [name policy](https://github.com/sipyourdrink-ltd/bernstein/blob/main/TRADEMARKS.md)
 
 [简体中文](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.zh-Hans.md) &middot; [繁體中文](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.zh-TW.md) &middot; [日本語](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.ja.md) &middot; [한국어](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.ko.md) &middot; [हिन्दी](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.hi.md) &middot; [বাংলা](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.bn.md) &middot; [Русский](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.ru.md) &middot; [Español](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.es.md) &middot; [Português](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.pt.md) &middot; [Deutsch](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.de.md) &middot; [Français](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.fr.md) &middot; [Italiano](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.it.md) &middot; [Nederlands](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.nl.md) &middot; [Polski](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.pl.md) &middot; [Svenska](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.sv.md) &middot; [Suomi](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.fi.md) &middot; [Українська](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.uk.md) &middot; [Türkçe](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.tr.md) &middot; [العربية](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.ar.md) &middot; [עברית](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.he.md) &middot; [Bahasa Indonesia](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.id.md) &middot; [Tiếng Việt](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.vi.md) &middot; [ไทย](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/i18n/README.th.md)
 
@@ -27,20 +27,20 @@
 
 ---
 
-> **Durum: beta.** Tek bir kişi tarafından sürdürülmekte olup aktif geliştirme aşamasındadır. Sürüm numarası olgunluğu değil yayınları sayar — ara sürümler (minor) arayüzleri değiştirebilir. Bağımlı olduğunuz her şey için sürümü sabitleyin; gerilemeler (regressions) hızla düzeltilir, [bildirin](https://github.com/sipyourdrink-ltd/bernstein/issues).
+> **Durum: beta.** Bernstein’ın bakımını bir kişi üstleniyor. Küçük sürümlerde arayüzler değişebilir. Kullandığınız sürümü sabitleyin. [Gerileme bildirin](https://github.com/sipyourdrink-ltd/bernstein/issues).
 
 Bernstein, AI ajanları için açık kaynak governance katmanıdır. policy as code üzerinde çalışır: politikayı sen yazarsın - kim neyi yapabilir, ne onay ister, ne kayıt altına alınmalı - Bernstein da bunu uygular ve doğrulanabilir kaydı üretir. Deterministik bir zamanlayıcı - koordinasyon döngüsünde model yok - ajanları paralel çalıştırır, ürettiklerini kapılardan geçirir ve her adımı kaydeder; böylece bir çalıştırma sonradan, çevrimdışı, yalnızca artefaktlardan doğrulanabilir. CLI kod ajanları kutudan çıktığı gibi çalışır (Claude Code, Codex, Gemini CLI), ve aynı katman her ajan iş yükünü governe eder: çıktı bir diff, bir araştırma raporu, bir veri kümesi ya da bir denetim kanıt paketi olabilir. Air-gap kurulum profili dahildir. Apache-2.0.
 
 ### bir bakışta
-<!-- l10n: en="at a glance" hash="sha256:3c95f239d9cf" -->
+<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
 
-Beş şey onu farklı kılar; gerisi ayrıntıdır.
+Zamanlayıcıyı yerel olarak çalıştırabilir, çalıştırma kaydını bilgisayarınızda tutabilirsiniz.
 
-- **Koordinasyon döngüsünde LLM yok.** Çizelgeleme saf Python'dur, bu nedenle bir çalıştırma baştan sona yeniden üretilebilirdir. Dünün planını yeniden oynatın ve dünün görev grafiğini elde edin.
+- **Koordinasyon döngüsünde LLM yok.** Python zamanlayıcısı, plan ve görevlerin güncel durumuna göre hazır görevleri belirler.
 - **Donanım anahtarı kanıtları.** Çevrimdışı PIV muhafaza ve FIDO2 onay doğrulayıcıları, sabitlenmiş güven ve açık zaman ile aynı makbuz protokolünü kullanır. Token muhafazası TRACE güven seviyelerini yükseltmez. [Donanım anahtarı kanıtları](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
-- **Sonradan doğrulanabilir.** Yeniden oynatma günlüğü (replay journal) her çalıştırmayı kaydeder ve her zaman açık olan soy kütüğü omurgası (lineage spine) soy kütüğü oluşturan her adımı kaydeder; isteğe bağlı HMAC zincirli denetim günlüğü (`BERNSTEIN_AUDIT=1`) çevrimdışı doğrulayabileceğiniz makbuzlar (receipts) ekler. Deterministik olmama durumu, kararsız bir yeniden çalıştırma yerine tam adımda bir karma (hash) uyuşmazlığı olarak ortaya çıkar. Kod dışı çıktılar da aynı muameleyi görür: bir görev bir yapıt sözleşmesi (rapor, veri seti, eylem günlüğü, operasyon sonucu) bildirebilir ve bir git işlemesi (commit) yerine imzalı bir soy kütüğü makbuzu ile tamamlanır.
-- **Tasarım gereği yalıtılmış.** Her kodlama görevi, birleştirme kapılarının arkasında kendi git worktree'sini alır; yapıt modundaki görevler `.sdd/workspaces/` altında bir çalışma dizini alır. Ajanlar varsayılan olarak değiştirilebilir çalışma alanını paylaşmaz; tek paylaşılan durum, atomik olarak talep edilen görev birikimidir. Daha katı dosya sistemi denetimi [sandbox arka uçlarından](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md) isteğe bağlıdır. Worktree'leri devre dışı bırakırsanız her görev paylaşılan çalışma kopyasında çalışır.
-- **Geniş ve yerel.** Genel `--prompt` sarmalayıcısı dahil, seçilebilir 55 CLI ajan adaptörü adı. dosya tabanlı durum, SaaS aktarımı yok, üçüncü taraf veri düzlemi yok.
+- **Sonradan doğrulanabilir.** Yeniden oynatma doğrulaması günlükteki ilk uyuşmazlığı bildirir. Ayrıca HMAC zincirli bir denetim günlüğü için `BERNSTEIN_AUDIT=1` ayarını kullanın.
+- **Oturum çalışma alanları** Varsayılan olarak kodlama görevleri içeren gruba Git çalışma ağacı, yalnızca çıktı üreten gruba `.sdd/workspaces/` altında bir dizin verilir. Çalışma ağaçları kapatıldığında oturumlar aynı çalışma kopyasını paylaşır. [Yalıtım seçenekleri](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Bağdaştırıcı seçimi** `bernstein adapters list`, `--prompt` sarmalayıcısı dahil seçilebilir 55 adı listeler.
 
 Tam liste [yetenekler sayfasında](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) yer alır; [özellik matrisi](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) kapsamlı dizindir.
 
@@ -49,9 +49,9 @@ Görev sunucusu, yeni görevlerin alınması için durumu kalıcı olarak saklan
 Rol bağdaştırıcısı ilkesi, ayrı ayrı belirtilmeyen roller için isteğe bağlı bir varsayılan izin listesi destekler; [kılavuza](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/role-adapter-policy.md) bakın.
 
 ### bir çalıştırma nasıl görünür
-<!-- l10n: en="what a run looks like" hash="sha256:8279488abf5a" -->
+<!-- l10n: en="what a run looks like" hash="sha256:09e9d6914342" -->
 
-Tek bir YAML dosyası çalıştırmayı bildirir: fazlar, roller, bağımlılıklar ve bir düğümün hangi koşullarda çalışacağı. Zamanlayıcı bunu saf Python olarak yürütür - dosyada hiçbir şey prompt değildir ve bundan sonra ne olacağına hiçbir model karar vermez. Bu graf bir denetim kanıt paketi üretir; dosyanın tamamı [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml) içindedir.
+Aşamalar, roller ve bağımlılıklar [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml) dosyasındadır. Planı depo kökünden `bernstein workflow run audit-evidence-pack --dry-run` ile önizleyin.
 
 ```yaml
 name: audit-evidence-pack
@@ -127,12 +127,12 @@ flowchart LR
     gate -->|done| sign[sign-and-deliver]
 ```
 
-Her düğümü, fazın izin verdiği role sahip bir ajan üstlenir; rol çitleri ve onay kapıları, ajan görevin içinde ne yaparsa yapsın geçerli kalır. Kod düğümü, kendi git worktree'sinde merge kapılarının ardında biter. Yukarıdaki düğümler farklı biter: bir [artefakt sözleşmesi](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md) çıktıyı adlandırır (rapor, veri kümesi, tarama, eylem günlüğü) ve düğüm commit yerine imzalı bir lineage makbuzuyla kapanır. Aynı zamanlayıcı, aynı journal, aynı çevrimdışı doğrulama - graf ister kod, ister araştırma, ister bir ops değişikliği, ister üçünün karışımını taşısın. Yazılım, araştırma, dokümantasyon, enterprise ve katkı akışları için hazır graflar [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios) içindedir.
+Bu örnekte `assemble-pack` görevinin rolü `docs` olarak tanımlıdır. `validate` aşaması yalnızca `qa` ve `security` rollerine izin verdiğinden rol filtresi bu görevi dışlar. [Çıktı sözleşmesi](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md) sonucu ve denetimleri tanımlar. Diğer örnekler [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios) dizinindedir.
 
 Yeniden denemeler `dispatch_tier` değerini korur; görev yeniden açılırken seviye açıkça seçilebilir. [Dağıtım seviyesi sözleşmesine](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen) bakın.
 
-### 30 saniyede kurulum
-<!-- l10n: en="install in 30 seconds" hash="sha256:b24c255f61fb" -->
+### kurulum ve çalıştırma
+<!-- l10n: en="install and run" hash="sha256:d301ca4317a6" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -149,27 +149,29 @@ pipx, pip, brew, dnf, npm ve Docker [kurulum kılavuzunda](https://docs.bernstei
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
-<img alt="A real bernstein demo run: mock agents fix four seeded bugs, ending on the run's signed receipt verifying offline" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
+<img alt="Benzetimli ajanlar eklenen dört hatayı düzeltir ve operatör makbuzu çevrimdışı doğrular" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
 
-Yukarıdaki kayıt gerçek bir çalıştırmadır ve kendi kanıtıyla birlikte gelir. Oturum kaydı, bu çalıştırmanın günlüğünden türetilen imzalı çalıştırma makbuzu ve bunların tamamını sabitleyen genel anahtar [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run) dizinindedir. Az önce izlediğiniz çalıştırmayı çevrimdışı doğrulayın:
+Kayıt, makbuz ve açık anahtar [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run) dizinindedir. Bu komut, kaydedilmiş çalıştırmayı demo anahtarıyla çevrimdışı doğrular.
 
 ```bash
 bernstein verify receipt docs/assets/demo-run/run-receipt.json \
     --public-key docs/assets/demo-run/run-receipt.pub.pem
 ```
 
-Kaydedilen makbuz yukarıdaki komutla her zaman yeniden doğrulanabilir; değiştirilmiş bir kopya aynı denetimden geçemez. `scripts/record_demo.sh`, kaydı, makbuzu ve anahtarı yeni bir gerçek çalıştırmadan yeniden üretir; terminalin içindeki hiçbir şey yapay olarak oluşturulmamıştır.
+`scripts/record_demo.sh` makbuzu imzalar, demo ve doğrulama kayıtlarını birleştirir ve oynatma hızını ayarlar. Değiştirilmiş bir makbuzun doğrulaması `2` (`TAMPER DETECTED`) döndürebilir.
 
-Devam eden bir çalıştırma, her iki operatör arayüzünden de izlenebilir. Her ikisi de aynı görev API'sini okur, bu nedenle hiçbiri diğerinin gerisinde kalan bir yansıması değildir. `bernstein live` arayüzünde sol ve sağ sütunlar bağımsız paneller olarak kaydırılır, böylece alt kısımdaki bileşenlere daha kısa terminallerde de erişilebilir.
+İki panel de görev API’sini okur. `bernstein live` içinde sütunlar ayrı ayrı kaydırılabilir.
 
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
 | `BERNSTEIN_SERVER_URL="<task-server-url>"` `bernstein live` — terminal kontrol paneli (uzak çalışan düğümleri) | `<task-server-url>/ui/` — GUI dosyaları kuruluysa çalışan görev sunucusunun tarayıcı kontrol paneli. `bernstein gui serve` geçerli çalışma alanında bağımsız bir sunucu başlatır. |
 
+[Telefonda](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/mobile.md#layout-on-a-phone) görünümü değiştirmek için menüyü açın. İlerlemeyi, günlükleri veya yürütme izini görmek için göreve dokunun.
+
 Sunucu kimlik doğrulaması gerektiriyorsa terminal için `BERNSTEIN_AUTH_TOKEN` ayarlayın ve tarayıcının giriş ekranına yetkili bir token girin. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### bir çalıştırmayı kanıtlayın
-<!-- l10n: en="prove a run" hash="sha256:d4095258a0e7" -->
+<!-- l10n: en="prove a run" hash="sha256:19086befa83d" -->
 
 Buradaki determinizm, inanca dayalı kabul ettiğiniz bir şey değil, bizzat kontrol ettiğiniz bir şeydir. Denetim etkinleştirilmiş olarak bir kez çalıştırın, ardından kaydedilenleri doğrulayın:
 
@@ -180,39 +182,45 @@ bernstein replay latest --verify      # recompute the journal head, name the fir
 bernstein lineage verify <run_id>     # recompute the always-on lineage spine
 bernstein audit verify                # HMAC chain + Merkle seal (written because audit was enabled)
 bernstein audit diagnose <run_id> --signal gate --sign-key KEY
-                                      # name the exact step a failure entered the run, as a signed receipt
+                                      # sign the diagnosis with the supplied key
 bernstein verify run <run_id> --signing-key-path key.pem   # sign one portable run receipt
 bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offline: file only
 ```
 
 Günlük her çalıştırmada yazılır; soy kütüğü omurgası her zaman açıktır ve soy kütüğü taşıyan her adım için bir girdi kazanır, böylece kısa bir çalıştırma geçerli, boş bir omurga ile tamamlanabilir. `bernstein audit verify`, yalnızca çalıştırma `BERNSTEIN_AUDIT=1`, bir uyumluluk ön ayarı veya `bernstein run --audit` ile başlatıldığında kontrol edilecek bir zincire sahiptir. `--audit` bayrağı `bernstein run` komutuna aittir; yukarıdaki `bernstein -g` biçiminde ortam değişkenini ayarlayın.
 
-Bir çalıştırma makbuzu, gömülü genel anahtarla birlikte Ed25519 ile imzalanmış tek bir özne altında günlük başlığını, çalıştırma omurga girdileri yazdığında soy kütüğü omurgası başlığını ve isteğe bağlı olarak bir denetim zinciri aralığını bağlar. Bu dosyaya ve operatörün genel anahtarına sahip bir denetçi, gömülü eylemlerin ve zincirlerin değiştirilmediğini doğrulayabilir: HMAC anahtarı yok, canlı `.sdd/` yok ve tahrifat durumunda ilk sapan adımı adlandıran `2` çıkış kodu. Bu makbuz, içine yerleştirdiği günlük durumunu tanımlar; bu durumun eksiksiz tamamlanmış günlük olduğunu kanıtlamak ayrıca bağımsız bir başlık/sayım mührü gerektirir. Yalnızca dosya ile ve `--public-key` sabitlemesi olmadan kontrol yalnızca bütünlük içindir. Ayrıntılar [deterministik yeniden oynatma](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification) bölümündedir.
+İmzalama anahtarı verildiğinde Bernstein günlük başını, varsa köken zincirinin başını ve isteğe bağlı denetim aralığını içeren bir [çalıştırma makbuzu](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification) imzalar. İmzayı çevrimdışı doğrulamak için `--public-key` ile operatörün Ed25519 açık anahtarını kullanın. Bu anahtar belirtilmezse yalnızca bütünlük denetlenir. Değişiklik saptanırsa komut `2` döndürür. Eksiksizliği kanıtlamak için günlük başı ve olay sayısı ayrıca bağımsız bir mühürle korunmalıdır.
 
 Web arayüzünde **Governance** bölümünü açın ve çalıştırma makbuzunu sunucuda denetlemek için **Verify a receipt** seçeneğini kullanın. Tarayıcı yalnızca bütünlük denetiminin sonucunu ve anahtarın kaynağını gösterir. Bkz. [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
 
-Aynı doğrulanabilirlik değerlendirme sayıları için de geçerlidir. `bernstein bench run <suite> --reliability k` (ayrıca `bernstein eval --reliability k` olarak da yazılır), her görevi sabit koordinasyon altında `k` kez çalıştırır ve ardından `pass@1` tavanının yanında bir `pass^k` tabanı (tüm `k` denemeler başarılı olmalıdır) raporlar. Bu sonuç, `bernstein bench reliability-verify` komutunun çevrimdışı olarak yeniden hesapladığı imzalı bir makbuzda mühürlenir, böylece uydurma bir taban doğrulamadan geçemez. Ayrıntılar: [pass^k güvenilirlik tabanı](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
+Yayımlanmış çıktılar için [50. madde kanıt paketi](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack), UTC tarih aralığına karşılık gelen ve daha önce düzenlenmiş içerik kökeni belgelerini toplar, kapsamdaki eksikleri bildirir. Denetçi, ZIP arşivini ve arşivin imzalarını çevrimdışı doğrulayabilir.
+
+`bernstein bench run golden-v1 --reliability 3 --stub-signer --out reliability.json` ile bir [güvenilirlik makbuzu](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md) deneyin. Benzetimli bağdaştırıcı her denemeyi geçer. `pass^3` üç denemeyi de geçen görevlerin oranını, `pass@1` en az birini geçenlerin oranını gösterir. Çevrimdışı doğrulama için `bernstein bench reliability-verify reliability.json` kullanın. `bernstein eval --reliability` takma adı da `--stub-signer` gerektirir.
 
 Makine tarafından okunabilir denetim sonuçları için `bernstein govern audit --format json` veya `--format sarif`, CI geçiş koşulu için `--strict --quiet` kullanın. Bkz. [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). `cosai` kanıt paketi, 2026-01-08 tarihli belgenin sabitlenmiş sürümündeki MCP tehdit sınıflarını içerir ve kalan kapsam boşluklarını belirtir.
 
 `bernstein delegation verify RUN`, makbuz zincirini çalıştırma manifestinde denetim anahtarıyla HMAC kullanılarak mühürlenmiş son başlık ve atlama sayısıyla karşılaştırır. Böylece kuyruğun silinmesini, değiştirmeyi ve kapanış sonrası zincirin uzatılmasını, bildirimin anahtar olmadan yeniden yazılması dahil, tespit eder. Bildirimin kaldırılması çalıştırmayı eksik bırakır (çıkış kodu `3`); çalıştırma hiçbir zaman geçerli sayılmaz. Bu denetim, eski ve özgün bir anlık görüntünün yeniden kullanılmasını tespit etmez ve denetim anahtarını elinde tutan bir yazara karşı koruma sağlamaz. Bkz. [yetki devri doğrulama iş akışı](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/delegation-verify.md).
 
+`self-conformance-bench-v1`, imzalı kontrol örnekleri ve çevrimdışı yeniden oynatma ile kıyaslama paketine müdahaleye yönelik beş testi ölçer; [kılavuza](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md) bakın.
+
 ### nasıl çalışır
-<!-- l10n: en="how it works" hash="sha256:b734c935f998" -->
+<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
 
 Her hedef dört aşamadan geçer:
 
-1. **Ayrıştırma (Decompose)**. Yönetici hedefinizi roller, atanan dosyalar ve tamamlanma sinyalleri içeren görevlere böler. Tek bir LLM çağrısı, sonrasında ise tamamen saf Python.
-2. **Başlatma (Spawn)**. Ajanlar, her kodlama görevi için birer adet olmak üzere yalıtılmış [git worktrees](https://git-scm.com/docs/git-worktree) içinde başlar; yapıt modundaki görevler ise normal bir çalışma dizini alır. Ana dal temiz kalır.
-3. **Doğrulama (Verify)**. Denetçi (janitor) somut sinyalleri kontrol eder: testler geçer, dosyalar mevcuttur, lint temizdir, tipler doğrudur.
-4. **Birleştirme (Merge)**. Doğrulanmış çalışma main dalına aktarılır. Başarısız görevler yeniden denenir veya farklı bir modele yönlendirilir.
+1. **Ayrıştırma (Decompose)**. Yönetici hedefi rolleri, dosyaları ve tamamlanma koşulları olan görevlere ayırır.
+2. **Başlatma (Spawn)**. Kodlama oturumu genellikle bir [Git çalışma ağacı](https://git-scm.com/docs/git-worktree) alır. Yalnızca çıktı üreten oturum bir dizin alır.
+3. **Doğrulama (Verify)**. Denetleyici testlerin geçmesi veya gerekli dosyaların bulunması gibi yapılandırılmış koşulları kontrol eder.
+4. **Birleştirme (Merge)**. Birleştirme kontrollerinden sonra değişiklikler hedef dala alınabilir. Başarısız görevler için yeniden deneme ilkesi uygulanır.
 
 Zamanlayıcının neden saf Python olduğu ve bunun getirdiği ödünleşimler: [neden deterministik](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Düzeltilmiş toplam harcama bütçe için belirlenen durdurma eşiğine ulaştığında veya bu eşiği aştığında, yeni token bildirilmemiş olsa bile maliyet izleyicisinin `can_spawn()` denetimi `False` döndürür. Yeniden başlatıldıktan sonra, belirli bir ajan, görev ve model birleşimi için daha önce bildirilen kesin toplam maliyet yalnızca kayıtlı token sayılarından çıkarılamaz.
 
+Aynı süreç içinde çalışan bir işçi kendiliğinden sonlandığında model çağrısı defteri, işçinin başarılı mı yoksa başarısız mı olduğunu kaydeder ve günlüğünün erişilebilir son bölümünü saklar. [Bir model çağrısı kaydını inceleyin](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
+
 ### günlük komutlar
-<!-- l10n: en="everyday commands" hash="sha256:db85124a3e75" -->
+<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
 
 ```bash
 cd your-project
@@ -234,28 +242,32 @@ bernstein workflow run idea-to-pr -g "Add JWT auth"   # prints run_id
 bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non-completed node
 ```
 
-Çalıştırma durumu her düğümde `.sdd/runs/<run_id>/` içine kontrol noktası olarak kaydedilir. Devam ettirme, çalıştırma başında manifest karmasını doğrular; bu nedenle bir spesifikasyon değişikliği, farklı bir manifesti sessizce çalıştırmak yerine reddedilir. Temizleme düğümleri, bir komut veya dağıtım hatasından sonra yarıda kesilen bir çalıştırmayı başarıya dönüştürmeden çalışmak üzere `always_run: true` ayarlayabilir (ajan tamamlama kapı kontrolü [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639) içinde takip edilmektedir). Bkz. [workflow manifestleri](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md). Devam ettirirken aynı `-g` değerini yeniden verin; böylece tamamlanmamış düğümlerin istemlerinde `{goal}` yerine bu değer konur.
+Doğrudan workflow komutları kontrol noktalarını geçerli çalışma dizinine göre `runs/<run_id>/` altında kaydeder. Sürdürme sırasında özgün manifestin özeti doğrulanır. Hedef özeti kayıtlıysa `-m` ile birlikte kullanıldığında da özgün `-g` değerini aynen verin. Özgün hedef boşsa veya eski bir çalıştırmada kalan ajan istemlerinin hiçbiri `{goal}` kullanamıyorsa `-g` seçeneğini atlayabilirsiniz. Bkz. [workflow manifestleri](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflows.md). Temizleme düğümleri, bir komut veya dağıtım hatasından sonra yarıda kesilen bir çalıştırmayı başarıya dönüştürmeden çalışmak üzere `always_run: true` ayarlayabilir (ajan tamamlama kapı kontrolü [#6639](https://github.com/sipyourdrink-ltd/bernstein/issues/6639) içinde takip edilmektedir).
+
+Komut döngüsü, ilk yineleme sınırını koruyarak son kontrol noktasından devam eder. Sonucu kaydedilmeden bir komut çalıştırılmış veya bir koşul değerlendirilmiş olabilirse devam işlemi durur. Döngü zaten başlamış olabilecekse eksik bir kontrol noktası da devam işlemini durdurur. Yeni bir çalıştırma başlatmadan önce işlemin etkilerini inceleyin.
 
 `bernstein compliance controls` her kontrol için test takımlarını ve varsa son tam ölçümü gösterir. [Karşılaştırma testlerinin kapsamı](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/compliance/regulator-mapped-packs.md#cli-inspection)
 
 Depo hijyen kapıları: `bernstein readme-l10n verify`, çevrilmiş README'leri İngilizce kaynaktan sapan bir PR'ı başarısız kılar (güncelliğini yitirmiş bölümü adlandırarak); `bernstein readme-l10n sync`, İngilizce düzenlemelerden sonra bunları yeniden bağlar. Bkz. [readme-l10n](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/playbooks/readme-l10n.md).
 
 ### desteklenen ajanlar
-<!-- l10n: en="supported agents" hash="sha256:d674cd57d15a" -->
+<!-- l10n: en="supported agents" hash="sha256:a485539ca836" -->
 
 Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Muse Code, OpenAI Agents SDK, Amp, Cody, Continue, Devin Terminal, Junie, Kilo, Kiro, AWS Q Developer, Ollama, OpenCode, OpenHands, Open Interpreter, gptme, Plandex, AIChat, Letta Code, Qwen ve daha fazlası. [Adaptör dizini](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/adapters/index.md) bunlardan 30'u için kurulum komutlarını içerir. `bernstein integrations list`, neyin çözümlendiğine dair tek doğruluk kaynağı olan `src/bernstein/adapters/registry.py` dosyasındaki 57 bağlı entegrasyonun tamamını listeler. Bunların 55'u seçilebilir ajan adaptörleridir; diğer iki satır ise test taslağı `mock` ve uç nokta profili `self-hosted-endpoints`tir. `--prompt` bayrağına sahip diğer her şey genel sarmalayıcı aracılığıyla çalışır. `bernstein adapters list` → `Selectable CLI agent adapter names: 55` (`generic`; `agy` = `antigravity`).
 
-Aynı çalıştırmada ajanları birleştirin: standart şablon kodlar için ucuz yerel modeller, mimari için daha güçlü bulut modelleri. `bernstein integrations list --installed` makinenizde nelerin mevcut olduğunu gösterir.
+Yerel ve bulut modellerini aynı çalıştırmada kullanın. `bernstein integrations list --installed`, çalıştırılabilir dosyaları `PATH` üzerinde bulunan bağdaştırıcıları listeler.
+
+Codex kullanırken hesabınızda kullanılabilen bir modeli `--model` ile seçin. Codex görevi tamamlandığında Bernstein, oturum günlüğünden token sayılarını alabilir.
 
 ### ön sayfanın ötesinde
-<!-- l10n: en="beyond the front page" hash="sha256:63d7eefff374" -->
+<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
 
 Daha derinlemesine tüm konular [belgelendirme sitesinde](https://docs.bernstein.run/) yer alır:
 
 | sayfa | kapsamı |
 |---|---|
 | [capabilities](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | tam yetenek listesi: MCP sunucu modu, imzalı ajan kartları, sandbox arka uçları, yapıt havuzları, düzenleyici eşlemeler |
-| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `agent-manifest==0.12.0` |
+| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [who this is for](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | değerin nerede oluştuğu ve Bernstein'ın nerede yanlış araç olduğu |
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | ajan / komut / döngü düğümlerinden oluşan bildirimsel YAML DAG'ları |
@@ -265,6 +277,8 @@ Daha derinlemesine tüm konular [belgelendirme sitesinde](https://docs.bernstein
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | rolleri yerleşik şablonların dışındaki ajan tanımlarına yönlendirin — genel bir YAML/SKILL.md dizini veya Claude Code eklenti düzeni |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | puan kartı, bulanık test (fuzzing), güvenlik sıkılaştırma |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | sistemin iç mekanizması ve çalışma prensibi |
+| [İzlenen atıflar](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Dizinler, bültenler ve alıntılar |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | isteğe bağlı etkinleştirilen A2A 1.0 görev arayüzü; 0.3 uyumluluğu korunur |
 
 ### neden bu isim?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

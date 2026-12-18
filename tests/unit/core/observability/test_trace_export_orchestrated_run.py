@@ -352,7 +352,7 @@ class TestExportNamespacedEndpointRunVerifies:
         if shutil.which("uv") is None:
             pytest.skip("uv is not on PATH; agentrust-trace-tests cannot be resolved")
         probe = subprocess.run(
-            ["uv", "run", "--no-sync", "--with", "agentrust-trace-tests==0.5.1", "trace-tests", "--version"],
+            ["uv", "run", "--no-sync", "--with", "agentrust-trace-tests==0.6.2", "trace-tests", "--version"],
             capture_output=True,
             text=True,
             timeout=120,
@@ -366,7 +366,7 @@ class TestExportNamespacedEndpointRunVerifies:
                 "run",
                 "--no-sync",
                 "--with",
-                "agentrust-trace-tests==0.5.1",
+                "agentrust-trace-tests==0.6.2",
                 "trace-tests",
                 "verify",
                 "--record",

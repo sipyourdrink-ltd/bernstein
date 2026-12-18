@@ -66,6 +66,18 @@ def list_plans(request: Request, status: str | None = None) -> list[dict[str, An
     Query params:
         status: Filter by plan status (pending, approved, rejected, expired).
     """
+    from bernstein.core.security.tenant_gate import (
+        plan_accessible_in_tenant,
+        resolve_request_effective_tenant,
+    )
+
+    try:
+        effective_tenant = resolve_request_effective_tenant(request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+
     store = _get_plan_store(request)
     filter_status: PlanStatus | None = None
     if status:
@@ -73,7 +85,8 @@ def list_plans(request: Request, status: str | None = None) -> list[dict[str, An
             filter_status = PlanStatus(status)
         except ValueError:
             raise HTTPException(status_code=400, detail=f"Invalid status: {status}")  # noqa: B904
-    plans = store.list_plans(status=filter_status)
+    app = request.scope.get("app") or getattr(request, "app", None)
+    plans = [p for p in store.list_plans(status=filter_status) if plan_accessible_in_tenant(app, p, effective_tenant)]
     return [p.to_dict() for p in plans]
 
 

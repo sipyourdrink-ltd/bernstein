@@ -330,6 +330,7 @@ def test_resumed_tasks_keep_their_declared_context_files(tmp_path: Path) -> None
     from bernstein.adapters.base import CLIAdapter, SpawnResult
 
     adapter = MagicMock(spec=CLIAdapter)
+    adapter.name.return_value = "context-attachment-fixture"
     adapter.spawn.return_value = SpawnResult(pid=42, proc=None, log_path=None)
     adapter.is_alive.return_value = True
     adapter.is_rate_limited.return_value = False

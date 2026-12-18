@@ -17,7 +17,7 @@ hide:
   - toc
 ---
 
-<div class="bn-hero" markdown>
+<div class="bn-hero bn-illustrated" markdown>
 
 <p class="bn-eyebrow">Bernstein documentation</p>
 
@@ -30,6 +30,10 @@ hide:
 [Take the first run](getting-started/first-run.md){ .md-button }
 [Read the architecture](architecture/ARCHITECTURE.md){ .md-button }
 </div>
+
+<figure class="syd-illustration syd-illustration--section" markdown>
+  ![A spectacled owl perches on an open book in a library.](assets/illustrations/owl.svg){ width="1448" height="1086" decoding=async }
+</figure>
 
 </div>
 
@@ -50,6 +54,15 @@ What "offline" means, precisely. `bernstein artifact verify` and `bernstein audi
 
 ## Install
 
+With Python 3.12+ and Git, start with `uv` for an isolated install.
+Choose one method below or see the [install guide](getting-started/install.md) for setup and platform options.
+
+=== "uv"
+
+    ```bash
+    uv tool install bernstein
+    ```
+
 === "pip"
 
     ```bash
@@ -62,12 +75,6 @@ What "offline" means, precisely. `bernstein artifact verify` and `bernstein audi
     pipx install bernstein
     ```
 
-=== "uv"
-
-    ```bash
-    uv tool install bernstein
-    ```
-
 === "brew"
 
     ```bash
@@ -75,11 +82,18 @@ What "offline" means, precisely. `bernstein artifact verify` and `bernstein audi
     brew install bernstein
     ```
 
-Then run:
+Check the installed version and try the local demo. It uses mock agents
+in a temporary Flask project and needs no provider account or API key.
 
 ```bash
-bernstein -g "Add JWT auth with refresh tokens, tests, and API docs"
+bernstein --version
+bernstein demo
 ```
+
+Look for a version number and **Bugs fixed** showing **4 / 4**.
+See [demo limits and receipt verification](getting-started/first-run.md#try-the-demo-first-no-api-key-needed).
+For your own repository, [set up a worker and a working branch](getting-started/first-run.md)
+before running a goal.
 
 To watch an existing run in a browser, open that task server's `/ui/`
 address when bundled UI assets are available (for example,
