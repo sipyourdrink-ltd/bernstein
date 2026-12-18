@@ -1,35 +1,35 @@
 name: PR labels
 
-# Consolidated labeling lane: one runner job applies the path-based
-# area labels (actions/labeler) and the size label (pr-size-labeler).
-# Replaces the separate labeler.yml and pr-size.yml workflows, cutting
-# one runner slot per PR event on the shared pool.
-#
-# Safety note (zizmor dangerous-triggers): this workflow uses
-# `pull_request_target` intentionally so PRs opened from forks can still be
-# labelled by maintainers (the default `pull_request` event runs with a
-# read-only token on fork PRs and cannot write labels). The job:
-#   - Does NOT check out PR head code (no `actions/checkout` with `ref:`).
-#   - Only consumes path-based label rules from the trusted base ref via
-#     `actions/labeler`, which fetches the config from `github.sha` (base),
-#     and diff metadata via the API (pr-size-labeler).
-#   - Has narrowly scoped write permissions and no secrets beyond
-#     `GITHUB_TOKEN`.
-# Attacker-controlled PR content never reaches a `run:` block here.
+# Both triggers operate on API metadata. Never check out a PR head here.
+# Dispatches are admitted only from main and require an explicit current head.
 on:  # zizmor: ignore[dangerous-triggers]
   pull_request_target:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "One open pull request number"
+        required: true
+        type: number
+      expected_head:
+        description: "Full current PR head SHA (40 lowercase hexadecimal characters)"
+        required: true
+        type: string
+      apply:
+        description: "Apply labels; false reports the size plan without writes"
+        required: true
+        default: false
+        type: boolean
 
 concurrency:
-  group: pr-labels-${{ github.event.pull_request.number }}
+  group: pr-labels-${{ github.event.pull_request.number || inputs.pr_number }}
   cancel-in-progress: true
 
-# Default-deny at workflow scope; the label job re-asserts the narrow
-# write scopes it actually needs (Scorecard token-permissions).
 permissions:
   contents: read
 
 jobs:
   label:
+    if: github.event_name == 'pull_request_target' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -41,30 +41,37 @@ jobs:
         uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
+      - name: Read trusted workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Base revision for pull_request_target; main for an admitted dispatch.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Guard the explicit current PR
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || inputs.expected_head }}
+        run: >-
+          python3 scripts/pr_label_metadata.py guard
+          --number "$PR_NUMBER" --expected-head "$EXPECTED_HEAD"
       - name: Apply area labels
+        if: github.event_name == 'pull_request_target' || inputs.apply
         uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7
         with:
-          repo-token: "${{ secrets.GITHUB_TOKEN }}"
+          repo-token: ${{ github.token }}
+          pr-number: ${{ steps.guard.outputs.pr_number }}
           sync-labels: true
-      - name: Apply size label
-        uses: codelytv/pr-size-labeler@19c335e7695ba922de938806dd129f0a9b992644 # v1
-        with:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          xs_label: "size/xs"
-          xs_max_size: "10"
-          s_label: "size/s"
-          s_max_size: "100"
-          m_label: "size/m"
-          m_max_size: "500"
-          l_label: "size/l"
-          l_max_size: "1000"
-          xl_label: "size/xl"
-          fail_if_xl: "false"
-          message_if_xl: >-
-            This PR exceeds the recommended size of 1000 lines.
-            Consider splitting it into smaller, reviewable chunks.
-          files_to_ignore: |
-            package-lock.json
-            yarn.lock
-            pnpm-lock.yaml
-            *.lock
+      - name: Report or apply the size label silently
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
+          EXPECTED_HEAD: ${{ steps.guard.outputs.head_sha }}
+          EXPECTED_BASE: ${{ steps.guard.outputs.base_sha }}
+          APPLY_LABELS: ${{ github.event_name == 'pull_request_target' || inputs.apply }}
+        shell: bash
+        run: |
+          args=(size --number "$PR_NUMBER" --expected-head "$EXPECTED_HEAD" --expected-base "$EXPECTED_BASE")
+          if [[ "$APPLY_LABELS" == "true" ]]; then args+=(--apply); fi
+          python3 scripts/pr_label_metadata.py "${args[@]}"

@@ -44,4 +44,10 @@ dependencies:
   - changed-files:
       - any-glob-to-any-file:
           - "pyproject.toml"
+          - "**/pyproject.toml"
           - "requirements*.txt"
+          - "**/requirements*.txt"
+          - "package.json"
+          - "**/package.json"
+          - "package-lock.json"
+          - "**/package-lock.json"
