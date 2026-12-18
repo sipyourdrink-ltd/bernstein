@@ -1,8 +1,10 @@
 """Reads agent catalogs laid out as a Claude Code plugin/subagent tree.
 
-Three on-disk shapes feed the same reader:
+The reader supports these layouts:
 
 - Standalone ``.claude/agents/*.md`` files.
+- ``agents/*.md`` at an installed plugin root that carries its own
+  ``.claude-plugin/plugin.json`` manifest.
 - ``plugins/<name>/agents/<agent>.md`` files under each plugin directory.
 - An optional ``.claude-plugin/marketplace.json`` index that, when present
   and valid, scopes plugin discovery to the plugins it lists; absent or
@@ -33,6 +35,7 @@ from bernstein.agents.catalog import CatalogAgent
 logger = logging.getLogger(__name__)
 
 _MARKETPLACE_RELATIVE_PATH = Path(".claude-plugin") / "marketplace.json"
+_PLUGIN_MANIFEST_RELATIVE_PATH = Path(".claude-plugin") / "plugin.json"
 _PLUGINS_DIRNAME = "plugins"
 _PLUGIN_AGENTS_SUBDIR = "agents"
 _STANDALONE_AGENTS_RELATIVE_PATH = Path(".claude") / "agents"
@@ -260,6 +263,10 @@ def load_plugin_catalog(root: Path) -> PluginCatalogResult:
     standalone_dir = root / _STANDALONE_AGENTS_RELATIVE_PATH
     if standalone_dir.is_dir():
         for md_file in sorted(standalone_dir.glob("*.md")):
+            _collect(md_file, agents, errors)
+
+    if (root / _PLUGIN_MANIFEST_RELATIVE_PATH).is_file():
+        for md_file in sorted((root / _PLUGIN_AGENTS_SUBDIR).glob("*.md")):
             _collect(md_file, agents, errors)
 
     plugins_dir = root / _PLUGINS_DIRNAME

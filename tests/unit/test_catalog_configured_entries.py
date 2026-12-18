@@ -90,6 +90,30 @@ class TestConfiguredCatalogsReachMatch:
         assert result.name == "Payments Reviewer"
         assert result.tools == ["pytest"]
 
+    def test_installed_plugin_root_reaches_the_match_path(self, tmp_path: Path) -> None:
+        manifest = tmp_path / ".claude-plugin" / "plugin.json"
+        manifest.parent.mkdir()
+        manifest.write_text('{"name": "local-reviewers"}', encoding="utf-8")
+        agents_dir = tmp_path / "agents"
+        agents_dir.mkdir()
+        (agents_dir / "reviewer.md").write_text(AGENT_MD, encoding="utf-8")
+        registry = CatalogRegistry.from_config(
+            [{"name": "local-plugin", "type": "plugin", "source_kind": "directory", "path": str(tmp_path)}]
+        )
+
+        assert registry.load_configured_entries() == 1
+        result = registry.match("reviewer", "review the payments diff")
+        assert result is not None
+        assert result.name == "Payments Reviewer"
+
+    def test_agents_directory_without_plugin_manifest_is_outside_catalog(self, tmp_path: Path) -> None:
+        agents_dir = tmp_path / "agents"
+        agents_dir.mkdir()
+        (agents_dir / "reviewer.md").write_text(AGENT_MD, encoding="utf-8")
+        registry = CatalogRegistry.from_config([{"name": "project", "type": "plugin", "path": str(tmp_path)}])
+
+        assert registry.load_configured_entries() == 0
+
     def test_default_registry_with_empty_config_is_unaffected(self) -> None:
         """Regression: the default (no `catalogs:` configured) path must be
         byte-for-byte unchanged - load_configured_entries() is a no-op on it."""

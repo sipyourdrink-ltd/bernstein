@@ -43,10 +43,12 @@ do not change the raw loader's requirements.
 
 ## The `plugin` catalog type
 
-Reads three on-disk shapes under `path`, matching what Claude Code itself
-reads from a project or an installed plugin:
+Point `path` at a project, an installed plugin directory or a collection of
+local plugins.
 
 - Standalone `.claude/agents/*.md` files.
+- `agents/*.md` at the configured directory when it contains
+  `.claude-plugin/plugin.json`.
 - `plugins/<name>/agents/<agent>.md` files under each plugin directory.
 - An optional `.claude-plugin/marketplace.json` index. When present and
   valid, it scopes discovery to the plugins it lists (`{"plugins": [{"name":
