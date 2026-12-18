@@ -76,6 +76,39 @@ jobs:
           MAX_RERUNS=12
           started=0
 
+          quorum_candidates () {
+            local head="$1" checks
+            checks=$(gh api --paginate "repos/${REPO}/commits/${head}/check-runs?check_name=quorum&per_page=100" \
+                --jq '.check_runs[]
+                      | if .conclusion != null then
+                          select(.conclusion != "success")
+                          | "\(.started_at) \(.html_url | capture("/actions/runs/(?<id>[0-9]+)").id)"
+                        else "active" end') || return 1
+            # A review also starts a fresh quorum run on this head.
+            if grep -qx active <<< "$checks"; then return 1; fi
+            printf '%s\n' "$checks"
+          }
+
+          run_state () {
+            gh api "repos/${REPO}/actions/runs/$1" --jq '[.run_attempt, .status, .head_sha, .conclusion] | @tsv'
+          }
+
+          # Quorum cancels other runs for this PR. A successful POST only
+          # schedules the new attempt. The API can still show the old,
+          # completed attempt before the new one starts (#8309).
+          wait_for_attempt () {
+            local run="$1" previous="$2" state attempt status
+            for _ in {1..9}; do
+              state=$(run_state "$run") || return 1
+              read -r attempt status _ <<< "$state"
+              if [[ "$attempt" =~ ^[0-9]+$ && "$attempt" -gt "$previous" && "$status" == completed ]]; then
+                return 0
+              fi
+              sleep 4
+            done
+            return 1
+          }
+
           # Look the run up BY COMMIT, never by workflow file.
           #
           # The repository carries two workflow registrations for quorum.yml.
@@ -102,6 +135,7 @@ jobs:
           # every red run is re-run, which is what the governance pass wants.
           rerun_for () {  # rerun_for <pr-number> [older-than-iso-8601]
             local pr="$1" before="${2:-}" head run started_at found=0 current=0
+            local pending="" attempt state status observed result candidates
             # Checked before the lookups, not only before the POST: an exhausted
             # sweep otherwise spends two API calls per remaining pull request to
             # learn something it cannot act on.
@@ -109,7 +143,11 @@ jobs:
               echo "#$pr: re-run budget spent this sweep; the next one picks it up"
               return 0
             fi
-            head=$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid)
+            if ! head=$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid) ||
+               ! candidates=$(quorum_candidates "$head"); then
+              echo "#$pr: quorum active or lookup unavailable; deferring this pull request"
+              return 0
+            fi
             # The check run names its own run in html_url; that is the id the
             # rerun endpoint wants, and it is reachable without the workflow.
             while read -r started_at run; do
@@ -125,18 +163,36 @@ jobs:
                 echo "#$pr: re-run budget spent mid-pull-request; the next sweep finishes it"
                 return 0
               fi
+              if [ -n "$pending" ]; then
+                if ! wait_for_attempt "$pending" "$attempt"; then
+                  echo "#$pr: cannot confirm completion of run $pending; deferring the remaining runs"
+                  return 0
+                fi
+                pending=""
+                if [[ "$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid)" != "$head" ]] ||
+                   ! quorum_candidates "$head" >/dev/null; then
+                  echo "#$pr: cannot confirm an idle, unchanged head; deferring the remaining runs"
+                  return 0
+                fi
+              fi
+              if ! state=$(run_state "$run"); then
+                echo "#$pr: run $run unavailable; deferring the remaining runs"
+                return 0
+              fi
+              read -r attempt status observed result <<< "$state"
+              if [[ "$observed" != "$head" || "$status" != completed || ! "$attempt" =~ ^[0-9]+$ ]]; then
+                echo "#$pr: run $run changed or is active; deferring the remaining runs"
+                return 0
+              fi
+              [ "$result" = success ] && continue
               echo "re-running quorum for #$pr (run $run, head ${head:0:9})"
               if gh api -X POST "repos/${REPO}/actions/runs/${run}/rerun" >/dev/null; then
                 started=$((started + 1))
+                pending="$run"
               else
                 echo "  rerun refused; the next push will re-evaluate"
               fi
-            done <<RUNS
-          $(gh api "repos/${REPO}/commits/${head}/check-runs?check_name=quorum" \
-              --jq '.check_runs[]
-                    | select(.conclusion != null and .conclusion != "success")
-                    | "\(.started_at) \(.html_url | capture("/actions/runs/(?<id>[0-9]+)").id)"')
-          RUNS
+            done <<< "$candidates"
             if [ "$found" -eq 0 ] && [ "$current" -eq 1 ]; then
               echo "#$pr: quorum last ran after the newest review; its verdict is current"
             elif [ "$found" -eq 0 ]; then
