@@ -47,6 +47,8 @@ dependencies:
           - "**/pyproject.toml"
           - "requirements*.txt"
           - "**/requirements*.txt"
+          - "uv.lock"
+          - "**/uv.lock"
           - "package.json"
           - "**/package.json"
           - "package-lock.json"

@@ -20,6 +20,11 @@ does not prove that labels were applied. Re-read the PR after a changed-head or
 pagination hold. Do not retitle, close/reopen, or push a synthetic commit just to
 trigger labeling. Historical startup-failed runs can remain non-retryable.
 
+When a reviewed plan needs only size changes and the path rules cannot represent
+an existing semantic label, use `-f size_only=true` on the manual dispatch.
+That mode skips the path labeler and preserves its current labels. Normal PR
+events still run both owners, and the default manual scope still includes both.
+
 Size uses additions plus deletions and the previous strict cutoffs: fewer than
 10 changes is `size/xs`, fewer than 100 is `size/s`, fewer than 500 is `size/m`,
 fewer than 1000 is `size/l`, and 1000 or more is `size/xl`. Root `package-lock.json`,
@@ -32,7 +37,7 @@ five-label size family. Other labels are preserved. It checks the current open
 state, repository, head and base before writes and verifies the final labels.
 The path labeler retains `sync-labels: true`; its existing rule ownership is
 unchanged. Dependency paths cover root and nested Python project/requirements
-files, `package.json`, and `package-lock.json`. Workflow-only action updates
+files, `uv.lock`, `package.json`, and `package-lock.json`. Workflow-only action updates
 are not inferred to be dependencies from their paths; those need a separate
 verified semantic decision.
 

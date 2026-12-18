@@ -19,6 +19,11 @@ on:  # zizmor: ignore[dangerous-triggers]
         required: true
         default: false
         type: boolean
+      size_only:
+        description: "Only size labels; preserve current path labels"
+        required: true
+        default: false
+        type: boolean
 
 concurrency:
   group: pr-labels-${{ github.event.pull_request.number || inputs.pr_number }}
@@ -57,7 +62,7 @@ jobs:
           python3 scripts/pr_label_metadata.py guard
           --number "$PR_NUMBER" --expected-head "$EXPECTED_HEAD"
       - name: Apply area labels
-        if: github.event_name == 'pull_request_target' || inputs.apply
+        if: github.event_name == 'pull_request_target' || (inputs.apply && !inputs.size_only)
         uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7
         with:
           repo-token: ${{ github.token }}

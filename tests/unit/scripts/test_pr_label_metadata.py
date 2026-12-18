@@ -78,6 +78,8 @@ class SizePolicyTests(unittest.TestCase):
             "sdk/pyproject.toml": True,
             "requirements-dev.txt": True,
             "docs/requirements.txt": True,
+            "uv.lock": True,
+            "tools/uv.lock": True,
             "package.json": True,
             "package-lock.json": True,
             "web/package-lock.json": True,
