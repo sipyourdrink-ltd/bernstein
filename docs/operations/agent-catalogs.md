@@ -74,7 +74,11 @@ auth bypass, and secret leakage before it merges.
 | `name` | yes | Display name; also the source of the catalog id (`plugin:<slug>`). |
 | `description` | yes | Used for fuzzy/affine role matching against a task description. |
 | `model` | no | Preserved on the loaded `CatalogAgent`, empty string when absent. |
-| `tools` | no | List of strings, preserved verbatim and appended to the spawned prompt as a "Preferred tools" hint when the agent matches. |
+| `tools` | no | YAML list of strings or a comma-separated Claude Code string. Entries become a "Preferred tools" hint when the agent matches. |
+
+A string such as `tools: Agent(worker, researcher), Read` has two entries.
+Bernstein preserves commas inside tool specifiers and uses the entries as
+prompt hints. Tool authorization follows the active adapter policy.
 
 There is no `role` field in this frontmatter (Claude Code's own subagent
 format has no such concept): the Bernstein role is inferred from `name` +
@@ -82,7 +86,7 @@ format has no such concept): the Bernstein role is inferred from `name` +
 `security`, and so on), falling back to `backend` when nothing matches.
 
 Malformed input - an unterminated frontmatter fence, invalid YAML, a
-missing `name`/`description`, a `tools` value that isn't a list of strings,
+missing `name`/`description`, an invalid `tools` value,
 an empty body, a `marketplace.json` that isn't valid JSON - is never a
 silent skip. Every failure is collected as a named error (file path +
 reason) and logged as a warning; agents that parsed cleanly still load.
