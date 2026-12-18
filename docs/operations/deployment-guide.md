@@ -402,6 +402,10 @@ docker run -d \
 
 The included `docker-compose.yaml` runs a full cluster: task server, orchestrator, scalable workers, PostgreSQL, Redis, Prometheus, and Grafana.
 
+The provisioned Bernstein Orchestrator dashboard uses the task server's
+Prometheus scrape. Terminal counts use the aggregate completed and failed
+series. Queue depth and in-progress tasks use their current-state gauges.
+
 ### Setup
 
 ```bash
