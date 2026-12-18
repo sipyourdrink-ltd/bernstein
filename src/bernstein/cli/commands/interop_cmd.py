@@ -40,6 +40,7 @@ from bernstein.core.interop.a2a_card import (
     verify_capability_card,
 )
 from bernstein.core.interop.a2a_conformance import (
+    agent_card_profile,
     check_agent_card_v1_conformance,
     check_card_conformance,
 )
@@ -378,10 +379,11 @@ def conformance(
     \b
     Two profiles:
       * --card <file>            capability-card self-check (a2a-capability+jws).
-      * --agent-card <file> --jwks <file>   A2A v1.0 agent-card profile, or
+      * --agent-card <file> --jwks <file>   Ed25519 signed AgentCard profile, or
         --agent-card-url <url>   to fetch our own or a remote card over HTTP.
 
-    The v1.0 profile checks, in order: required v1.0 fields, signatures[]
+    The report distinguishes standard A2A 1.0 cards from historical Bernstein
+    service manifests. It checks, in order: the profile's fields, signatures[]
     shape, RFC 8785 JCS canonicalisation, JWS header (typ/alg/kid), kid
     resolution against the JWKS (incl. rotation grace), detached JWS
     signature, and expiry. The report is deterministic in (card, jwks, now);
@@ -506,7 +508,7 @@ def _run_v1_conformance(
         )
 
     result = {
-        "profile": "a2a-agent-card-v1",
+        "profile": agent_card_profile(payload),
         "accepted": accepted,
         "decision": decision,
         "reason_code": reason_code,

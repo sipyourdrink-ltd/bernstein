@@ -46,10 +46,8 @@ Receives Slack Events API callbacks.
   carrying `channel`, `user`, `thread_ts`.
 - All other event types return `{"ok": true}` without side effects.
 
-This route is also documented from the trigger-routing angle (how it
-fits alongside GitHub, OData, and schedule triggers) at
-[Trigger sources](trigger-sources.md#two-independent-paths-from-event-to-task);
-this page is the Slack-specific reference for both routes together.
+For how Slack events become tasks and which trigger rules apply, see
+[Webhook task mapping and trigger rules](trigger-sources.md#webhook-task-mapping-and-trigger-rules).
 
 ---
 

@@ -162,7 +162,7 @@ def _workflow_calls(jobs: dict[str, object]) -> tuple[str, ...]:
     for job_id, raw_job in sorted(jobs.items()):
         job = _as_mapping(raw_job)
         uses = job.get("uses")
-        if isinstance(uses, str) and uses.startswith("./.github/workflows/"):
+        if isinstance(uses, str) and uses.startswith(("./.github/workflows/", "$/.github/workflows/")):
             needs = _scalar(job.get("needs"))
             calls.append(f"{job_id} -> {uses} (needs: {needs})")
     return tuple(calls)

@@ -1,7 +1,7 @@
 # Trust records (trace export)
 
-`bernstein trace export` emits a **TRACE 0.2 Trust Record** — a signed
-JWT-style JSON blob (Ed25519) that proves a run's journal chain is intact
+`bernstein trace export` emits a **TRACE 0.2 Trust Record** — a JSON record
+with a bare Ed25519 signature that proves a run's journal chain is intact
 and binds the run to the install identity. It is generated entirely
 offline from local state; no OTLP endpoint or network is required.
 
@@ -26,7 +26,10 @@ bernstein trace export <RUN_ID> [--out PATH] [--out-dir DIR] [--json] [--last] [
 Exit codes: `0` = exported, `1` = run not found / chain broken / emit
 error, `2` = missing `RUN_ID` argument.
 
-The trace extra (`bernstein[trace]`) is required.
+The trace extra (`bernstein[trace]`) is required. It currently locks the
+[0.11.0 SDK](https://github.com/agentrust-io/trace-spec/releases/tag/v0.11.0).
+The current published format is TRACE 0.2 Developer Preview; the proposed 0.3
+runtime evidence profile is not a stable migration target for this exporter.
 
 ## Multi-worker runs
 
@@ -168,18 +171,19 @@ Then verify a record file against the TRACE v0.2 schema:
 trace-tests verify --record <file> --level 0
 ```
 
-Level 0 validates the schema, the SPIFFE subject, the `cnf.jwk` key type,
-the Ed25519 signature, the policy and runtime digests, and the build
-provenance — eight checks. Every record this exporter writes passes it.
+The pinned `agentrust-trace-tests==0.6.2` suite reports **15 checks, with 3
+optional skips**, for each of the seven committed Level 0 vectors. It checks
+the profile, freshness, workload identity, public-key shape, signature, policy
+fields and appraisal fields. The skips are optional policy bundle resolution,
+an optional appraisal policy reference, and the affirming-appraisal requirement
+that applies above Level 0. The current SDK's complete JSON Schema is also
+validated separately; conformance is limited to the checks actually performed.
 
-**Level 1 is not reachable from a software-only install, by design.** It
-adds two requirements that are properties of the deployment rather than of
-the record: `runtime.platform` must name a hardware TEE (`software-only`
-is rejected as development-mode), and the verifier must supply its own
-expected nonce. Running `--level 1` against a software-only record fails
-`TR-RTE-001` and `TR-RTE-004` while every other check passes. Claim Level 0
-for a software-only deployment; Level 1 describes a record produced inside
-a TEE and checked by a verifier that issued the nonce.
+**Level 1 is not reachable from this software-only exporter.** Higher levels
+require additional runtime evidence and appraisal that these records do not
+claim, including a hardware platform and verifier-issued nonce. Claim Level 0
+for the checked software-only records; a valid signature does not supply the
+missing hardware evidence, revocation appraisal or external citation resolution.
 
 ### Vectors for testing
 
@@ -201,7 +205,7 @@ Seven committed test vectors under
 Run the reference suite against any one:
 
 ```bash
-uv run --with agentrust-trace-tests==0.5.1 trace-tests verify \
+uv run --with agentrust-trace-tests==0.6.2 trace-tests verify \
     --record tests/fixtures/trust-record-vectors/single-execution-trust-record.json \
     --level 0 --max-age 999999999999
 ```

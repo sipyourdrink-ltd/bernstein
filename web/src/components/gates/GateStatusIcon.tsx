@@ -1,7 +1,7 @@
 // Single-status icon used in gate rows. Colour comes from the bucket so the
 // row tone stays consistent with the chip and count strip.
 
-import { AlertTriangle, CheckCircle2, CircleSlash, Clock, Loader2, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, CircleSlash, Clock, Loader2, XCircle } from '@/components/icons';
 
 import { cn } from '@/lib/utils';
 

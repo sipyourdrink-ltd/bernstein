@@ -63,6 +63,27 @@ test('developer vocabulary route renders every custom property and Tailwind type
   assert.ok(!html.includes('data-token="--lightningcss-light"'), 'LightningCSS internals leak into the route');
   assert.ok(!html.includes('hsl(var(--radius))'), '--radius is rendered as a color swatch');
 
+  await t.test('swatches use hex colors directly and wrap only HSL channels', () => {
+    for (const [name, value, background] of [
+      ['--syd-accent', '#a05a41', 'var(--syd-accent)'],
+      ['--syd-accent-text', '#D9876A', 'var(--syd-accent-text)'],
+      ['--short', '#AbC', 'var(--short)'],
+      ['--alpha', '#fff8', 'var(--alpha)'],
+      ['--overlay', '#A05A4180', 'var(--overlay)'],
+      ['--accent', '16.3 60% 37.3%', 'hsl(var(--accent))'],
+      ['--syd-radius-control', '6px', null],
+      ['--syd-font-sans', 'Inter, sans-serif', null],
+      ['--invalid', '#abcde', null],
+      ['--invalid', '#1234567', null],
+      ['--invalid', '#123xyz', null],
+    ]) {
+      const card = renderToStaticMarkup(createElement(VocabularyContent, { tokens: [{ name, value }] }));
+      assert.ok(card.includes(`data-token-preview="${background ? 'color' : 'value'}"`), value);
+      const style = background ? `background:${background}` : `border-radius:var(${name})`;
+      assert.ok(card.includes(`style="${style}"`), value);
+    }
+  });
+
   const typeSteps = Object.keys(tailwindModule.default.theme.extend.fontSize);
   for (const step of typeSteps) {
     assert.ok(html.includes(`data-type-step="${step}"`), `${step} is absent from the rendered type scale`);

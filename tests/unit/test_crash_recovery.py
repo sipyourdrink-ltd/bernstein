@@ -30,6 +30,7 @@ from bernstein.core.spawner import AgentSpawner
 
 from bernstein.adapters.base import CLIAdapter, SpawnResult
 from bernstein.core.agents.response_style import render_style_addendum
+from bernstein.core.cost.model_call_ledger import ModelCallLedger
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -84,6 +85,7 @@ def _task_as_dict(task: Task) -> dict:
 
 def _mock_adapter(pid: int = 42) -> MagicMock:
     adapter = MagicMock(spec=CLIAdapter)
+    adapter.name.return_value = "crash-recovery-fixture"
     adapter.spawn.return_value = SpawnResult(pid=pid, proc=None, log_path=None)
     adapter.is_alive.return_value = True
     adapter.is_rate_limited.return_value = False
@@ -139,8 +141,10 @@ def test_spawn_for_resume_uses_provided_worktree(tmp_path: Path):
     worktree_path = tmp_path / ".sdd" / "worktrees" / "old-session"
     worktree_path.mkdir(parents=True)
 
-    spawner.spawn_for_resume([task], worktree_path=worktree_path, changed_files=[])
+    session = spawner.spawn_for_resume([task], worktree_path=worktree_path, changed_files=[])
 
+    row = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert row is not None and row.adapter_id == "crash-recovery-fixture"
     adapter.spawn.assert_called_once()
     call_kwargs = adapter.spawn.call_args
     assert (

@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -51,7 +52,7 @@ def declarations():
         manifest_id="019c6e27-e55b-73d1-87d8-4e01f1f75043",
         agent_id="spiffe://example.test/worker/backend",
         issuer="spiffe://example.test/installation",
-        version="0.1",
+        version="0.2",
         issued_at=now.isoformat(),
         expires_at=(now + timedelta(hours=2)).isoformat(),
         signed_at=now.isoformat(),
@@ -70,11 +71,10 @@ def _build(declarations, prompt=b"rendered role and task composition"):
 
 
 def _verify(export, prompt_hash=None):
-    manifest = json.loads(export.manifest_bytes)
     jwk = FixtureSigner().public_key_jwk()
     raw = base64.urlsafe_b64decode(jwk["x"] + "==")
     return sdk.verify_manifest(
-        manifest,
+        export.manifest_bytes,
         sdk.VerificationContext(
             trusted_keys={hashlib.sha256(raw).hexdigest(): jwk["x"]},
             system_prompt_hash=prompt_hash,
@@ -89,7 +89,7 @@ def test_deterministic_and_upstream_schema(declarations):
     assert a.unsigned_bytes == b.unsigned_bytes
     assert a.manifest_bytes == b.manifest_bytes
     assert a.availability_bytes == b.availability_bytes
-    doc = json.loads(a.manifest_bytes)
+    doc = sdk.decode_cose_manifest(a.manifest_bytes).manifest
     sdk.Manifest.model_validate(doc)
     assert doc["profile"] == "composition-only"
     assert set(doc["unbound_artifacts"]) == set(UNBOUND_SLOTS)
@@ -97,6 +97,47 @@ def test_deterministic_and_upstream_schema(declarations):
     assert doc["artifacts"]["system_prompt"]["classification"] == "internal"
     assert "availability_reasons" not in doc
     assert doc["issued_at"] == declarations["issued_at"].replace("+00:00", "Z")
+    assert doc["version"] == "0.2"
+    assert "signature" not in doc
+    assert a.unsigned_bytes == sdk.cose_payload(doc)
+
+
+def test_cose_matches_upstream_signer_without_exporting_the_custody_key(declarations):
+    import cbor2
+
+    fixture = FixtureSigner()
+
+    class SignOnlyCustody:
+        def sign(self, payload):
+            return fixture.sign(payload)
+
+        def public_key_jwk(self):
+            return fixture.public_key_jwk()
+
+    export = build_composition_export(
+        b"composition", CompositionDeclarations.model_validate(declarations), SignOnlyCustody()
+    )
+    envelope = sdk.decode_cose_manifest(export.manifest_bytes)
+    keypair = sdk.Ed25519KeyPair(private_key=fixture.key, public_key=fixture.key.public_key())
+    assert export.manifest_bytes == sdk.sign_cose_sign1(envelope.manifest, keypair)
+    tag = cbor2.loads(export.manifest_bytes)
+    assert tag.tag == 18
+    protected, unprotected, payload, _signature = tag.value
+    header = cbor2.loads(protected)
+    assert header == {
+        1: -19,
+        3: "application/agent-manifest+json",
+        4: bytes.fromhex(keypair.key_id),
+        16: "application/agent-manifest+cose",
+    }
+    assert not unprotected and payload == export.unsigned_bytes
+    companion = json.loads(export.availability_bytes)
+    assert companion["signing"] == {
+        "algorithm": "Ed25519",
+        "key_id": keypair.key_id,
+        "key_type": declarations["key_type"],
+        "signed_at": declarations["signed_at"].replace("+00:00", "Z"),
+    }
 
 
 def test_runtime_appraisal_preserves_incomplete_and_detects_changed_prompt(declarations):
@@ -130,6 +171,49 @@ def test_companion_authenticates_exact_signed_manifest_and_reasons(declarations)
     assert not verify_availability_companion(b"[]", b"{}", FixtureSigner().public_pem())
 
 
+def test_historical_v01_signatures_and_companion_remain_verifiable(monkeypatch):
+    import builtins
+
+    fixtures = Path(__file__).parents[2] / "fixtures" / "agent_manifest" / "v01"
+    manifest = (fixtures / "manifest.json").read_bytes()
+    companion = (fixtures / "availability.json").read_bytes()
+    public = (fixtures / "public.pem").read_bytes()
+    document = json.loads(manifest)
+    assert document["version"] == "0.1"
+    # An archived 0.12.0 producer signed this fixture. Verify its actual signature
+    # with the current SDK; this does not assert that its expiry is still valid.
+    key = serialization.load_pem_public_key(public)
+    raw = key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    sdk.Ed25519Verifier(raw).verify(document, document["signature"]["signature_value"])
+
+    original_import = builtins.__import__
+
+    def without_optional_sdk(name, *args, **kwargs):
+        if name == "agent_manifest" or name.startswith("agent_manifest."):
+            raise ImportError("the optional SDK is absent")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_optional_sdk)
+    assert verify_availability_companion(manifest, companion, public)
+    assert not verify_availability_companion(manifest + b" ", companion, public)
+    altered = json.loads(companion)
+    altered["availability_reasons"]["model_identity"] = "replacement assertion"
+    assert not verify_availability_companion(manifest, canonicalize_jcs(altered), public)
+
+
+def test_invalid_custody_signature_fails_before_writing(tmp_path, declarations):
+    class InvalidSigner(FixtureSigner):
+        def sign(self, payload):
+            return b"\x00" * 64
+
+    exporter = CompositionManifestExporter(
+        tmp_path, lambda hop: CompositionDeclarations.model_validate(declarations), InvalidSigner()
+    )
+    with pytest.raises(ValueError, match="valid Agent Manifest COSE envelope"):
+        exporter("worker-1", "composition")
+    assert not (tmp_path / "agent-manifests").exists()
+
+
 @pytest.mark.parametrize(
     "field",
     [
@@ -156,7 +240,7 @@ def test_no_declaration_is_inferred(declarations, field):
 @pytest.mark.parametrize(
     "update",
     [
-        {"version": "0.2"},
+        {"version": "0.1"},
         {"classification": "unknown"},
         {"prompt_version": " "},
         {"issued_at": "2026-11-15T08:00:00"},
@@ -197,7 +281,7 @@ def test_exporter_writes_once_under_lineage_and_returns_hash_references(tmp_path
 
 def test_pinned_cli_reports_incomplete_without_runtime_hashes(tmp_path, declarations):
     export = _build(declarations)
-    manifest = tmp_path / "manifest.json"
+    manifest = tmp_path / "manifest.cose"
     manifest.write_bytes(export.manifest_bytes)
     public = tmp_path / "public.hex"
     raw = FixtureSigner().key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
@@ -245,7 +329,7 @@ def test_cli_export_is_explicitly_not_runtime_verification(tmp_path, declaration
     data = json.loads(result.output)
     assert data["runtime_artifacts_verified"] is False
     assert data["status"] == "exported"
-    document = json.loads((lineage / data["references"][0]["resolver"]).read_bytes())
+    document = sdk.decode_cose_manifest((lineage / data["references"][0]["resolver"]).read_bytes()).manifest
     assert document["artifacts"]["system_prompt"]["hash"] == "sha256:" + hashlib.sha256(prompt.read_bytes()).hexdigest()
 
 
@@ -276,9 +360,9 @@ def test_different_sdk_version_fails_before_signing(declarations, monkeypatch):
 
     import bernstein.core.security.agent_manifest_export as module
 
-    monkeypatch.setattr(module, "version", lambda package: "0.13.0")
+    monkeypatch.setattr(module, "version", lambda package: "0.12.0")
     signer = Mock()
-    with pytest.raises(ValueError, match="requires agent-manifest==0.12.0"):
+    with pytest.raises(ValueError, match="requires agent-manifest==0.15.0"):
         build_composition_export(b"prompt", CompositionDeclarations.model_validate(declarations), signer)
     signer.sign.assert_not_called()
 

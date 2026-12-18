@@ -834,3 +834,99 @@ def test_help_surfaces_golden_path_without_internal_docstrings() -> None:
     run_help = runner.invoke(cli, ["run", "--help"])
     assert run_help.exit_code == 0, run_help.output
     assert "sysexits.h" not in run_help.output
+
+
+def test_demo_and_quickstart_seeds_declare_quality_gates_for_trace_export(tmp_path) -> None:
+    """Demo and quickstart (checkout + inline fallback) declare quality_gates: enabled: false."""
+    from pathlib import Path
+
+    from bernstein.cli.commands import quickstart_cmd as qs
+    from bernstein.core.config.seed_parser import parse_seed
+
+    orig_exists = Path.exists
+
+    for label, hide_templates in (("checkout", False), ("fallback", True)):
+        demo_dir = tmp_path / f"demo_{label}"
+        demo_dir.mkdir()
+        if hide_templates:
+
+            def _hide_demo(self: Path) -> bool:
+                if self.name in {"demo", "_demo_template"}:
+                    return False
+                return orig_exists(self)
+
+            with patch.object(Path, "exists", _hide_demo):
+                setup_demo_project(demo_dir, "mock")
+        else:
+            setup_demo_project(demo_dir, "mock")
+
+        seed = parse_seed(demo_dir / "bernstein.yaml")
+        assert seed.quality_gates is not None
+        assert seed.quality_gates.enabled is False
+        assert seed.quality_gates.to_dict()["enabled"] is False
+
+        todo_dir = tmp_path / f"todo_{label}"
+        todo_dir.mkdir()
+        if hide_templates:
+
+            def _hide_qs(self: Path) -> bool:
+                if self.name == "quickstart":
+                    return False
+                return orig_exists(self)
+
+            with patch.object(Path, "exists", _hide_qs):
+                qs._setup_quickstart_project(todo_dir, "mock")
+        else:
+            qs._setup_quickstart_project(todo_dir, "mock")
+
+        qs_seed = parse_seed(todo_dir / "bernstein.yaml")
+        assert qs_seed.quality_gates is not None
+        assert qs_seed.quality_gates.enabled is False
+        assert qs_seed.quality_gates.to_dict()["enabled"] is False
+
+
+def test_pyproject_exclude_anchors_root_tests_so_demo_tests_ship() -> None:
+    """Global hatch exclude must anchor ``/tests/`` so ``templates/demo/tests/`` is kept."""
+    import tomllib
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    exclude = data["tool"]["hatch"]["build"]["exclude"]
+    assert "tests/" not in exclude, "unrooted 'tests/' strips templates/demo/tests/ from sdist and wheel"
+    assert "/tests/" in exclude
+
+
+def test_setup_demo_project_mock_writes_schema_valid_config_layer(tmp_path) -> None:
+    """``setup_demo_project(..., 'mock')`` must not fail project layer schema validation."""
+    from bernstein.core.config.home import BernsteinHome, resolve_config
+
+    setup_demo_project(tmp_path, "mock")
+    home = BernsteinHome(tmp_path / "home")
+    resolved = resolve_config("cli", home=home, project_dir=tmp_path, validate_layers=True)
+    assert resolved["value"] == "auto"
+
+
+def test_demo_summary_partial_failure_avoids_green_success_and_dead_audit_hint(tmp_path) -> None:
+    """Partial failures report unresolved count honestly and avoid dead audit hints."""
+    outcome = run_confirm._DemoOutcome(done=3, failed=1, total=4, cost_usd=0.0)
+    out = _render_summary(outcome, tmp_path)
+    assert "Fixed 3 of 4 bugs" in out
+    assert "1 unresolved" in out
+    assert "Every agent decision was logged" not in out
+    assert "BERNSTEIN_AUDIT=1" in out
+
+
+def test_demo_summary_checks_for_audit_jsonl_files_before_claiming_logged(tmp_path) -> None:
+    """Empty `.sdd/audit/` from `SDD_DIRS` must not trigger 'Audit events were logged'."""
+    setup_demo_project(tmp_path, "mock")
+    outcome = run_confirm._DemoOutcome(done=4, failed=0, total=4, cost_usd=0.0)
+    empty_out = _render_summary(outcome, tmp_path)
+    assert "Audit events were logged" not in empty_out
+    assert "Every agent decision was logged" not in empty_out
+    assert "BERNSTEIN_AUDIT=1" in empty_out
+
+    (tmp_path / ".sdd" / "audit" / "2026-11-25.jsonl").write_text('{"event": "test"}\n', encoding="utf-8")
+    logged_out = _render_summary(outcome, tmp_path)
+    assert "Audit events were logged" in logged_out
+    assert "bernstein audit seal && bernstein audit verify --merkle-only" in logged_out

@@ -4,7 +4,7 @@
 // off automatically and surfaces a "Jump to bottom" pill so they can return
 // without reaching for the scrollbar.
 
-import { ArrowDown } from 'lucide-react';
+import { ArrowDown } from '@/components/icons';
 
 import { cn } from '@/lib/utils';
 

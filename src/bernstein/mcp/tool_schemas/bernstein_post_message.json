@@ -4,12 +4,55 @@
   "description": "Post a progress message to a task mailbox on the Bernstein server. Host effects: makes network requests.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["task_id", "body", "sender"],
+  "required": [
+    "task_id",
+    "body",
+    "sender"
+  ],
   "properties": {
-    "task_id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[A-Za-z0-9_.:-]+$"},
-    "body": {"type": "string", "minLength": 1, "maxLength": 4096},
-    "sender": {"type": "string", "minLength": 1, "maxLength": 256},
-    "kind": {"type": "string", "enum": ["finding", "artefact_ref", "question"]},
-    "sender_card_fingerprint": {"type": ["string", "null"], "maxLength": 256}
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "not": {
+        "anyOf": [
+          {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          {
+            "pattern": "[\\x00-\\x1f]"
+          }
+        ]
+      }
+    },
+    "body": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "sender": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "finding",
+        "artefact_ref",
+        "question"
+      ]
+    },
+    "sender_card_fingerprint": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 256
+    }
   }
 }

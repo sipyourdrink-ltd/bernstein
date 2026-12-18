@@ -29,13 +29,35 @@ def _get_sdd_dir(request: Request) -> Path:
 
 @router.get("/team")
 def team_summary(request: Request) -> JSONResponse:
-    """Return a summary of the current team state.
+    """Return a summary of the current team state scoped to the caller's tenant.
 
     Includes total members, active/finished counts, role distribution,
     and full per-member metadata.
     """
+    from bernstein.core.security.tenant_gate import resolve_request_effective_tenant, session_accessible_in_tenant
+
+    app = request.scope.get("app") or getattr(request, "app", None)
+    effective_tenant = resolve_request_effective_tenant(request)
     store = TeamStateStore(_get_sdd_dir(request))
-    return JSONResponse(store.summary())
+    members = [
+        m
+        for m in store.list_members()
+        if session_accessible_in_tenant(app, m.agent_id, effective_tenant, request=request)
+    ]
+    active = [m for m in members if m.is_active]
+    dead = [m for m in members if not m.is_active]
+    roles: dict[str, int] = {}
+    for m in active:
+        roles[m.role] = roles.get(m.role, 0) + 1
+    return JSONResponse(
+        {
+            "total_members": len(members),
+            "active_count": len(active),
+            "finished_count": len(dead),
+            "roles": roles,
+            "members": [m.to_dict() for m in members],
+        }
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -45,8 +67,16 @@ def team_summary(request: Request) -> JSONResponse:
 
 @router.get("/team/active")
 def team_active(request: Request) -> JSONResponse:
-    """Return only active team members."""
-    members = TeamStateStore(_get_sdd_dir(request)).list_members(active_only=True)
+    """Return only active team members scoped to the caller's tenant."""
+    from bernstein.core.security.tenant_gate import resolve_request_effective_tenant, session_accessible_in_tenant
+
+    app = request.scope.get("app") or getattr(request, "app", None)
+    effective_tenant = resolve_request_effective_tenant(request)
+    members = [
+        m
+        for m in TeamStateStore(_get_sdd_dir(request)).list_members(active_only=True)
+        if session_accessible_in_tenant(app, m.agent_id, effective_tenant, request=request)
+    ]
     return JSONResponse({"members": [m.to_dict() for m in members]})
 
 

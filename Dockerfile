@@ -33,6 +33,14 @@ RUN pip install --no-cache-dir /tmp/*.whl && rm /tmp/*.whl && \
     useradd -m -u 1000 bernstein && chown bernstein:bernstein /workspace
 USER bernstein
 
+# Commit this image was built from. The image has no .git, so the web UI's
+# build chip ("GH · v<version> · <sha>", /gui-meta) reads it from here:
+#   docker build --build-arg BERNSTEIN_BUILD_SHA=$(git rev-parse HEAD) .
+# Declared after the install layers so a new commit does not invalidate them.
+ARG BERNSTEIN_BUILD_SHA=""
+ENV BERNSTEIN_BUILD_SHA=${BERNSTEIN_BUILD_SHA}
+LABEL org.opencontainers.image.revision="${BERNSTEIN_BUILD_SHA}"
+
 # Bernstein state lives in /workspace/.sdd. For persistence, bind-mount your
 # project directory at /workspace (the documented default) or mount an explicit
 # volume at /workspace/.sdd.
