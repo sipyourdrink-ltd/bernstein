@@ -2597,6 +2597,15 @@ class AgentSpawner:
             return _UnreadCompletionMarker(exit_code)
         if subtype != "success" and subtype != "error" and not subtype.startswith("error_"):
             return _UnreadCompletionMarker(exit_code)
+        is_error = payload.get("is_error", False)
+        api_status = payload.get("api_error_status")
+        terminal_reason = payload.get("terminal_reason")
+        if (
+            type(is_error) is not bool
+            or (api_status is not None and (type(api_status) is not int or not 400 <= api_status <= 599))
+            or (terminal_reason is not None and (not isinstance(terminal_reason, str) or len(terminal_reason) > 64))
+        ):
+            return _UnreadCompletionMarker(exit_code)
         cleanup_requested = (
             session.abort_reason == AbortReason.SHUTDOWN_SIGNAL and session.finish_reason == "kill_requested"
         )
@@ -2605,6 +2614,15 @@ class AgentSpawner:
         if cleanup_requested and exit_code in (-signal.SIGTERM, 128 + signal.SIGTERM):
             exit_code = None
         error = "" if subtype == "success" else subtype
+        if not error:
+            if terminal_reason in ("aborted_streaming", "aborted_tools"):
+                error = f"claude_{terminal_reason}"
+            elif api_status is not None:
+                error = "claude_api_error"
+            elif is_error:
+                error = "claude_result_error"
+        if api_status is not None:
+            error += f" (api_error_status={api_status})"
         if exit_code not in (None, 0):
             error = f"{error} (exit_code={exit_code})" if error else f"exit_code={exit_code}"
         return output, error

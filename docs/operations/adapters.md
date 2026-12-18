@@ -29,6 +29,24 @@ resume. Bernstein records the requested ID in the session and model-call
 ledger and passes it to `codex exec -m`. The provider decides which models
 and efforts it accepts.
 
+## Claude terminal results and the model-call ledger
+
+Claude can emit a terminal `result` whose `subtype` is `success` even when an
+API call failed or the turn was interrupted. The wrapper preserves `is_error`,
+`api_error_status` and `terminal_reason` in the completion marker. The ledger
+records a failed call for an explicit error flag, a numeric HTTP error status
+(400–599), or `aborted_streaming` / `aborted_tools`. Error labels are fixed
+application strings with the numeric status when present; provider error text
+is not used as a label.
+
+The reader keeps the original subtype and retains existing abort and process
+exit precedence. A SIGTERM sent only to clean up a completed process does not
+turn a valid success into a failure. Older markers without these optional
+fields keep their previous interpretation. Invalid status types retain the
+marker as inconclusive; a ledger write failure also leaves it available for
+retry. These are model-call results. Task acceptance and quality gates remain
+separate.
+
 ## Checking adapter conformance
 
 `bernstein adapters check` answers one question:
