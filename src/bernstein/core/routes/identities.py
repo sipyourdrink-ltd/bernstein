@@ -52,8 +52,25 @@ def list_identities(
     enum by FastAPI, so an unknown value yields a ``422`` rather than
     reaching the handler and raising an unhandled ``ValueError``.
     """
+    from bernstein.core.security.tenant_gate import (
+        identity_accessible_in_tenant,
+        resolve_request_effective_tenant,
+    )
+
+    try:
+        effective_tenant = resolve_request_effective_tenant(request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+
+    app = request.scope.get("app") or getattr(request, "app", None)
     store = identity_store_for_request(request)
-    identities = store.list_identities(status=status, role=role)
+    identities = [
+        i
+        for i in store.list_identities(status=status, role=role)
+        if identity_accessible_in_tenant(app, i, effective_tenant)
+    ]
 
     return JSONResponse(
         {

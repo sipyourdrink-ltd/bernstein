@@ -151,3 +151,17 @@ class TestWindowsWorktreeIsolationEndToEnd:
         short = "C:\\wt\\.sdd"
         translated = pc.to_extended_length_path(short)
         assert not translated.startswith("\\\\?\\")
+
+
+def test_acp_session_journal_windows_real_directory_junction_refused(tmp_path: Path) -> None:
+    """RG-1 gate: run real NTFS directory-junction refusal on blocking windows-latest conformance lane."""
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("Windows NTFS directory junction gate runs on win32")
+
+    from tests.unit.protocols.acp.test_session_journal_symlink import (
+        test_windows_real_directory_junction_refused,
+    )
+
+    test_windows_real_directory_junction_refused(tmp_path)

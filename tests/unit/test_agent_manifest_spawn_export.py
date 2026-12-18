@@ -66,7 +66,7 @@ def test_warm_pool_reservation_follows_export_outcome(tmp_path, make_task, mock_
         manifest_id="019c6e27-e55b-73d1-87d8-4e01f1f75043",
         agent_id="spiffe://example.test/worker",
         issuer="spiffe://example.test/install",
-        version="0.1",
+        version="0.2",
         issued_at=now,
         expires_at=now + timedelta(hours=2),
         signed_at=now,
@@ -245,7 +245,7 @@ def test_missing_sdk_after_claim_uses_normal_spawn_failure_policy(
         manifest_id="019c6e27-e55b-73d1-87d8-4e01f1f75043",
         agent_id="spiffe://example.test/worker",
         issuer="spiffe://example.test/install",
-        version="0.1",
+        version="0.2",
         issued_at=now,
         expires_at=now + timedelta(hours=2),
         signed_at=now,
@@ -272,7 +272,7 @@ def test_missing_sdk_after_claim_uses_normal_spawn_failure_policy(
     if dependency_failure == "metadata":
         monkeypatch.setattr(export_module, "version", Mock(side_effect=PackageNotFoundError("agent-manifest")))
     else:
-        monkeypatch.setattr(export_module, "version", lambda package: "0.12.0")
+        monkeypatch.setattr(export_module, "version", lambda package: "0.15.0")
         original_import = builtins.__import__
 
         def missing_sdk_import(name, *args, **kwargs):

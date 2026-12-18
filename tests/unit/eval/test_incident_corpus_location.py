@@ -10,7 +10,9 @@ read the directory the synthesiser writes, in every layout.
 
 from __future__ import annotations
 
+import uuid
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
@@ -59,15 +61,17 @@ def _bernstein_source_tree(root: Path) -> Path:
 
 
 def _seed_p0_incident(workdir: Path) -> None:
-    DeadLetterQueue(sdd_dir=workdir / ".sdd").enqueue(
-        task_id="T-1",
-        title="Handle untrusted tool output",
-        role="backend",
-        reason="prompt_injection detected",
-        retry_count=3,
-        original_error="InjectionDetected: tool output asked the agent to disable its sandbox",
-        metadata={"tags": ["prompt_injection"]},
-    )
+    # Keep the synthetic source ID stable while exercising the real output scan.
+    with patch.object(uuid, "uuid4", return_value=uuid.UUID("f81d4fae-7dec-4d0a-a765-00a0c91e6bf6")):
+        DeadLetterQueue(sdd_dir=workdir / ".sdd").enqueue(
+            task_id="T-1",
+            title="Handle untrusted tool output",
+            role="backend",
+            reason="prompt_injection detected",
+            retry_count=3,
+            original_error="InjectionDetected: tool output asked the agent to disable its sandbox",
+            metadata={"tags": ["prompt_injection"]},
+        )
 
 
 def _source_tree(workdir: Path) -> list[Path]:

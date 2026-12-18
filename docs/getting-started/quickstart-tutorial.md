@@ -66,8 +66,9 @@ Adapter: gemini   ✗       not in PATH   Install gemini CLI - see docs
 ```
 
 You need at least one adapter row to turn ✓ (`doctor` also checks auth, ports,
-and your `.sdd` workspace - those stay red until later steps). If none are
-installed:
+and your `.sdd` workspace - those stay red until later steps). We recommend
+Claude Code for this walkthrough. You can also use another supported coding
+assistant. If none are installed, choose one of these commands.
 
 ```bash
 # Claude Code (Anthropic)
@@ -84,7 +85,7 @@ npm install -g @google/gemini-cli
 
 ## Step 3: Sign in to your worker
 
-For account access, use the login for your installed worker, such as `codex login` or `claude auth login`. For API billing, set the key for your chosen worker:
+For account access, use the login for your installed worker, such as `claude auth login` or `codex login`. For API billing, set the key for your chosen worker:
 
 ```bash
 # Claude Code

@@ -34,6 +34,7 @@ class TestInitWizardCmd:
             # Check files were created
             assert (Path(td) / ".sdd").exists()
             assert (Path(td) / "bernstein.yaml").exists()
+            assert "cli: auto" in (Path(td) / "bernstein.yaml").read_text()
 
     def test_init_wizard_creates_sdd_dirs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -42,6 +43,20 @@ class TestInitWizardCmd:
             assert result.exit_code == 0
             assert (Path(td) / ".sdd" / "backlog").exists()
             assert (Path(td) / ".sdd" / "runtime").exists()
+
+    def test_init_wizard_preserves_an_explicit_alternative(self, tmp_path, monkeypatch) -> None:
+        from bernstein.cli import first_run_readiness
+
+        monkeypatch.setattr(first_run_readiness, "worker_handoff", lambda worker, **kwargs: "")
+        result = CliRunner().invoke(
+            init_wizard_cmd,
+            ["--dir", str(tmp_path)],
+            input="Test another worker\n\n\ncodex\n\n",
+        )
+        assert result.exit_code == 0, result.output
+        config = (tmp_path / "bernstein.yaml").read_text()
+        assert "cli: codex" in config
+        assert "default_adapter: codex" in config
 
     def test_init_wizard_yaml_content(self, caplog) -> None:
         import logging
@@ -124,9 +139,12 @@ class TestInitWizardCmd:
             result = runner.invoke(
                 init_wizard_cmd,
                 ["--dir", td],
-                input="Ship review gate\n2\n5\nauto\nreview\n",
+                input="Ship review gate\n2\n5\n\nreview\n",
             )
             assert result.exit_code == 0, result.output
+            assert "claude, codex, gemini, auto" in result.output
+            assert "We recommend Claude Code." in result.output
+            assert "cli: auto" in (root / "bernstein.yaml").read_text()
             run_cfg = json.loads((root / ".sdd" / "runtime" / "run_config.json").read_text(encoding="utf-8"))
             assert run_cfg["approval"] == "review"
             assert run_cfg["merge_strategy"] == "pr"

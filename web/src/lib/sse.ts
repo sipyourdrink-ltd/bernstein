@@ -31,10 +31,13 @@ export interface EventStreamHandle {
 
 const DEFAULT_BACKOFF_MS: readonly number[] = [1000, 2000, 5000, 15000];
 /**
- * Hard cap on consecutive reconnect attempts before giving up. Prevents
- * infinite spin against a 404/500 endpoint. Surfaced via `onError`.
+ * Consecutive reconnect attempts before giving up. Unbounded by default: a
+ * restarting server (the public demo resets every few hours) is down for tens
+ * of seconds and the stream must come back on its own; the backoff caps at the
+ * last schedule entry, so a dead endpoint costs one request per 15 s. Callers
+ * may still pass a finite cap, which is surfaced via `onError`.
  */
-const DEFAULT_MAX_RETRIES = 8;
+const DEFAULT_MAX_RETRIES = Number.POSITIVE_INFINITY;
 
 function parseSseRecord(record: string): StreamEvent | null {
   let type = 'message';
@@ -168,7 +171,7 @@ export interface UseEventStreamOptions {
   enabled?: boolean;
   /** Backoff schedule in ms; cycles. Defaults to [1s, 2s, 5s, 15s]. */
   backoffMs?: readonly number[];
-  /** Max consecutive reconnect attempts before giving up. Default: 8. */
+  /** Max consecutive reconnect attempts before giving up. Default: unbounded. */
   maxRetries?: number;
   /** Invoked once retries are exhausted; receives the count of attempts made. */
   onError?: (attempts: number) => void;

@@ -23,8 +23,10 @@ import base64
 import hashlib
 import json
 import re
+import tempfile
 import zipfile
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +62,7 @@ _PACK_FORMAT_LEGACY = 1
 # projections of the chain that also carry a member-integrity + substrate-
 # recomputation contract enforced by ``_verify_regulator_pack``.
 _KIND_ARTICLE12 = "article-12"
+_KIND_ARTICLE50 = "article-50"
 _KIND_RETENTION = "retention"
 _KIND_INCIDENT = "incident"
 _KIND_OVERSIGHT = "oversight"
@@ -473,13 +476,18 @@ def verify_pack(zip_path: Path | str) -> VerifyResult:
 
     try:
         zf = zipfile.ZipFile(path)
-    except zipfile.BadZipFile:
+    except (OSError, ValueError, zipfile.BadZipFile):
         return VerifyResult(ok=False, errors=[f"not a valid zip archive: {path}"])
 
     with zf:
-        manifest = _read_manifest(zf)
-        pack_format = _pack_format_version(zf)
-        kind = _pack_kind(manifest)
+        try:
+            manifest = _read_manifest(zf)
+            pack_format = _pack_format_version(zf)
+            kind = _pack_kind(manifest)
+            if manifest is not None and kind == _KIND_ARTICLE50:
+                return _verify_article50_pack(zf, manifest)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, zipfile.BadZipFile) as exc:
+            return VerifyResult(ok=False, errors=[f"unreadable pack: {exc}"])
 
         if kind in _REGULATOR_KINDS:
             return _verify_regulator_pack(zf, manifest, kind=kind, pack_format=pack_format)
@@ -1065,3 +1073,184 @@ def _verify_regulator_pack(
         _verify_ai_rmf(zf, manifest, errors, stats)
 
     return VerifyResult(ok=not errors, errors=errors, stats=stats)
+
+
+_ARTICLE50_GAPS = frozenset(
+    {
+        "missing_manifest",
+        "unreadable_manifest",
+        "unsigned_manifest",
+        "artifact_unavailable",
+        "version_mismatch",
+        "invalid_credential",
+        "unsupported_source",
+        "credential_key_unavailable",
+    }
+)
+
+
+def _verify_article50_credential(
+    raw: bytes, row: dict[str, Any], key: Ed25519PublicKey, keyid: str
+) -> None:
+    """Check the producer's seven signed fields and the recorded content binding."""
+    doc = json.loads(raw)
+    if not isinstance(doc, dict) or set(doc) != {
+        "schema_version",
+        "spec_version",
+        "claim_generator",
+        "artifact_path",
+        "lineage_entry_hash",
+        "assertions",
+        "identity",
+        "signature_b64",
+    }:
+        raise ValueError("invalid credential envelope")
+    sig = doc.pop("signature_b64")
+    if not isinstance(sig, str) or not sig:
+        raise ValueError("unsigned credential")
+    identity = doc["identity"]
+    if (
+        not isinstance(identity, dict)
+        or identity.get("keyid") != keyid
+        or identity.get("run_id") != row["run_id"]
+    ):
+        raise ValueError("credential key or run mismatch")
+    if (
+        doc["artifact_path"] != row["artifact_path"]
+        or doc["lineage_entry_hash"] != row["entry_hash"]
+    ):
+        raise ValueError("credential version mismatch")
+    assertions = doc["assertions"]
+    if not isinstance(assertions, list):
+        raise ValueError("invalid credential assertions")
+    bindings = [
+        a.get("data")
+        for a in assertions
+        if isinstance(a, dict) and a.get("label") == "c2pa.hash.data"
+    ]
+    if (
+        len(bindings) != 1
+        or not isinstance(bindings[0], dict)
+        or bindings[0].get("alg") != "sha256"
+        or bindings[0].get("hash") != row["content_hash"]
+    ):
+        raise ValueError("credential hard binding mismatch")
+    try:
+        key.verify(base64.b64decode(sig, validate=True), _canonical_any(doc))
+    except InvalidSignature as exc:
+        raise ValueError("credential signature does not verify") from exc
+
+
+def _article50_canonical_zip(zf: zipfile.ZipFile) -> bool:
+    """Require the exact stored ZIP representation, including headers and metadata."""
+    if zf.fp is None:
+        return False
+    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as expected:
+        with zipfile.ZipFile(expected, "w") as canonical:
+            for name in sorted(zf.namelist()):
+                info = zipfile.ZipInfo(name)
+                info.create_system = 3
+                info.external_attr = 0o100644 << 16
+                canonical.writestr(info, zf.read(name))
+        expected.seek(0)
+        canonical_digest = hashlib.file_digest(expected, "sha256").digest()
+        zf.fp.seek(0)
+        return hashlib.file_digest(zf.fp, "sha256").digest() == canonical_digest
+
+
+def _verify_article50_pack(zf: zipfile.ZipFile, manifest: dict[str, Any]) -> VerifyResult:
+    """Verify the pack operator seal, signed sidecars and inventory from public data alone."""
+    stats: dict[str, Any] = {"kind": _KIND_ARTICLE50, "pack_format_version": 2}
+    if (
+        manifest.get("pack_format_version") != 2
+        or manifest.get("schema") != "https://bernstein.run/compliance/pack-manifest/v1"
+    ):
+        raise ValueError("unsupported article-50 manifest format")
+    errors = _verify_manifest_anchor(manifest) + _verify_member_integrity(zf, manifest)
+    if errors:
+        return VerifyResult(ok=False, errors=errors, stats=stats)
+    hashed = set(manifest["input_hashes"])
+    names = zf.namelist()
+    if len(names) != len(set(names)) or set(names) != hashed | {
+        _MANIFEST_NAME,
+        _MANIFEST_NAME + ".sig",
+    }:
+        raise ValueError("article-50 archive member inventory mismatch")
+    raw_manifest = zf.read(_MANIFEST_NAME)
+    if (
+        _canonical_any(manifest) != raw_manifest
+        or manifest.get("operator_kid") != "operator-pack-signer"
+    ):
+        raise ValueError("invalid article-50 operator manifest")
+    if not verify_jws_detached(
+        raw_manifest,
+        zf.read(_MANIFEST_NAME + ".sig").decode("ascii"),
+        zf.read("operator-public.pem").decode("ascii"),
+        expected_kid="operator-pack-signer",
+    ):
+        raise ValueError("article-50 operator signature does not verify")
+    key = serialization.load_pem_public_key(zf.read("credential-public.pem"))
+    if not isinstance(key, Ed25519PublicKey):
+        raise ValueError("credential verification requires an Ed25519 public key")
+    keyid = hashlib.sha256(
+        key.public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    ).hexdigest()
+    raw_evidence = zf.read("article-50-evidence.json")
+    evidence = json.loads(raw_evidence)
+    if not isinstance(evidence, dict) or _canonical_any(evidence) != raw_evidence:
+        raise ValueError("non-canonical article-50 evidence")
+    period = evidence.get("period")
+    if not isinstance(period, dict) or period != manifest.get("period"):
+        raise ValueError("article-50 period mismatch")
+    start, end = date.fromisoformat(period["since"]), date.fromisoformat(period["until"])
+    rows = evidence.get("rows")
+    if not isinstance(rows, list) or start > end:
+        raise ValueError("invalid article-50 coverage window or rows")
+    keys: list[tuple[str, str]] = []
+    credential_names: set[str] = set()
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or not all(
+            isinstance(row.get(k), str) and row[k]
+            for k in ("run_id", "artifact_path", "entry_hash", "content_hash", "date", "status")
+        ):
+            raise ValueError("invalid article-50 inventory row")
+        if not start <= date.fromisoformat(row["date"]) <= end:
+            raise ValueError("article-50 row outside the declared window")
+        if not all(
+            re.fullmatch(r"sha256:[0-9a-f]{64}", row[k]) for k in ("entry_hash", "content_hash")
+        ):
+            raise ValueError("invalid article-50 inventory digest")
+        keys.append((row["run_id"], row["artifact_path"]))
+        if row["status"] == "verified":
+            name = f"credentials/{index:08d}.c2pa.json"
+            if row.get("member") != name:
+                raise ValueError("credential member mismatch")
+            _verify_article50_credential(zf.read(name), row, key, keyid)
+            credential_names.add(name)
+        elif row["status"] not in _ARTICLE50_GAPS or "member" in row:
+            raise ValueError("invalid article-50 coverage gap")
+    required = {
+        "article-50-evidence.json",
+        "operator-public.pem",
+        "credential-public.pem",
+        "verify-instructions.md",
+    }
+    if keys != sorted(set(keys)) or hashed != required | credential_names or not credential_names:
+        raise ValueError("article-50 credential inventory mismatch")
+    counts = {
+        "expected_count": len(rows),
+        "verified_count": len(credential_names),
+        "gap_count": len(rows) - len(credential_names),
+    }
+    for name, count in counts.items():
+        if any(
+            type(doc.get(name)) is not int or doc[name] != count for doc in (manifest, evidence)
+        ):
+            raise ValueError(f"article-50 {name} disagrees with inventory")
+    if not _article50_canonical_zip(zf):
+        raise ValueError("article-50 ZIP bytes differ from the canonical archive")
+    stats.update(counts)
+    stats["credential_keyid"] = keyid
+    return VerifyResult(ok=True, stats=stats)

@@ -15,7 +15,7 @@ import {
   HelpCircle,
   Keyboard,
   Wand2,
-} from 'lucide-react';
+} from '@/components/icons';
 
 import { cn } from '@/lib/utils';
 
@@ -73,7 +73,7 @@ interface Props {
 export const LogToolbar = forwardRef<LogSearchBarHandle, Props>(function LogToolbar(props, ref) {
   return (
     <div className="space-y-1.5 border-b border-border-subtle bg-card/60 px-3 py-2">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <LogSearchBar
           ref={ref}
           query={props.query}

@@ -9,8 +9,11 @@ The top-level `bernstein` command (`pyproject.toml` `[project.scripts]` maps it 
 | `main.py` | Root click group; registers top-level commands and groups. Nested subcommands are registered on their parent group |
 | `commands/` | Command and group implementations |
 | `helpers.py` | Shared console and utility helpers |
-| `run_cmd.py` | `bernstein run` entry; bootstrap/confirm split into siblings |
-| `commands/governance_cmd.py` | The `bernstein govern` group: `verify`, `plan`, and the `audit`, `reconcile`, `inventory` and `lane` subcommands that live in `govern_*_cmd.py` |
+| `run_cmd.py`, `run_bootstrap.py`, `run_preflight.py` | `bernstein run` entry, confirmation and final output. For locally owned foreground runs, `--wait` checks the journal for `run_completed` and waits for any pending finalization |
+| `commands/resume_cmd.py` | `bernstein resume` derives the request ID from the task and checkpoint digest. Only a `resumed` dispatch status sets `runtime_acknowledged` |
+| `commands/acp_cmd.py` | `bernstein acp serve` defaults to stdio with an embedded workspace runner unless a task server URL is configured |
+| `commands/advanced_cmd.py`, `commands/status_cmd.py` | The `doctor` group delegates standard diagnostics to the status module. `--unattended` uses the spawner environment for adapter, last-green, version and auth probes. Repairs require `--fix` |
+| `commands/governance_cmd.py` | Registers `bernstein govern` commands including `verify`, `plan`, `audit`, `reconcile`, `inventory` and `lane` |
 | `commands/govern_audit_cmd.py`, `commands/status_cmd.py` | `govern audit` runs the doctor checks as opt-in producers `INS-001` to `INS-020`: each wraps the `_doctor_check_*` helper that `bernstein doctor` calls (#5073). `BERNSTEIN_GOVERN_AUDIT_SENTINEL=1` adds a synthetic failure. The audit journals it when selected and dispatches notifications when configured and enabled (#5091) |
 | `commands/audit_cmd.py` | `bernstein audit verify`: one pass per integrity pillar; with an audit key, the read-only hash-tile pillar checks tiles against successfully authenticated segment bytes (#6548) |
 | `commands/trust_cmd.py` | `bernstein trust`: the one sanctioned writer of `.sdd/runtime/workspace_trust.json` |
@@ -33,4 +36,4 @@ The top-level `bernstein` command (`pyproject.toml` `[project.scripts]` maps it 
 
 Single files only, e.g. `uv run pytest tests/unit/test_agents_md_cmd.py -x -q`; most commands have a matching `test_<name>_cmd.py` under `tests/unit/`, and newer ones sit under `tests/unit/cli/`.
 
-<!-- Reviewed 2026-11-11 against main 535af7532; the notes above still hold. -->
+<!-- Reviewed 2026-12-14 against main b6a78d61f45f. -->
