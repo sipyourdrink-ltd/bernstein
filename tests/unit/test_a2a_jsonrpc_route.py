@@ -128,9 +128,9 @@ async def test_card_does_not_advertise_the_surface_when_disabled(
     from bernstein.core.routes import well_known
 
     well_known._reset_signing_keypair_for_tests(tmp_path / "k")
-    card = (await client.get("/.well-known/agent-card.json")).json()
-    assert "JSONRPC" not in card["supportedInterfaces"]
-    assert "additionalInterfaces" not in card
+    assert (await client.get("/.well-known/agent-card.json")).status_code == 404
+    manifest = (await client.get("/.well-known/agent.json")).json()
+    assert not manifest["supportedInterfaces"]
 
 
 # ---------------------------------------------------------------------------
@@ -139,25 +139,28 @@ async def test_card_does_not_advertise_the_surface_when_disabled(
 
 
 @pytest.mark.anyio
-async def test_card_served_identically_at_both_well_known_paths(client: AsyncClient, enabled_env: None) -> None:
+async def test_standard_card_and_legacy_manifest_have_distinct_typed_shapes(
+    client: AsyncClient, enabled_env: None
+) -> None:
     legacy = await client.get("/.well-known/agent.json")
     canonical = await client.get("/.well-known/agent-card.json")
     assert legacy.status_code == canonical.status_code == 200
-    assert legacy.content == canonical.content, "both paths must serve byte-identical signed bytes"
+    assert legacy.json()["protocolVersion"] == "bernstein-service/1.0"
+    assert canonical.json()["supportedInterfaces"][0]["protocolVersion"] == "1.0"
 
 
 @pytest.mark.anyio
 async def test_discovered_card_verifies_offline(client: AsyncClient, enabled_env: None) -> None:
     card = (await client.get("/.well-known/agent-card.json")).json()
-    signed = SignedCapabilityCard.from_dict(card["capabilityCard"])
+    signed = SignedCapabilityCard.from_dict(card["capabilities"]["extensions"][0]["params"]["capabilityCard"])
     assert verify_capability_card(signed) is True
 
 
 @pytest.mark.anyio
 async def test_tampered_card_fails_offline_verification(client: AsyncClient, enabled_env: None) -> None:
     card = (await client.get("/.well-known/agent-card.json")).json()
-    signed = SignedCapabilityCard.from_dict(card["capabilityCard"])
-    tampered = SignedCapabilityCard.from_dict(card["capabilityCard"])
+    signed = SignedCapabilityCard.from_dict(card["capabilities"]["extensions"][0]["params"]["capabilityCard"])
+    tampered = SignedCapabilityCard.from_dict(card["capabilities"]["extensions"][0]["params"]["capabilityCard"])
     object.__setattr__(tampered.card, "name", signed.card.name + "-evil")
     assert verify_capability_card(tampered) is False
 
@@ -165,12 +168,12 @@ async def test_tampered_card_fails_offline_verification(client: AsyncClient, ena
 @pytest.mark.anyio
 async def test_card_advertises_jsonrpc_binding_and_both_schemes(client: AsyncClient, enabled_env: None) -> None:
     card = (await client.get("/.well-known/agent-card.json")).json()
-    assert "JSONRPC" in card["supportedInterfaces"]
-    jsonrpc = [i for i in card["additionalInterfaces"] if i["transport"] == "JSONRPC"]
-    assert jsonrpc and jsonrpc[0]["url"].endswith("/a2a/v1")
-    scheme_types = {s["type"] for s in card["securitySchemes"]}
-    assert "apiKey" in scheme_types
-    assert "oauth2" in scheme_types
+    interface = card["supportedInterfaces"][0]
+    assert interface["protocolBinding"] == "JSONRPC"
+    assert interface["url"].endswith("/a2a/v1")
+    assert interface["protocolVersion"] == "1.0"
+    assert "apiKeySecurityScheme" in card["securitySchemes"]["a2a-api-key"]
+    assert "oauth2SecurityScheme" in card["securitySchemes"]["a2a-oauth2"]
 
 
 # ---------------------------------------------------------------------------

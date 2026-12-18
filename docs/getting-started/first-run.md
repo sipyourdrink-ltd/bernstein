@@ -19,22 +19,29 @@ If `bernstein --version` doesn't work yet, finish the [install page](install.md)
 
 This walkthrough uses a CLI coding agent; Bernstein also supports other adapter types. See the [adapter catalog](../adapters/index.md) for the other options.
 
-Install and sign in to one worker. For example, if your Claude account includes Claude Code access, run:
+To try Bernstein without a provider account, [run the local demo](#try-the-demo-first-no-api-key-needed).
+For your first project run, we recommend Claude Code. You can also use another
+supported coding assistant. Install and sign in to the one you choose.
 
 ```bash
 npm install -g @anthropic-ai/claude-code
 claude auth login
 ```
 
-Other worker installs:
+For Codex, use the following commands. The example configuration in Step 3
+uses Codex with an eligible account.
 
 ```bash
-npm install -g @openai/codex          # Codex CLI (OpenAI)
-npm install -g @google/gemini-cli     # Gemini CLI (Google)
-pip install aider-chat                # Aider (any provider)
+npm install -g @openai/codex
+codex login
 ```
 
-For Codex, run `codex login` to use your eligible account. API billing is a separate option: configure the provider key for the worker you selected. To try a local fixture without a provider account, see **Try the demo first** below.
+If you prefer a different worker, change `cli` and `model` in Step 3 to match it.
+
+- For Gemini CLI, run `npm install -g @google/gemini-cli`.
+- For Aider, run `pip install aider-chat`.
+
+For separate API billing, configure the provider key for the worker you selected.
 
 ---
 
@@ -57,6 +64,9 @@ Bernstein needs a git repo because each coding agent works in its own git worktr
 ```bash
 bernstein init
 ```
+
+Use `bernstein init --wizard` to choose the worker interactively. For Claude Code,
+set `cli: claude` and choose a `model` available in your Claude Code session.
 
 Expected output:
 
@@ -87,10 +97,16 @@ A minimal `bernstein.yaml` looks like:
 ```yaml
 goal: "Add a hello() function to src/greeting.py that returns Hello, world!"
 cli: codex                      # choose the worker you installed and signed in to
-model: gpt-5.4                  # use a model supported by the chosen worker
+model: gpt-6.2-sol              # use a model available in your signed-in Codex CLI
 internal_llm_provider: none     # leave optional internal LLM calls disabled
-budget: 5                       # run budget cap (numeric limit)
 ```
+
+Before running this example, open `codex` and use `/model` to confirm that the
+configured model is available to your account. Replace `model` with an available
+model ID if needed; see the [Codex model guide](https://developers.openai.com/codex/models/).
+Real worker calls consume your provider's quota or incur its charges. Bernstein's
+recorded spend can be incomplete for models without pricing metadata, so it is
+not a guarantee of a provider spending limit.
 
 `cli` selects the installed coding agent used for worker tasks. The separate
 `internal_llm_provider` setting configures Bernstein's internal LLM calls, such as
@@ -195,29 +211,47 @@ journal), and re-run `bernstein verify receipt` against the modified copy — it
 
 ## Try the demo first (no API key needed)
 
+> **Preview:** Windows native verification is still pending. The recorded
+> `UnicodeEncodeError` on legacy code-page consoles needs a native end-to-end
+> check; the Linux mock demo does not validate that platform. See the
+> [feature matrix](../reference/FEATURE_MATRIX.md) for the remaining limitations.
+
 If you do not have an API key or CLI agent set up, run the zero-config demo instead. It creates a
 temp Flask app with 4 intentional bugs and runs **mock** agents to fix them — no external provider
 calls.
 
 ```bash
-bernstein demo            # mock agents (about a minute)
-bernstein demo --dry-run  # preview the plan without spawning
-bernstein demo --real     # use real agents (requires an authenticated CLI agent)
+bernstein demo
 ```
+
+Use `bernstein demo --dry-run` to preview the plan without starting agents.
+Only use `bernstein demo --real` if you want to run an authenticated CLI
+agent and accept any provider charges.
 
 At the end of `bernstein demo`, copy the printed `cd <project-dir>`, `openssl`, `bernstein verify run`,
 and `bernstein verify receipt` commands to sign and verify your own demo run receipt offline.
 
+Summary and exit contract:
+
+- **Complete run (`done >= total` and `failed == 0`)**: the summary prints `Bugs fixed` in green,
+  shows `Fixed <done> bugs in <elapsed>.`, and exits `0`.
+- **Partial or failed run (`failed > 0` or `done < total`)**: the summary highlights `Bugs fixed` in
+  yellow (along with `Tasks failed` or `Task server: unreachable - counts unread` when applicable),
+  prints `Fixed <done> of <total> bugs in <elapsed> (<failed> unresolved).`, and exits non-zero.
+- **Audit-trail hints**: `bernstein audit verify --merkle-only` is suggested only when `.sdd/audit/`
+  contains `.jsonl` audit events and Merkle seal files; otherwise the summary tells you either to
+  seal existing `.jsonl` events (`bernstein audit seal` then `bernstein audit verify --merkle-only`)
+  or to enable auditing with `BERNSTEIN_AUDIT=1`.
+
 This is the fastest way to see the orchestrator move tasks through the lifecycle and produce an
 offline-verifiable receipt without configuring a provider.
 
-> **Preview.** Two known first-run failures: a cold run can exceed the task-server
-> readiness budget and exit 1 (tracked from
-> [#3825](https://github.com/sipyourdrink-ltd/bernstein/issues/3825)), and on a
-> Windows console using a legacy code page the command aborts with a
-> `UnicodeEncodeError` on the first `✓` it prints
-> ([#3901](https://github.com/sipyourdrink-ltd/bernstein/issues/3901)). A second
-> run on a warm cache starts in under a second.
+> **If startup times out:** a cold run can exceed the task-server readiness
+> budget and exit 1 (tracked from
+> [#3825](https://github.com/sipyourdrink-ltd/bernstein/issues/3825)). Read the
+> reported startup error and retry after any previous process has stopped.
+> If the failure repeats, inspect the logs before trying again; startup time
+> depends on the environment.
 
 ---
 
@@ -231,8 +265,10 @@ offline-verifiable receipt without configuring a provider.
 
 ### `No agents available`
 
-`bernstein doctor` shows every `Adapter:` row red. Install at least one CLI agent
-(Step 1) and run its login flow. Then:
+`bernstein doctor` shows every `Adapter:` row red, or `bernstein run` exits `1`
+before cost estimation or plan confirmation with `Error: No CLI agents found`
+(pointing to `bernstein demo`). Install at least one CLI agent (Step 1) and run
+its login flow (or run `bernstein demo` for simulated mock agents). Then:
 
 ```bash
 bernstein agents discover    # rescan agent-role catalogs

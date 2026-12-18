@@ -42,7 +42,9 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import tomllib
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -643,6 +645,39 @@ def _raise_for_unsupported_sandbox_profile(
     )
 
 
+def _promote_staged_skill(staging_dir: Path, install_dir: Path) -> None:
+    """Keep a recoverable copy until the staged directory is in place."""
+    if not install_dir.exists():
+        staging_dir.replace(install_dir)
+        return
+    if install_dir.is_symlink() or not install_dir.is_dir():
+        raise SkillLifecycleError(f"Expected a skill directory at {install_dir}")
+
+    backup = Path(tempfile.mkdtemp(prefix=".reinstall-", dir=install_dir.parent))
+    previous = backup / "previous"
+    try:
+        install_dir.replace(previous)
+        try:
+            staging_dir.replace(install_dir)
+        except OSError as exc:
+            try:
+                previous.replace(install_dir)
+            except OSError as restore_error:
+                raise SkillLifecycleError(
+                    f"Could not install {install_dir.name} ({exc}) or restore it ({restore_error}). "
+                    f"Previous version retained at {previous}"
+                ) from restore_error
+            raise
+        try:
+            shutil.rmtree(previous)
+        except OSError as exc:
+            logger.warning("Installed %s but could not clean up %s: %s", install_dir.name, previous, exc)
+    finally:
+        # Only remove an empty container. A failed restore must leave the prior copy intact.
+        with suppress(OSError):
+            backup.rmdir()
+
+
 def install_local(
     source: Path,
     *,
@@ -694,8 +729,7 @@ def install_local(
     # deleted: a name is only a directory name, never a path.
     install_dir = _skill_dir_in_root(dest_root, name, skill_name=name)
     # Stage into a sibling temp directory first so a previously working
-    # install is preserved if validation or copy fails. The final swap is
-    # atomic via Path.replace.
+    # install is preserved if validation or copy fails.
     staging_dir = _skill_dir_in_root(dest_root, f".{name}.tmp", skill_name=name)
     dest_root.mkdir(parents=True, exist_ok=True)
     if staging_dir.exists():
@@ -730,13 +764,14 @@ def install_local(
         digest = compute_skill_digest(staging_dir)
         if strict_lint:
             _raise_for_strict_lint_errors(staging_dir, skill_name=name)
+        try:
+            _promote_staged_skill(staging_dir, install_dir)
+        except OSError as exc:
+            raise SkillLifecycleError(f"{name}: could not promote staged skill: {exc}") from exc
     except Exception:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
 
-    if install_dir.exists():
-        shutil.rmtree(install_dir)
-    staging_dir.replace(install_dir)
     return InstallResult(name=name, install_dir=install_dir, digest=digest, changed=True)
 
 

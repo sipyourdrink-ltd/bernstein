@@ -465,6 +465,77 @@ def test_cli_gc_yes_deletes(repo_root: Path) -> None:
     assert not wt.exists()
 
 
+@pytest.mark.parametrize(
+    ("change", "force"),
+    [
+        ("untracked", False),
+        ("unmerged", False),
+        ("active", False),
+        ("recent-trace", False),
+        ("untracked", True),
+        ("unmerged", True),
+        ("active", True),
+    ],
+)
+def test_cli_gc_rechecks_after_confirmation(
+    repo_root: Path, monkeypatch: pytest.MonkeyPatch, change: str, force: bool
+) -> None:
+    """A real worktree can change while the operator considers the preview."""
+    import bernstein.cli.commands.worktrees_cmd as wt_cmd
+
+    sid = "changed-after-preview"
+    wt = _make_worktree_dir(repo_root, sid)
+    log = _audit_log(repo_root)
+    monkeypatch.setattr(wt_cmd, "_open_audit_log", lambda _root: log)
+
+    def confirm(_prompt: str, *, default: bool) -> bool:
+        assert default is False
+        if change in {"untracked", "unmerged"}:
+            (wt / "new-work.txt").write_text("keep this work\n")
+            if change == "unmerged":
+                subprocess.run(["git", "-C", str(wt), "add", "new-work.txt"], check=True)
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(wt),
+                        "-c",
+                        "user.email=test@bernstein",
+                        "-c",
+                        "user.name=test",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit",
+                        "-q",
+                        "-m",
+                        "new worker result",
+                    ],
+                    check=True,
+                )
+        else:
+            pid = os.getpid() if change == "active" else 999_999_998
+            _write_pid_record(repo_root, sid, pid=pid, task_id="resumed")
+            _write_trace(repo_root, sid)
+        return True
+
+    monkeypatch.setattr(wt_cmd.click, "confirm", confirm)
+    args = ["gc", "--workdir", str(repo_root), "--apply"]
+    if force:
+        args.append("--force-unsaved")
+    result = CliRunner().invoke(worktrees_group, args)
+
+    assert result.exit_code == 0, result.output
+    assert wt.exists(), "The preview must not authorize deleting newly changed work"
+    if change in {"untracked", "unmerged"}:
+        assert (wt / "new-work.txt").read_text() == "keep this work\n"
+    assert "Skipped" in result.output
+    event = log.query(event_type=WORKTREE_REAP_EVENT)[0]
+    assert event.details["reaped"] is False
+    assert event.details["forced"] is False
+    assert event.details["has_unsaved_work"] is (change in {"untracked", "unmerged"})
+    assert log.verify() == (True, [])
+
+
 def test_cli_gc_no_reapable(repo_root: Path) -> None:
     """When everything is active, ``gc`` is a no-op with friendly output."""
     sid = "live"
@@ -604,7 +675,7 @@ def test_run_gc_records_pre_deletion_head_and_dirty(repo_root: Path) -> None:
     row = _orphan_row(repo_root, sid)
     log = _audit_log(repo_root)
 
-    run_gc(repo_root, [row], dry_run=False, audit_log=log)
+    run_gc(repo_root, [row], dry_run=False, force_unsaved=True, audit_log=log)
 
     ev = log.query(event_type=WORKTREE_REAP_EVENT)[0]
     assert ev.details["head_sha"] == expected_head
@@ -677,7 +748,7 @@ def test_run_gc_corrupt_worktree_records_unknown_head(repo_root: Path) -> None:
     assert row.state is WorktreeState.CORRUPT
     log = _audit_log(repo_root)
 
-    run_gc(repo_root, [row], dry_run=False, audit_log=log)
+    run_gc(repo_root, [row], dry_run=False, force_unsaved=True, audit_log=log)
     assert not wt.exists()
 
     ev = log.query(event_type=WORKTREE_REAP_EVENT)[0]

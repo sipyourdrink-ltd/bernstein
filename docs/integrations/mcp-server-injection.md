@@ -1,11 +1,19 @@
 # MCP Server Injection
 
-A Bernstein plugin can inject Model Context Protocol (MCP) server
-definitions into every spawned agent's MCP config. The `provide_mcp_servers`
-plugin hook lets your distribution ship - for example - a Postgres MCP
-server, an internal-knowledge-base MCP, a credentials vault MCP, or a
-filesystem MCP scoped to the agent's worktree, **without** asking each
-operator to edit `bernstein.yaml`.
+A Bernstein plugin can supply Model Context Protocol (MCP) server
+definitions through the `provide_mcp_servers` collection hook. Collection,
+registry selection, adapter handoff and a client tool call are separate
+steps. A hook declaration alone does not establish all four.
+
+Source inspection on `91700f085f23008c59b14ca63c1f6c3377281ab3`
+found no production call to `collect_plugin_mcp_servers`; the ordinary
+orchestrator constructs its registry from an existing YAML catalog.
+Codex and Gemini accept the spawner's `mcp_config` argument without reading
+it. Pi explicitly ignores it and disables extension discovery. These paths
+do not currently prove task-supplied MCP delivery. The collection and mocked
+spawner tests exercise narrower contracts. Track consumer evidence in
+[#8367](https://github.com/sipyourdrink-ltd/bernstein/issues/8367);
+the HTTP catalog remains the separate #6456 / #7663 work below.
 
 This page covers the hook contract, the merge flow at spawn time,
 security considerations, and a worked example.
@@ -49,7 +57,11 @@ collection (`plugins/manager.py`).
 
 ---
 
-## What gets injected & when
+## Collection contract and spawn-time merge
+
+The following describes the helper calls required for collection and the
+existing spawn-time merge. The process-startup call shown in the first
+section is not wired into the ordinary orchestrator at the revision above.
 
 ```text
 Plugin loading (process startup)
@@ -161,11 +173,11 @@ version = "0.1.0"
 acme = "acme_fs:AcmeFilesystemPlugin"
 ```
 
-After `pip install acme-fs-plugin`, every agent spawn receives a merged
-config containing `mcpServers["acme__shared-fs"]` pointing at the
-filesystem MCP. A task whose description mentions "shared assets" gets
-the server auto-attached via `MCPRegistry.detect_servers()` keyword match
-even when the operator did not list it in `task.mcp_servers`.
+Installing this example registers the plugin entry point. To exercise the
+collection helper, explicitly collect into a test registry as shown below.
+After collection, a matching task can resolve
+`mcpServers["acme__shared-fs"]` in that registry. This is not evidence that
+the ordinary orchestrator collected it or that any adapter delivered it.
 
 ---
 
@@ -207,18 +219,18 @@ def test_plugin_servers_are_namespaced():
     assert "acme__shared-fs" in config["mcpServers"]
 ```
 
-### Integration check - observe the merged config
+### Integration check - follow one tool call
 
-Spawn one task in dry-run mode, then ripgrep the merged MCP config the
-spawner emitted into the worktree:
+For an already approved test server, record collection into the actual
+runtime registry, task selection, the concrete adapter's emitted native
+configuration and the client's observed `tools/call` result. Use a bounded
+read-only tool and synthetic data. A mocked adapter receiving a dictionary,
+a dry-run, or a matching string in a file stops short of this proof.
 
-```bash
-bernstein run --dry-run -t "use the shared fs"
-rg --no-heading "acme__shared-fs" .sdd/worktrees/*/mcp.json
-```
-
-A match confirms hook return → registration → keyword resolution →
-spawn-time write all line up.
+Report an unsupported adapter or missing runtime collection as a gap. Do
+not enable native extensions, change grants or add a shell to make the
+example pass. The [consumer checklist](agent-plugin-verification.md) keeps
+these observations separate from installing Bernstein into an outer host.
 
 ---
 

@@ -1,10 +1,35 @@
 # Worked examples
 
-The skill body stays host-neutral: every host ultimately shells out to the
-same `bernstein` CLI against the same install, so one Bernstein workspace
-serves every agent session that can run shell commands.
+The skill uses the tools actually exposed by its host. The local MCP bridge
+and the separate hosted read-only verifier are different interfaces. A host
+that already permits CLI execution can also use the local commands below.
 
-## End-to-end transcript
+## Read an existing result
+
+These are intended steps, not transcripts of a verified host installation:
+
+1. Discover the session's tools and record the client and server versions.
+2. For the local bridge, call `bernstein_status` with `detail: false`.
+   For an existing run, call `bernstein_run_status` with its exact `run_id`.
+3. For the hosted verifier, call `server_info`, then `verify_receipt` with
+   the public example or a receipt approved for that service.
+4. Report each observed response. An unavailable coordinator, absent tool
+   or unknown signer stays explicit. Do not start a job to manufacture
+   evidence for this read-only check.
+
+## Report and operations examples
+
+| Request | Bounded deliverable | Evidence to inspect |
+| --- | --- | --- |
+| Summarize an approved synthetic incident snapshot | A report citing the supplied observations and marking unknowns | Exact input digest, output artifact, acceptance checks and run receipt |
+| Check a supplied service inventory | A list of version mismatches and unknown states from the snapshot | Source references, reproducible comparisons and reviewer result |
+| Review an existing run | A status and receipt interpretation | Actual tool responses, run ID and the limits of signature/chain verification |
+
+The first two require the existing approval for that exact workflow.
+They do not inspect or change production services. A template, submitted
+run or output file alone is not evidence that the work passed acceptance.
+
+## Approved CLI example
 
 ```bash
 # 1. Submit
@@ -19,10 +44,11 @@ bernstein lineage verify run-2026-07-11-a1b2
 bernstein audit verify
 ```
 
-A goal is done when step 3 exits 0 twice. A non-zero `lineage verify`
-means the run journal is empty or tampered; a non-zero `audit verify`
-means the workspace audit chain does not check out. Surface either
-verbatim instead of summarising around it.
+This is an example, not a captured client run. Completion also requires
+the requested artifact and its acceptance checks. A non-zero verification
+exit means that invocation did not establish a valid result; retain the
+actual error and the unavailable checks. Do not infer tampering from an
+exit code alone.
 
 ## Host notes
 

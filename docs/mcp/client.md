@@ -70,6 +70,17 @@ manifest-digest context catch the subclass. The manifest digest is exposed on
 `session.manifest_digest` (a SHA-256 hex string). Validation can be disabled
 per server with `RemoteServerConfig(validate_capabilities=False)`.
 
+## When a tool reply fails
+
+A single `call_tool` invocation sends at most one `tools/call` request.
+The server may already have applied the action when the client sees a
+timeout or an HTTP error. Check the outcome on the server before calling
+the tool again. A JSON-RPC request ID alone cannot prevent duplicate actions.
+
+`RemoteServerConfig.retry_limit` still bounds total attempts for
+`initialize` and `tools/list`. Streaming calls have their own continuation
+policy below.
+
 ## Retry-with-continuation
 
 `call_tool_streaming` survives mid-stream drops. Chunks are produced by a

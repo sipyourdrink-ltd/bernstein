@@ -131,6 +131,8 @@ class AgentTrace:
     # entry is ``{"label", "content_sha256", "token_estimate", "char_count"}``
     # in prompt order. Empty when no receipt was captured.
     context_receipt: list[dict[str, Any]] = field(default_factory=list)
+    # Optional for traces created before adapter-call accounting.
+    model_call_id: str = ""
 
     @property
     def duration_s(self) -> float | None:
@@ -140,6 +142,8 @@ class AgentTrace:
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        if not self.model_call_id:
+            d.pop("model_call_id")
         return d
 
     @classmethod
@@ -160,6 +164,7 @@ class AgentTrace:
             task_snapshots=cast("list[dict[str, Any]]", d.get("task_snapshots", [])),
             settings_snapshot=cast("dict[str, Any]", d.get("settings_snapshot", {})),
             context_receipt=cast("list[dict[str, Any]]", d.get("context_receipt", [])),
+            model_call_id=d.get("model_call_id", ""),
         )
 
 
@@ -343,6 +348,58 @@ def _extract_file_hint(args: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _redact_trace_value(value: Any, field_name: str = "") -> Any:
+    """Redact each JSON value before encoding, keeping assignment context for secrets."""
+    if isinstance(value, dict):
+        cleaned = {}
+        for key, item in value.items():
+            clean_key = _redact_trace_value(key)
+            name = clean_key if isinstance(clean_key, str) else ""
+            cleaned[clean_key] = _redact_trace_value(item, name)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [_redact_trace_value(item, field_name) for item in value]
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return value
+
+    prefix = f"{field_name}: " if field_name else ""
+    text = f"{prefix}{value}"
+    safe_text = redact_sensitive_text(text)
+    if safe_text == text:
+        return value
+    return safe_text.removeprefix(prefix) if safe_text.startswith(prefix) else "[REDACTED]"
+
+
+def _omit_cross_field_redactions(payload: dict[str, Any]) -> None:
+    """Omit fields touched by residual sensitive text spanning JSON values."""
+    encoded = json.dumps(payload)
+    masked = redact_sensitive_text(encoded)
+    if masked == encoded:
+        return
+
+    # The masked text may have lost JSON delimiters. Compare boundaries with
+    # the original encoding and keep the fields wholly outside the changed span.
+    limit = min(len(encoded), len(masked))
+    start = 0
+    while start < limit and encoded[start] == masked[start]:
+        start += 1
+    suffix = 0
+    while suffix < limit - start and encoded[-suffix - 1] == masked[-suffix - 1]:
+        suffix += 1
+    stop = len(encoded) - suffix
+    offset = 1  # opening brace
+    for key, value in tuple(payload.items()):
+        end = offset + len(json.dumps({key: value})) - 2  # exclude the braces
+        if offset < stop and start < end:
+            del payload[key]
+        offset = end + len(", ")
+
+    # AgentTrace.from_dict requires these three fields even in a scrubbed record.
+    payload.setdefault("trace_id", "[REDACTED]")
+    payload.setdefault("session_id", "[REDACTED]")
+    payload.setdefault("task_ids", [])
+
+
 class TraceStore:
     """Read and write agent traces to .sdd/traces/.
 
@@ -400,10 +457,13 @@ class TraceStore:
                 # Single field, top-level, JSON-serialisable.  Doesn't
                 # collide with any existing ``AgentTrace`` field name.
                 payload["_rev"] = header["_rev"]
-        # Redact before any bytes reach either live trace location.  Both the
-        # direct lookup file and per-task JSONL therefore persist identical,
-        # credential-safe bytes.
-        data = redact_sensitive_text(json.dumps(payload))
+        # Keep the generated lookup key as structure. Every other field passes
+        # through the same redactor, including nested fields named trace_id.
+        clean_payload = _redact_trace_value(payload)
+        _omit_cross_field_redactions(clean_payload)
+        if isinstance(trace.trace_id, str) and re.fullmatch(r"[0-9a-f]{16}", trace.trace_id):
+            clean_payload["trace_id"] = trace.trace_id
+        data = json.dumps(clean_payload)
 
         # Write per-trace file (overwrites on update)
         self._path_for_trace(trace.trace_id).write_text(data + "\n")
@@ -436,6 +496,23 @@ class TraceStore:
             except (json.JSONDecodeError, KeyError):
                 continue
         return traces
+
+    def read_for_dispatch(self, task_id: str, session_id: str) -> AgentTrace | None:
+        """Recover the accepted attempt for this task and assigned session."""
+        if not task_id or Path(task_id).name != task_id:
+            return None
+        try:
+            return next(
+                (
+                    trace
+                    for trace in reversed(self.read_by_task(task_id))
+                    if trace.session_id == session_id and task_id in trace.task_ids
+                ),
+                None,
+            )
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            logger.warning("Could not read dispatch trace for task %s: %s", task_id, exc)
+            return None
 
     def read_by_trace_id(self, trace_id: str) -> AgentTrace | None:
         """Return a specific trace by trace_id.

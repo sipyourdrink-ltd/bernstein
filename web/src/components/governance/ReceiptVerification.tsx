@@ -1,6 +1,7 @@
 import { useMutation } from '@tanstack/react-query';
 import { useState, type DragEvent, type FormEvent } from 'react';
 import { api } from '@/lib/api';
+import { READ_ONLY_TITLE, useReadOnly } from '@/lib/readOnly';
 
 interface ReceiptVerdict {
   v: number;
@@ -34,6 +35,7 @@ async function verifyReceipt(file: File): Promise<ReceiptVerdict> {
 }
 
 export function ReceiptVerification() {
+  const readOnly = useReadOnly();
   const [file, setFile] = useState<File | null>(null);
   const [selectionError, setSelectionError] = useState('');
   const verification = useMutation({
@@ -57,7 +59,7 @@ export function ReceiptVerification() {
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (file && !verification.isPending) verification.mutate(file);
+    if (file && !verification.isPending && !readOnly) verification.mutate(file);
   }
 
   const verdict = verification.data;
@@ -65,7 +67,18 @@ export function ReceiptVerification() {
   return (
     <section aria-labelledby="receipt-verification-heading" className="space-y-3 rounded-md border border-border bg-card p-4">
       <h2 id="receipt-verification-heading" className="text-h3 text-foreground">Verify a receipt</h2>
+      {readOnly && (
+        <p role="note" className="text-body text-muted-foreground">
+          Receipt verification is disabled in the read-only demo.
+        </p>
+      )}
       <form onSubmit={submit} aria-busy={verification.isPending} className="flex flex-wrap items-end gap-3">
+        <fieldset
+          disabled={readOnly}
+          aria-disabled={readOnly || undefined}
+          title={readOnly ? READ_ONLY_TITLE : undefined}
+          className="m-0 flex min-w-0 flex-1 flex-wrap items-end gap-3 border-0 p-0 disabled:opacity-60"
+        >
         <label
           className="block min-w-0 max-w-full flex-1 space-y-1 rounded-md border border-dashed border-meta-foreground bg-background px-3 py-2 text-body text-foreground focus-within:ring-2 focus-within:ring-ring"
           onDragOver={(event) => event.preventDefault()}
@@ -98,6 +111,7 @@ export function ReceiptVerification() {
         >
           {verification.isError ? 'Retry verification' : 'Verify receipt'}
         </button>
+        </fieldset>
       </form>
       {selectionError && <p role="alert" className="text-body text-destructive">{selectionError}</p>}
       {verification.isPending && <p role="status" className="text-body text-muted-foreground">Verifying receipt...</p>}
