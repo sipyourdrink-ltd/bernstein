@@ -1435,7 +1435,7 @@ def _publish_subtask_update(bus: SSEBus, task: Task) -> None:
     # A notification failure must not hide an existing child or prevent the parent transition.
     try:
         bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}), tenant_id=task.tenant_id)
-    except Exception:
+    except Exception:  # intentional-broad-except: SSE is best effort after the child has been created
         logger.warning("Subtask update notification unavailable")
 
 
@@ -1504,7 +1504,7 @@ async def self_create_subtask(body: TaskSelfCreate, request: Request) -> TaskSel
             try:
                 subtask_count = store.count_subtasks(body.parent_task_id)
                 waiting = await store.wait_for_subtasks(body.parent_task_id, subtask_count)
-            except Exception:
+            except Exception:  # intentional-broad-except: report an uncertain parent wait without losing the child ID
                 wait_unconfirmed = True
             else:
                 _publish_subtask_update(sse_bus, waiting)
