@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -80,6 +82,9 @@ async def test_self_create_transitions_parent_to_waiting(client: AsyncClient) ->
     )
     assert resp.status_code == 201
 
+    assert "parent_wait_status" not in resp.json()
+    assert "parent_wait_message" not in resp.json()
+
     # Parent should now be waiting
     parent_resp = await client.get(f"/tasks/{parent['id']}")
     assert parent_resp.status_code == 200
@@ -119,7 +124,68 @@ async def test_self_create_multiple_subtasks(client: AsyncClient) -> None:
         )
         assert resp.status_code == 201
         assert resp.json()["parent_task_id"] == parent["id"]
+        assert "parent_wait_status" not in resp.json()
+        assert "parent_wait_message" not in resp.json()
 
     # All 3 subtasks + parent = 4 tasks total
     list_resp = await client.get("/tasks")
     assert len(list_resp.json()) == 4
+
+
+@pytest.mark.anyio
+async def test_self_create_keeps_child_when_parent_wait_is_unconfirmed(
+    client: AsyncClient, app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = await _create_parent(client)
+    assert (await client.post(f"/tasks/{parent['id']}/claim")).status_code == 200
+    wait = AsyncMock(side_effect=OSError("private storage detail"))
+    monkeypatch.setattr(app.state.store, "wait_for_subtasks", wait)
+
+    resp = await client.post(
+        "/tasks/self-create",
+        json={"parent_task_id": parent["id"], "title": "child", "description": "one piece"},
+    )
+
+    assert resp.status_code == 201
+    wait.assert_awaited_once_with(parent["id"], 1)
+    child = resp.json()
+    assert child["parent_wait_status"] == "unconfirmed"
+    assert "check the parent" in child["parent_wait_message"].lower()
+    assert "do not create" in child["parent_wait_message"].lower()
+    assert "private storage detail" not in resp.text
+    assert (await client.get(f"/tasks/{parent['id']}")).json()["status"] == "claimed"
+    saved = (await client.get(f"/tasks/{child['id']}")).json()
+    assert saved["parent_task_id"] == parent["id"]
+    assert saved["status"] == "open"
+    assert "parent_wait_status" not in saved
+    assert len((await client.get("/tasks")).json()) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failed_update", ["child", "parent"])
+async def test_self_create_notification_failure_does_not_change_parent_wait(
+    client: AsyncClient, app, monkeypatch: pytest.MonkeyPatch, failed_update: str
+) -> None:
+    parent = await _create_parent(client)
+    await client.post(f"/tasks/{parent['id']}/claim")
+    updates = []
+
+    def publish(event: str, data: str, **kwargs: object) -> None:
+        if event == "task_update":
+            who = "parent" if json.loads(data)["id"] == parent["id"] else "child"
+            updates.append(who)
+            if who == failed_update:
+                raise RuntimeError("notification unavailable")
+
+    monkeypatch.setattr(app.state.sse_bus, "publish", publish)
+
+    resp = await client.post(
+        "/tasks/self-create",
+        json={"parent_task_id": parent["id"], "title": "child", "description": "one piece"},
+    )
+
+    assert resp.status_code == 201
+    assert updates == ["child", "parent"]
+    assert "parent_wait_status" not in resp.json()
+    assert "parent_wait_message" not in resp.json()
+    assert (await client.get(f"/tasks/{parent['id']}")).json()["status"] == "waiting_for_subtasks"
