@@ -88,6 +88,14 @@ preserved for manual handling. Any git probe that cannot decide
 (timeout, missing ref) errs toward preserving the worktree - the guard
 only ever blocks deletion, it never deletes more.
 
+During apply, GC rechecks each selected path under its lock immediately
+before recording the removal decision. Edits, unmerged commits, or a
+resumed worker that appeared after the preview cause an audited skip.
+New worktrees created after the preview are never added to that selection.
+`--force-unsaved` can override the content veto, but cannot override an
+active worker or a fresh trace. This is a best-effort recheck: the GC lock
+coordinates GC runs, not arbitrary editors writing during removal.
+
 ## CLI
 
 ```text
@@ -163,7 +171,7 @@ The `details` payload records `state`, `task_id`, `path`, `size_bytes`,
 `age_seconds`, `last_trace_mtime`, `head_sha`, `dirty`, and
 `has_unsaved_work` (the classifier's veto). `reaped=true` records
 selection for removal before the attempt. `reaped=false` records an
-unsaved-work skip. `forced` records the force option for a selected
+unsaved-work or newly active-worktree skip. `forced` records the force option for a selected
 target. CLI apply records `dry_run=false`.
 
 **Pre-action fingerprint.** `head_sha` records the available Git HEAD
