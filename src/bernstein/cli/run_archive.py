@@ -200,6 +200,7 @@ def create_archive(
     total_size = 0
     with TemporaryDirectory(prefix=".archive-", dir=output_path.parent) as directory:
         staged = Path(directory) / "archive.zip"
+        staged.touch(mode=0o600, exist_ok=False)
         with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for file_path, name in members:
                 digests[name], size = _write_member(zf, file_path, name)

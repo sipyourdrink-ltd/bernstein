@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import zipfile
 from contextlib import suppress
 from pathlib import Path, PureWindowsPath
@@ -733,3 +734,16 @@ def test_the_anchor_read_is_a_single_authenticated_scan(tmp_path: Path) -> None:
     result = verify_archive(archive, audit_log=log)
 
     assert result.attestation == "anchored"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions")
+def test_archive_replacement_keeps_private_permissions(tmp_path: Path) -> None:
+    _populate_sdd(tmp_path)
+    output = tmp_path / "run.zip"
+    output.touch(mode=0o600)
+    previous = os.umask(0o022)
+    try:
+        create_archive(tmp_path, output)
+    finally:
+        os.umask(previous)
+    assert output.stat().st_mode & 0o777 == 0o600
