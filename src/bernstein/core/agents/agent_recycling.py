@@ -216,14 +216,24 @@ def _reap_completed_agent(orch: Any, session: AgentSession, completion_file: Pat
     # salvage merge that happens here is a recovery merge too, and a journal
     # that only saw two of the four salvage paths was reporting the other two
     # as "no merge happened" (#5271 review, F1).
+    call_id = getattr(session, "model_call_id", "")
+    outcome = (
+        orch._spawner.completion_marker_outcome(session, completion_file)
+        if isinstance(call_id, str) and call_id
+        else None
+    )
     _save_partial_work(
         orch._spawner,
         session,
         recorder=getattr(orch, "_recorder", None),
         reason="completed",
     )
+    remove_marker = outcome is None
     with contextlib.suppress(Exception):
-        orch._spawner.kill(session)
+        if outcome is None:
+            orch._spawner.kill(session)
+        else:
+            remove_marker = orch._spawner.kill_with_model_call_outcome(session, outcome)
     # Bug fix (2026-07-04): every forced-kill path must reap the session's
     # backgrounded heartbeat shell loop (see heartbeat.py's
     # _reap_session_heartbeat_loop / Defect-10), not just the two stall-kill
@@ -235,8 +245,9 @@ def _reap_completed_agent(orch: Any, session: AgentSession, completion_file: Pat
     orch._idle_shutdown_ts.pop(session.id, None)
     with contextlib.suppress(OSError):
         orch._signal_mgr.clear_signals(session.id)
-    with contextlib.suppress(OSError):
-        completion_file.unlink()
+    if remove_marker:
+        with contextlib.suppress(OSError):
+            completion_file.unlink()
     # Preserve the runner transcript/manifest BEFORE the worktree (and the
     # ``.sdd/runtime/<session_id>*.log`` inside it) is destroyed. D2 MiniMax
     # attempt-3 (2026-07-03): the manager completed cleanly, was reaped via

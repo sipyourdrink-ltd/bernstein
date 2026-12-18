@@ -1,4 +1,4 @@
-import { Command } from 'lucide-react';
+import { Command } from '@/components/icons';
 import { useGuiMeta } from '@/lib/guiMeta';
 
 export const MONITOR_BANNER_TITLE = 'Monitor-only mode';

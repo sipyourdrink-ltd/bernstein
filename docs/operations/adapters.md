@@ -16,6 +16,19 @@ unsupported multimodal attachments. MCP and scope-based budget flags need
 CLI-specific implementation. Its generated tests use mocked processes; the
 repository regression test also launches a local fake CLI with no network.
 
+## Selecting a Codex model
+
+Use `bernstein run --cli codex --model <model>` with an ID available to your
+account. In the interactive Codex CLI, use `/model` to check the choices.
+[Availability varies by sign-in method and workspace](https://learn.chatgpt.com/docs/models).
+
+For a Codex step in a Codex run, a concrete task model takes precedence
+over the role model. If neither is set, a run model replaces a Claude tier
+such as `sonnet` from a role template or a retry. This also applies on crash
+resume. Bernstein records the requested ID in the session and model-call
+ledger and passes it to `codex exec -m`. The provider decides which models
+and efforts it accepts.
+
 ## Checking adapter conformance
 
 `bernstein adapters check` answers one question:

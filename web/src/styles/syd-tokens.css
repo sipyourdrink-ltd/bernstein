@@ -1,0 +1,229 @@
+/* Sip Your Drink — Canonical Studio Design Tokens (v1).
+ * Source of truth: sipyourdrink-ltd/design (v1/tokens/syd-tokens.css).
+ * Rights holder: Alex Chernysh. Fonts: Source Serif 4, Inter, JetBrains Mono (SIL OFL 1.1).
+ * Icons: Phosphor Icons v2 (MIT, see v1/icons/phosphor.json). Zero emoji policy enforced.
+ */
+
+:root {
+  color-scheme: light dark;
+  --syd-page: #FFFFFF;
+  --syd-surface: #F5F7F9;
+  --syd-ink: #1F242B;
+  --syd-muted: #5E646B; /* 5.98:1 on #FFFFFF (WCAG AA) */
+  --syd-rule: #D5D8DB;
+  --syd-edge: #82878C;
+  --syd-focus: #1F242B;
+  --syd-on-accent: #FFFFFF;
+
+  /* Studio & product chromatic accents */
+  --syd-studio-fill: #676D74;
+  --syd-studio-tone: #5A6067;
+  --syd-studio-text-light: #575E67;
+  --syd-studio-text-dark: #969CA5;
+
+  --syd-bernstein-fill: #A05A41;
+  --syd-bernstein-tone: #914D34;
+  --syd-bernstein-text-light: #984526;
+  --syd-bernstein-text-dark: #D9876A;
+
+  --syd-regularcv-fill: #A64A0E;
+  --syd-regularcv-tone: #873A08;
+  --syd-regularcv-text-light: #A64A0E;
+  --syd-regularcv-text-dark: #E07B39;
+
+  --syd-patefona-fill: #8A5A2B;
+  --syd-patefona-tone: #6F461F;
+  --syd-patefona-text-light: #784B20;
+  --syd-patefona-text-dark: #D6A77A;
+
+  --syd-hireex-fill: #A85B1E;
+  --syd-hireex-tone: #7F4212;
+  --syd-hireex-text-light: #7F4212;
+  --syd-hireex-text-dark: #D9A441;
+
+  --syd-andantino-fill: #2A64D6;
+  --syd-andantino-tone: #1E4FB0;
+  --syd-andantino-text-light: #2457BD;
+  --syd-andantino-text-dark: #7FA6FF;
+
+  --syd-segue-fill: #1B7B5A;
+  --syd-segue-tone: #006D4E;
+  --syd-segue-text-light: #006B4C;
+  --syd-segue-text-dark: #49AD86;
+
+  --syd-bid-fill: #9B5678;
+  --syd-bid-tone: #8D4A6B;
+  --syd-bid-text-light: #92416C;
+  --syd-bid-text-dark: #D483AA;
+
+  --syd-glyphshift-fill: #6B64A5;
+  --syd-glyphshift-tone: #5F5796;
+  --syd-glyphshift-text-light: #5E539F;
+  --syd-glyphshift-text-dark: #9A92DE;
+
+  --syd-accent: #676D74;
+  --syd-accent-tone: #5A6067;
+  --syd-accent-text: #575E67;
+
+  /* Typography & rhythm */
+  --syd-font-serif: 'Source Serif 4', Georgia, serif;
+  --syd-font-sans: Inter, system-ui, sans-serif;
+  --syd-font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --syd-font-hebrew: 'Noto Sans Hebrew', Inter, sans-serif;
+  --syd-size-caption: 12px;
+  --syd-size-small: 14px;
+  --syd-size-body: 16px;
+  --syd-size-proof-long: 20px;
+  --syd-size-proof: 24px;
+  --syd-size-header-line: 30px;
+  --syd-size-title: 48px;
+  --syd-size-name: 88px;
+  --syd-leading-name: 1.05;
+  --syd-leading-title: 1.15;
+  --syd-leading-text: 1.5;
+  --syd-leading-mono: 1.45;
+
+  /* Geometry & motion */
+  --syd-radius-none: 0px;
+  --syd-radius-badge: 3px;
+  --syd-radius-control: 6px;
+  --syd-space-1: 4px;
+  --syd-space-2: 8px;
+  --syd-space-3: 12px;
+  --syd-space-4: 16px;
+  --syd-space-5: 24px;
+  --syd-space-6: 32px;
+  --syd-space-7: 48px;
+  --syd-space-8: 64px;
+  --syd-space-9: 96px;
+  --syd-hairline: 1px;
+  --syd-focus-width: 2px;
+  --syd-duration-fast: 120ms;
+  --syd-duration-base: 200ms;
+  --syd-ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --syd-page: #0D1117;
+    --syd-surface: #151A20;
+    --syd-ink: #E4E8ED;
+    --syd-muted: #A5ABB4; /* 8.19:1 on #0D1117 (WCAG AAA) */
+    --syd-rule: #33383F;
+    --syd-edge: #646970;
+    --syd-focus: #E4E8ED;
+    --syd-accent-text: #969CA5;
+  }
+}
+
+:root[data-theme="dark"] {
+  --syd-page: #0D1117;
+  --syd-surface: #151A20;
+  --syd-ink: #E4E8ED;
+  --syd-muted: #A5ABB4;
+  --syd-rule: #33383F;
+  --syd-edge: #646970;
+  --syd-focus: #E4E8ED;
+  --syd-accent-text: #969CA5;
+}
+
+:root[data-product="studio"] {
+  --syd-accent: #676D74;
+  --syd-accent-tone: #5A6067;
+  --syd-accent-text: #575E67;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-product="studio"]:not([data-theme="light"]) { --syd-accent-text: #969CA5; }
+}
+:root[data-product="studio"][data-theme="dark"] { --syd-accent-text: #969CA5; }
+
+:root[data-product="bernstein"] {
+  --syd-accent: #A05A41;
+  --syd-accent-tone: #914D34;
+  --syd-accent-text: #984526;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-product="bernstein"]:not([data-theme="light"]) { --syd-accent-text: #D9876A; }
+}
+:root[data-product="bernstein"][data-theme="dark"] { --syd-accent-text: #D9876A; }
+
+:root[data-product="regularcv"] {
+  --syd-accent: #A64A0E;
+  --syd-accent-tone: #873A08;
+  --syd-accent-text: #A64A0E;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-product="regularcv"]:not([data-theme="light"]) { --syd-accent-text: #E07B39; }
+}
+:root[data-product="regularcv"][data-theme="dark"] { --syd-accent-text: #E07B39; }
+
+:root[data-product="patefona"] {
+  --syd-accent: #8A5A2B;
+  --syd-accent-tone: #6F461F;
+  --syd-accent-text: #784B20;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-product="patefona"]:not([data-theme="light"]) { --syd-accent-text: #D6A77A; }
+}
+:root[data-product="patefona"][data-theme="dark"] { --syd-accent-text: #D6A77A; }
+
+:root[data-product="hireex"] {
+  --syd-accent: var(--syd-hireex-fill);
+  --syd-accent-tone: var(--syd-hireex-tone);
+  --syd-accent-text: var(--syd-hireex-text-light);
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-product="hireex"]:not([data-theme="light"]) { --syd-accent-text: var(--syd-hireex-text-dark); }
+}
+:root[data-product="hireex"][data-theme="dark"] { --syd-accent-text: var(--syd-hireex-text-dark); }
+
+:root[data-product="andantino"] {
+  --syd-accent: #2A64D6;
+  --syd-accent-tone: #1E4FB0;
+  --syd-accent-text: #2457BD;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-product="andantino"]:not([data-theme="light"]) { --syd-accent-text: #7FA6FF; }
+}
+:root[data-product="andantino"][data-theme="dark"] { --syd-accent-text: #7FA6FF; }
+
+:root[data-product="segue"] {
+  --syd-accent: #1B7B5A;
+  --syd-accent-tone: #006D4E;
+  --syd-accent-text: #006B4C;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-product="segue"]:not([data-theme="light"]) { --syd-accent-text: #49AD86; }
+}
+:root[data-product="segue"][data-theme="dark"] { --syd-accent-text: #49AD86; }
+
+:root[data-product="bid"] {
+  --syd-accent: #9B5678;
+  --syd-accent-tone: #8D4A6B;
+  --syd-accent-text: #92416C;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-product="bid"]:not([data-theme="light"]) { --syd-accent-text: #D483AA; }
+}
+:root[data-product="bid"][data-theme="dark"] { --syd-accent-text: #D483AA; }
+
+:root[data-product="glyphshift"] {
+  --syd-accent: #6B64A5;
+  --syd-accent-tone: #5F5796;
+  --syd-accent-text: #5E539F;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-product="glyphshift"]:not([data-theme="light"]) { --syd-accent-text: #9A92DE; }
+}
+:root[data-product="glyphshift"][data-theme="dark"] { --syd-accent-text: #9A92DE; }
+
+/* Inline Phosphor SVG alignment helper */
+.syd-icon {
+  display: inline-block;
+  vertical-align: -0.14em;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --syd-duration-fast: 0ms; --syd-duration-base: 0ms; }
+}
