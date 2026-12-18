@@ -143,7 +143,11 @@ user_id, scopes)`. Three issuers exist:
   record's stored `algorithm` using public key material only. Existing unexpired
   `HS256` credentials continue verifying until expiry (`BERNSTEIN_AUTH_JWT_SECRET`
   logs a deprecation warning and will be removed one minor release later).
-  Records are stored in `.sdd/auth/agent_identities/`.
+  Records are stored in `.sdd/auth/agent_identities/`. The published JWK
+  lets an offline verifier check the signature and evaluate signed claims
+  such as expiry. Only the issuing install can check current revocation,
+  suspension and the MAC-authenticated record that grants permissions and
+  task scope.
 - **Cluster nodes** - `ClusterAuthenticator.issue_node_token(node_id)`
   (`core/protocols/cluster/cluster_auth.py:70-93`); see
   [Cluster mode](cluster-mode.md).
@@ -440,6 +444,19 @@ Backing store: `core/identity/agent_jwt.py` (`AgentIdentityStore`) under
 `.sdd/auth/`. The store is created lazily on first request
 (`routes/identities.py:17-27`). Credentials are stored hashed; the API
 strips them before responses (`:82`).
+
+### Agent JWT signing keys
+
+With the env KMS adapter, the first signing store consumes the configured
+environment value and caches the signer in the process. Unsetting the variable
+afterwards leaves the signer active. A fork without exec inherits that memory.
+Supply the replacement key before creating a new store, or restart each process
+with the replacement value. Existing stores retain the key they loaded.
+Reissue active tokens after all verifiers have switched.
+
+With an HSM, bind the initialized identity store to the app so JWKS requests
+use its public key. A standalone router with no bound store may construct the
+configured HSM adapter on each JWKS request, including opening a vendor session.
 
 ### Authenticated identity records
 

@@ -1,7 +1,7 @@
 // Empty / loading / error placeholders for the Diff panel. Kept tiny and
 // presentational so the panel composition stays readable.
 
-import { AlertTriangle, GitCompare, Loader2, RefreshCcw } from 'lucide-react';
+import { AlertTriangle, GitCompare, Loader2, RefreshCcw } from '@/components/icons';
 
 import { cn } from '@/lib/utils';
 

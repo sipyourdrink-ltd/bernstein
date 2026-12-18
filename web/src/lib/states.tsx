@@ -3,6 +3,72 @@
 
 import type { MouseEventHandler, ReactNode } from 'react';
 import { cn } from '@/lib/utils';
+import { ApiError } from '@/lib/api';
+import { useConnectionLost } from '@/lib/connection';
+import { useReadOnly } from '@/lib/readOnly';
+
+/** True when a failed fetch means the item no longer exists (HTTP 404). */
+export function isGone(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404;
+}
+
+export const GONE_MESSAGE_DEMO = 'This item is gone \u2014 the demo board was reset.';
+export const GONE_MESSAGE = 'This item is gone \u2014 it no longer exists on the server.';
+
+/** Calm replacement for an error panel while the server is restarting. */
+export function ReconnectingState({ className }: { className?: string }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className={cn(
+        'flex flex-col items-start gap-1 rounded-md border border-border-subtle bg-surface-raised/50 p-6',
+        className,
+      )}
+    >
+      <div className="text-h3 text-foreground">Reconnecting…</div>
+      <p className="text-body text-muted-foreground">
+        The server is restarting. This view refreshes on its own.
+      </p>
+    </div>
+  );
+}
+
+/** Shown when a selected task / agent / approval / mission now returns 404. */
+export function GoneState({
+  onBack,
+  backLabel = 'Back to list',
+  className,
+}: {
+  onBack?: () => void;
+  backLabel?: string;
+  className?: string;
+}) {
+  const readOnly = useReadOnly();
+  return (
+    <div
+      role="status"
+      className={cn(
+        'flex flex-col items-start gap-3 rounded-md border border-border-subtle bg-surface-raised/50 p-6',
+        className,
+      )}
+    >
+      <div className="text-h3 text-foreground">{readOnly ? GONE_MESSAGE_DEMO : GONE_MESSAGE}</div>
+      {onBack && (
+        <button
+          type="button"
+          onClick={onBack}
+          className={cn(
+            'rounded-md border border-border bg-card px-3 py-1.5 text-body-md text-foreground hover:bg-secondary',
+            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background',
+          )}
+        >
+          {backLabel}
+        </button>
+      )}
+    </div>
+  );
+}
 
 type Action = { label: string; onClick: MouseEventHandler<HTMLButtonElement>; variant?: 'primary' | 'secondary' };
 
@@ -87,6 +153,9 @@ interface ErrorStateProps {
   retry?: () => void;
   helpHref?: string;
   className?: string;
+  /** Raw error: a 404 renders the "item is gone" state instead of a failure. */
+  error?: unknown;
+  onBack?: () => void;
 }
 
 export function ErrorState({
@@ -95,7 +164,12 @@ export function ErrorState({
   retry,
   helpHref,
   className,
+  error,
+  onBack,
 }: ErrorStateProps) {
+  const connectionLost = useConnectionLost();
+  if (connectionLost) return <ReconnectingState className={className} />;
+  if (isGone(error)) return <GoneState onBack={onBack} className={className} />;
   return (
     <div
       className={cn(

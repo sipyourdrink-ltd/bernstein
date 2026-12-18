@@ -180,7 +180,10 @@ def worker_handoff(worker: str, *, env: Mapping[str, str] | None = None) -> str:
     if worker == "mock":
         return ""
     if worker == "auto":
-        return "Set cli in bernstein.yaml to the worker you want to check, or keep auto for runtime routing."
+        return (
+            "We recommend Claude Code (cli: claude in bernstein.yaml). "
+            "You can also select another worker or keep auto for runtime routing."
+        )
     source = os.environ if env is None else env
     try:
         contract = ContractSpec.load(worker)

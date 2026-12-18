@@ -10,10 +10,19 @@ from bernstein.cli.commands.desktop_register_cmd import desktop_register_cmd
 from bernstein.core.substrate.host_registry import SERVER_ID
 
 
+def test_help_recommends_claude_code_and_keeps_other_hosts() -> None:
+    result = CliRunner().invoke(desktop_register_cmd, ["--help"])
+    assert result.exit_code == 0, result.output
+    assert "We recommend Claude Code for setup." in result.output
+    assert "--list to find other supported hosts" in " ".join(result.output.split())
+    assert result.output.index("--host claude-code") < result.output.index("--host claude-desktop")
+
+
 def test_list_shows_supported_and_stubbed() -> None:
     """``--list`` shows both supported hosts and at least one stub."""
     result = CliRunner().invoke(desktop_register_cmd, ["--list"])
     assert result.exit_code == 0, result.output
+    assert result.output.startswith("We recommend Claude Code for setup.")
     assert "claude-desktop" in result.output
     assert "claude-code" in result.output
     assert "cursor" in result.output
