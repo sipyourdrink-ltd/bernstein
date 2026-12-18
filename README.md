@@ -59,6 +59,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 `scripts/record_demo.sh` signs the receipt, joins the demo and verification clips and adjusts playback speed. If verification detects tampering, it returns `2` (`TAMPER DETECTED`).
 
 Both dashboards read the task API. In `bernstein live`, the two columns scroll independently.
+Large task diffs are capped at 2 MiB on complete UTF-8 characters, with truncation reported in the task API.
 
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
