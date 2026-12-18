@@ -49,6 +49,7 @@ import json
 import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import yaml
@@ -774,7 +775,12 @@ async def _capture_screenshot(page: Any, target: Path, *, timeout_ms: int) -> st
     """
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        await page.screenshot(path=str(target), full_page=True, timeout=timeout_ms)
+        with TemporaryDirectory(dir=target.parent) as directory:
+            staged = Path(directory) / target.name
+            await page.screenshot(path=str(staged), full_page=True, timeout=timeout_ms)
+            if not staged.is_file() or not staged.stat().st_size:
+                return None
+            staged.replace(target)
     except asyncio.CancelledError:
         # Propagate cancellation; a partial screenshot is not worth
         # masking the cancel.
