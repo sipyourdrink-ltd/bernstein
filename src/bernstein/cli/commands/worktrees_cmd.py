@@ -28,10 +28,12 @@ from rich.table import Table
 from bernstein.core.process_utils import is_process_alive
 from bernstein.core.worktrees.classifier import (
     GC_LOCK_RELPATH,
+    STALE_TRACE_AGE_S,
     WORKTREE_GC_LIFECYCLE_EVENT,
     WORKTREE_REAP_EVENT,
     ClassifiedWorktree,
     WorktreeState,
+    _classify_one,
     classify_worktrees,
     format_size,
     reap_worktree,
@@ -493,7 +495,8 @@ def run_gc(
 
     For every row, in order, *inside the GC lock*:
 
-    1. Capture the available Git HEAD and worktree status before removal.
+    1. Reclassify the selected path and preserve active or newly unsaved work.
+       Capture the available Git HEAD and worktree status before removal.
     2. Append one ``worktree.reap`` event to the HMAC-chained audit log
        (issue #1833). This is **fail-closed**: if the append raises (e.g.
        audit key permission error, full disk) the exception propagates and
@@ -536,7 +539,30 @@ def run_gc(
         for row in skipped or []:
             _append_reap_event(log, row, dry_run=dry_run, reaped=False, forced=False)
             _emit_worktree_gc(repo_root, row, dry_run, reaped=False)
-        for row in rows:
+        for selected in rows:
+            # The preview can be arbitrarily old after an operator prompt or
+            # while earlier targets are processed. Recheck only the approved
+            # paths under the lock; never expand the selection to new trees.
+            row = _classify_one(
+                selected.path,
+                repo_root=repo_root,
+                now=time.time(),
+                stale_trace_age_s=STALE_TRACE_AGE_S,
+            )
+            # A corrupt directory omits PID metadata from its classifier row.
+            # The live-PID veto still applies, including with force-unsaved.
+            live_corrupt = (
+                row.state is WorktreeState.CORRUPT and _worktree_removal_veto(repo_root, row) == "worker PID is alive"
+            )
+            # Force covers work already identified as unsaved in the selection,
+            # not edits made while the operator considered the preview.
+            force_selected = force_unsaved and selected.has_unsaved_work
+            if row.state is WorktreeState.ACTIVE or live_corrupt or (row.has_unsaved_work and not force_selected):
+                _append_reap_event(log, row, dry_run=dry_run, reaped=False, forced=False)
+                if on_progress is not None:
+                    on_progress(row, False)
+                _emit_worktree_gc(repo_root, row, dry_run, reaped=False)
+                continue
             # 1-2: fingerprint then record BEFORE any destruction. A raised
             # exception here aborts the sweep with the worktree intact.
             _append_reap_event(log, row, dry_run=dry_run, reaped=True, forced=force_unsaved)
