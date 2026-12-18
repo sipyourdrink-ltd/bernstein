@@ -228,8 +228,31 @@ Use `bernstein demo --dry-run` to preview the plan without starting agents.
 Only use `bernstein demo --real` if you want to run an authenticated CLI
 agent and accept any provider charges.
 
-At the end of `bernstein demo`, copy the printed `cd <project-dir>`, `openssl`, `bernstein verify run`,
-and `bernstein verify receipt` commands to sign and verify your own demo run receipt offline.
+### Local run with a verified result
+
+This recipe was checked with Bernstein 4.1.0 on macOS ARM64 and Python 3.12.
+Use an environment with Git and an OpenSSL CLI that supports Ed25519. For an
+isolated install of the same version, use `uv tool install 'bernstein==4.1.0'`.
+Confirm the active version with `bernstein --version`.
+
+1. Run `bernstein demo` from a scratch directory. Wait for exit code 0 and
+   `Bugs fixed 4 / 4`. If any task is unresolved, use the failure summary below
+   before continuing.
+2. Copy the printed `cd` command to enter the generated project. Run the
+   printed `openssl` commands to make a demo signing key and its public key.
+   Keep the private key local.
+3. Run the printed `bernstein verify run` command to write
+   `.sdd/runs/<run-id>/run-receipt.json`. Run the printed
+   `bernstein verify receipt` command with the public key. The check passes
+   when it exits 0 with `OK (provenance: pinned key)`.
+4. To hand off the result, send the receipt and share the trusted public key
+   through an independently verified channel. The recipient can run the same
+   receipt verification offline. If verification fails, treat the handoff as
+   incomplete.
+
+The demo has everything this recipe needs. For a separate exercise, see the
+[Yople catalog ZIP](https://github.com/sipyourdrink-ltd/yople/releases/tag/v1.7.0)
+or the [Roplu CLI wheel and offline kit](https://github.com/sipyourdrink-ltd/roplu/releases/tag/v0.2.0).
 
 Summary and exit contract:
 
