@@ -10,14 +10,17 @@ from __future__ import annotations
 import glob as _glob
 import hashlib
 import json
+import os
 import zipfile
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal
 
 import bernstein
 from bernstein.cli.run_names import render_name
+from bernstein.core.persistence.atomic_write import promote_atomic
 
 if TYPE_CHECKING:
     from bernstein.core.security.audit import AuditLog
@@ -159,7 +162,8 @@ def create_archive(
     """Create a ZIP archive of the requested run sections.
 
     The archive contains every matched file stored relative to *base_dir*,
-    plus a ``manifest.json`` at the archive root.
+    plus a ``manifest.json`` at the archive root. The destination is replaced
+    only after the complete archive is written.
 
     Args:
         base_dir: Project root directory.
@@ -177,7 +181,6 @@ def create_archive(
         The :class:`ArchiveManifest` written into the archive.
     """
     files = collect_archive_files(base_dir, sections)
-    total_size = sum(f.stat().st_size for f in files)
     chosen_sections = sections if sections is not None else list(ARCHIVE_SECTIONS)
     # One member name per file, computed once and used for BOTH the arcname and
     # the manifest key, so the two cannot drift apart. POSIX-style, because
@@ -185,11 +188,6 @@ def create_archive(
     # produce different member names and a different manifest depending on
     # which host wrote it, and an archive exists to be read somewhere else.
     members = [(f, f.relative_to(base_dir).as_posix()) for f in files]
-    # Hashed from the bytes actually written, keyed by the name they are written
-    # under, so the manifest describes the archive rather than the workspace it
-    # came from - the workspace is usually deleted immediately afterwards, which
-    # is the whole reason the archive exists.
-    digests = {name: _sha256_file(f) for f, name in members}
 
     # Attempt to read a run-id from .sdd/runtime/run_id, if present.
     run_id: str | None = None
@@ -197,23 +195,30 @@ def create_archive(
     if run_id_path.is_file():
         run_id = run_id_path.read_text(encoding="utf-8").strip() or None
 
-    manifest = ArchiveManifest(
-        created_at=datetime.now(UTC).isoformat(),
-        bernstein_version=bernstein.__version__,
-        run_id=run_id,
-        file_count=len(files),
-        total_size_bytes=total_size,
-        sections=sorted(chosen_sections),
-        files=digests,
-    )
-
-    # Serialised once: the bytes written are the bytes the anchor hashes.
-    manifest_bytes = (json.dumps(asdict(manifest), indent=2) + "\n").encode("utf-8")
-    with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for file_path, name in members:
-            zf.write(file_path, name)
-
-        zf.writestr("manifest.json", manifest_bytes)
+    created_at = datetime.now(UTC).isoformat()
+    digests: dict[str, str] = {}
+    total_size = 0
+    with TemporaryDirectory(prefix=".archive-", dir=output_path.parent) as directory:
+        staged = Path(directory) / "archive.zip"
+        with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for file_path, name in members:
+                digests[name], size = _write_member(zf, file_path, name)
+                total_size += size
+            manifest = ArchiveManifest(
+                created_at=created_at,
+                bernstein_version=bernstein.__version__,
+                run_id=run_id,
+                file_count=len(members),
+                total_size_bytes=total_size,
+                sections=sorted(chosen_sections),
+                files=digests,
+            )
+            # The same bytes go into the ZIP and the audit anchor.
+            manifest_bytes = (json.dumps(asdict(manifest), indent=2) + "\n").encode("utf-8")
+            zf.writestr("manifest.json", manifest_bytes)
+        with staged.open("r+b") as archive_file:
+            os.fsync(archive_file.fileno())
+        promote_atomic(staged, output_path)
 
     if audit_log is not None:
         digest = hashlib.sha256(manifest_bytes).hexdigest()
@@ -247,13 +252,18 @@ def manifest_digest(archive_path: Path) -> str:
         raise ArchiveManifestError(f"{archive_path} is not a readable archive: {exc}") from exc
 
 
-def _sha256_file(path: Path) -> str:
-    """sha256 hex of a file, read in chunks so a large trace store does not."""
+def _write_member(archive: zipfile.ZipFile, path: Path, name: str) -> tuple[str, int]:
+    """Copy a member and measure the exact streamed bytes."""
+    info = zipfile.ZipInfo.from_file(path, name)
+    info.compress_type = archive.compression
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(_HASH_CHUNK_BYTES), b""):
+    size = 0
+    with path.open("rb") as source, archive.open(info, "w", force_zip64=True) as member:
+        for chunk in iter(lambda: source.read(_HASH_CHUNK_BYTES), b""):
+            member.write(chunk)
             digest.update(chunk)
-    return digest.hexdigest()
+            size += len(chunk)
+    return digest.hexdigest(), size
 
 
 def read_archive_manifest(archive_path: Path) -> ArchiveManifest:
