@@ -260,7 +260,7 @@ Combineer lokale modellen en cloudmodellen in één uitvoering. `bernstein integ
 Kies bij Codex met `--model` een model dat voor je account beschikbaar is. Na afloop van een Codex-taak kan Bernstein de aantallen tokens uit het sessielogboek halen.
 
 ### voorbij de voorpagina
-<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:7eebb59cc15e" -->
 
 Alle diepgaande documentatie staat op de [documentatiesite](https://docs.bernstein.run/):
 
@@ -269,6 +269,7 @@ Alle diepgaande documentatie staat op de [documentatiesite](https://docs.bernste
 | [capabilities](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | de volledige lijst met mogelijkheden: MCP-servermodus, ondertekende agent-cards, sandbox-backends, artefact-sinks, wettelijke kaders |
 | [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
+| [MCP-server](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mcp/server.md) | lokale stdio en door de beheerder gehoste Streamable HTTP voor MCP `2026-07-28` en oudere clients; alleen-lezen verificatie van bewijsstukken via `mcp.bernstein.run`; vragen over de repository via [DeepWiki](https://deepwiki.com/sipyourdrink-ltd/bernstein) |
 | [who this is for](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | waar de waarde ligt en wanneer Bernstein het verkeerde gereedschap is |
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | declaratieve YAML-DAG's van agent- / commando- / lusknooppunten |
 | [web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | browserdashboard gebaseerd op dezelfde API als de TUI (taken aanmaken en bekijken) |

@@ -260,7 +260,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 Codex에서는 `--model`로 계정에서 사용할 수 있는 모델을 선택하세요. Codex 작업이 완료되면 Bernstein은 세션 로그에서 토큰 수를 가져올 수 있습니다.
 
 ### 표지 너머
-<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:7eebb59cc15e" -->
 
 깊이 들어가는 내용은 모두 [문서 사이트](https://docs.bernstein.run/)에 있다:
 
@@ -269,6 +269,7 @@ Codex에서는 `--model`로 계정에서 사용할 수 있는 모델을 선택�
 | [기능](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | 전체 기능 목록: MCP 서버 모드, 서명된 에이전트 카드, 샌드박스 백엔드, 아티팩트 싱크, 규제 대응 매핑 |
 | [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
+| [MCP 서버](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mcp/server.md) | MCP `2026-07-28` 및 기존 클라이언트용 로컬 stdio와 운영자가 호스팅하는 Streamable HTTP; `mcp.bernstein.run`의 읽기 전용 영수증 검증; 저장소 질문은 [DeepWiki](https://deepwiki.com/sipyourdrink-ltd/bernstein) 이용 |
 | [누구를 위한 것인가](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | 가치가 나오는 지점과 Bernstein이 맞지 않는 경우 |
 | [워크플로](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | 에이전트 / 커맨드 / 루프 노드로 이루어진 선언적 YAML DAG |
 | [웹 UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | TUI와 같은 API 위에서 도는 브라우저 대시보드 (작업 생성 및 검토) |

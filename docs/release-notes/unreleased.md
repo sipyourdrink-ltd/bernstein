@@ -1,5 +1,13 @@
 # Unreleased
 
+- The operator-hosted MCP Streamable HTTP transport now serves the
+  `2026-07-28` per-request protocol through the official Python SDK while
+  retaining legacy handshake clients. Modern discovery, identity/result
+  metadata and cache hints share the existing authentication, tool approval,
+  cost and audit handlers. Proxies must forward `MCP-Protocol-Version`,
+  `Mcp-Method` and `Mcp-Name`. Accepted notifications return HTTP 202;
+  unsupported standalone GET streams return HTTP 405.
+
 Changes merged to `main` that are not yet part of a tagged release. Each
 tagged release has its own page in this directory; this page carries what has
 landed since the newest one.

@@ -260,7 +260,7 @@ Kombinieren Sie lokale und Cloud-Modelle in einem Lauf. `bernstein integrations 
 Wähle bei Codex mit `--model` ein Modell, das für dein Konto verfügbar ist. Nach Abschluss einer Codex-Aufgabe kann Bernstein die Tokenzahlen aus dem Sitzungsprotokoll auslesen.
 
 ### hinter den Kulissen
-<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:7eebb59cc15e" -->
 
 Alle weiterführenden Details finden sich auf der [Dokumentations-Website](https://docs.bernstein.run/):
 
@@ -269,6 +269,7 @@ Alle weiterführenden Details finden sich auf der [Dokumentations-Website](https
 | [capabilities](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | vollständige Funktionsliste: MCP-Server-Modus, signierte Agent-Cards, Sandbox-Backends, Artefakt-Sinks, regulatorische Abbildungen |
 | [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
+| [MCP-Server](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mcp/server.md) | lokales stdio und vom Betreiber gehostetes Streamable HTTP für MCP `2026-07-28` und ältere Clients; schreibgeschützte Belegprüfung über `mcp.bernstein.run`; Fragen zum Repository über [DeepWiki](https://deepwiki.com/sipyourdrink-ltd/bernstein) |
 | [who this is for](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | wo der konkrete Nutzen liegt und wann Bernstein das falsche Werkzeug ist |
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | deklarative YAML-DAGs aus Agenten-, Befehls- und Schleifenknoten |
 | [web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | Browser-Dashboard auf Basis derselben API wie das TUI (Aufgaben erstellen und prüfen) |
