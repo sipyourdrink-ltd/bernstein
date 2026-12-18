@@ -34,9 +34,9 @@
       "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
       "id": 1,
       "options": { "colorMode": "value", "graphMode": "none", "justifyMode": "auto", "textMode": "auto", "reduceOptions": { "calcs": ["lastNotNull"] } },
-      "title": "Terminal Tasks",
+      "title": "Done + Failed",
       "type": "stat",
-      "targets": [{ "expr": "sum(bernstein_tasks_total{role=\"all\"})", "legendFormat": "total" }]
+      "targets": [{ "expr": "sum(bernstein_tasks_total{status=~\"done|failed\",role=\"all\"})", "legendFormat": "total" }]
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },

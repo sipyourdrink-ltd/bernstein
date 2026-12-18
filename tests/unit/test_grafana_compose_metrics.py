@@ -52,3 +52,6 @@ def test_compose_dashboard_task_totals_select_aggregate_series() -> None:
     ]
     assert task_selectors
     assert all('role="all"' in selector for selector in task_selectors)
+    total = next(panel for panel in dashboard["panels"] if panel["id"] == 1)
+    assert total["title"] == "Done + Failed"
+    assert total["targets"][0]["expr"] == 'sum(bernstein_tasks_total{status=~"done|failed",role="all"})'
