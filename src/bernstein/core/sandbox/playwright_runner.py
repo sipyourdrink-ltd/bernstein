@@ -622,15 +622,18 @@ class PlaywrightRunner:
             )
             status = "failed"
             error = f"{type(exc).__name__}: {exc}"
-        finally:
-            duration_ms = int((time.monotonic() - started_at) * 1000)
-
         screenshot_path: str | None = None
-        # Always screenshot on screenshot steps. On failures we also
-        # screenshot so the judge can diagnose what went wrong.
-        if step.type == "screenshot" or status == "failed":
+        requested_screenshot = step.type == "screenshot"
+        if requested_screenshot or status == "failed":
             file_name = step.name or f"step-{index:03d}-{step.type}.png"
-            screenshot_path = await _capture_screenshot(page, scenario_dir / file_name)
+            screenshot_path = await _capture_screenshot(
+                page,
+                scenario_dir / file_name,
+                timeout_ms=step.timeout_ms if requested_screenshot else DEFAULT_STEP_TIMEOUT_MS,
+            )
+            if requested_screenshot and screenshot_path is None:
+                status = "failed"
+                error = "Screenshot capture failed"
 
         return StepResult(
             index=index,
@@ -638,7 +641,7 @@ class PlaywrightRunner:
             status=status,
             error=error,
             screenshot_path=screenshot_path,
-            duration_ms=duration_ms,
+            duration_ms=int((time.monotonic() - started_at) * 1000),
         )
 
     async def _dispatch_step(self, *, page: Any, step: PlaywrightStep) -> None:
@@ -761,7 +764,7 @@ def _wire_capture(page: Any, result: ScenarioResult) -> None:
     page.on("requestfailed", _on_requestfailed)
 
 
-async def _capture_screenshot(page: Any, target: Path) -> str | None:
+async def _capture_screenshot(page: Any, target: Path, *, timeout_ms: int) -> str | None:
     """Capture a full-page screenshot.
 
     Returns:
@@ -769,9 +772,9 @@ async def _capture_screenshot(page: Any, target: Path) -> str | None:
         callers can distinguish a missing screenshot from a recorded one
         without treating an empty string as a valid path.
     """
-    target.parent.mkdir(parents=True, exist_ok=True)
     try:
-        await page.screenshot(path=str(target), full_page=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        await page.screenshot(path=str(target), full_page=True, timeout=timeout_ms)
     except asyncio.CancelledError:
         # Propagate cancellation; a partial screenshot is not worth
         # masking the cancel.
