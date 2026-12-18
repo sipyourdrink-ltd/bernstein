@@ -4,6 +4,38 @@ Operator-facing notes on Bernstein's CI workflows. Focused on the
 matrix policy and the failure-class interventions; for the per-step
 documentation read the inline comments in `.github/workflows/ci.yml`.
 
+## Carry branches and operator actions
+
+The manual run-cleanup workflow denies a dispatch on any `fleet/carry-*`
+branch before assigning the self-hosted runner. Dependabot auto-merge
+also denies a pull request from that branch family before obtaining its
+write permissions. An eligible Dependabot update still follows the existing
+identity, draft and update-type checks.
+
+For a manual major or minor release from a carry branch, the hosted preview
+checks CI on the exact dispatch SHA and calculates the proposed version and
+changelog with read-only permissions. Select `dry_run` to receive the plan.
+A request to open a version bump PR from that branch fails after the checks.
+The release workflow uses its existing automation environment for authorized refs.
+
+The [analysis publication plan](carry-analysis-publication.md) lists the checks
+and reports that must remain available during the migration.
+
+## Carry publication preflight
+
+`scripts/verify_carry_head.py WORKTREE MAIN ORIGINAL HEAD` checks exact
+40-character commit SHAs before a future carry publisher creates or updates
+an upstream ref. MAIN must be the publisher-verified current upstream main;
+ORIGINAL pins the original contributor head; HEAD pins the reviewed commit.
+Both source commits must be ancestors of HEAD, and HEAD's complete `.github`
+tree must exactly match MAIN, with `.github` stored as a directory entry
+(mode `040000`). Git replacement objects are disabled.
+
+This is a standalone preflight, not an installed publisher or a workflow
+gate. No current workflow invokes it. A future publisher must invoke this
+trusted-main script and bind the successful check and review to the exact
+SHA it pushes; this utility alone grants no publishing or merge authority.
+
 ## Landed merge-group release dispatch
 
 The privileged post-CI release route accepts a successful queue-group run
@@ -13,6 +45,15 @@ requires a same-repository push or manual dispatch; failure handlers apply
 the same repository/event boundary. Speculative queue commits cannot enter
 the privileged release route. Existing release environments and approvals
 remain required.
+
+## Trusted-main release checkout
+
+Release, SBOM and tunnel workflows resolve their effective checkout ref in
+a read-only job before privileged jobs start. The reusable resolver rejects
+carry ref names, resolves the requested commit through GitHub, and requires
+that exact SHA to be in current main history. Callers pin checkout to the
+returned SHA. Tags and manual ref inputs outside main fail closed. Existing
+release environments, approval gates and publish dependencies still apply.
 
 ## TL;DR
 

@@ -26,6 +26,7 @@ jobs:
     # the User-Agent on the API call. Validate both the bot type and the
     # immutable Dependabot user id (49699333). See zizmor `bot-conditions`.
     if: >-
+      !startsWith(github.event.pull_request.head.ref, 'fleet/carry-') &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       github.event.pull_request.user.id == 49699333 &&
       github.event.pull_request.user.type == 'Bot'

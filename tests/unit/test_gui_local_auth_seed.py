@@ -524,12 +524,22 @@ def test_serve_loopback_refuses_and_rotates_unsafe_token_file(tmp_path: Path, mo
         # Case 3: foreign owner uid must be refused and rotated cleanly.
         persist_run_auth_token(tmp_path, "foreign-owner-token")
         foreign_uid = token_path.stat().st_uid + 1
-        monkeypatch.setattr(os, "getuid", lambda: foreign_uid)
+        # Only the run-token reader sees an owner mismatch. Other startup
+        # checks, including signing-key custody, must see the real uid.
+        from types import SimpleNamespace
+
+        from bernstein.core import run_auth_token
+
+        token_os = SimpleNamespace(**vars(os))
+        token_os.getuid = lambda: foreign_uid
+        monkeypatch.setattr(run_auth_token, "os", token_os)
         res_uid = CliRunner().invoke(gui_cli.serve, ["--no-open", "--host", "127.0.0.1", "--port", "8052"])
         assert res_uid.exit_code == 0, res_uid.output
         rotated = os.environ.pop("BERNSTEIN_AUTH_TOKEN", "")
         assert rotated
         assert rotated != "foreign-owner-token"
+        assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+        assert token_path.read_text(encoding="utf-8").strip() == rotated
 
 
 def test_loopback_host_403_names_allowed_hosts_and_allowlist_works(

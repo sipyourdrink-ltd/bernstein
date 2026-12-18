@@ -160,7 +160,7 @@ export function TaskDiffPanel({ taskId, active = true, className }: TaskDiffPane
       role="region"
       aria-label="Task diff"
       className={cn(
-        'relative flex h-[min(60vh,540px)] min-h-[300px] flex-col overflow-hidden rounded-md border border-border-subtle bg-card',
+        'relative flex min-w-0 flex-col overflow-hidden rounded-md border border-border-subtle bg-card',
         className,
       )}
     >
@@ -184,9 +184,9 @@ export function TaskDiffPanel({ taskId, active = true, className }: TaskDiffPane
         onDownload={handleDownload}
         disableActions={!data?.unified}
       />
-      <div className="relative flex min-h-0 flex-1">
+      <div className="relative flex h-[min(48vh,460px)] min-h-48 min-w-0 [container:diff-panel/inline-size]">
         {isLoading ? (
-          <DiffLoadingState className="flex-1" />
+          <DiffLoadingState className="flex-1 justify-start overflow-y-auto px-4 py-4" />
         ) : hasError ? (
           <DiffErrorState
             className="flex-1"
@@ -198,7 +198,7 @@ export function TaskDiffPanel({ taskId, active = true, className }: TaskDiffPane
         ) : (
           <>
             <aside
-              className="hidden w-[34%] min-w-[180px] max-w-[280px] shrink-0 border-r border-border-subtle bg-card md:flex md:flex-col"
+              className="hidden w-[34%] min-w-[180px] max-w-[280px] shrink-0 flex-col border-r border-border-subtle bg-card md:[@container_diff-panel_(min-width:410px)]:flex"
               aria-label="Files in this diff"
             >
               <DiffFileList

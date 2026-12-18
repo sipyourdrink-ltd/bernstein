@@ -8,7 +8,7 @@ search:
 Bernstein ships a large surface of CLI commands registered in `cli/main.py`. This page is the single-source reference for every flag on every visible command. For driving Bernstein from a script, also read [`cli/task-lifecycle.md`](cli/task-lifecycle.md) and [`cli/replay.md`](cli/replay.md).
 
 > **Find a command fast:** `Ctrl-F` for the command name. Every entry below cites its source as `cli/<file>:<line>`.
-> **Get rich help in the terminal:** `bernstein --help` (root rich-formatted help) and `bernstein help-all` (the same, exhaustive). Per-command help: `bernstein <command> --help` works on every visible command and group.
+> **Get help in the terminal:** `bernstein --help` shows the root command summary and its top-level options. `bernstein help-all` currently prints the same root help; it is not an exhaustive command or flag reference. Use `bernstein <command> --help` for a command or group, then repeat for a nested subcommand (for example, `bernstein receipt verify --help`).
 
 ---
 
@@ -48,7 +48,7 @@ Bernstein ships a large surface of CLI commands registered in `cli/main.py`. Thi
 | `--auto-pr` | off | Auto-open a GitHub PR when all tasks complete. |
 | `--activity-log [PATH]` | off | Write activity to a log file. Default path `.sdd/logs/activity.log`. |
 
-The hidden flags (`--evolve`, `--max-cycles`, `--interval`, `--github`, `--headless`, `--yes`) are visible via `--help-all` and via `bernstein --evolve --help` once you know they exist.
+The root `--help` output is not a complete inventory of nested or hidden options. Check the relevant command's `--help` output for its current flags; this reference page documents the intended command surface.
 
 Any global flag may also be set via `bernstein.yaml` (e.g. `budget: 5.00`); the CLI flag wins on conflict.
 
@@ -392,7 +392,7 @@ hand-assembled as a request with a bearer header.
 | `bernstein runs report` | Classified outcomes from the run ledger. | `cli/commands/runs_cmd.py:50` |
 | `bernstein runs scorecard RUN_ID` | Build or verify one run's scorecard. | `cli/commands/runs_cmd.py:171` |
 | `bernstein runs helpers RUN_ID` | Agent-written helpers captured for a run. | `cli/commands/runs_cmd.py` |
-| `bernstein report commits` | Per-run git diff stats. | `cli/commands/status_cmd.py:1232` |
+| `bernstein report commits` | Per-run git diff stats. The table follows the terminal width and writes no colour when redirected; `--json` gives the same totals. | `cli/commands/status_cmd.py:1232` |
 | `bernstein report` | Print a run summary in Markdown. | `cli/commands/report_cmd.py:17` |
 | `bernstein slo` | SLO dashboard. | `cli/slo_cmd.py:191` |
 | `bernstein trace TASK_ID` | Step-by-step trace. | `cli/commands/advanced_cmd.py:666` |
@@ -409,7 +409,7 @@ which commits changed the file.
 | Argument / flag | Default | Meaning |
 |---|---|---|
 | `FILE_PATH` | required | File path to match against archived tasks' recorded `owned_files`. |
-| `--limit N` | `10` | Maximum number of matching tasks to show. |
+| `--limit N` | `10` | Maximum number of matching tasks to show, newest first. `0` shows none (an empty table message, or `"tasks": []` with `--json`). A negative value is a usage error. |
 | `--workdir PATH` | `.` | Project root containing `.sdd/archive/tasks.jsonl`. |
 | `--json` | off | Print an object with the normalized `file` path and matching `tasks` array. |
 
@@ -468,6 +468,10 @@ A subcommand group; defaults to `bernstein logs tail`.
 
 `bernstein logs` (no subcommand) is equivalent to `bernstein logs tail`.
 
+`--lines N` (default 50) prints the last N stored lines first. `--lines 0`
+prints no stored line; with `--follow`, only lines appended after following
+starts are printed. A negative count is a usage error.
+
 #### `bernstein recap`
 
 | Flag | Default | Meaning |
@@ -517,7 +521,7 @@ These commands answer different questions:
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--since DURATION` | all | Only include runs started in the last DURATION (`45m`, `6h`, `2d`). |
+| `--since DURATION` | all | Only include runs started in the last DURATION (`45m`, `6h`, `2d`; a bare number is seconds). A malformed, non-finite (`nan`, `inf`) or negative duration is a usage error that names `--since`. |
 | `--workdir PATH` | `.` | Project root. |
 | `--json` | off | Emit stable machine-readable rows instead of the table. |
 
@@ -947,7 +951,7 @@ digest. (`cli/commands/skill_cmd.py`.)
 |---|---|
 | `list` | List all versioned prompts and their active versions. |
 | `show NAME` | Show all versions of a prompt with their metrics. |
-| `compare NAME V1 V2` | Compare metrics between two prompt versions. |
+| `compare NAME V1 V2` | Compare metrics between two prompt versions. `--json` writes one JSON object, unwrapped at any terminal width, with the prompt name exactly as stored. |
 | `promote NAME VERSION` | Promote a specific version to active. |
 | `ab-start NAME A B` | Start an A/B test between two prompt versions. |
 | `ab-stop NAME` | Stop an active A/B test without promoting either version. |
@@ -1861,6 +1865,8 @@ Experimental voice control (see [`operations/voice-control.md`](../operations/vo
 
 Use `bernstein explain [COMMAND_NAME]` to see examples, tips, and related
 commands. For example, `bernstein explain run` shows ways to start a run.
+Each example is printed whole on its own line, with its description under it,
+so a narrow terminal wraps it and redirected output keeps the full command.
 
 Run `bernstein explain` to list the commands with detailed help, or
 `bernstein explain --help` for usage.

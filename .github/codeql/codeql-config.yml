@@ -16,3 +16,8 @@ paths-ignore:
   - "tests/**"
   - "docs/**"
   - "benchmarks/**"
+  # Vendored byte for byte from sipyourdrink-ltd/design and pinned by hash in
+  # design.lock.json. Its emoji pattern spells astral code points as \U escapes,
+  # which py/overly-large-range reads as the range U+FFFD-U+FFFD; Python's `re`
+  # matches them correctly. A fix belongs upstream, then `tools/sync_design.py --sync`.
+  - "tools/sync_design.py"

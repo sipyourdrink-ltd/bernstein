@@ -747,10 +747,10 @@ def _resolve_or_error(request: Request) -> str | JSONResponse:
     """Resolve effective tenant or translate refusal into a JSONResponse."""
     try:
         return resolve_request_effective_tenant(request)
-    except PermissionError as exc:
-        return JSONResponse(status_code=403, content={"detail": str(exc)})
-    except LookupError as exc:
-        return JSONResponse(status_code=404, content={"detail": str(exc)})
+    except PermissionError:
+        return JSONResponse(status_code=403, content={"detail": "Tenant access denied"})
+    except LookupError:
+        return JSONResponse(status_code=404, content={"detail": "Tenant not found"})
 
 
 def _session_not_found_response(path: str, session_id: str) -> JSONResponse:

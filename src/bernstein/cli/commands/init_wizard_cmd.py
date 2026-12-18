@@ -176,9 +176,10 @@ def init_wizard_cmd(target_dir: str, non_interactive: bool) -> None:
             default=5.0,
         )
 
+        console.print("  We recommend Claude Code. You can also use another supported coding assistant.")
         adapter = click.prompt(
             "  Preferred adapter",
-            type=click.Choice(["auto", "claude", "codex", "gemini"]),
+            type=click.Choice(["claude", "codex", "gemini", "auto"]),
             default="auto",
         )
 

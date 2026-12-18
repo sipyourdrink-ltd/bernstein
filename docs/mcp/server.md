@@ -139,9 +139,14 @@ tests below are proposals, not implemented or reported as passing:
 
 A hosted, read-only instance of the streamable transport is served at
 `https://mcp.bernstein.run/mcp`; it verifies run receipts and lists the
-shipped presets and adapters without installing anything. Connect with
-`claude mcp add --transport http bernstein https://mcp.bernstein.run/mcp`;
-nothing is stored and no secret is needed. The same verifier is also served as a form at `https://mcp.bernstein.run/verify`.
+shipped presets and adapters without installing anything. We recommend Claude
+Code for setup. You can also use another MCP client that supports Streamable HTTP.
+
+```bash
+claude mcp add --transport http bernstein https://mcp.bernstein.run/mcp
+```
+
+Nothing is stored and no secret is needed. The same verifier is also served as a form at `https://mcp.bernstein.run/verify`.
 
 The streamable HTTP transport binds to loopback by default. Binding to a
 public interface requires a bearer token (see Auth) and is otherwise refused

@@ -66,11 +66,21 @@ def test_gui_meta_ignores_stale_or_invalid_spawner_pid(tmp_path: Path) -> None:
     assert client.get("/api/v1/gui-meta", headers=_AUTH_HEADERS).json()["runner_active"] is False
 
 
-def test_gui_meta_readonly_forces_runner_inactive(tmp_path: Path) -> None:
+def test_gui_meta_readonly_keeps_truthful_runner_detection(tmp_path: Path) -> None:
     app = _build_full_app(tmp_path, readonly=True)
+    client = TestClient(app)
+    meta = client.get("/api/v1/gui-meta", headers=_AUTH_HEADERS).json()
+    assert meta["readonly"] is True
+    assert meta["runner_active"] is False
+
     runtime_dir = tmp_path / ".sdd" / "runtime"
     runtime_dir.mkdir(parents=True, exist_ok=True)
     (runtime_dir / "spawner.pid").write_text(str(os.getpid()), encoding="utf-8")
+    meta = client.get("/api/v1/gui-meta", headers=_AUTH_HEADERS).json()
+    assert meta["readonly"] is True
+    assert meta["runner_active"] is True
 
-    client = TestClient(app)
-    assert client.get("/api/v1/gui-meta", headers=_AUTH_HEADERS).json()["runner_active"] is False
+
+def test_gui_meta_reports_readonly_false_by_default(tmp_path: Path) -> None:
+    client = TestClient(_build_full_app(tmp_path))
+    assert client.get("/api/v1/gui-meta", headers=_AUTH_HEADERS).json()["readonly"] is False

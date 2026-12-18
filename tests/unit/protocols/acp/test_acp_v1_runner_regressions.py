@@ -120,6 +120,19 @@ def test_real_cli_adapter_cancel_reaps_grandchild_and_spawn_is_nonblocking(
         f"#!/bin/sh\nsleep 30 &\necho $! > {gc_claude}\nwait\n",
     )
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("BERNSTEIN_GEMINI_BINARY", str(bin_dir / "gemini"))
+
+    probing = threading.Event()
+    real_probe = CLIAdapter._probe_fast_exit
+
+    def observe_probe(adapter: CLIAdapter, *args: Any, **kwargs: Any) -> None:
+        probing.set()
+        try:
+            real_probe(adapter, *args, **kwargs)
+        finally:
+            probing.clear()
+
+    monkeypatch.setattr(CLIAdapter, "_probe_fast_exit", observe_probe)
 
     for cli_name, gc_file in (("gemini", gc_gemini), ("claude", gc_claude)):
         ws = tmp_path / f"ws_{cli_name}"
@@ -151,18 +164,25 @@ def test_real_cli_adapter_cancel_reaps_grandchild_and_spawn_is_nonblocking(
                 )
             )
 
-            t0 = time.monotonic()
-            for _ in range(40):
-                if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip():
-                    gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
-                    break
-                await asyncio.sleep(0.05)
-            elapsed_to_observe = time.monotonic() - t0
-            assert elapsed_to_observe < 2.0, f"Event loop blocked during {cname}.spawn(): {elapsed_to_observe:.2f}s"
-            assert gc_pid is not None and _pid_alive(gc_pid)
-
-            await srv.registry.dispatch(ACPRequestContext("session/cancel", None), {"sessionId": sid})
-            resp = await asyncio.wait_for(prompt_task, timeout=3.0)
+            # Keep the 2 s bound on loop progress throughout spawn. Give the shim
+            # a separate deadline, and require cancellation during the real probe.
+            tick = time.monotonic()
+            try:
+                async with asyncio.timeout(10.0):
+                    while gc_pid is None:
+                        await asyncio.sleep(0.05)
+                        now = time.monotonic()
+                        assert now - tick < 2.0, f"Event loop blocked during {cname}.spawn(): {now - tick:.2f}s"
+                        tick = now
+                        if probing.is_set() and pid_file.is_file():
+                            contents = pid_file.read_text(encoding="utf-8").strip()
+                            if contents:
+                                gc_pid = int(contents)
+                assert gc_pid is not None and _pid_alive(gc_pid)
+                assert probing.is_set(), f"{cname}.spawn() must still be in its fast-exit probe"
+            finally:
+                await srv.registry.dispatch(ACPRequestContext("session/cancel", None), {"sessionId": sid})
+                resp = await asyncio.wait_for(prompt_task, timeout=3.0)
             assert resp["stopReason"] == "cancelled"
 
         try:
