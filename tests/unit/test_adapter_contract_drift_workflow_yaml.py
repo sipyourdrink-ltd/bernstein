@@ -156,6 +156,41 @@ def test_npm_matrix_contracts_match_the_locked_packages() -> None:
     assert contracted == set(dependencies)
 
 
+@pytest.mark.parametrize("adapter", ["claude", "charm"])
+def test_renovate_tracks_the_contract_with_its_npm_pin(adapter: str) -> None:
+    config = json.loads((REPO_ROOT / "renovate.json").read_text(encoding="utf-8"))
+    contract = f"tests/contract/contracts/{adapter}.yaml"
+    manifest = ".github/adapter-clis/package.json"
+    content = (REPO_ROOT / contract).read_text(encoding="utf-8")
+    package, _, version = yaml.safe_load(content)["install"]["spec"].rpartition("@")
+    assert json.loads((REPO_ROOT / manifest).read_text(encoding="utf-8"))["dependencies"][package] == version
+
+    managers = [
+        manager
+        for manager in config["customManagers"]
+        if any(re.search(pattern[1:-1], contract) for pattern in manager["managerFilePatterns"])
+    ]
+    assert len(managers) == 1
+    manager = managers[0]
+    # The recommended preset skips tests/. Only the regex manager opts these contracts in.
+    assert config["regex"]["ignorePaths"] == []
+    assert contract in config["regex"]["includePaths"]
+    assert manager["datasourceTemplate"] == manager["versioningTemplate"] == "npm"
+    # Translate Renovate's named captures for the overlapping RE2/Python syntax.
+    matches = []
+    for pattern in manager["matchStrings"]:
+        pattern = re.sub(r"\(\?<(\w+)>", r"(?P<\1>", pattern)
+        matches.extend(m.groupdict() for m in re.finditer(pattern, content))
+    assert matches == [{"depName": package, "currentValue": version}]
+
+    rules = [
+        rule
+        for rule in config["packageRules"]
+        if package in rule.get("matchPackageNames", []) and {contract, manifest} <= set(rule.get("matchFileNames", []))
+    ]
+    assert len(rules) == 1 and rules[0]["minimumGroupSize"] == 2
+
+
 @pytest.mark.skipif(os.name != "posix", reason="The adapter contract job runs on Linux")
 def test_npm_lifecycle_shell_only_runs_hooks_in_the_selected_tree(tmp_path: Path) -> None:
     cli = tmp_path / "cli"
