@@ -16,6 +16,11 @@ Covered here:
 
 from __future__ import annotations
 
+import hashlib
+import json
+from pathlib import Path
+
+import jsonschema
 import pytest
 
 from bernstein.core.interop.a2a_card import (
@@ -79,19 +84,100 @@ def test_agntcy_ads_is_a_declared_surface() -> None:
 def test_descriptor_projects_the_card(signed_card: SignedCapabilityCard) -> None:
     descriptor = build_oasf_descriptor(signed_card, endpoint="https://node.example/a2a")
 
-    assert descriptor["oasf_schema_version"] == OASF_SCHEMA_VERSION
+    assert descriptor["schema_version"] == OASF_SCHEMA_VERSION == "1.2.0"
     assert descriptor["name"] == "bernstein"
-    # advertised_tools project onto OASF skills, order preserved.
+    assert descriptor["created_at"].endswith("Z")
+    assert descriptor["version"].startswith("sha256/")
+    assert descriptor["locators"] == [{"type": "url", "urls": ["https://node.example/a2a"]}]
+    # Tools map to actual OASF taxonomy entries, not invented class names.
     skill_names = [s["name"] for s in descriptor["skills"]]
-    assert skill_names == ["task_orchestration", "code_review"]
-    # CardPolicies project onto a policy extension.
-    policy = next(e for e in descriptor["extensions"] if e["name"] == "bernstein.policy")
-    assert policy["data"]["cost_cap_usd"] == 2.5
-    assert policy["data"]["redaction_tier"] == "strict"
-    assert policy["data"]["sandbox_profile"] == "microvm"
+    assert skill_names == [
+        "ai_ml_engineering/agent_orchestration/agentic_workflow_orchestration",
+        "software_engineering/code_quality/code_review",
+    ]
+    annotations = descriptor["annotations"]
+    assert json.loads(annotations["bernstein.advertised_tools"]) == ["task_orchestration", "code_review"]
+    # OASF annotations are string-valued; the policy stays lossless JSON.
+    policy = json.loads(annotations["bernstein.policy"])
+    assert policy == {"cost_cap_usd": 2.5, "redaction_tier": "strict", "sandbox_profile": "microvm"}
     # The descriptor is bound to the exact card it was projected from.
     fp = card_public_key_fingerprint(signed_card.card.public_key_pem)
-    assert descriptor["capability_card"]["fingerprint"] == f"ed25519/{fp}"
+    assert annotations["bernstein.capability_card.fingerprint"] == f"ed25519/{fp}"
+
+
+def test_descriptor_validates_against_the_official_oasf_1_2_schema(signed_card: SignedCapabilityCard) -> None:
+    """The upstream schema catches locally self-consistent invented shapes."""
+    path = Path(__file__).parents[1] / "fixtures/oasf/record-1.2.0.schema.json"
+    raw = path.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == "b6cf9dd8f76732b274f4b6515187330ab7d74b3557ed39f252f5d334293c4092"
+    schema = json.loads(raw)
+    assert schema["$id"] == "https://schema.oasf.outshift.com/schema/1.2.0/objects/record"
+    descriptor = build_oasf_descriptor(signed_card, endpoint="https://node.example/a2a")
+    jsonschema.Draft7Validator(schema).validate(descriptor)
+
+
+@pytest.mark.parametrize(("field", "limit"), [("name", 2000), ("description", 10000)])
+@pytest.mark.parametrize("over_limit", [False, True])
+def test_signed_card_text_respects_oasf_schema_boundaries(field: str, limit: int, over_limit: bool) -> None:
+    length = limit + int(over_limit)
+    signed, _private = issue_capability_card(
+        issuer="bernstein",
+        name="n" * length if field == "name" else "bernstein",
+        description="d" * length if field == "description" else "Schema boundary fixture.",
+        advertised_tools=["code_review"],
+        policies=CardPolicies(cost_cap_usd=0, redaction_tier="standard", sandbox_profile="container"),
+    )
+    if over_limit:
+        with pytest.raises(ValueError, match=f"OASF {field} must not exceed {limit} characters"):
+            build_oasf_descriptor(signed, endpoint="https://node.example/a2a")
+        return
+    descriptor = build_oasf_descriptor(signed, endpoint="https://node.example/a2a")
+    assert len(descriptor[field]) == length
+    schema = json.loads((Path(__file__).parents[1] / "fixtures/oasf/record-1.2.0.schema.json").read_bytes())
+    jsonschema.Draft7Validator(schema).validate(descriptor)
+
+
+def test_unknown_tools_stay_in_annotations_and_skills_are_unique() -> None:
+    signed, _private = issue_capability_card(
+        issuer="bernstein",
+        name="bernstein",
+        description="Taxonomy mapping fixture.",
+        advertised_tools=["agent_spawning", "agent_spawning", "custom_tool"],
+        policies=CardPolicies(cost_cap_usd=0, redaction_tier="standard", sandbox_profile="container"),
+    )
+    descriptor = build_oasf_descriptor(signed, endpoint="https://node.example/a2a")
+    assert descriptor["skills"] == [
+        {"id": 70901, "name": "ai_ml_engineering/agent_orchestration/multi_agent_coordination"}
+    ]
+    assert json.loads(descriptor["annotations"]["bernstein.advertised_tools"]) == signed.card.advertised_tools
+    schema = json.loads((Path(__file__).parents[1] / "fixtures/oasf/record-1.2.0.schema.json").read_bytes())
+    jsonschema.Draft7Validator(schema).validate(descriptor)
+
+
+def test_only_unknown_tools_cannot_emit_an_invalid_empty_taxonomy() -> None:
+    signed, _private = issue_capability_card(
+        issuer="bernstein",
+        name="bernstein",
+        description="No mapped taxonomy.",
+        advertised_tools=["custom_tool"],
+        policies=CardPolicies(cost_cap_usd=0, redaction_tier="standard", sandbox_profile="container"),
+    )
+    with pytest.raises(ValueError, match="known OASF skill mapping"):
+        build_oasf_descriptor(signed, endpoint="https://node.example/a2a")
+
+
+def test_saved_legacy_publications_still_verify_and_resolve() -> None:
+    from bernstein.agents.discovery import resolve_publication_record
+
+    path = Path(__file__).parents[1] / "fixtures/oasf/legacy-0.3.1-publication.json"
+    record = json.loads(path.read_bytes())
+    verified = verify_publication_record(record)
+    assert verified.ok, verified.errors
+    resolved = resolve_publication_record(record, require_capability="code_review")
+    assert resolved.ok, resolved.errors
+    assert resolved.advertised_tools == ("task_orchestration", "code_review")
+    record["descriptor"]["name"] = "changed after signing"
+    assert not verify_publication_record(record).ok
 
 
 def test_descriptor_is_deterministic(signed_card: SignedCapabilityCard) -> None:
@@ -157,6 +243,33 @@ def test_record_verifies(
     )
     result = verify_publication_record(record)
     assert result.ok, result.errors
+
+
+@pytest.mark.parametrize("timestamp_error", [ValueError, OverflowError, OSError])
+def test_platform_timestamp_failure_is_rejected(
+    signed_card: SignedCapabilityCard,
+    provenance_key: tuple[bytes, bytes],
+    timestamp_error: type[Exception],
+) -> None:
+    """Unsupported platform timestamps become verification errors, never crashes."""
+    from unittest.mock import patch
+
+    from bernstein.agents.discovery import resolve_publication_record
+
+    private_pem, public_pem = provenance_key
+    record = build_agntcy_ads_record(
+        signed_card,
+        endpoint="https://node.example/a2a",
+        provenance_private_key_pem=private_pem,
+        provenance_public_key_pem=public_pem,
+    )
+    # Windows can report an unrepresentable timestamp as OSError instead of
+    # the ValueError/OverflowError returned by other platforms.
+    with patch("bernstein.core.protocols.a2a.agntcy_ads.datetime") as platform_datetime:
+        platform_datetime.fromtimestamp.side_effect = timestamp_error("timestamp is not supported")
+        for result in (verify_publication_record(record), resolve_publication_record(record)):
+            assert not result.ok
+            assert any("cannot be projected" in error for error in result.errors)
 
 
 def test_tampered_descriptor_field_is_rejected(

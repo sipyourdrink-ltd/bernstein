@@ -652,19 +652,14 @@ def resolve_publication_record(
     except (ValueError, TypeError) as exc:
         errors.append(f"capabilityCard is not parseable: {exc}")
 
-    # An ADS consumer reads the capability from the OASF descriptor it
-    # resolved; verification has already proven that descriptor equals the
-    # deterministic projection of the card, so the two agree.
+    # OASF skills use taxonomy names, which are not callable tool names.
+    # Keep the exact advertised tools from the signed card: verification has
+    # already bound the descriptor to that card (including legacy records).
     trust_root = "ed25519-card"
     if surface == "agntcy-ads":
         provenance = record.get("provenance")
         if isinstance(provenance, dict):
             trust_root = str(provenance.get("trust_root", ""))
-        descriptor = record.get("descriptor")
-        if isinstance(descriptor, dict) and isinstance(descriptor.get("skills"), list):
-            advertised = tuple(
-                str(skill["name"]) for skill in descriptor["skills"] if isinstance(skill, dict) and "name" in skill
-            )
 
     if require_capability is not None and require_capability not in advertised:
         errors.append(f"record does not advertise the required capability {require_capability!r}")
