@@ -105,7 +105,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
 
-    from bernstein.core.models import NodeInfo, Task
+    from bernstein.core.models import NodeInfo
+    from bernstein.core.tasks.models import Task
     from bernstein.core.tenanting import TenantRegistry
 
 router = APIRouter()
@@ -1423,17 +1424,33 @@ async def create_tasks_batch(body: BatchCreateRequest, request: Request) -> Batc
     )
 
 
+class TaskSelfCreateResponse(TaskResponse):
+    """Created subtask, with a warning only if the parent wait could not be confirmed."""
+
+    parent_wait_status: Literal["unconfirmed"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    parent_wait_message: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+def _publish_subtask_update(bus: SSEBus, task: Task) -> None:
+    # A notification failure must not hide an existing child or prevent the parent transition.
+    try:
+        bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}), tenant_id=task.tenant_id)
+    except Exception:  # intentional-broad-except: SSE is best effort after the child has been created
+        logger.warning("Subtask update notification unavailable")
+
+
 @router.post(
     "/tasks/self-create",
     status_code=201,
     responses={404: {"description": "Parent task not found"}},
 )
-async def self_create_subtask(body: TaskSelfCreate, request: Request) -> TaskResponse:
+async def self_create_subtask(body: TaskSelfCreate, request: Request) -> TaskSelfCreateResponse:
     """Create a subtask linked to a parent task.
 
-    Agents call this to decompose work during execution.  The parent
-    task is automatically transitioned to ``WAITING_FOR_SUBTASKS`` on
-    the first subtask creation (if it is not already in that state).
+    The first subtask initiates a separate transition of its parent to
+    ``WAITING_FOR_SUBTASKS``. If ``parent_wait_status`` is ``unconfirmed``,
+    the child exists. Check the parent before taking further action.
+    Do not repeat the creation request.
     """
     store = _get_store(request)
     sse_bus = _get_sse_bus(request)
@@ -1478,28 +1495,29 @@ async def self_create_subtask(body: TaskSelfCreate, request: Request) -> TaskRes
 
     with start_span("task.self_create", {"parent_task_id": body.parent_task_id}):
         task = await store.create(full_body)
-        sse_bus.publish(
-            "task_update",
-            json.dumps({"id": task.id, "status": task.status.value}),
-            tenant_id=task.tenant_id,
-        )
+        _publish_subtask_update(sse_bus, task)
 
-        # Auto-transition parent to waiting if not already
+        # The child already exists. An error here does not establish whether
+        # the parent changed, and repeating the request would create another child.
+        wait_unconfirmed = False
         if parent.status.value not in ("waiting_for_subtasks", "done", "failed", "closed"):
-            subtask_count = store.count_subtasks(body.parent_task_id)
-            with suppress(Exception):
-                await store.wait_for_subtasks(body.parent_task_id, subtask_count)
-                sse_bus.publish(
-                    "task_update",
-                    json.dumps({"id": parent.id, "status": "waiting_for_subtasks"}),
-                    tenant_id=parent.tenant_id,
-                )
+            try:
+                subtask_count = store.count_subtasks(body.parent_task_id)
+                waiting = await store.wait_for_subtasks(body.parent_task_id, subtask_count)
+            except Exception:  # intentional-broad-except: report an uncertain parent wait without losing the child ID
+                wait_unconfirmed = True
+            else:
+                _publish_subtask_update(sse_bus, waiting)
 
         with _task_plugin_notification():
             get_plugin_manager(_get_workdir(request), record_declaration_failures=True).fire_task_created(
                 task_id=task.id, role=task.role, title=task.title
             )
-        return task_to_response(task)
+        response = TaskSelfCreateResponse.model_validate(task_to_response(task), from_attributes=True)
+        if wait_unconfirmed:
+            response.parent_wait_status = "unconfirmed"
+            response.parent_wait_message = "Subtask created. Check the parent task. Do not create this subtask again."
+        return response
 
 
 @router.get(
