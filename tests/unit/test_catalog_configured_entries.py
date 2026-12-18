@@ -149,6 +149,35 @@ class TestConfiguredCatalogsReachMatch:
         assert legacy.load_configured_entries() == explicit.load_configured_entries() == 1
         assert legacy.loaded_agents[0].name == explicit.loaded_agents[0].name
 
+    def test_plugin_file_source_loads_the_requested_agent(self, tmp_path: Path) -> None:
+        agent = tmp_path / "reviewer.md"
+        agent.write_text(AGENT_MD, encoding="utf-8")
+        (tmp_path / "other.md").write_text(AGENT_MD.replace("Payments Reviewer", "Other Reviewer"), encoding="utf-8")
+        registry = CatalogRegistry.from_config(
+            [
+                {"name": "local-reviewer", "type": "plugin", "source_kind": "file", "path": str(agent)},
+            ]
+        )
+
+        assert registry.load_configured_entries() == 1
+        result = registry.match("reviewer", "review the payments diff")
+        assert result is not None
+        assert result.name == "Payments Reviewer"
+        assert result.tools == ["pytest"]
+
+    def test_plugin_file_source_reports_invalid_agent(self, tmp_path: Path, caplog) -> None:
+        agent = tmp_path / "broken.md"
+        agent.write_text("Missing frontmatter.", encoding="utf-8")
+        registry = CatalogRegistry.from_config(
+            [
+                {"name": "broken-reviewer", "type": "plugin", "source_kind": "file", "path": str(agent)},
+            ]
+        )
+
+        assert registry.load_configured_entries() == 0
+        assert "broken.md" in caplog.text
+        assert "frontmatter" in caplog.text
+
     def test_remote_source_kind_entry_is_skipped_with_warning_not_a_crash(self, tmp_path: Path, caplog) -> None:
         import logging
 
