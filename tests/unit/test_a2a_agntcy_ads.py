@@ -245,6 +245,33 @@ def test_record_verifies(
     assert result.ok, result.errors
 
 
+@pytest.mark.parametrize("timestamp_error", [ValueError, OverflowError, OSError])
+def test_platform_timestamp_failure_is_rejected(
+    signed_card: SignedCapabilityCard,
+    provenance_key: tuple[bytes, bytes],
+    timestamp_error: type[Exception],
+) -> None:
+    """Unsupported platform timestamps become verification errors, never crashes."""
+    from unittest.mock import patch
+
+    from bernstein.agents.discovery import resolve_publication_record
+
+    private_pem, public_pem = provenance_key
+    record = build_agntcy_ads_record(
+        signed_card,
+        endpoint="https://node.example/a2a",
+        provenance_private_key_pem=private_pem,
+        provenance_public_key_pem=public_pem,
+    )
+    # Windows can report an unrepresentable timestamp as OSError instead of
+    # the ValueError/OverflowError returned by other platforms.
+    with patch("bernstein.core.protocols.a2a.agntcy_ads.datetime") as platform_datetime:
+        platform_datetime.fromtimestamp.side_effect = timestamp_error("timestamp is not supported")
+        for result in (verify_publication_record(record), resolve_publication_record(record)):
+            assert not result.ok
+            assert any("cannot be projected" in error for error in result.errors)
+
+
 def test_tampered_descriptor_field_is_rejected(
     signed_card: SignedCapabilityCard,
     provenance_key: tuple[bytes, bytes],

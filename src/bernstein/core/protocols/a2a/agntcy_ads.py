@@ -382,7 +382,7 @@ def verify_agntcy_ads_record(record: dict[str, Any]) -> list[str]:
             rebuilt = builder(card, endpoint=endpoint)
             if canonicalize_jcs(rebuilt) != canonicalize_jcs(descriptor):
                 errors.append("descriptor does not match the deterministic projection of the card")
-        except (ValueError, OverflowError) as exc:
+        except (ValueError, OverflowError, OSError) as exc:
             errors.append(f"card cannot be projected to the pinned OASF schema: {exc}")
     else:
         errors.append("record is missing an endpoint")
