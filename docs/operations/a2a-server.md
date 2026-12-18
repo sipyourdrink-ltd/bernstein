@@ -177,10 +177,10 @@ Three surfaces are supported; pass `--surface` (repeatable) to select:
 
 For the official MCP Registry, Bernstein's release workflow submits the separate
 [root `server.json`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/server.json).
-That package listing uses the released `2025-12-11` registry schema and is tested
-against its complete pinned schema. Its namespace authentication and package
-ownership checks are independent of these local proof wrappers. The historical
-surface names remain unchanged so saved records keep working.
+That package listing uses the released `2025-12-11` registry schema.
+Namespace authentication and package ownership checks are independent
+of these local proof wrappers. The historical surface names remain unchanged
+so saved records keep working.
 
 The default publish emits `a2a-card` and `mcp-registry`. The AGNTCY ADS surface
 is opt-in — it signs its OASF descriptor with a provenance key distinct from the
