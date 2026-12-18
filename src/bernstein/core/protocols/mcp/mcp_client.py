@@ -74,7 +74,8 @@ class RemoteServerConfig:
         oauth_client_id: OAuth client ID when auth_type is ``"oauth"``.
         oauth_client_secret: OAuth client secret when auth_type is ``"oauth"``.
         timeout_seconds: Request timeout in seconds.
-        retry_limit: Maximum number of retries for failed requests.
+        retry_limit: Total attempts for handshake and discovery requests.
+            Non-streaming tool calls make at most one attempt.
         max_continuation_retries: Maximum retry-with-continuation attempts
             for a streamed tool call that drops mid-stream (issue #1673).
         validate_capabilities: When True, every tool call is checked against
@@ -877,7 +878,10 @@ class MCPClientSession:
         } | self._build_auth_headers()
 
         last_error: Exception | None = None
-        for attempt in range(self._config.retry_limit):
+        # A tool may have committed its effects before a reply failed. The
+        # JSON-RPC id correlates replies but does not guarantee deduplication.
+        attempts = min(1, self._config.retry_limit) if method == "tools/call" else self._config.retry_limit
+        for attempt in range(attempts):
             try:
                 async with httpx.AsyncClient(timeout=httpx.Timeout(self._config.timeout_seconds)) as client:
                     response = await client.post(
@@ -934,28 +938,26 @@ class MCPClientSession:
                 last_error = MCPConnectionError(
                     f"Cannot connect to MCP server '{self._config.name}' at {self._config.url}: {exc}"
                 )
-                if attempt < self._config.retry_limit - 1:
+                if attempt < attempts - 1:
                     logger.warning(
                         "Connection attempt %d/%d to '%s' failed, retrying",
                         attempt + 1,
-                        self._config.retry_limit,
+                        attempts,
                         self._config.name,
                     )
                     continue
             except httpx.TimeoutException as exc:
                 last_error = MCPConnectionError(f"Timeout connecting to MCP server '{self._config.name}': {exc}")
-                if attempt < self._config.retry_limit - 1:
+                if attempt < attempts - 1:
                     continue
             except httpx.HTTPStatusError as exc:
                 last_error = MCPClientError(
                     f"HTTP error from MCP server '{self._config.name}': {exc.response.status_code}"
                 )
-                if attempt < self._config.retry_limit - 1:
+                if attempt < attempts - 1:
                     continue
 
-        raise last_error or MCPConnectionError(
-            f"Failed to connect to '{self._config.name}' after {self._config.retry_limit} attempts"
-        )
+        raise last_error or MCPConnectionError(f"Failed to connect to '{self._config.name}' after {attempts} attempts")
 
     async def _send_notification(self, method: str, params: dict[str, Any] | None = None) -> None:
         """Send a JSON-RPC notification (no response expected).

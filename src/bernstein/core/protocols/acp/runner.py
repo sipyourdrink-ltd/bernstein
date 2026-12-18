@@ -314,16 +314,18 @@ class _NotifyingApprovalQueue(ApprovalQueue):
         channel: str | None = None,
     ) -> ResolvedApproval:
         with self._lock:
+            resolution = super().resolve(
+                approval_id,
+                decision,
+                principal=principal,
+                reason=reason,
+                nonce=nonce,
+                source=source,
+                channel=channel,
+            )
+            # Keep the authoritative snapshot protected if publication fails.
             self._in_process_ids.discard(approval_id)
-        return super().resolve(
-            approval_id,
-            decision,
-            principal=principal,
-            reason=reason,
-            nonce=nonce,
-            source=source,
-            channel=channel,
-        )
+            return resolution
 
     def refresh_from_disk(self) -> None:
         """Reload out-of-process pending approvals without letting disk files override in-process items."""

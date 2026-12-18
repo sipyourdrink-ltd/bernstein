@@ -37,16 +37,16 @@ wheels = [
 
 [[package]]
 name = "agent-manifest"
-version = "0.12.0"
+version = "0.15.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cbor2" },
     { name = "cryptography" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a4/71/f63b4e8752df5e7d72b3b7b6735d56349c798bd97e0cf5c6786f18acfe92/agent_manifest-0.12.0.tar.gz", hash = "sha256:beb4ead3f8f7782563f2a715371a45322c5a927962743eeb1b33ccb07b768177", size = 324850, upload-time = "2026-09-06T04:34:48.917Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/45/cb/d1b74778868c33f812ece5927de9d51b7cbebbe095dd7a1ac17ec7b384b4/agent_manifest-0.15.0.tar.gz", hash = "sha256:e6f33bc7b4a1243fded44154df535c5055e09e9f1603d6e9297482eaa6cfef77", size = 467224, upload-time = "2026-10-01T00:42:50.651Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2e/68/4a49b8c7c96d8eea8d523983c41944e5012bd5b0b185c482d982359d81ef/agent_manifest-0.12.0-py3-none-any.whl", hash = "sha256:ad8380f39d906054ff07852386bb5caeb3525c82126ccc6b5d463656ba41a8e1", size = 158690, upload-time = "2026-09-06T04:34:46.927Z" },
+    { url = "https://files.pythonhosted.org/packages/f0/05/bd0aa543b9b41a795da98a0b3a8aea99ee7cd25efec0ceb2231fe9e81995/agent_manifest-0.15.0-py3-none-any.whl", hash = "sha256:62b10c22c0a3b0888a91f944c703d13f567430dcb25c7e4f71568854e4299017", size = 206997, upload-time = "2026-10-01T00:42:49.217Z" },
 ]
 
 [package.optional-dependencies]
@@ -533,7 +533,7 @@ wheels = [
 
 [[package]]
 name = "bernstein"
-version = "4.0.4"
+version = "4.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "asn1crypto" },
@@ -755,7 +755,7 @@ docs = [
 [package.metadata]
 requires-dist = [
     { name = "agent-client-protocol", marker = "extra == 'dev'", specifier = ">=1.1" },
-    { name = "agent-manifest", extras = ["cli"], marker = "extra == 'manifest'", specifier = "==0.12.0" },
+    { name = "agent-manifest", extras = ["cli"], marker = "extra == 'manifest'", specifier = "==0.15.0" },
     { name = "agentrust-trace", marker = "extra == 'trace'", specifier = ">=0.11,<0.12" },
     { name = "agentrust-trace-tests", marker = "extra == 'dev'", specifier = ">=0.6,<0.7" },
     { name = "aiohttp", marker = "extra == 'slack'", specifier = ">=3.9" },
@@ -1620,7 +1620,7 @@ wheels = [
 
 [[package]]
 name = "diff-cover"
-version = "11.0.5"
+version = "12.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "chardet" },
@@ -1628,9 +1628,9 @@ dependencies = [
     { name = "pluggy" },
     { name = "pygments" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9c/53/0d9121d7c69d7acf6d3ef799b40b341e1e0cab6e1e65b5b2e3b724093355/diff_cover-11.0.5.tar.gz", hash = "sha256:96713fb087a714c33c9a94ae8821cab3954b45b630e64fb39cca916c73b6da99", size = 111142, upload-time = "2026-11-27T19:28:38.486Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/bb/7c/2eacf48c132ca9a11e3186aaedc9d70b62b8abab4b9e911f7d57d74e5000/diff_cover-12.0.0.tar.gz", hash = "sha256:2781d647f53f05745fda6e429de4de8d4c21acac423daa9914c94b564f5d4b83", size = 113122, upload-time = "2026-12-04T01:20:35.868Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1c/f2/268f60b3ba3047b28ac5a0262df3de48fb7d808dbfa159567318cd118dc5/diff_cover-11.0.5-py3-none-any.whl", hash = "sha256:8249318eac961dffd034c6ec055b0cd975c4f2f4157430790816a696f19c4cd0", size = 64096, upload-time = "2026-11-27T19:28:37.395Z" },
+    { url = "https://files.pythonhosted.org/packages/ac/f0/4dafb213a9a28715084a5d9f6feed0e8946e42d6347e68a78e7dfefc2f0c/diff_cover-12.0.0-py3-none-any.whl", hash = "sha256:c42473c76db8d8e78477e8562988aab1dcfa4da9637dda7e09df746e2383ad55", size = 64928, upload-time = "2026-12-04T01:20:34.646Z" },
 ]
 
 [[package]]
@@ -6061,11 +6061,11 @@ wheels = [
 
 [[package]]
 name = "types-croniter"
-version = "6.2.4.20261118"
+version = "6.2.4.20261122"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/5a/a0/ac6aac0121183b71628fe052468dc29838306227c2419a884f2491ba05ad/types_croniter-6.2.4.20261118.tar.gz", hash = "sha256:55659930b26651996e45d8cfc715d158aab1bd55767c808425a0a0e39cf9a8cf", size = 12396, upload-time = "2026-11-18T09:23:09.241Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/87/93/84d343920c1182146307cdf83dba7f5e00a1d7f9b1771bc04cd9f74abaa6/types_croniter-6.2.4.20261122.tar.gz", hash = "sha256:c777dcde6a783dcc3b7959bf3b4e3ea3689dfa2da389270ff9879221b02c2bd0", size = 12452, upload-time = "2026-11-22T08:57:52.647Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cf/48/a0686a5ab06c53b093b45fe34511833c06480f601766ebfb2dd42b25b7c9/types_croniter-6.2.4.20261118-py3-none-any.whl", hash = "sha256:9f8d047dd354956f098516bb3ead71bc04e693a947f2717f5684a5e046e3bff0", size = 9789, upload-time = "2026-11-18T09:23:08.219Z" },
+    { url = "https://files.pythonhosted.org/packages/81/7e/956400200b46ebe562259ba0c5bb177a8287d6d64100fdb7a25d06c8f873/types_croniter-6.2.4.20261122-py3-none-any.whl", hash = "sha256:0f6231c362bcc1b28f2543a4f5e1d3839b6a814a71d6d3226f39deb8f5fdcfea", size = 9800, upload-time = "2026-11-22T08:57:51.901Z" },
 ]
 
 [[package]]
@@ -6122,41 +6122,41 @@ wheels = [
 
 [[package]]
 name = "types-psutil"
-version = "7.2.2.20261111"
+version = "7.2.2.20261122"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/9c/30/9eb9f10b074aa0cb3456ad3469716169d0af6de58096719f31cb065aac68/types_psutil-7.2.2.20261111.tar.gz", hash = "sha256:d677119c44fb80cc9be41d8ac731f08bf89974bb1daa49b6688665a9d7224f42", size = 27439, upload-time = "2026-11-11T08:32:33.155Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/af/c3/f2b13b3a78628887c407bee49eed3e8bfb5e23e2e8407c31146269226215/types_psutil-7.2.2.20261122.tar.gz", hash = "sha256:30879c88d871c99f4a632cb17826ce8ec55de2c4884ed84e4f8f293b91c6439e", size = 27671, upload-time = "2026-11-22T09:00:03.397Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c1/c2/6a9d0b3e4f55ad008891dda1f9316b077f28c22274c58869f8047f7d6b74/types_psutil-7.2.2.20261111-py3-none-any.whl", hash = "sha256:054f7b635fc908d3d27e49e8d274fbfed115a1a859f2edeae17519c0238286a1", size = 33394, upload-time = "2026-11-11T08:32:32.097Z" },
+    { url = "https://files.pythonhosted.org/packages/78/da/cc4e00f377450ebc69075f10eea90dce14a534e789426367347e1a1a64b2/types_psutil-7.2.2.20261122-py3-none-any.whl", hash = "sha256:ee60d47cddb6ecace68aeb5326bce47fef706a00f728df7ec27dae31d4ed8472", size = 33505, upload-time = "2026-11-22T09:00:02.507Z" },
 ]
 
 [[package]]
 name = "types-pyyaml"
-version = "6.0.12.20261113"
+version = "6.0.12.20261122"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/4d/8b/ba599d956693dbc98e170f32097128bdea0a17f9d42b0b490fa749c12b1a/types_pyyaml-6.0.12.20261113.tar.gz", hash = "sha256:0828be2580fd94151182364f4d0158e4de62fdbeeb8d4296f7f7d2b6c22bb640", size = 19017, upload-time = "2026-11-13T08:51:21.488Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3d/fe/e4d32b089d06f3b5d2f3f1909b1cb450ce2e18ea6e2c1863d2b29ad0090e/types_pyyaml-6.0.12.20261122.tar.gz", hash = "sha256:7fa577c893a1db255cbb02320884ffcb97b7a219fe515bec6c5f15d5d3af41ed", size = 19093, upload-time = "2026-11-22T08:57:28.481Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fd/2e/36fc0941a40ef066dbc8abac41bbbefb41389f547c779aef832aea6b873d/types_pyyaml-6.0.12.20261113-py3-none-any.whl", hash = "sha256:3600749e613748afdc4327f0b17c3296cf880cdbc7335f320007abd9dd815f67", size = 21321, upload-time = "2026-11-13T08:51:20.417Z" },
+    { url = "https://files.pythonhosted.org/packages/4c/71/8dc5553ca25c3a4799ce789f8300d2c3933d427585222c431c77450ed60d/types_pyyaml-6.0.12.20261122-py3-none-any.whl", hash = "sha256:689fbbe883b60471166dede9dba6ac0dbdbcf0ea98062d7ec195430f5bbdb009", size = 21356, upload-time = "2026-11-22T08:57:27.509Z" },
 ]
 
 [[package]]
 name = "types-qrcode"
-version = "8.2.0.20260518"
+version = "8.2.0.20261205"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pillow" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f1/08/6f4cbdbdc1238e07ea0ad42ad45a6ea89fef6d5606782b0398bdf5a63f5f/types_qrcode-8.2.0.20260518.tar.gz", hash = "sha256:5079a2bf5fe57c8c44ae16867c5b41520522b58d21bb07e886770b7413160b04", size = 15280, upload-time = "2026-05-18T06:07:13.084Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2b/5c/aac8403f51f538ca695bb46f966f2423d41171445b5610164b31765b36af/types_qrcode-8.2.0.20261205.tar.gz", hash = "sha256:d3ea57b85e484489db9a2f54e050bd2c1964908f2be0e77a304615a1fba9c2f5", size = 15660, upload-time = "2026-12-05T09:55:09.334Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8d/6f/48acc11e4b5cf84ab8a04d065691b3d6d16a535821ba5ad2efcc3548f227/types_qrcode-8.2.0.20260518-py3-none-any.whl", hash = "sha256:7dc344a5877a92c03e2ceeda33bc91af1e09cc8b574b87729c4b66ccb46b0f55", size = 19823, upload-time = "2026-05-18T06:07:12.257Z" },
+    { url = "https://files.pythonhosted.org/packages/fe/43/bda51b61cfad8e7b0fa9048a4cd32b4291bee0a184e7382b389210860366/types_qrcode-8.2.0.20261205-py3-none-any.whl", hash = "sha256:65836b4dcbd9090efae6c1b710c7f51b8c9774491265ff9ab10b416d14f65741", size = 19911, upload-time = "2026-12-05T09:55:08.349Z" },
 ]
 
 [[package]]
 name = "types-reportlab"
-version = "5.1.0.20261104"
+version = "5.1.0.20261122"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/f1/3b/37b677439070293eb8f189b671965da53bf92f88ff985f36f69d25614d45/types_reportlab-5.1.0.20261104.tar.gz", hash = "sha256:5a214b6a53a4f719ce0e8a0081107b54a6d44e0fed25b8e167332a95e3163b17", size = 73428, upload-time = "2026-11-04T08:14:02.731Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/06/0f/84f4d613743dcf5c896b0426d9e712e5542f5d5776b84c63add3cfcd9aab/types_reportlab-5.1.0.20261122.tar.gz", hash = "sha256:78237a2ac7d3458315f61cce242f74eae3d8fb8afc6204aef2dac0b2561a29aa", size = 73916, upload-time = "2026-11-22T08:58:42.556Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9b/7a/c8ce7d2dd43c79ed05a8f97b573a4549d217983952e20da26e6a8cb21535/types_reportlab-5.1.0.20261104-py3-none-any.whl", hash = "sha256:d1410bafa695bc6f38a3f38426b8393f7311ca69a350e99cefadf6103e254202", size = 113474, upload-time = "2026-11-04T08:14:01.308Z" },
+    { url = "https://files.pythonhosted.org/packages/7d/a3/cd2692e34e3b85134bd3f313d7b018609dd24ba6b166d9faba584db8debc/types_reportlab-5.1.0.20261122-py3-none-any.whl", hash = "sha256:648577b042c7008df45763bcc2c74d2e74ed83c41c8e1dcfb5da5ed11015b484", size = 113997, upload-time = "2026-11-22T08:58:41.558Z" },
 ]
 
 [[package]]

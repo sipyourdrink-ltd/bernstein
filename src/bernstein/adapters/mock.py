@@ -102,6 +102,7 @@ class MockAgentAdapter(CLIAdapter):
                 "BERNSTEIN_MOCK_IDLE",
                 "BERNSTEIN_MOCK_IDLE_MIN_S",
                 "BERNSTEIN_MOCK_IDLE_MAX_S",
+                "BERNSTEIN_MOCK_IDLE_COMMIT",
                 "BERNSTEIN_MOCK_FAIL_RATE",
             ]
         )
@@ -399,8 +400,12 @@ def fix_todo_write_tests(workdir: Path, log_path: Path) -> str | None:
     return "tests/test_api.py"
 
 
-def _idle_mode(log_path: Path) -> None:
-    """Sleep for a randomized interval, optionally fail at the end."""
+def _idle_mode(log_path: Path, commit_note: tuple[Path, str, str] | None = None) -> None:
+    """Sleep for a randomized interval, optionally fail at the end.
+
+    ``commit_note`` is ``(workdir, task_id, task_title)`` when
+    BERNSTEIN_MOCK_IDLE_COMMIT=1; a successful run then commits a note file.
+    """
     import os
     import random
 
@@ -445,7 +450,34 @@ def _idle_mode(log_path: Path) -> None:
     if will_fail:
         write_log(log_path, "idle: simulated failure - exiting non-zero")
         sys.exit(1)
+    if commit_note is not None:
+        _idle_commit_note(log_path, *commit_note)
     write_log(log_path, "idle: completed")
+
+
+def _idle_commit_note(log_path: Path, workdir: Path, task_id: str, task_title: str) -> None:
+    """Commit one small note file so an idle task leaves a real, mergeable diff.
+
+    Opt-in via BERNSTEIN_MOCK_IDLE_COMMIT=1 (the live UI demo): the diff,
+    files-changed and merge views then have content, and the task completes as
+    real work instead of an empty clean exit. The note is synthetic text built
+    from the task title; no model is called.
+    """
+    import re
+
+    slug = re.sub(r"[^a-z0-9]+", "-", task_title.lower()).strip("-")[:48] or "task"
+    rel_path = f"notes/{slug}-{task_id[:8] or 'task'}.md"
+    target = workdir / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        f"# {task_title or task_id}\n\n"
+        f"- task: `{task_id}`\n"
+        "- agent: mock adapter (idle mode, no model call)\n"
+        f"- finished: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n",
+        encoding="utf-8",
+    )
+    commit_fix(workdir, log_path, f"mock: {task_title or task_id}"[:72], rel_path)
+    record_modified(log_path, rel_path)
 
 
 def main():
@@ -463,7 +495,10 @@ def main():
     write_log(log_path, f"TaskID: {task_id}")
 
     if os.environ.get("BERNSTEIN_MOCK_IDLE") == "1":
-        _idle_mode(log_path)
+        commit_note = None
+        if os.environ.get("BERNSTEIN_MOCK_IDLE_COMMIT") == "1":
+            commit_note = (workdir, str(task_id), str(task_title))
+        _idle_mode(log_path, commit_note)
         return
 
     time.sleep(1.5)

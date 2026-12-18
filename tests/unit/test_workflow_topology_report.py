@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from scripts.gen_workflow_topology import WorkflowInfo
+from scripts.gen_workflow_topology import WorkflowInfo, _workflow_calls
 
 REPORT = Path("docs/operations/ci-topology.md")
 
@@ -101,3 +101,15 @@ class TestPathsAreRenderedAsPosixLocators:
         assert locators, "no workflow locators found in the report - has the format changed?"
         offenders = [locator for locator in locators if "\\" in locator]
         assert not offenders, f"{len(offenders)} locator(s) use OS-native separators: {offenders[:3]}"
+
+
+def test_both_local_workflow_syntaxes_are_reported() -> None:
+    jobs: dict[str, object] = {
+        "legacy": {"uses": "./.github/workflows/legacy.yml"},
+        "pinned": {"uses": "$/.github/workflows/trusted.yml"},
+        "external": {"uses": "other/project/.github/workflows/build.yml@main"},
+    }
+    edges = _workflow_calls(jobs)
+    assert len(edges) == 2
+    assert edges[0].startswith("legacy -> ./.github/workflows/legacy.yml ")
+    assert edges[1].startswith("pinned -> $/.github/workflows/trusted.yml ")

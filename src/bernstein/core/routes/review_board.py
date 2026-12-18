@@ -695,9 +695,21 @@ _BOARD_JS: Final[str] = """
   document.getElementById('drawer-close').addEventListener('click', function () {
     document.getElementById('drawer').classList.remove('open');
   });
+  // A read-only server (public demo) refuses every review decision with 405,
+  // so the buttons stay visible but disabled, with a note saying why.
+  var readOnly = document.body.getAttribute('data-readonly') === 'true';
   document.querySelectorAll('.actions button').forEach(function (btn) {
+    if (readOnly) {
+      btn.disabled = true;
+      btn.title = 'Read-only demo';
+      return;
+    }
     btn.addEventListener('click', function () { postAction(btn.getAttribute('data-decision')); });
   });
+  if (readOnly) {
+    document.querySelector('.actions').insertAdjacentElement('afterend',
+      el('div', 'meta', 'Read-only demo: review decisions are disabled.'));
+  }
 
   // Live runs: any task/agent update on the existing SSE stream triggers a
   // re-projection. The client keeps no board state - the server re-folds
@@ -716,8 +728,12 @@ _BOARD_JS: Final[str] = """
 """
 
 
-def _board_page_html() -> str:
-    """Assemble the review-board page (no external assets, no build step)."""
+def _board_page_html(readonly: bool = False) -> str:
+    """Assemble the review-board page (no external assets, no build step).
+
+    ``readonly`` marks the page so its review buttons render disabled.
+    """
+    readonly_attr = "true" if readonly else "false"
     columns = "\n".join(
         f'      <section class="col" data-column="{column}">'
         f'<h2>{_COLUMN_TITLES[column]} <span class="count">0</span></h2>'
@@ -732,7 +748,7 @@ def _board_page_html() -> str:
   <title>Bernstein - Run review board</title>
   <style>{_BOARD_CSS}</style>
 </head>
-<body>
+<body data-readonly="{readonly_attr}">
   <header>
     <h1>Run review board</h1>
     <select id="run-picker" aria-label="run"></select>
@@ -765,7 +781,7 @@ def _board_page_html() -> str:
 
 
 @router.get("/dashboard/review-board", response_class=HTMLResponse)
-def review_board_page() -> HTMLResponse:
+def review_board_page(request: Request) -> HTMLResponse:
     """Serve the review-board page.
 
     The page is a pure consumer of the projection endpoints above plus the
@@ -773,4 +789,5 @@ def review_board_page() -> HTMLResponse:
     reloading it (or opening it on a second machine against the same
     journal) renders the identical board.
     """
-    return HTMLResponse(content=_board_page_html())
+    readonly = bool(getattr(request.app.state, "readonly", False))
+    return HTMLResponse(content=_board_page_html(readonly))

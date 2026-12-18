@@ -19,12 +19,12 @@ import {
   type MouseEvent,
   type ReactNode,
 } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy } from '@/components/icons';
 
 import { cn } from '@/lib/utils';
 
 import { parseAnsi, type AnsiSegment } from './ansi';
-import type { LogLine as LogLineRecord, SearchMatch } from './types';
+import { LOG_LINE_METRICS, type LogLine as LogLineRecord, type SearchMatch } from './types';
 import { copyToClipboard, formatLocalTime } from './utils';
 
 interface Props {
@@ -121,6 +121,7 @@ function spliceMatches(
     }
     out.push(
       <mark
+        data-active-log-match={h.active || undefined}
         key={`m-${localStart}`}
         className={cn(
           cls,
@@ -207,7 +208,8 @@ function LogLineImpl({
   return (
     <div
       className={cn(
-        'group relative flex items-start gap-2 px-3 py-[2px] font-mono text-[11.5px] leading-[1.55]',
+        LOG_LINE_METRICS,
+        'group relative flex items-start gap-2 px-3 py-[2px]',
         'hover:bg-secondary/40',
         line.stackTrace && 'border-l-2 border-destructive/40 bg-destructive/5 pl-[10px]',
       )}
@@ -230,7 +232,7 @@ function LogLineImpl({
           {line.level}
         </span>
       )}
-      <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-foreground/90">
+      <span className="min-w-0 flex-1 whitespace-pre text-foreground/90">
         {renderedSegments}
       </span>
       <button

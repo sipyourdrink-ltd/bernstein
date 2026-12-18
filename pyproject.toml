@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bernstein"
-version = "4.0.4"
+version = "4.1.0"
 description = "An open-source governance layer for AI agents. No model in the coordination loop, so replaying a plan reproduces its task graph byte-identically, and run receipts are byte-identical across independent builds. Signed lineage plus an opt-in HMAC audit chain a reviewer checks offline, without rerunning it. Runs CLI agents through 55 selectable adapter names, including Claude Code, Codex and Gemini CLI; governs any deliverable from code to research to audit evidence packs. Cluster mode, air-gap deploy."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -341,8 +341,8 @@ research-render = [
 # Optional so minimal installs stay dependency-free. Enable with:
 #   pip install 'bernstein[trace]'
 trace = ["agentrust-trace>=0.11,<0.12"]
-# Composition-only Agent Manifest export; upstream python-v0.12.0 @9478b56.
-manifest = ["agent-manifest[cli]==0.12.0"]
+# Composition-only Agent Manifest export; upstream python-v0.15.0 @2f1b9f5.
+manifest = ["agent-manifest[cli]==0.15.0"]
 
 [project.scripts]
 bernstein = "bernstein.cli.main:cli"
@@ -606,6 +606,9 @@ extend-exclude = [
     # Cookiecutter source templates with Jinja-interpolated identifiers
     # ({{cookiecutter.X}}) that ruff cannot parse as Python.
     "templates/**",
+    # Vendored from sipyourdrink-ltd/design and pinned by hash in
+    # design.lock.json; `tools/sync_design.py --check` fails on any edit.
+    "tools/sync_design.py",
 ]
 
 [tool.ruff.format]
