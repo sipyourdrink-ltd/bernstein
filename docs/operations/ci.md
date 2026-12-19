@@ -590,6 +590,12 @@ Every workflow triggering on `pull_request` declares a `concurrency`
 group keyed on the PR, and every one of them cancels a superseded
 pull-request run. There are no exceptions.
 
+When multiple quorum checks need a rerun on one head, the rerun workflow
+waits for a newer attempt of the preceding run to finish before requesting
+the next one. This prevents the second request from cancelling the first.
+If the head moves or completion cannot be confirmed within nine polls,
+the remaining requests wait for a later eligible check.
+
 `codeql.yml` limits cancellation to `pull_request`: its main-branch runs stay
 alive. `ci.yml` additionally cancels superseded ordinary pushes to `main` by
 putting them in one branch-wide group. Release pushes whose head commit starts
