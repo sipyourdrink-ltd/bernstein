@@ -817,10 +817,13 @@ def cli(
 
     import concurrent.futures
 
+    from bernstein.cli.run_preflight import validate_seed_or_exit
     from bernstein.cli.splash_screen import splash
+    from bernstein.core.config.seed import resolve_launch_seed
 
-    seed_path = find_seed_file()
     workdir = Path.cwd()
+    seed_path = resolve_launch_seed(workdir)
+    validate_seed_or_exit(str(seed_path) if seed_path else None)
     port = 8052
 
     # Start background work, then show splash concurrently.
@@ -853,12 +856,6 @@ def cli(
     executor.shutdown(wait=False)
 
     if dry_run:
-        # Validate the seed with the same rules the real run uses before
-        # rendering the preview, so --dry-run cannot report success on a
-        # seed the run would reject (issue #2785).
-        from bernstein.cli.run_preflight import validate_seed_or_exit
-
-        validate_seed_or_exit(str(seed_path) if seed_path else None)
         print_dry_run_table(workdir)
         return
 
@@ -876,7 +873,7 @@ def cli(
         goal=goal,
         seed_file=str(seed_path) if seed_path else None,
         port=port,
-        cells=1,
+        cells=None,
         remote=False,
         cli=cli_override,
         model=model_override,

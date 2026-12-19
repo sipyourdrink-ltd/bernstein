@@ -222,11 +222,11 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 כאשר רכיב עבודה שרץ בתוך אותו תהליך מסתיים מעצמו, יומן הקריאות למודל מתעד אם הוא הצליח או נכשל ושומר את החלק הזמין מסוף יומן הריצה שלו. [עיון ברשומה של קריאה למודל](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### פקודות יומיומיות
-<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
+<!-- l10n: en="everyday commands" hash="sha256:2186c7874f96" -->
 
 ```bash
 cd your-project
-bernstein init                    # creates .sdd/ workspace, bernstein.yaml + templates/
+bernstein init                    # set goal in bernstein.yaml unless using --from-plan
 bernstein -g "Add rate limiting"  # agents spawn, work in parallel, verify, exit
 bernstein live                    # watch progress in the TUI dashboard
 bernstein run plan.yaml           # multi-stage plan: skip LLM planning, execute directly

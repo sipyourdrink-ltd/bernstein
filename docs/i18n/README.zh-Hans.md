@@ -222,11 +222,11 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 当同一进程内的工作线程自行退出时，模型调用账本会记录其执行成功还是失败，并保留可获取的日志末尾部分。[查看一条模型调用记录](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring)。
 
 ### 日常命令
-<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
+<!-- l10n: en="everyday commands" hash="sha256:2186c7874f96" -->
 
 ```bash
 cd your-project
-bernstein init                    # creates .sdd/ workspace, bernstein.yaml + templates/
+bernstein init                    # set goal in bernstein.yaml unless using --from-plan
 bernstein -g "Add rate limiting"  # agents spawn, work in parallel, verify, exit
 bernstein live                    # watch progress in the TUI dashboard
 bernstein run plan.yaml           # multi-stage plan: skip LLM planning, execute directly

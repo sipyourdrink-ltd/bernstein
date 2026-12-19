@@ -14,18 +14,24 @@ flags. Other run-related docs:
 
 ## Selected policy during server recovery
 
-When bootstrap selects a seed file, its absolute path is passed to that
-server's child environment for the initial launch, supervisor restarts and
-watchdog recovery. Two local supervisors keep separate selections; launch
-validation does not apply the child's tuning to the parent. A missing or
-invalid selected file refuses launch with a path-only error instead of
-falling back to another policy. With no explicit selection, normal environment
-and workdir discovery remain available.
+Use `--seed` to choose a file explicitly. The next choices are
+`BERNSTEIN_SEED_PATH`, the project's `.bernstein/` directory and the project
+root. In each directory `bernstein.yaml` takes precedence over `bernstein.yml`.
+The [plan loading guide](../architecture/plans.md#plan-loading-and-execution)
+covers plan steps and run overrides.
 
-`.sdd/runtime/supervisor_state.json` records the optional `seed_path` for
-operator inspection without seed contents. Older snapshots remain readable.
-The path identifies the selected file, not an immutable snapshot: edits to
-that file are revalidated on the next launch.
+Inline goals and saved plans retain the entire policy. A seed requires a
+nonempty string `goal` unless `--from-plan` supplies the work. That flag
+permits an absent key. It still rejects an empty or invalid value. An
+unreadable or invalid seed stops startup before cleanup. The diagnostic
+names the path and the failing setting or read error without its value.
+
+The server, spawner and watchdog inherit the selected absolute path and
+explicit run overrides. Each launch validates that file again, including
+after a restart. Separate supervisors keep independent selections and
+validation leaves parent tuning alone. Operators can inspect `seed_path`
+in `.sdd/runtime/supervisor_state.json`, which omits the goal and file
+contents. Older snapshots remain readable.
 
 ## Internal selected-task attachment preview
 

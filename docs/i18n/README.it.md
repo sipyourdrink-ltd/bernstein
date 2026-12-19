@@ -222,11 +222,11 @@ Il controllo `can_spawn()` del modulo di monitoraggio dei costi restituisce `Fal
 Quando un worker in esecuzione nello stesso processo termina da solo, il registro delle chiamate al modello ne annota il successo o il fallimento e conserva la parte finale disponibile del log. [Consultare la registrazione di una chiamata al modello](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### comandi quotidiani
-<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
+<!-- l10n: en="everyday commands" hash="sha256:2186c7874f96" -->
 
 ```bash
 cd your-project
-bernstein init                    # creates .sdd/ workspace, bernstein.yaml + templates/
+bernstein init                    # set goal in bernstein.yaml unless using --from-plan
 bernstein -g "Add rate limiting"  # agents spawn, work in parallel, verify, exit
 bernstein live                    # watch progress in the TUI dashboard
 bernstein run plan.yaml           # multi-stage plan: skip LLM planning, execute directly

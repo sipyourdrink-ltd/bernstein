@@ -38,35 +38,20 @@ logger = logging.getLogger(__name__)
 _TERMINAL_TASK_STATES = frozenset(status.value for status in SUCCESSFUL_TASK_STATUSES | UNSUCCESSFUL_TERMINAL_STATUSES)
 
 
-def validate_seed_or_exit(seed_file: str | None) -> SeedConfig | None:
+def validate_seed_or_exit(seed_file: str | None, *, from_plan: bool = False) -> SeedConfig | None:
     """Parse and validate the seed file with the same rules the real run uses.
 
-    Resolves the seed path (falling back to :func:`find_seed_file` when
-    ``seed_file`` is ``None``) and parses it through
-    :func:`bernstein.core.seed.parse_seed` -- the single shared validation
-    boundary. A :class:`~bernstein.core.seed.SeedError` is surfaced as the
-    same structured CLI error the real run raises and aborts the process, so
-    ``--dry-run`` can no longer report success on a seed the run would reject
-    (issue #2785).
-
-    Args:
-        seed_file: Explicit seed path, or ``None`` to auto-discover one.
-
-    Returns:
-        The parsed :class:`SeedConfig` when a seed file exists and validates,
-        or ``None`` when no seed file is present (inline-goal and empty-backlog
-        modes validate elsewhere).
-
-    Raises:
-        SystemExit: When the seed file exists but fails validation.
+    Only a plan may supply a missing goal. An explicit selection must be
+    readable, while a project without any seed can still use an inline goal.
     """
-    from bernstein.core.config.seed import SeedError, parse_seed
+    from bernstein.core.config.seed import SeedError, resolve_launch_seed
+    from bernstein.core.config.seed_parser import parse_launch_seed
 
-    seed_path = Path(seed_file) if seed_file is not None else find_seed_file()
-    if seed_path is None or not seed_path.exists():
+    seed_path = resolve_launch_seed(Path.cwd(), Path(seed_file) if seed_file is not None else None)
+    if seed_path is None:
         return None
     try:
-        return parse_seed(seed_path)
+        return parse_launch_seed(seed_path, from_plan=from_plan, apply_tuning=False)
     except SeedError as exc:
         from bernstein.cli.utils.errors import seed_parse_error
 

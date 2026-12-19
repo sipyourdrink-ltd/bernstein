@@ -222,11 +222,11 @@ Kontrollen `can_spawn()` i kostnadsuppföljningen returnerar `False` när de kor
 När en arbetare som körs i samma process avslutas av sig själv registrerar loggen över modellanrop om körningen lyckades eller misslyckades och sparar den tillgängliga slutdelen av arbetarens logg. [Granska en post för ett modellanrop](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### vardagliga kommandon
-<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
+<!-- l10n: en="everyday commands" hash="sha256:2186c7874f96" -->
 
 ```bash
 cd your-project
-bernstein init                    # creates .sdd/ workspace, bernstein.yaml + templates/
+bernstein init                    # set goal in bernstein.yaml unless using --from-plan
 bernstein -g "Add rate limiting"  # agents spawn, work in parallel, verify, exit
 bernstein live                    # watch progress in the TUI dashboard
 bernstein run plan.yaml           # multi-stage plan: skip LLM planning, execute directly

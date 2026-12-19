@@ -4,27 +4,26 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from bernstein.core.config.seed_config import SeedError
-from bernstein.core.config.seed_parser import _parse_seed
+from bernstein.core.config.seed_config import SeedOverrides
+from bernstein.core.config.seed_parser import parse_launch_seed
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from bernstein.core.config.seed_config import SeedConfig
 
-def _apply_selected_seed(env: dict[str, str], seed_path: Path | None) -> None:
-    """Validate a selected policy and overlay only the child's environment.
 
-    An absent selection retains ordinary environment/workdir discovery. The
-    path identifies the selected file, not an immutable config snapshot.
-    """
+def apply_selected_seed(
+    env: dict[str, str], seed_path: Path | None, overrides: SeedOverrides | None = None
+) -> SeedConfig | None:
+    """Revalidate the selected file before every launch, including recovery."""
     if seed_path is None:
-        return
-    try:
-        selected = seed_path.resolve()
-        # Revalidation must not apply this server's tuning to its supervisor.
-        _parse_seed(selected, apply_tuning=False)
-    except (SeedError, OSError, UnicodeError):
-        # Parser diagnostics can contain YAML values. Restart logging must
-        # expose the selected path without the seed's contents or cause chain.
-        raise SeedError(f"Cannot load selected seed: {seed_path}") from None
+        return None
+    selected = seed_path.resolve()
+    # The watchdog inherits the scoped launch inputs. A supervisor thread
+    # holds its own copy so independent launches never share overrides.
+    overrides = overrides or SeedOverrides.for_child(selected, env) or SeedOverrides()
+    seed = parse_launch_seed(selected, from_plan=overrides.from_plan, apply_tuning=False)
     env["BERNSTEIN_SEED_PATH"] = str(selected)
+    overrides.bind(env, selected)
+    return overrides.apply(seed)
