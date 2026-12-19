@@ -1,17 +1,21 @@
 cff-version: 1.2.0
 message: "If you use Bernstein in academic or industry work, please cite it using the metadata below."
 type: software
-title: "Bernstein: a deterministic, open-source governance layer for AI agents"
+title: "Bernstein: an open-source governance layer for AI agents"
 abstract: >-
-  Bernstein is a deterministic orchestrator that runs a crew of CLI coding
-  agents (Claude Code, Codex, Gemini CLI and others) against a single
-  goal in per-task git worktrees.  There is no model in the coordination
-  loop, so replay of yesterday's plan reproduces yesterday's task graph
-  byte-identically.  Every step carries signed lineage, and an opt-in
-  HMAC-SHA256 audit chain covers every scheduling decision.  Verification
-  splits by key material: the Ed25519 signature legs and the Merkle seal
-  check from the on-disk artefacts alone, while replaying the HMAC chain
-  needs the install's audit key.
+  Bernstein is an open-source governance layer for AI agents. It runs on
+  policy as code: operators write the policy (who may do what, what needs
+  approval, what must be recorded), and Bernstein enforces it and produces
+  a verifiable record. A deterministic scheduler runs agents in parallel,
+  each task in its own git worktree, and gates what they produce. Each run
+  is recorded in a hash-chained journal; when a signing key is configured,
+  the run also ends with an Ed25519-signed run receipt that can be verified
+  offline from the run's artifacts and the public key. An opt-in
+  HMAC-SHA256 audit chain is also available; verifying it needs the
+  install's audit key. CLI coding agents work out of the box (Claude Code,
+  Codex, Gemini CLI and others), and the deliverable can be a diff, a
+  research report, a dataset or an audit evidence pack. An air-gap install
+  profile is included. Licensed under Apache-2.0.
 authors:
   - given-names: Alex
     family-names: Chernysh
@@ -21,22 +25,27 @@ repository-code: "https://github.com/sipyourdrink-ltd/bernstein"
 url: "https://bernstein.run"
 license: Apache-2.0
 keywords:
+  - ai-agents
+  - agent-governance
+  - policy-as-code
+  - audit-trail
+  - provenance
   - multi-agent
   - agent-orchestration
   - cli-coding-agents
   - deterministic-scheduler
-  - hmac-audit
   - parallel-worktrees
   - claude-code
   - codex-cli
   - gemini-cli
   - aider
+  - air-gap
   - software-engineering
 version: "4.1.2"
 date-released: "2026-12-19"
 preferred-citation:
   type: software
-  title: "Bernstein: a deterministic, open-source governance layer for AI agents"
+  title: "Bernstein: an open-source governance layer for AI agents"
   authors:
     - given-names: Alex
       family-names: Chernysh
