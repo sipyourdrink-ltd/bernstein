@@ -133,15 +133,26 @@ def test_live_follow_already_closed_run_terminates_immediately(sdd_dir: Path, tr
     assert "Ledger entries referencing T-done" in output
 
 
-def test_live_follow_streams_new_entries_until_run_terminates(sdd_dir: Path, traces_dir: Path) -> None:
+def test_live_follow_streams_new_entries_until_run_terminates(
+    sdd_dir: Path, traces_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Live follow polls for new entries and stops when `run.closed` is recorded."""
     run_path = _ledger_dir(sdd_dir, "run-active")
     ledger = WorkLedger.open(run_path)
     ledger.append(kind="agent.claimed", task_id="T-live", payload={})
     ledger.close()
 
+    poll_entered = threading.Event()
+    real_sleep = time.sleep
+
+    def _signal_then_sleep(delay: float) -> None:
+        poll_entered.set()
+        real_sleep(delay)
+
+    monkeypatch.setattr("bernstein.cli.commands.advanced_cmd.time.sleep", _signal_then_sleep)
+
     def _append_later() -> None:
-        time.sleep(0.05)
+        assert poll_entered.wait(timeout=5)
         bg_ledger = WorkLedger.open(run_path)
         bg_ledger.append(kind="task.completed", task_id="T-live", payload={"outcome": "ok"})
         bg_ledger.append(kind="run.closed", task_id="", payload={"status": "done"})
@@ -158,7 +169,64 @@ def test_live_follow_streams_new_entries_until_run_terminates(sdd_dir: Path, tra
     assert "run terminated" in output
 
 
-def test_since_with_live_does_not_replay_history_before_the_resume_point(sdd_dir: Path, traces_dir: Path) -> None:
+@pytest.mark.parametrize("hook_point", ["after_initial_collect", "during_table_render"])
+def test_live_follow_drains_entries_written_before_poll_loop(
+    sdd_dir: Path,
+    traces_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hook_point: str,
+) -> None:
+    """Entries + run.closed landing after initial collect and before loop entry are not dropped."""
+    import bernstein.cli.commands.advanced_cmd as adv_mod
+
+    run_path = _ledger_dir(sdd_dir, f"run-race-{hook_point}")
+    ledger = WorkLedger.open(run_path)
+    ledger.append(kind="agent.claimed", task_id="T-race", payload={})
+    ledger.close()
+
+    injected = False
+
+    def _inject_closing_writes() -> None:
+        nonlocal injected
+        if injected:
+            return
+        injected = True
+        bg_ledger = WorkLedger.open(run_path)
+        bg_ledger.append(kind="task.completed", task_id="T-race", payload={"outcome": "ok"})
+        bg_ledger.append(kind="run.closed", task_id="", payload={"status": "done"})
+        bg_ledger.close()
+
+    if hook_point == "after_initial_collect":
+        real_collect = adv_mod._collect_follow_entries
+
+        def _collect_then_close(traces_p: Path, ent_id: str):  # type: ignore[no-untyped-def]
+            res = real_collect(traces_p, ent_id)
+            _inject_closing_writes()
+            return res
+
+        monkeypatch.setattr(adv_mod, "_collect_follow_entries", _collect_then_close)
+    else:
+        real_print = adv_mod.console.print
+
+        def _print_then_close(*args: object, **kwargs: object) -> None:
+            real_print(*args, **kwargs)
+            _inject_closing_writes()
+
+        monkeypatch.setattr(adv_mod.console, "print", _print_then_close)
+
+    out_file = tmp_path / f"race-{hook_point}.txt"
+    code, output = _follow(traces_dir, "T-race", "--live", "--poll-interval", "0.01", "--out", str(out_file))
+
+    assert code == 0, output
+    assert "task.completed" in output
+    assert "run terminated" in output
+    assert "task.completed" in out_file.read_text(encoding="utf-8")
+
+
+def test_since_with_live_does_not_replay_history_before_the_resume_point(
+    sdd_dir: Path, traces_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """`--since` + `--live` is "reconnect without replaying", so it must not replay.
 
     The poll loop re-collects unfiltered, so seeding the seen set from the
@@ -177,8 +245,17 @@ def test_since_with_live_does_not_replay_history_before_the_resume_point(sdd_dir
     assert code == 0, output
     assert "task.started" in output
 
+    poll_entered = threading.Event()
+    real_sleep = time.sleep
+
+    def _signal_then_sleep(delay: float) -> None:
+        poll_entered.set()
+        real_sleep(delay)
+
+    monkeypatch.setattr("bernstein.cli.commands.advanced_cmd.time.sleep", _signal_then_sleep)
+
     def _append_later() -> None:
-        time.sleep(0.05)
+        assert poll_entered.wait(timeout=5)
         bg = WorkLedger.open(run_path)
         bg.append(kind="task.completed", task_id="T-resume", payload={"outcome": "ok"})
         bg.append(kind="run.closed", task_id="", payload={"status": "done"})
@@ -196,7 +273,9 @@ def test_since_with_live_does_not_replay_history_before_the_resume_point(sdd_dir
     assert "task.completed" in live_output
 
 
-def test_live_out_file_is_one_format_throughout(sdd_dir: Path, traces_dir: Path, tmp_path: Path) -> None:
+def test_live_out_file_is_one_format_throughout(
+    sdd_dir: Path, traces_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A `--live --out` file is readable by one parser, whatever it is called.
 
     The format follows `--as-json` and `--live`, never the suffix. Text mode
@@ -208,8 +287,17 @@ def test_live_out_file_is_one_format_throughout(sdd_dir: Path, traces_dir: Path,
     ledger.append(kind="agent.claimed", task_id="T-fmt", payload={})
     ledger.close()
 
+    poll_entered = threading.Event()
+    real_sleep = time.sleep
+
+    def _signal_then_sleep(delay: float) -> None:
+        poll_entered.set()
+        real_sleep(delay)
+
+    monkeypatch.setattr("bernstein.cli.commands.advanced_cmd.time.sleep", _signal_then_sleep)
+
     def _close_later() -> None:
-        time.sleep(0.05)
+        assert poll_entered.wait(timeout=5)
         bg = WorkLedger.open(run_path)
         bg.append(kind="task.completed", task_id="T-fmt", payload={"outcome": "ok"})
         bg.append(kind="run.closed", task_id="", payload={"status": "done"})
@@ -445,12 +533,15 @@ def test_json_resume_rejects_incompatible_capture_without_writing(
     assert out.read_bytes() == capture
 
 
-def test_live_cli_waits_for_the_active_run_of_a_reused_task_id(sdd_dir: Path, traces_dir: Path, tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_live_cli_waits_for_the_active_run_of_a_reused_task_id(
+    sdd_dir: Path, traces_dir: Path, tmp_path: Path
+) -> None:
     """A separate CLI process follows fresh ledger writes after historical closure."""
+    import asyncio
     import os
-    import queue
-    import subprocess
     import sys
+    from contextlib import suppress
     from pathlib import Path
 
     with WorkLedger.open(_ledger_dir(sdd_dir, "old-process")) as ledger:
@@ -463,50 +554,48 @@ def test_live_cli_waits_for_the_active_run_of_a_reused_task_id(sdd_dir: Path, tr
     env.pop("BERNSTEIN_TELEMETRY_DSN", None)
     root = Path(__file__).resolve().parents[3]
     env["PYTHONPATH"] = os.pathsep.join([str(root / "src"), str(root)])
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "bernstein",
-            "trace",
-            "--traces-dir",
-            str(traces_dir),
-            "follow",
-            "T-process",
-            "--since",
-            "active-process:0",
-            "--as-json",
-            "--live",
-            "--poll-interval",
-            "0.01",
-        ],
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "bernstein",
+        "trace",
+        "--traces-dir",
+        str(traces_dir),
+        "follow",
+        "T-process",
+        "--since",
+        "active-process:0",
+        "--as-json",
+        "--live",
+        "--poll-interval",
+        "0.01",
         cwd=tmp_path,
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
     )
-    stderr_stream = process.stderr
-    assert stderr_stream is not None
-    notice: queue.Queue[str] = queue.Queue()
-    reader = threading.Thread(target=lambda: notice.put(stderr_stream.readline()), daemon=True)
-    reader.start()
     try:
-        # Wait for actual loop entry, not a timing guess: closing before CLI
-        # startup would let the historical-terminal bug pass accidentally.
-        assert "following" in notice.get(timeout=15)
-        reader.join(timeout=1)
+        # Read the real loop-entry notice before touching the active ledger.
+        # A separate reader thread can miss its scheduling window on a busy runner.
+        assert process.stderr is not None
+        try:
+            notice = await asyncio.wait_for(process.stderr.readline(), timeout=15)
+        except TimeoutError:
+            pytest.fail(f"trace follow produced no startup notice in 15s (exit={process.returncode})")
+        assert notice, "trace follow closed stderr before reporting readiness"
+        assert notice.startswith(b"--- following "), notice
+        assert process.returncode is None, "trace follow exited before the active run completed"
         with WorkLedger.open(current) as ledger:
             ledger.append(kind="task.completed", task_id="T-process", payload={})
             ledger.append(kind="run.closed", task_id="", payload={})
-        stdout, stderr = process.communicate(timeout=15)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=15)
         assert process.returncode == 0, stderr
         rows = [json.loads(line) for line in stdout.splitlines() if line.strip()]
         assert [row["kind"] for row in rows] == ["task.completed"]
         assert all(row["run_id"] == "active-process" for row in rows)
-        assert "run terminated." in stderr
+        assert b"run terminated." in stderr
     finally:
-        if process.poll() is None:
-            process.kill()  # Only the subprocess created by this test.
-            process.communicate(timeout=5)
-        reader.join(timeout=1)
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await asyncio.wait_for(process.communicate(), timeout=5)

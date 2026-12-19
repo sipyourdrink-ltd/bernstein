@@ -105,12 +105,12 @@ def test_agent_card_payload_supports_custom_base_url() -> None:
 def test_agent_json_advertises_protocol_v1(client: TestClient) -> None:
     """A2A v1.0 conformance flag - verifiers route off this string."""
     data = client.get("/.well-known/agent.json").json()
-    assert data["protocolVersion"] == "1.0"
+    assert data["protocolVersion"] == "bernstein-service/1.0"
 
 
 def test_agent_json_supported_interfaces(client: TestClient) -> None:
     data = client.get("/.well-known/agent.json").json()
-    assert "HTTP+JSON" in data["supportedInterfaces"]
+    assert data["supportedInterfaces"] == []
 
 
 def test_agent_json_security_schemes_include_bearer(client: TestClient) -> None:
@@ -119,9 +119,7 @@ def test_agent_json_security_schemes_include_bearer(client: TestClient) -> None:
     assert "bearer-jwt" in schemes
     assert schemes["bearer-jwt"]["scheme"] == "Bearer"
     assert schemes["bearer-jwt"]["required"] is True
-    # mTLS is declared as a forward-compat stub (deferred).
-    assert "mtls" in schemes
-    assert schemes["mtls"]["required"] is False
+    assert "mtls" not in schemes
 
 
 def test_agent_json_signature_present(client: TestClient) -> None:
@@ -293,16 +291,14 @@ def test_jwks_rotation_serves_both_current_and_archived_kid(tmp_path: Path) -> N
     client = TestClient(app)
 
     keys = client.get("/.well-known/agent.json/keys").json()["keys"]
-    # Three entries, two keys: the current key twice - once under the
-    # historical fixed kid for verifiers that cached it, once under its
-    # thumbprint - and the archived key under its own thumbprint. The
-    # archived key used to be published under a timestamped keystore id,
-    # which nothing on the wire ever names, so a verifier routing by the kid
-    # its card carried could not find it.
-    assert len(keys) == 3, f"expected current (x2 labels) + 1 archived JWK, got: {keys}"
+    # Four entries, three keys: the current agent-card key twice - once under
+    # the historical fixed kid for verifiers that cached it, once under its
+    # thumbprint - the archived agent-card key under its own thumbprint, and
+    # the install agent-token Ed25519 key under its own distinct kid (#8193).
+    assert len(keys) == 4, f"expected current (x2 labels) + 1 archived + 1 agent-token JWK, got: {keys}"
     kids = [k["kid"] for k in keys]
     assert kids[0] == "agent-bernstein-orchestrator", "current key must come first"
-    assert len(set(kids)) == 3, f"every published kid must be distinct: {kids}"
+    assert len(set(kids)) == 4, f"every published kid must be distinct: {kids}"
 
     by_kid = {k["kid"]: k["x"] for k in keys}
     current_x, archived_x = keys[0]["x"], keys[2]["x"]

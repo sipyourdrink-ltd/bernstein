@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -39,6 +40,47 @@ def test_check_api_key_accepts_codex_login_without_env_key() -> None:
         patch("bernstein.core.orchestration.preflight._codex_has_auth", return_value=(True, "ChatGPT login")),
     ):
         _check_api_key("codex")
+
+
+@pytest.mark.parametrize(
+    ("returncode", "status", "authenticated"),
+    [
+        (0, '{"loggedIn": true}', True),
+        (1, '{"loggedIn": false}', False),
+        (0, '{"loggedIn": false}', False),
+        (0, '{"loggedIn": "true"}', False),
+        (0, "unexpected output", False),
+        (1, '{"loggedIn": true}', False),
+    ],
+)
+def test_check_api_key_requires_claude_login_status(returncode: int, status: str, authenticated: bool) -> None:
+    from bernstein.core.orchestration.preflight import _get_api_key_error
+
+    def probe(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[-1] == "--version":
+            return subprocess.CompletedProcess(command, 0, "2.1.352 (Claude Code)", "")
+        return subprocess.CompletedProcess(command, returncode, status, "")
+
+    with (
+        patch("bernstein.core.orchestration.preflight.shutil.which", return_value="/fixture/bin/claude"),
+        patch("bernstein.core.orchestration.preflight.subprocess.run", side_effect=probe) as run,
+    ):
+        error = _get_api_key_error(
+            "claude",
+            env={"PATH": "/fixture/bin", "CLAUDE_CONFIG_DIR": "/fixture/alternate-profile"},
+        )
+
+    assert (error is None) is authenticated
+    if error is not None:
+        assert "claude auth login" in error[2]
+    assert run.call_args.args[0] == ["/fixture/bin/claude", "auth", "status", "--json"]
+    assert run.call_args.kwargs["env"] == {"PATH": "/fixture/bin"}
+
+
+def test_check_api_key_accepts_claude_key_without_login_probe() -> None:
+    with patch("bernstein.core.orchestration.preflight.subprocess.run") as probe:
+        _check_api_key("claude", env={"ANTHROPIC_API_KEY": "fixture-only"})
+    probe.assert_not_called()
 
 
 def test_check_api_key_exits_for_qwen_without_supported_keys() -> None:

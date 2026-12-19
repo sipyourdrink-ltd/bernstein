@@ -6,6 +6,7 @@ with actionable error messages if prerequisites are missing.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -14,7 +15,7 @@ import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 from rich.console import Console
 
@@ -84,11 +85,21 @@ _QWEN_API_KEY_VARS: tuple[str, ...] = (
 )
 
 
+def _resolve_cli_binary(cli: str) -> str:
+    """Resolve an adapter registry name (e.g. ``q_dev``, ``cursor``) to its CLI binary."""
+    from bernstein.adapters.report import _binary_for_adapter
+
+    binary = _binary_for_adapter(cli)
+    if binary == cli:
+        return {"charm": "crush", "copilot": "gh", "cursor": "cursor-agent", "iac": "terraform"}.get(cli, binary)
+    return binary
+
+
 def _check_binary(cli: str, *, env: Mapping[str, str] | None = None) -> None:
     """Exit with an actionable message if the CLI binary is not in PATH.
 
     Args:
-        cli: Adapter name (e.g. "claude", "codex", "gemini", "qwen").
+        cli: Adapter name (e.g. "claude", "codex", "gemini", "qwen", "q_dev").
         env: Optional environment mapping containing PATH to resolve binary from.
 
     Raises:
@@ -96,7 +107,9 @@ def _check_binary(cli: str, *, env: Mapping[str, str] | None = None) -> None:
     """
     from bernstein.cli.errors import BernsteinError
 
-    binary = cli  # binary name matches adapter name for all supported adapters
+    binary = _resolve_cli_binary(cli)
+    if not binary:
+        return
     path_val = env.get("PATH") if env is not None else None
     if shutil.which(binary, path=path_val) is None:
         hint = _CLI_INSTALL_HINT.get(cli, f"See documentation for {binary!r}")
@@ -109,20 +122,28 @@ def _check_binary(cli: str, *, env: Mapping[str, str] | None = None) -> None:
 
 
 def _claude_has_oauth_session(*, env: Mapping[str, str] | None = None) -> bool:
-    """Check if Claude Code has an active OAuth session (no API key needed)."""
+    """Check the sign-in state visible to a spawned Claude Code worker."""
+    from bernstein.core.agents.spawner_env import build_spawner_env
+
+    worker_env = build_spawner_env("claude", base_env=env)
+    binary = shutil.which("claude", path=worker_env.get("PATH", ""))
+    if binary is None:
+        return False
     try:
         result = subprocess.run(
-            ["claude", "--version"],
+            [binary, "auth", "status", "--json"],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             timeout=5,
-            env=dict(env) if env is not None else None,
+            env=worker_env,
         )
-        # If claude --version works, the binary is functional.
-        # Claude Code with OAuth doesn't need ANTHROPIC_API_KEY.
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+        if result.returncode != 0:
+            return False
+        status = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
+    return isinstance(status, dict) and status.get("loggedIn") is True
 
 
 def _gemini_has_gcloud_auth() -> bool:
@@ -301,7 +322,7 @@ def _check_claude_auth(env: Mapping[str, str] | None = None) -> tuple[str, str, 
         return (
             "No Claude authentication found",
             "Neither ANTHROPIC_API_KEY nor an active OAuth session was detected",
-            "export ANTHROPIC_API_KEY=your-key, or log in via: claude login",
+            "export ANTHROPIC_API_KEY=your-key, or log in via: claude auth login",
         )
     return None
 
@@ -315,7 +336,8 @@ def _check_gemini_auth(env: Mapping[str, str] | None = None) -> tuple[str, str, 
             "None of GEMINI_API_KEY, GOOGLE_API_KEY, "
             "GOOGLE_APPLICATION_CREDENTIALS, gcloud auth, or "
             "~/.config/gemini/ were detected",
-            "export GOOGLE_API_KEY=your-key, or run: gcloud auth login",
+            "export GEMINI_API_KEY=your-key (or GOOGLE_API_KEY), "
+            "run 'gemini' to sign in, or run: gcloud auth application-default login",
         )
     return None
 
@@ -531,16 +553,60 @@ def _routing_note(agent_count: int) -> str:
     return "Using auto-routing." if agent_count > 1 else "Using as primary."
 
 
+def _abort_no_cli_agents() -> NoReturn:
+    """Print missing-CLI install guidance (with demo option) and exit."""
+    console.print("[bold red]Error:[/bold red] No CLI agents found. Install at least one:")
+    for name, hint in _CLI_INSTALL_HINT.items():
+        console.print(f"  {name}: {hint}")
+    console.print("  Or run [bold]bernstein demo[/bold] (simulated agents, no CLI install or API key required).")
+    raise SystemExit(1)
+
+
+def resolve_effective_cli(
+    cli: str | None,
+    seed_cli: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve effective CLI adapter matching orchestrator precedence.
+
+    An explicit concrete ``--cli`` wins unless omitted or ``"auto"``; next an
+    explicit concrete ``BERNSTEIN_ADAPTER`` pin overrides ``seed.cli``; finally
+    a concrete ``seed.cli`` applies, falling back to ``"auto"``.
+    """
+    environ = os.environ if env is None else env
+    explicit_cli = cli.strip() if isinstance(cli, str) else ""
+    env_adapter = environ.get("BERNSTEIN_ADAPTER", "").strip()
+    resolved_seed_cli = seed_cli.strip() if isinstance(seed_cli, str) else ""
+    if explicit_cli and explicit_cli != "auto":
+        return explicit_cli
+    if env_adapter and env_adapter != "auto":
+        return env_adapter
+    if explicit_cli == "auto":
+        return "auto"
+    return resolved_seed_cli or "auto"
+
+
+def ensure_cli_adapter_available(cli: str, *, env: Mapping[str, str] | None = None) -> None:
+    """Fail fast before planning or startup when no local CLI binary exists for *cli*."""
+    if cli == "mock":
+        return
+    if cli == "auto":
+        from bernstein.core.agent_discovery import discover_agents_cached
+
+        if not discover_agents_cached().agents:
+            _abort_no_cli_agents()
+        return
+    _check_binary(cli, env=env)
+
+
 def _preflight_auto_mode() -> None:
     """Run auto-discovery preflight for multi-agent mode."""
     from bernstein.core.agent_discovery import discover_agents_cached, short_model
 
     discovery = discover_agents_cached()
     if not discovery.agents:
-        console.print("[bold red]Error:[/bold red] No CLI agents found. Install at least one:")
-        for name, hint in _CLI_INSTALL_HINT.items():
-            console.print(f"  {name}: {hint}")
-        raise SystemExit(1)
+        _abort_no_cli_agents()
 
     agent_parts: list[str] = []
     for agent in discovery.agents:

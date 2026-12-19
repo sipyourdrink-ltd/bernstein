@@ -8,8 +8,8 @@ search:
 **What this page does**: Takes you from "Bernstein is installed" to "I just watched
 my first orchestrated task complete." About 5 minutes.
 
-**You'll end up with**: A `.sdd/` workspace, a one-line goal that ran, and a clear
-`bernstein recap` summary of what the agents did.
+**You'll end up with**: A `.sdd/` workspace, a completed orchestrated run, a `bernstein recap`
+summary, and your own Ed25519-signed run receipt verified offline.
 
 If `bernstein --version` doesn't work yet, finish the [install page](install.md) first.
 
@@ -19,22 +19,33 @@ If `bernstein --version` doesn't work yet, finish the [install page](install.md)
 
 This walkthrough uses a CLI coding agent; Bernstein also supports other adapter types. See the [adapter catalog](../adapters/index.md) for the other options.
 
-Install and sign in to one worker. For example, if your Claude account includes Claude Code access, run:
+To try Bernstein without a provider account, [run the local demo](#try-the-demo-first-no-api-key-needed).
+For your first project run, we recommend Claude Code. You can also use another
+supported coding assistant. Install and sign in to the one you choose.
 
 ```bash
 npm install -g @anthropic-ai/claude-code
 claude auth login
 ```
 
-Other worker installs:
+Check Claude Code's current sign-in with `claude auth status --json`.
+Bernstein uses this status during setup and before a run when
+`ANTHROPIC_API_KEY` is unset.
+
+For Codex, use the following commands. The example configuration in Step 3
+uses Codex with an eligible account.
 
 ```bash
-npm install -g @openai/codex          # Codex CLI (OpenAI)
-npm install -g @google/gemini-cli     # Gemini CLI (Google)
-pip install aider-chat                # Aider (any provider)
+npm install -g @openai/codex
+codex login
 ```
 
-For Codex, run `codex login` to use your eligible account. API billing is a separate option: configure the provider key for the worker you selected. To try a local fixture without a provider account, see **Try the demo first** below.
+If you prefer a different worker, change `cli` and `model` in Step 3 to match it.
+
+- For Gemini CLI, run `npm install -g @google/gemini-cli`.
+- For Aider, run `pip install aider-chat`.
+
+For separate API billing, configure the provider key for the worker you selected.
 
 ---
 
@@ -57,6 +68,9 @@ Bernstein needs a git repo because each coding agent works in its own git worktr
 ```bash
 bernstein init
 ```
+
+Use `bernstein init --wizard` to choose the worker interactively. For Claude Code,
+set `cli: claude` and choose a `model` available in your Claude Code session.
 
 Expected output:
 
@@ -87,10 +101,16 @@ A minimal `bernstein.yaml` looks like:
 ```yaml
 goal: "Add a hello() function to src/greeting.py that returns Hello, world!"
 cli: codex                      # choose the worker you installed and signed in to
-model: gpt-5.4                  # use a model supported by the chosen worker
+model: gpt-6.2-sol              # use a model available in your signed-in Codex CLI
 internal_llm_provider: none     # leave optional internal LLM calls disabled
-budget: "$5"                    # spending cap for the run (accepts "$5", 5, or 5.0)
 ```
+
+Before running this example, open `codex` and use `/model` to confirm that the
+configured model is available to your account. Replace `model` with an available
+model ID if needed; see the [Codex model guide](https://developers.openai.com/codex/models/).
+Real worker calls consume your provider's quota or incur its charges. Bernstein's
+recorded spend can be incomplete for models without pricing metadata, so it is
+not a guarantee of a provider spending limit.
 
 `cli` selects the installed coding agent used for worker tasks. The separate
 `internal_llm_provider` setting configures Bernstein's internal LLM calls, such as
@@ -129,8 +149,9 @@ for a simple goal.
 ```bash
 bernstein status     # one-shot snapshot
 bernstein live       # full TUI dashboard (attach to a running session)
-bernstein gui serve  # opens http://127.0.0.1:8052/ui/ in your browser
 ```
+
+While `bernstein run` is active, its task server already mounts the browser dashboard at `http://127.0.0.1:8052/ui/` (do not start `bernstein gui serve` on the same port concurrently; `bernstein gui serve` is for inspecting a workspace when no run is active).
 
 `bernstein status` prints a banner, the task counts, and a **Bernstein Agents**
 table with one row per running session — session, role, CLI, model, worker,
@@ -172,28 +193,92 @@ bernstein logs tail -a <session-id>  # agent stdout for one session
 
 ---
 
-## Try the demo first (no API key needed)
+## Step 7: Verify your own run receipt offline
 
-If you don't have an API key set up, run the zero-config demo instead. It creates a temp
-Flask app with 4 intentional bugs and runs **mock** agents to fix them - no provider calls,
-no spend.
+Every run records its replay journal under `.sdd/runs/<run-id>/journal.jsonl`. Sign a portable
+Ed25519 receipt for your run and verify it offline with the pinned public key:
 
 ```bash
-bernstein demo            # mock agents (about a minute or two)
-bernstein demo --dry-run  # preview the plan without spawning
-bernstein demo --real     # use real agents (requires API key, ~$0.15)
+ls .sdd/runs/                                   # find your <run-id>
+openssl genpkey -algorithm ED25519 -out run.key \
+    && openssl pkey -in run.key -pubout -out run.pub
+bernstein verify run <run-id> --signing-key-path run.key
+bernstein verify receipt .sdd/runs/<run-id>/run-receipt.json --public-key run.pub
 ```
 
-This is the fastest way to see the orchestrator move tasks through the lifecycle without
-configuring anything.
+`bernstein verify receipt` prints `OK (provenance: pinned key)` and exits `0`. To prove tamper
+detection, copy the receipt, edit a field inside the copy (for example, an entry in the embedded
+journal), and re-run `bernstein verify receipt` against the modified copy — it exits `2` with
+`TAMPER DETECTED` (and names the first divergent journal step when a journal entry was altered).
 
-> **Preview.** Two known first-run failures: a cold run can exceed the task-server
-> readiness budget and exit 1 (tracked from
-> [#3825](https://github.com/sipyourdrink-ltd/bernstein/issues/3825)), and on a
-> Windows console using a legacy code page the command aborts with a
-> `UnicodeEncodeError` on the first `✓` it prints
-> ([#3901](https://github.com/sipyourdrink-ltd/bernstein/issues/3901)). A second
-> run on a warm cache starts in under a second.
+---
+
+## Try the demo first (no API key needed)
+
+> **Preview:** Windows native verification is still pending. The recorded
+> `UnicodeEncodeError` on legacy code-page consoles needs a native end-to-end
+> check; the Linux mock demo does not validate that platform. See the
+> [feature matrix](../reference/FEATURE_MATRIX.md) for the remaining limitations.
+
+If you do not have an API key or CLI agent set up, run the zero-config demo instead. It creates a
+temp Flask app with 4 intentional bugs and runs **mock** agents to fix them — no external provider
+calls.
+
+```bash
+bernstein demo
+```
+
+Use `bernstein demo --dry-run` to preview the plan without starting agents.
+Only use `bernstein demo --real` if you want to run an authenticated CLI
+agent and accept any provider charges.
+
+### Local run with a verified result
+
+This recipe was checked with Bernstein 4.1.0 on macOS ARM64 and Python 3.12.
+Use an environment with Git and an OpenSSL CLI that supports Ed25519. For an
+isolated install of the same version, use `uv tool install 'bernstein==4.1.0'`.
+Confirm the active version with `bernstein --version`.
+
+1. Run `bernstein demo` from a scratch directory. Wait for exit code 0 and
+   `Bugs fixed 4 / 4`. If any task is unresolved, use the failure summary below
+   before continuing.
+2. Copy the printed `cd` command to enter the generated project. Run the
+   printed `openssl` commands to make a demo signing key and its public key.
+   Keep the private key local.
+3. Run the printed `bernstein verify run` command to write
+   `.sdd/runs/<run-id>/run-receipt.json`. Run the printed
+   `bernstein verify receipt` command with the public key. The check passes
+   when it exits 0 with `OK (provenance: pinned key)`.
+4. To hand off the result, send the receipt and share the trusted public key
+   through an independently verified channel. The recipient can run the same
+   receipt verification offline. If verification fails, treat the handoff as
+   incomplete.
+
+The demo has everything this recipe needs. For a separate exercise, see the
+[Yople catalog ZIP](https://github.com/sipyourdrink-ltd/yople/releases/tag/v1.7.0)
+or the [Roplu CLI wheel and offline kit](https://github.com/sipyourdrink-ltd/roplu/releases/tag/v0.2.0).
+
+Summary and exit contract:
+
+- **Complete run (`done >= total` and `failed == 0`)**: the summary prints `Bugs fixed` in green,
+  shows `Fixed <done> bugs in <elapsed>.`, and exits `0`.
+- **Partial or failed run (`failed > 0` or `done < total`)**: the summary highlights `Bugs fixed` in
+  yellow (along with `Tasks failed` or `Task server: unreachable - counts unread` when applicable),
+  prints `Fixed <done> of <total> bugs in <elapsed> (<failed> unresolved).`, and exits non-zero.
+- **Audit-trail hints**: `bernstein audit verify --merkle-only` is suggested only when `.sdd/audit/`
+  contains `.jsonl` audit events and Merkle seal files; otherwise the summary tells you either to
+  seal existing `.jsonl` events (`bernstein audit seal` then `bernstein audit verify --merkle-only`)
+  or to enable auditing with `BERNSTEIN_AUDIT=1`.
+
+This is the fastest way to see the orchestrator move tasks through the lifecycle and produce an
+offline-verifiable receipt without configuring a provider.
+
+> **If startup times out:** a cold run can exceed the task-server readiness
+> budget and exit 1 (tracked from
+> [#3825](https://github.com/sipyourdrink-ltd/bernstein/issues/3825)). Read the
+> reported startup error and retry after any previous process has stopped.
+> If the failure repeats, inspect the logs before trying again; startup time
+> depends on the environment.
 
 ---
 
@@ -207,8 +292,10 @@ configuring anything.
 
 ### `No agents available`
 
-`bernstein doctor` shows every `Adapter:` row red. Install at least one CLI agent
-(Step 1) and run its login flow. Then:
+`bernstein doctor` shows every `Adapter:` row red, or `bernstein run` exits `1`
+before cost estimation or plan confirmation with `Error: No CLI agents found`
+(pointing to `bernstein demo`). Install at least one CLI agent (Step 1) and run
+its login flow (or run `bernstein demo` for simulated mock agents). Then:
 
 ```bash
 bernstein agents discover    # rescan agent-role catalogs

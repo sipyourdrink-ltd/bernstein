@@ -42,6 +42,7 @@ from bernstein.core.orchestration.preflight import (
     check_adapter_configured,
     gemini_has_auth,
     preflight_checks,
+    resolve_effective_cli,
 )
 from bernstein.core.orchestration.process_utils import (
     LIVENESS_ALIVE,
@@ -57,6 +58,7 @@ from bernstein.core.seed import (
     github_backlog_sync_enabled,
     parse_seed,
 )
+from bernstein.core.server.orphan_watchdog import cluster_enabled_in_env
 from bernstein.core.server_launch import (
     _SERVER_READY_TIMEOUT_S,
     BootstrapResult,
@@ -633,6 +635,7 @@ def bootstrap_from_seed(
     model: str | None = None,
     ab_test: bool = False,
     worker_role: str | None = None,
+    open_ui: bool = False,
 ) -> BootstrapResult:
     """Full bootstrap: parse seed -> init .sdd -> start server -> plan -> orchestrate.
 
@@ -682,8 +685,8 @@ def bootstrap_from_seed(
 
     # 1. Parse seed
     seed = parse_seed(seed_path)
-    if cli is not None:
-        object.__setattr__(seed, "cli", cli)
+    effective_cli = resolve_effective_cli(cli, getattr(seed, "cli", None))
+    object.__setattr__(seed, "cli", effective_cli)
     if model is not None:
         object.__setattr__(seed, "model", model)
     preflight_checks(seed.cli, port)
@@ -720,9 +723,7 @@ def bootstrap_from_seed(
     # Storage + cluster config (env vars, no output)
     _apply_storage_env(seed)
 
-    cluster_enabled = (seed.cluster is not None and seed.cluster.enabled) or os.environ.get(
-        "BERNSTEIN_CLUSTER_ENABLED", ""
-    ).lower() in ("1", "true", "yes")
+    cluster_enabled = (seed.cluster is not None and seed.cluster.enabled) or cluster_enabled_in_env(os.environ)
 
     _apply_compliance_env()
 
@@ -753,6 +754,13 @@ def bootstrap_from_seed(
         ).print()
         raise SystemExit(1)
     console.print(f"  [dim]server[/dim]  :{port} [green]ready[/green]")
+    _surface_web_ui(
+        workdir=workdir,
+        port=port,
+        bind_host=bind_host,
+        auth_token=auth_token,
+        open_ui=open_ui,
+    )
 
     # Register Bernstein as a discoverable MCP server for Claude Code sessions
     with contextlib.suppress(OSError):
@@ -798,6 +806,7 @@ def bootstrap_from_seed(
         adapter=_resolved_adapter,
         model=getattr(seed, "model", None) or None,
         seed_path=_resolved_seed_path,
+        cluster_enabled=cluster_enabled,
     )
     console.print(f"  [dim]agents[/dim]  spawning (max {seed.max_agents})")
 
@@ -862,6 +871,7 @@ def _start_watchdog(
     adapter: str | None = None,
     model: str | None = None,
     seed_path: Path | None = None,
+    cluster_enabled: bool = False,
 ) -> int:
     """Launch the watchdog as a background process.
 
@@ -876,6 +886,7 @@ def _start_watchdog(
             watchdog-triggered spawner restarts (see ``_restart_spawner``) --
             otherwise a restarted spawner would re-derive
             ``workdir / "bernstein.yaml"`` and silently lose config.
+        cluster_enabled: Preserve cluster mode in recovery and its child processes.
 
     Returns:
         PID of the watchdog process.
@@ -913,6 +924,7 @@ def _start_watchdog(
     log_fh = log_path.open("w")
     proc = subprocess.Popen(
         argv,
+        env={**os.environ, "BERNSTEIN_CLUSTER_ENABLED": "1"} if cluster_enabled else None,
         stdout=log_fh,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -965,7 +977,7 @@ def _watchdog_check_process(
     unreadable pidfile. That is deliberate and it is the only safe default for a
     RECOVERY component: refusing to restart is the destructive choice here, and
     it is permanent, because nothing else recreates ``spawner.pid`` once it is
-    gone. ``bernstein doctor --fix`` / ``bernstein status --fix``
+    gone. ``bernstein doctor --fix``
     (``cli/commands/status_cmd.py::_fix_stale_pids``) deletes precisely the
     pidfile of a process that has already crashed, so "crashed, and then its
     stale pidfile was cleaned up" is an ordinary state that must still recover.
@@ -1153,6 +1165,8 @@ def run_watchdog(
     spawner_alive_since: float | None = None
     server_give_up_logged = False
     spawner_give_up_logged = False
+    cluster_enabled = cluster_enabled_in_env(os.environ)
+    stop_marker = spawner_pid_path.with_name("spawner-deliberate-stop")
 
     while True:
         time.sleep(poll_s)
@@ -1165,6 +1179,17 @@ def run_watchdog(
 
         # Check server
         server_liveness, server_pid = classify_pidfile_liveness(server_pid_path)
+        # Once spawner recovery has stopped, bringing back an orphaned local
+        # server would start an endless shutdown/restart cycle. Resume normal
+        # recovery as soon as a live spawner appears.
+        if (
+            not cluster_enabled
+            and server_liveness != LIVENESS_ALIVE
+            and (spawner_restarts >= max_restarts or stop_marker.exists())
+            and classify_pidfile_liveness(spawner_pid_path)[0] != LIVENESS_ALIVE
+        ):
+            continue
+
         server_alive_since, server_restarts, server_give_up_logged = _watchdog_check_process(
             name="Server",
             pid=server_pid,
@@ -1217,6 +1242,43 @@ def run_watchdog(
         )
 
 
+def _surface_web_ui(
+    *,
+    workdir: Path,
+    port: int,
+    bind_host: str,
+    auth_token: str | None,
+    open_ui: bool = False,
+) -> None:
+    """Print the Web GUI URL and token location without exposing the raw bearer."""
+    gui_index = Path(__file__).resolve().parents[2] / "gui" / "static" / "index.html"
+    if not gui_index.is_file():
+        return
+    from bernstein.core.server.dashboard_tokens import is_loopback_host
+
+    display_host = (
+        "127.0.0.1"
+        if bind_host in ("0.0.0.0", "::", "")
+        else (f"[{bind_host}]" if ":" in bind_host and not bind_host.startswith("[") else bind_host)
+    )
+    base_url = f"http://{display_host}:{port}/ui/"
+    token_file = workdir / ".sdd" / "runtime" / "auth.token"
+    if token_file.is_file():
+        hint = " (API token: .sdd/runtime/auth.token)"
+    elif auth_token:
+        hint = " (API token: $BERNSTEIN_AUTH_TOKEN)"
+    else:
+        hint = ""
+    console.print(f"  [dim]web ui[/dim]  {base_url}{hint}")
+
+    if open_ui and is_loopback_host(bind_host):
+        import webbrowser
+
+        open_url = f"{base_url}#t={auth_token}" if auth_token else base_url
+        with contextlib.suppress(Exception):
+            webbrowser.open(open_url)
+
+
 def bootstrap_from_goal(
     goal: str,
     workdir: Path,
@@ -1227,6 +1289,7 @@ def bootstrap_from_goal(
     model: str | None = None,
     ab_test: bool = False,
     tasks: list[Task] | None = None,
+    open_ui: bool = False,
 ) -> BootstrapResult:
     """Bootstrap from an inline goal string (no YAML file needed).
 
@@ -1257,6 +1320,7 @@ def bootstrap_from_goal(
         model=model,
         ab_test=ab_test,
         tasks=tasks,
+        open_ui=open_ui,
     )
 
 
@@ -1402,6 +1466,7 @@ def _bootstrap_from_goal_impl(
     model: str | None = None,
     ab_test: bool = False,
     tasks: list[Task] | None = None,
+    open_ui: bool = False,
 ) -> BootstrapResult:
     """Internal implementation of bootstrap_from_goal.
 
@@ -1559,6 +1624,13 @@ def _bootstrap_from_goal_impl(
             ).print()
             raise SystemExit(1)
     console.print(f"[green]{_icons.arrow_right}[/green] Task server ready (PID {server_pid}, {bind_host}:{port})")
+    _surface_web_ui(
+        workdir=workdir,
+        port=port,
+        bind_host=bind_host,
+        auth_token=auth_token,
+        open_ui=open_ui,
+    )
 
     # Register Bernstein as a discoverable MCP server for Claude Code sessions
     with contextlib.suppress(OSError):

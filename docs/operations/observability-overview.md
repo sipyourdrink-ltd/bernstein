@@ -141,10 +141,11 @@ curl -H "Authorization: Bearer $BERNSTEIN_AUTH_TOKEN" \
 # Prometheus datasource that matches `?datasource=` above.
 ```
 
-The dashboard ships as `Content-Disposition: attachment` so the response
-is safe to save directly. The `?datasource=` query parameter rewrites the
-datasource references in the JSON
-(`grafana.py:18-30`); pass the exact name of your Grafana datasource.
+The dashboard uses the current `/metrics` scrape. It shows completed and
+failed tasks per minute, active agents, queue depth, and cumulative and
+past-hour cost. Pass the exact name of your Grafana datasource in
+`?datasource=` to set it on every panel. The HTTP response includes the
+dashboard under the `dashboard` key and ships as a JSON attachment.
 
 ## Datadog APM
 
@@ -401,9 +402,9 @@ state machine with per-provider rate-limit awareness; they feed into
 
 | Concern                                | File                                                                    |
 | -------------------------------------- | ----------------------------------------------------------------------- |
-| Prometheus counters/gauges             | `src/bernstein/core/prometheus.py`, `core/observability/prometheus.py`  |
+| Prometheus counters/gauges             | `src/bernstein/core/observability/prometheus.py`                        |
 | `/metrics` route                       | `src/bernstein/core/routes/status_lifecycle.py:251-265`                 |
-| Grafana dashboard generator            | `src/bernstein/core/grafana_dashboard.py`, `core/routes/grafana.py`     |
+| Grafana dashboard generator            | `src/bernstein/core/observability/grafana_dashboard.py`, `core/routes/grafana.py` |
 | OpenTelemetry tracer + presets         | `src/bernstein/core/observability/telemetry.py`                         |
 | Datadog / New Relic APM                | `src/bernstein/core/observability/apm_integration.py`                   |
 | OTLP exporters                         | `src/bernstein/core/observability/apm_export.py`, `metric_export.py`    |
@@ -414,7 +415,7 @@ state machine with per-provider rate-limit awareness; they feed into
 | Cascading-failure circuit breaker      | `src/bernstein/core/observability/cascading_failure_circuit_breaker.py` |
 | Provider circuit breaker               | `src/bernstein/core/observability/provider_circuit_breaker.py`          |
 | Provider latency tracker               | `src/bernstein/core/observability/provider_latency.py`, `routes/provider_latency.py` |
-| Custom metrics evaluator               | `src/bernstein/core/custom_metrics.py`, `routes/custom_metrics.py`      |
+| Custom metrics evaluator               | `src/bernstein/core/observability/custom_metrics.py`, `routes/custom_metrics.py` |
 | Predictive alerts                      | `src/bernstein/core/observability/predictive_alerts.py`, `routes/predictive.py` |
 | Observability detail routes            | `src/bernstein/core/routes/observability.py`                            |
 | Cost routes (12 endpoints)             | `src/bernstein/core/routes/costs.py`                                    |
