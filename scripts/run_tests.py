@@ -27,7 +27,7 @@ import os
 import re
 import shutil
 import signal
-import subprocess
+import subprocess as sp
 import sys
 import tempfile
 import time
@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
     from multiprocessing.sharedctypes import Synchronized
+    from typing import Any, Literal
 
 # Changed paths for which an empty affected set is a coverage hole rather than
 # a legitimate no-op, so the shards fail closed instead of reporting green.
@@ -218,14 +219,17 @@ def executed_test_count(counts: dict[str, int]) -> int:
 def classify_file_outcome(code: int, output: str) -> str:
     """Classify one test file's subprocess result.
 
-    - ``OUTCOME_CRASHED``: the process exited non-zero and printed no pytest
-      terminal summary, so it died before pytest could report anything.
+    - ``OUTCOME_CRASHED``: the process was killed by a signal, or exited
+      non-zero without a pytest summary.
     - ``OUTCOME_FAILED``: pytest reported a failure, *or* exited 0 without a
       terminal summary (the process was replaced mid-run).
     - ``OUTCOME_NO_TESTS``: pytest ran to completion and executed nothing
       (exit code 5, or every test skipped).
     - ``OUTCOME_PASSED``: pytest ran at least one test and none failed.
     """
+    if code < 0:
+        # Nested subprocesses can print pytest summaries before this process dies.
+        return OUTCOME_CRASHED
     if code == 5:
         return OUTCOME_NO_TESTS
     if code != 0:
@@ -458,6 +462,66 @@ def shard_files(
     return [f for j, f in enumerate(files) if j % shard_count == shard_index - 1]
 
 
+def _run_isolated(cmd: list[str], *, timeout: int, env: dict[str, str]) -> sp.CompletedProcess[str]:
+    """Capture a test file without waiting for inherited pipes to reach EOF."""
+    import psutil
+
+    from bernstein.core.config.platform_compat import (
+        WindowsJobObject,
+        process_group_popen_kwargs,
+        reap_owned_process_tree,
+    )
+
+    options = process_group_popen_kwargs()
+    if sys.platform == "win32":
+        # CREATE_SUSPENDED: a job covers only descendants born after assignment.
+        options["creationflags"] |= 0x00000004
+    with (
+        tempfile.TemporaryFile(mode="w+t") as stdout,
+        tempfile.TemporaryFile(mode="w+t") as stderr,
+        WindowsJobObject() as job,
+        sp.Popen(cmd, stdout=stdout, stderr=stderr, env=env, **options) as proc,
+    ):
+        try:
+            if sys.platform == "win32":
+                if not job.create() or not job.assign(proc.pid):
+                    proc.kill()
+                    raise RuntimeError("Could not supervise pytest with a Windows Job Object")
+                psutil.Process(proc.pid).resume()
+                proc.wait(timeout=timeout)
+            else:
+                # Keep the exited leader unreaped: its PID pins our process
+                # group until the first signal, even if pytest has crashed.
+                leader = psutil.Process(proc.pid)
+                deadline = time.monotonic() + timeout
+                while leader.status() != psutil.STATUS_ZOMBIE:
+                    if time.monotonic() >= deadline:
+                        raise sp.TimeoutExpired(cmd, timeout)
+                    time.sleep(0.01)
+        finally:
+            receipt = reap_owned_process_tree(proc, job=job, grace_seconds=0.2, poll_interval=0.01)
+            if not receipt.confirmed_dead:
+                print(f"WARNING: could not confirm pytest group {proc.pid} exited", file=sys.stderr)
+        stdout.seek(0)
+        stderr.seek(0)
+        return sp.CompletedProcess(cmd, proc.wait(), stdout.read(), stderr.read())
+
+
+class _Commands:
+    """One local entry point for captured text commands, with optional tree supervision."""
+
+    @staticmethod
+    def run(
+        cmd: list[str], *, isolated: bool = False, text: Literal[True] = True, **kwargs: Any
+    ) -> sp.CompletedProcess[str]:
+        if isolated:
+            return _run_isolated(cmd, **kwargs)
+        return sp.run(cmd, text=text, **kwargs)
+
+
+subprocess = _Commands()
+
+
 def run_file(
     path: Path,
     extra_args: list[str],
@@ -514,8 +578,7 @@ def run_file(
     start = time.monotonic()
     result = subprocess.run(
         cmd,
-        capture_output=True,
-        text=True,
+        isolated=True,
         timeout=test_file_timeout_seconds(),
         env=worker_env(temp_root if temp_root is not None else _WORKER_TEMP_ROOT),
     )
@@ -544,10 +607,6 @@ def retry_on_thread_exhaustion(
     return retry_code, retry_duration, retry_output, retry_stderr
 
 
-#: How much of a crashed file's stderr to quote under its report line.
-_CRASH_STDERR_LINES = 30
-
-
 def _format_exit_status(code: int) -> str:
     """Describe a subprocess exit status, naming the signal when one killed it."""
     if code >= 0:
@@ -558,16 +617,16 @@ def _format_exit_status(code: int) -> str:
         return f"killed by signal {-code}"
 
 
-def _print_crash_detail(stderr: str, exit_status: str) -> None:
-    """Print what is known about a file whose process died without reporting."""
-    print(f"       process {exit_status}, and printed no pytest summary")
-    tail = [line for line in stderr.strip().split("\n") if line.strip()][-_CRASH_STDERR_LINES:]
-    if not tail:
-        print("       it wrote nothing to stderr")
-        return
-    print("       last lines of its stderr:")
-    for line in tail:
-        print(f"       {line}")
+def _print_process_output(output: str, stderr: str) -> None:
+    """Retain both captured streams when pytest supplied no failure sections."""
+    # run_file concatenates stdout and stderr; remove only that exact suffix.
+    stdout = output.removesuffix(stderr) if stderr else output
+    for name, stream in (("stdout", stdout), ("stderr", stderr)):
+        print(f"       {name}:")
+        if not stream:
+            print(f"       it wrote nothing to {name}")
+        for line in stream.splitlines():
+            print(f"       {line}")
 
 
 def _print_failure_summary(output: str, stderr: str = "", exit_status: str = "") -> None:
@@ -576,17 +635,14 @@ def _print_failure_summary(output: str, stderr: str = "", exit_status: str = "")
     Extracts the 'FAILURES' section and 'short test summary' rather than
     dumping everything (which can be 1000+ lines with -s / no-capture).
 
-    ``exit_status`` is passed only for a crashed file, where pytest printed
-    neither section. The tail of the output is no use there: the suite runs
-    uncaptured, so the last lines belong to whichever test printed most
-    recently and say nothing about the crash. The exit status and the
-    process's own stderr do.
+    For a nonzero exit, retain both streams if neither section exists: the
+    tail alone can discard the actual failure behind unrelated debug output.
     """
     lines = output.strip().split("\n")
     extracted = _extract_failure_sections(lines)
     if not extracted:
         if exit_status:
-            _print_crash_detail(stderr, exit_status)
+            _print_process_output(output, stderr)
             return
         for line in lines[-30:]:
             if line.strip():
@@ -632,9 +688,8 @@ def _report_file_result(label: str, code: int, duration: float, output: str, std
         print(f"  {prefix} {label} ({duration:.1f}s) {detail}")
         return outcome
     if outcome == OUTCOME_CRASHED:
-        # No counts to print: pytest never got as far as a terminal summary.
-        # The exit status takes their place, so the shard log says why the file
-        # is red without anyone having to reproduce it locally.
+        # The native exit status remains authoritative even if a nested pytest
+        # subprocess printed a summary before this process was killed.
         exit_status = _format_exit_status(code)
         print(f"  CRASH {label} ({duration:.1f}s) {exit_status}")
         _print_failure_summary(output, stderr=stderr, exit_status=exit_status)
@@ -645,8 +700,9 @@ def _report_file_result(label: str, code: int, duration: float, output: str, std
         print(f"  FAIL {label} ({duration:.1f}s) exited 0 without a pytest summary; the process was replaced mid-run")
         _print_failure_summary(output)
         return outcome
-    print(f"  FAIL {label} ({duration:.1f}s)")
-    _print_failure_summary(output)
+    exit_status = _format_exit_status(code)
+    print(f"  FAIL {label} ({duration:.1f}s) {exit_status}")
+    _print_failure_summary(output, stderr=stderr, exit_status=exit_status)
     return outcome
 
 
@@ -682,7 +738,7 @@ def run_sequential(
         label = f"[{i}/{len(files)}] {durations_key(path)}"
         try:
             _fpath, code, duration, output, stderr = run_file(path, extra_args, coverage=coverage)
-        except subprocess.TimeoutExpired as exc:
+        except sp.TimeoutExpired as exc:
             print(f"  TIMEOUT {label} (>{exc.timeout:g}s)")
             failed += 1
             if fail_fast:
@@ -845,7 +901,7 @@ def _describe_rev(rev: str) -> str:
             text=True,
             check=True,
         ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, sp.CalledProcessError):
         return rev
     return f"{rev} ({sha})" if sha else rev
 
@@ -996,7 +1052,7 @@ def discover_changed_files(base: str, diff_filter: str | None = None) -> list[st
                 text=True,
                 check=True,
             ).stdout.splitlines()
-        except subprocess.CalledProcessError as exc:
+        except sp.CalledProcessError as exc:
             if exc.returncode != 128:
                 raise
             return subprocess.run(
@@ -1006,7 +1062,7 @@ def discover_changed_files(base: str, diff_filter: str | None = None) -> list[st
                 text=True,
                 check=True,
             ).stdout.splitlines()
-    except subprocess.CalledProcessError as exc:
+    except sp.CalledProcessError as exc:
         print(exc.stderr.strip() or f"Unable to inspect changed files against {base}")
         sys.exit(exc.returncode)
 
@@ -1243,12 +1299,12 @@ def main() -> None:
 def _finalize_coverage() -> None:
     """Combine per-subprocess coverage data and emit coverage.json."""
     try:
-        subprocess.run(
+        sp.run(
             [sys.executable, "-m", "coverage", "combine"],
             check=False,
             capture_output=True,
         )
-        subprocess.run(
+        sp.run(
             [sys.executable, "-m", "coverage", "json", "-o", "coverage.json"],
             check=False,
             capture_output=True,
@@ -1268,7 +1324,7 @@ def _finalize_coverage() -> None:
                     print(f"\nCoverage: {float(pct):.2f}%")
             except (json.JSONDecodeError, OSError, ValueError):
                 pass
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, sp.SubprocessError) as exc:
         print(f"  WARNING: coverage finalization failed: {exc}")
 
 

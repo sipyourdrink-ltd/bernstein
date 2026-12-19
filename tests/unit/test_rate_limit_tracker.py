@@ -6,6 +6,7 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
+from bernstein.core.models import ModelConfig, Task
 from bernstein.core.rate_limit_tracker import RateLimitTracker, ThrottleState
 from bernstein.core.router import (
     ProviderConfig,
@@ -256,6 +257,60 @@ class TestScanLogFor429:
 
 
 class TestRouterRateLimitIntegration:
+    @pytest.mark.parametrize(("read_first", "unhealthy"), [(True, False), (False, False), (True, True)])
+    def test_expiry_read_before_recovery_preserves_routing(
+        self, monkeypatch: pytest.MonkeyPatch, read_first: bool, unhealthy: bool
+    ) -> None:
+        now = 100.0
+        monkeypatch.setattr(time, "time", lambda: now)
+        tracker = RateLimitTracker(base_throttle_s=60.0)
+        router = _make_router(["primary", "backup"])
+        primary = router.state.providers["primary"]
+        primary.tier = Tier.FREE
+        model = ModelConfig("sample", "high")
+        for provider in router.state.providers.values():
+            provider.models[model.model] = model
+        task = Task("T-1", "Sample", "Select a provider", "backend")
+
+        assert router.select_provider_for_task(task, base_config=model).provider == "primary"
+        tracker.throttle_provider("primary", router)
+        router.update_provider_health("primary", success=False)
+        # Another already-running task succeeds while the throttle is active.
+        router.update_provider_health("primary", success=True)
+        assert router.select_provider_for_task(task, base_config=model).provider == "backup"
+
+        now = 160.0
+        # A cascade can inspect the expired window before the next tick.
+        if read_first:
+            assert not tracker.is_throttled("primary")
+        if unhealthy:
+            primary.health.status = ProviderHealthStatus.UNHEALTHY
+        recovered = tracker.recover_expired_throttles(router)
+        assert not tracker.is_throttled("primary")
+        decision = router.select_provider_for_task(task, base_config=model)
+        if unhealthy:
+            assert primary.health.status == ProviderHealthStatus.UNHEALTHY
+            assert decision.provider == "backup"
+        else:
+            assert decision.provider == "primary"
+            assert recovered == ["primary"]
+        assert tracker.recover_expired_throttles(router) == []
+
+    def test_new_throttle_after_expiry_read_survives_recovery(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        now = 100.0
+        monkeypatch.setattr(time, "time", lambda: now)
+        tracker = RateLimitTracker(base_throttle_s=60.0)
+        router = _make_router(["primary"])
+        tracker.throttle_provider("primary", router)
+        now = 160.0
+        assert not tracker.is_throttled("primary")
+        assert tracker.throttle_provider("primary", router) == 60.0
+        assert tracker.recover_expired_throttles(router) == []
+        assert router.state.providers["primary"].health.status == ProviderHealthStatus.RATE_LIMITED
+        now = 220.0
+        assert tracker.recover_expired_throttles(router) == ["primary"]
+        assert router.state.providers["primary"].health.status == ProviderHealthStatus.HEALTHY
+
     def test_rate_limited_provider_excluded_from_available(self) -> None:
         router = _make_router(["claude", "gemini"])
         router.state.providers["claude"].health.status = ProviderHealthStatus.RATE_LIMITED

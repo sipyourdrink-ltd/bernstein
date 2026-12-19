@@ -132,66 +132,34 @@ class IllegalTransitionError(TaskDomainError):
 
 
 class ClaimFenceError(TaskDomainError):
-    """Raised when a terminal report carries a claim identity that is not current.
-
-    A terminal report is durable and replayed, so it can reach the server long
-    after it was produced -- possibly after its own claim was released (node
-    unregister, heartbeat expiry, reopen) and the task was re-claimed by someone
-    else. Accepting it would let a dead execution decide the outcome of a live
-    one, so the transition is refused.
-
-    Refused here rather than by the HTTP layer reading the task first: the check
-    is only meaningful if it is atomic with the transition it guards, and a GET
-    before the POST is not.
-
-    Attributes:
-        task_id: The task the rejected report was for.
-        task_status: The task's status at refusal, for the 409 payload.
-    """
+    """A terminal report refers to a released or superseded execution claim."""
 
     def __init__(self, task_id: str, task_status: str) -> None:
         self.task_id = task_id
         self.task_status = task_status
-        super().__init__(
-            f"claim for task {task_id!r} was superseded; refusing its terminal report (task is now {task_status!r})"
-        )
+        super().__init__(f"Claim for task {task_id!r} was superseded (task is now {task_status!r})")
 
 
 def check_claim_fence(task: Task, claim_token: str | None) -> None:
-    """Guard a transition with the caller's execution-claim identity.
+    """Check a supplied token under the same lock as the terminal transition.
 
-    A caller that supplies no token is a pre-fence client and is let through
-    unchanged: refusing them would break every worker, in-agent completion curl,
-    and integration that predates fencing. That is a deliberate compatibility
-    choice, and its cost -- an unfenced report can still land on a newer claim
-    -- is documented in ``docs/orchestration/worker-coordination.md`` and asserted
-    by ``tests/unit/test_task_claim_fence.py``.
-
-    Args:
-        task: The task the transition targets, read under the store lock.
-        claim_token: The identity the caller claims to hold, or ``None`` for an
-            unfenced (legacy) caller.
-
-    Raises:
-        ClaimFenceError: If a token was supplied and it is not the task's
-            current claim identity -- including the case where the task has no
-            live claim at all, which is how a released or reopened claim reads.
+    Callers that omit the token retain legacy behavior. An open task has no
+    live claim, even if a requeue path left a token on the record.
     """
     if claim_token is None:
         return
-    # An OPEN task has no live claim to report against, whatever it happens to
-    # carry in the token column. Checking the token alone was not enough: a
-    # FAILED->OPEN batch retry or a dependency unblock returns the task to the
-    # pool without issuing a new claim, so the old token is still sitting there
-    # and matches itself. The holder of a released claim is by definition not the
-    # one who will run the retried task, so its report is stale no matter what it
-    # matches -- which is the whole content of the fence.
-    if task.status is TaskStatus.OPEN:
-        raise ClaimFenceError(task.id, task.status.value)
     current = task.claim_token
-    if current is not None and hmac.compare_digest(str(current), str(claim_token)):
-        return
-    raise ClaimFenceError(task.id, task.status.value)
+    # Issued tokens are ASCII. Reject other text before compare_digest,
+    # which only accepts ASCII strings.
+    if (
+        task.status is TaskStatus.OPEN
+        or not isinstance(current, str)
+        or not current
+        or not current.isascii()
+        or not claim_token.isascii()
+        or not hmac.compare_digest(current, claim_token)
+    ):
+        raise ClaimFenceError(task.id, task.status.value)
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +206,10 @@ TASK_TRANSITIONS: dict[tuple[TaskStatus, TaskStatus], Callable[[Task], bool]] = 
     (TaskStatus.IN_PROGRESS, TaskStatus.OPEN): _always,  # force-claim / requeue
     (TaskStatus.IN_PROGRESS, TaskStatus.CANCELLED): _always,
     (TaskStatus.IN_PROGRESS, TaskStatus.ORPHANED): _always,
+    # Cooperative cancellation stays in flight until the worker has stopped.
+    (TaskStatus.CLAIMED, TaskStatus.STOP_REQ): _always,
+    (TaskStatus.IN_PROGRESS, TaskStatus.STOP_REQ): _always,
+    (TaskStatus.STOP_REQ, TaskStatus.CANCELLED): _always,
     (TaskStatus.IN_PROGRESS, TaskStatus.SUSPENDED): _always,
     # Cooperative mailbox rendezvous restores the exact state that entered
     # suspension; the live worker/session remains allocated throughout.
@@ -322,6 +294,15 @@ TERMINAL_TASK_STATUSES: frozenset[TaskStatus] = frozenset(
     s for s in TaskStatus if s not in {frm for (frm, _to), _guard in TASK_TRANSITIONS.items()}
 )
 
+# Resource hygiene (#5112): has the task finished, so that a lane provisioned
+# for it (a worktree, a sandbox session) is no longer needed? Every status with
+# no outbound transition, plus DONE and FAILED. Those two keep a recovery edge
+# back to OPEN, but they are finished until an operator reopens them, and a
+# reopen is recorded and read back, which makes the task live again.
+# ABANDONED and REFUSED can never run again, so they count; ORPHANED (pending
+# crash recovery), SUSPENDED (resumable) and the blocked states do not.
+LANE_FINISHED_STATUSES: frozenset[TaskStatus] = TERMINAL_TASK_STATUSES | {TaskStatus.DONE, TaskStatus.FAILED}
+
 
 # ---------------------------------------------------------------------------
 # Dependency-satisfaction classification (#3452)
@@ -374,6 +355,7 @@ IN_FLIGHT_TASK_STATUSES: frozenset[TaskStatus] = frozenset(
         TaskStatus.OPEN,
         TaskStatus.CLAIMED,
         TaskStatus.IN_PROGRESS,
+        TaskStatus.STOP_REQ,
         TaskStatus.BLOCKED,
         TaskStatus.WAITING_FOR_SUBTASKS,
         TaskStatus.SUSPENDED,
@@ -493,6 +475,13 @@ def _emit(event: LifecycleEvent) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _validate_task_transition(task: Task, new_status: TaskStatus) -> None:
+    """Check the existing edge and guard without mutating state or emitting events."""
+    guard = TASK_TRANSITIONS.get((task.status, new_status))
+    if guard is None or not guard(task):
+        raise IllegalTransitionError("task", task.id, task.status.value, new_status.value)
+
+
 def transition_task(
     task: Task,
     new_status: TaskStatus,
@@ -530,14 +519,7 @@ def transition_task(
         _seen_transition_ids.add(transition_id)
 
     old_status = task.status
-    key = (old_status, new_status)
-
-    if key not in TASK_TRANSITIONS:
-        raise IllegalTransitionError("task", task.id, old_status.value, new_status.value)
-
-    guard = TASK_TRANSITIONS[key]
-    if not guard(task):
-        raise IllegalTransitionError("task", task.id, old_status.value, new_status.value)
+    _validate_task_transition(task, new_status)
 
     task.status = new_status
 

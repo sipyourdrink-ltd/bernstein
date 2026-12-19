@@ -95,6 +95,19 @@ def test_bernstein_task_link_survives_restart(tmp_path: Path) -> None:
     assert second.get_by_bernstein_id("bernstein-task-7").id == task.id
 
 
+def test_context_and_unchanged_status_timestamp_survive_restart(tmp_path: Path) -> None:
+    state_path = tmp_path / "a2a-state.json"
+    first = A2AHandler(server_url="http://localhost:8052", state_path=state_path)
+    task = first.create_task(sender="peer", message="m", context_id="conversation-1")
+    original_timestamp = task.updated_at
+    first.sync_status(task.id, "open")
+    second = A2AHandler(server_url="http://localhost:8052", state_path=state_path)
+    recovered = second.get_task(task.id)
+    assert recovered is not None
+    assert recovered.context_id == "conversation-1"
+    assert recovered.updated_at == original_timestamp
+
+
 def test_status_sync_survives_restart(tmp_path: Path) -> None:
     state_path = tmp_path / "a2a-state.json"
     first = A2AHandler(server_url="http://localhost:8052", state_path=state_path)

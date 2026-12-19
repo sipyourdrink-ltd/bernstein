@@ -1,5 +1,5 @@
 name: "Bernstein - agent orchestration"
-description: "The open-source governance layer for AI agents, run from GitHub Actions. No model in the coordination loop, so replaying a plan reproduces its task graph byte-identically. Supports ad-hoc tasks and automatic CI-fix mode."
+description: "An open-source governance layer for AI agents, run from GitHub Actions. No model in the coordination loop, so replaying a plan reproduces its task graph byte-identically. Supports ad-hoc tasks and automatic CI-fix mode."
 author: "Bernstein contributors"
 
 branding:
@@ -60,12 +60,12 @@ runs:
   using: "composite"
   steps:
     - name: Set up Python
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.python-version }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       with:
         enable-cache: true
 
@@ -104,8 +104,8 @@ runs:
           exit 0
         fi
 
-        git config user.name "bernstein[bot]"
-        git config user.email "bernstein-bot@users.noreply.github.com"
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
         git add -A
         git commit -m "fix: apply bernstein auto-fix
 

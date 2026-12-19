@@ -3,10 +3,12 @@
 **How do I write a plan YAML so Bernstein executes it?**
 
 A plan is a declarative YAML file that describes a goal as a directed graph
-of tasks. Stages run sequentially (with explicit `depends_on` overrides),
-steps inside a stage run in parallel. Bernstein loads the plan, validates
-the graph, materialises each step as a `Task` row, and lets the orchestrator
-schedule it. Anything you can do at the CLI by typing
+of tasks. Stage ordering is explicit: a stage's tasks depend on tasks in the
+stages named in its `depends_on` field; a stage gets no implicit prerequisite
+from its position in the file. Steps inside a stage can run in parallel,
+subject to available workers and other scheduling constraints. Bernstein loads
+the plan, validates the graph, materialises each step as a `Task` row, and lets
+the orchestrator schedule it. Anything you can do at the CLI by typing
 `bernstein run --goal "..."` you can also describe declaratively as a plan
 and re-run with `bernstein run --from-plan path/to/plan.yaml` - same
 contract, reproducible inputs.
@@ -25,14 +27,31 @@ The runtime model is simple:
 - A **plan** has one or more **stages**.
 - A **stage** has one or more **steps**.
 - A **step** becomes a **task** the orchestrator schedules onto an agent.
-- **Stages** run sequentially by default; declare `depends_on` to skip the
-  default ordering or to express cross-stage parallelism.
-- **Steps within a stage** run in parallel - the loader marks each step in
-  stage `B` as `depends_on` every step title in stages `B.depends_on`, so
-  no work in `B` starts until all of `A`'s steps are done.
+- **Stages** have no implicit ordering from their position in the plan. Every
+  step in a stage depends on every step in the stages named in its
+  `depends_on`; without that field, the stage gets no prerequisite from any
+  earlier stage. Whether ready steps actually run in parallel still depends
+  on available workers and other scheduling constraints.
+- **Steps within a stage** can run in parallel - the loader marks each step in
+  stage `B` as depending on every step title in stages `B.depends_on`, so
+  no work in `B` starts until all of the named predecessor stages' steps are done.
 
 This is the same data model the manager agent emits when planning from a
 free-text goal, just expressed by hand.
+
+### Plan steps, workflow nodes, and scenario task templates
+
+A **plan step** is one entry in a stage's `steps` list; the plan loader
+materialises it as a task row. A **workflow node** belongs to a workflow
+graph and declares an agent action or shell command with dependencies on
+other nodes; it is not another name for a plan step. A **scenario task
+template** is a reusable task recipe in a scenario: invoking that scenario
+instantiates its templates as tasks with the supplied context.
+
+See [Workflow manifests](../operations/workflows.md) for the node graph and
+[Routine / Scenario Bridge](../routine-scenarios.md) for scenario invocation.
+These related concepts have separate schemas and entry points; the plan
+schema below continues to describe stages and steps.
 
 Source-of-truth files:
 `src/bernstein/core/planning/plan_schema.py` (schema),
@@ -46,7 +65,7 @@ Source-of-truth files:
 | Key | Type | Required | Meaning |
 |-----|------|----------|---------|
 | `name` | string | yes | Short plan name; appears in logs and is used as the orchestration goal. |
-| `stages` | list | yes | Ordered execution stages (≥1). |
+| `stages` | list | yes | Stages listed in plan order; cross-stage prerequisites are declared with `depends_on`. |
 | `description` | string | no | Free-text summary of what the plan changes. |
 | `cli` | string | no | Adapter for the run (`auto`, `claude`, `codex`, ...); the `--cli` flag wins. Per-step `cli` overrides this. |
 | `budget` | string \| number | no | Spending cap (`"$10"`, `5.00`). `bernstein run --from-plan` applies it as the run cost cap; `--budget` / `--max-cost-usd` on the command line wins. |
@@ -86,11 +105,12 @@ alias).
 | `priority` | int 1-5 | `2` | 1 = highest, 5 = lowest. Affects orchestrator ordering when multiple steps are ready. |
 | `scope` | enum | `medium` | `small` (<30min), `medium` (30-90min), `large` (90min+). Influences cost/model picks. |
 | `complexity` | enum | `medium` | `low`, `medium`, `high`. Drives router/cascade tier choice. |
+| `dispatch_tier` | enum | `local` when omitted | Backend tier for the step: `local`, `edge`, `search`, `research`, or `sandbox`. Uses the runtime’s configured backend mapping. An explicit tier is preserved; for example, `dispatch_tier: local` keeps the step on `local`. Generated work without an explicit tier can be classified from task type and dispatch hints. Hand-written plans that omit this key default to `local`. An explicitly supplied `null` is not omission: validation and loading reject it; use one of the five supported tier names instead. |
 | `model` | string | - | Override model with an adapter/provider-specific identifier, such as `provider/model-name`. |
 | `effort` | enum | - | Effort knob: `low`, `normal`, `high`, `max`. |
 | `estimated_minutes` | int | `30` | Used by the duration predictor and plan cost estimate. |
 | `mode` | string | - | Execution mode (e.g. `batch`). |
-| `cli` | string | - | Override adapter for this step only (the loader honours it, but the plan schema does not list it, so `plan validate` warns about it). |
+| `cli` | string | - | Override adapter for this step only; recognized by both the loader and plan schema. |
 | `repo` | string | - | Multi-repo: route this step to a named repo. Falls back to stage-level `repo`. |
 | `depends_on_repo` | string | - | Cross-repo dependency: another repo must complete first. |
 | `files` | list[string] | `[]` | File ownership for conflict detection - agents declare which files they will touch. Must be a list: a scalar value fails the load with `PlanLoadError` (#3534); an explicit `null` loads as `[]`. `plan validate` rejects non-string items; the load path currently coerces them to strings instead of rejecting (#3556). |
@@ -119,9 +139,19 @@ keys depend on `type`:
 | `file_contains` | `path`, `contains` | File must exist and include the substring. |
 | `llm_review` | `value` (criteria) | LLM judge applies the given criteria. |
 | `llm_judge` | `value` | Free-form LLM judgement. |
+| `schema_valid` | `value` (JSON Schema) | Validate the produced artifact's canonical bytes. |
+| `criteria_match` | `value` (predicate JSON) | Apply the closed artifact predicate set. |
+| `hash_stable` | `value` (content hash) | Check the artifact's canonical content hash. |
+| `figures_grounded` | `value` (`strict` or `warn`) | Check report figures against their lineage anchors. |
 | `absence_verified` | `value` (tool_call_id) | The named tool call reported "nothing found" and its anchored coverage record proves what it searched. |
 
-Source: `plan_schema.py` (`COMPLETION_SIGNAL_TYPES`), `plan_loader.py`.
+Artifact checks require a non-`code_diff` `artifact_spec` so the existing
+artifact evaluator has the produced bytes in scope. Values and the existing
+`path`/`command` aliases must be non-empty strings; malformed declared gates
+fail validation and raise `PlanLoadError` during direct loading.
+
+Source: `core/tasks/models.py` (`CompletionSignalType`), `plan_schema.py`,
+`plan_loader.py`, `core/quality/janitor.py`.
 
 ---
 
@@ -234,13 +264,22 @@ and no `stages:`) is refused with a message naming `--seed`:
      (cross-stage dependency expansion in `plan_loader.py`).
    - `owned_files` from the step's `files` list - used by the conflict
      detector so two parallel agents can't clobber each other.
-   - `completion_signals` parsed and validated (invalid entries are
-     logged and dropped, not fatal).
+   - `completion_signals` parsed and validated against the native task
+     signal types; malformed declared gates raise `PlanLoadError` before dispatch.
 5. **Resolve title→ID** - once all tasks have server-assigned IDs, the
    manager parser's `_resolve_depends_on` rewrites titles to UUIDs so the
    orchestrator can join.
 6. **Post to `/tasks`** - each task is `POST`ed to the running Bernstein
    server (one HTTP call per step, with a 10 s timeout).
+
+The planner and manager use the shared `core/tasks/task_body.py` builder
+for this request. Declared completion signals and `metadata.context_files`
+survive both paths; backlog tickets use the same signal serializer for
+their `janitor_signals`. A field-classification test requires each new
+`TaskCreate` field to be forwarded or explicitly excluded with a reason.
+Administrative `run_id` membership remains an explicit REST caller choice;
+these producers do not select a run or forward administrative membership
+from arbitrary task metadata.
 
 From here the run looks identical to a free-text goal: the orchestrator
 ticks, the spawner picks up `OPEN` tasks whose `depends_on` are all
@@ -321,8 +360,8 @@ nodes:
         condition: "status == 'done'"
 ```
 
-Use the plain plan format for linear or sequential-stage work; reach for
-the workflow DSL only when you need conditional edges or retry loops.
+Use the plain plan format for linear work with explicit stage dependencies;
+reach for the workflow DSL only when you need conditional edges or retry loops.
 
 ### Context files and the recorded attachment set
 
@@ -353,7 +392,24 @@ see [operations/task_format.md](../operations/task_format.md). Source:
 
 ## Working example: small backend feature
 
-A minimal plan with three stages and a dependency override:
+A minimal two-stage plan makes the predecessor explicit:
+
+```yaml
+name: two-step
+stages:
+  - name: prepare
+    steps:
+      - title: Prepare inputs
+  - name: deliver
+    depends_on: [prepare]
+    steps:
+      - title: Deliver result
+```
+
+Without `depends_on: [prepare]`, `deliver` would receive no prerequisite
+from `prepare`, regardless of their order in this file.
+
+A larger plan with three stages and explicit dependencies:
 
 ```yaml
 name: rate-limit-api

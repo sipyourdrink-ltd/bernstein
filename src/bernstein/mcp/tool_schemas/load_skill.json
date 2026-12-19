@@ -6,12 +6,49 @@
   "type": "object",
   "additionalProperties": false,
   "dependencies": {
-    "reference": ["name"],
-    "script": ["name"]
+    "reference": [
+      "name"
+    ],
+    "script": [
+      "name"
+    ]
   },
   "properties": {
-    "name": {"type": "string", "description": "Skill to load. Omit to return the compact skill index.", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_.-]+$"},
-    "reference": {"type": ["string", "null"], "maxLength": 256, "pattern": "^[A-Za-z0-9_./-]+$"},
-    "script": {"type": ["string", "null"], "maxLength": 256, "pattern": "^[A-Za-z0-9_./-]+$"}
+    "name": {
+      "type": "string",
+      "description": "Skill to load. Omit to return the compact skill index.",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_.-]+$",
+      "not": {
+        "anyOf": [
+          {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          {
+            "pattern": "[\\x00-\\x1f]"
+          }
+        ]
+      }
+    },
+    "reference": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9_./-]+$"
+    },
+    "script": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9_./-]+$"
+    }
   }
 }

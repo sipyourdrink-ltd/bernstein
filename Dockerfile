@@ -1,19 +1,21 @@
 # Stage 1: build
 # python:3.13-slim
-FROM python:3.13-slim@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285 AS build
+FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS build
 
 WORKDIR /app
 COPY . /app
 
-RUN pip install --no-cache-dir hatchling==1.29.0 && \
+# Build backend pinned by hash: docker/requirements-build.in lists the pin,
+# docker/requirements-build.txt is its compiled, hashed resolution.
+RUN pip install --no-cache-dir --require-hashes -r docker/requirements-build.txt && \
     python -m hatchling build
 
 # Stage 2: runtime
 # python:3.13-slim
-FROM python:3.13-slim@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285
+FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
 
 LABEL org.opencontainers.image.title="bernstein" \
-      org.opencontainers.image.description="The open-source governance layer for AI agents (runs Claude Code, Codex, Gemini CLI, and 40+ more). No model in the coordination loop, so replaying a plan reproduces its task graph byte-identically." \
+      org.opencontainers.image.description="An open-source governance layer for AI agents (runs Claude Code, Codex, Gemini CLI and others). No model in the coordination loop, so replaying a plan reproduces its task graph byte-identically." \
       org.opencontainers.image.source="https://github.com/sipyourdrink-ltd/bernstein" \
       io.modelcontextprotocol.server.name="io.github.sipyourdrink-ltd/bernstein"
 
@@ -30,6 +32,14 @@ COPY --from=build /app/dist/*.whl /tmp/
 RUN pip install --no-cache-dir /tmp/*.whl && rm /tmp/*.whl && \
     useradd -m -u 1000 bernstein && chown bernstein:bernstein /workspace
 USER bernstein
+
+# Commit this image was built from. The image has no .git, so the web UI's
+# build chip ("GH · v<version> · <sha>", /gui-meta) reads it from here:
+#   docker build --build-arg BERNSTEIN_BUILD_SHA=$(git rev-parse HEAD) .
+# Declared after the install layers so a new commit does not invalidate them.
+ARG BERNSTEIN_BUILD_SHA=""
+ENV BERNSTEIN_BUILD_SHA=${BERNSTEIN_BUILD_SHA}
+LABEL org.opencontainers.image.revision="${BERNSTEIN_BUILD_SHA}"
 
 # Bernstein state lives in /workspace/.sdd. For persistence, bind-mount your
 # project directory at /workspace (the documented default) or mount an explicit

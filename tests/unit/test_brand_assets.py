@@ -28,7 +28,7 @@ PAPER_BG = "#F8F1E7"
 
 # The wordmark paths are hotlinked from PyPI and the website repository -
 # content may change, the paths may not (docs/design/brand.md § The wordmark).
-HOTLINKED = ("logo-dark.svg", "logo-light.svg", "banner-readme.webp")
+HOTLINKED = ("logo-dark.svg", "logo-light.svg", "logo-readme.svg", "banner-readme.webp")
 
 EXPECTED_PNG_SIZES = {
     **{f"bernstein-mark-{s}.png": (s, s) for s in (32, 64, 128, 256, 512, 1024)},
@@ -118,6 +118,35 @@ def test_wordmarks_carry_the_mark_and_outlined_text(name: str) -> None:
     assert "<text" not in text, "the wordmark is outlines, not a <text> element that needs a font"
 
 
+def test_logo_panel_carries_its_own_background() -> None:
+    """The panel wordmark is for surfaces that cannot choose by colour scheme,
+    so its ink always sits on its own opaque panel."""
+    path = ASSETS / "logo-readme.svg"
+    root = _svg_root(path)
+    text = path.read_text(encoding="utf-8")
+    first = next(child for child in root if child.tag == "{http://www.w3.org/2000/svg}rect")
+    assert first.get("fill") == DARK_BG, "the panel is the first shape and uses the dark token background"
+    assert first.get("rx"), "the panel has rounded corners"
+    assert "<text" not in text and AMBER in text
+
+
+def test_readme_header_starts_with_the_banner() -> None:
+    """The light fallback and the dark variant are the only header banner."""
+    readmes = [REPO / "README.md", *sorted((REPO / "docs" / "i18n").glob("README.*.md"))]
+    for readme in readmes:
+        header = readme.read_text(encoding="utf-8").split("</div>")[0]
+        picture = re.search(r"<picture>\s*(.*?)\s*</picture>", header, flags=re.DOTALL)
+        assert picture, f"{readme.name}: no picture in the header"
+        assert header.count("<picture>") == 1, readme.name
+        assert header.count("<img ") == 1, readme.name
+        first_image = re.search(r'<img\b[^>]*\bsrc="([^"]+)"', picture[1])
+        assert first_image and first_image[1].endswith("docs/assets/readme-banner-light.webp"), readme.name
+        dark_image = re.search(r'<source media="\(prefers-color-scheme: dark\)" srcset="([^"]+)"', picture[1])
+        assert dark_image and dark_image[1].endswith("docs/assets/readme-banner-dark.webp"), readme.name
+        for wordmark in ("logo-dark.svg", "logo-light.svg", "logo-readme.svg"):
+            assert wordmark not in header, f"{readme.name}: header still shows {wordmark}"
+
+
 def _names_listed_in_guide() -> set[str]:
     """Every `bernstein-...` file name the guide mentions, with `{a,b}` groups expanded."""
     names: set[str] = set()
@@ -148,9 +177,16 @@ def test_docs_og_image_is_the_brand_export() -> None:
         assert og in (REPO / rel).read_text(encoding="utf-8"), rel
 
 
-def test_operator_gui_favicon_is_the_amber_mark() -> None:
+def test_operator_gui_icons_are_the_vendored_design_icons() -> None:
+    """The GUI links the icon files pinned in design.lock.json, not an inline copy."""
     html = (REPO / "web" / "index.html").read_text(encoding="utf-8")
-    assert "%23F5A524" in html and "fill-rule='evenodd'" in html
+    assert '<link rel="icon" href="/favicon.svg" type="image/svg+xml" />' in html
+    assert '<link rel="icon" href="/favicon.ico" sizes="32x32" />' in html
+    assert '<link rel="apple-touch-icon" href="/favicon-180.png" />' in html
+    assert "data:image/svg+xml" not in html
+    lock = (REPO / "design.lock.json").read_text(encoding="utf-8")
+    for name in ("favicon.svg", "favicon.ico", "favicon-180.png"):
+        assert f'"web/public/{name}"' in lock, name
 
 
 def test_vscode_icons_are_the_mark() -> None:

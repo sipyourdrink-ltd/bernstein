@@ -322,10 +322,14 @@ def evaluate_signal(
                 lineage_store=lineage_store,
             )
         case "test_passes":
-            command = _resolve_branch_check_command(signal.value, workdir)
-            command = _resolve_test_path_command(command, workdir)
-            ok = _check_test_passes(command, workdir)
-            return ok, "exit 0" if ok else "non-zero exit"
+            from bernstein.core.quality.completion_check_policy import approved_check
+
+            command = approved_check(signal.value)
+            if command is None:
+                return False, "test_passes requires an operator-approved check identifier"
+            resolved = _resolve_test_path_argv(_resolve_branch_check_argv(command, workdir), workdir)
+            ok = _check_test_passes(resolved, workdir)
+            return ok, "exit 0" if ok else "check failed or isolation unavailable"
         case "file_contains":
             ok = _check_file_contains(signal.value, workdir)
             if ok:
@@ -378,7 +382,7 @@ def evaluate_artifact_signals(
     lineage_root: Path | None = None,
     operator_secret: bytes | None = None,
 ) -> list[tuple[str, bool, str]]:
-    """Evaluate a task's artifact-mode completion signals against ``artifact``.
+    """Evaluate declared artifact criteria and completion signals against ``artifact``.
 
     ``artifact`` is the raw produced artifact (str / bytes / list / mapping, or
     a :class:`~bernstein.core.tasks.figures.ReportBundle` for a figures report);
@@ -400,17 +404,21 @@ def evaluate_artifact_signals(
     from bernstein.core.tasks.artifacts import evaluate_criterion
 
     kind = task.artifact_spec.kind
+    criteria: list[tuple[str, str]] = [(criterion.type, criterion.value) for criterion in task.artifact_spec.criteria]
+    criteria.extend(
+        (signal.type, signal.value) for signal in task.completion_signals if signal.type in _ARTIFACT_SIGNAL_TYPES
+    )
     results: list[tuple[str, bool, str]] = []
-    for signal in task.completion_signals:
-        if signal.type not in _ARTIFACT_SIGNAL_TYPES:
-            continue
-        desc = f"{signal.type}: {signal.value}"
-        if signal.type == "figures_grounded":
+    # Stable union: a contract need not be repeated in completion_signals,
+    # and a repeated gate must not run twice or inflate the result count.
+    for criterion_type, value in dict.fromkeys(criteria):
+        desc = f"{criterion_type}: {value}"
+        if criterion_type == "figures_grounded":
             passed, detail = _evaluate_figures_grounded_signal(
-                artifact, signal.value, lineage_root=lineage_root, operator_secret=operator_secret
+                artifact, value, lineage_root=lineage_root, operator_secret=operator_secret
             )
         else:
-            passed, detail = evaluate_criterion(signal.type, signal.value, artifact=artifact, kind=kind)
+            passed, detail = evaluate_criterion(criterion_type, value, artifact=artifact, kind=kind)
         results.append((desc, passed, detail))
     return results
 
@@ -2137,6 +2145,20 @@ def _resolve_branch_ref(expected: str, workdir: Path) -> tuple[str | None, list[
     return None, branches
 
 
+def _resolve_branch_check_argv(argv: list[str], workdir: Path) -> list[str]:
+    """Resolve a recognized git check's ref without reinterpreting other arguments."""
+    if argv[:3] != ["git", "rev-parse", "--verify"] and argv[:3] != ["git", "log", "-1"]:
+        return argv
+    if len(argv) < 4 or argv[-1].startswith("-") or argv[-1] in _SPECIAL_REFS or "--" in argv:
+        return argv
+    expected = argv[-1]
+    resolved, branches = _resolve_branch_ref(expected, workdir)
+    logger.info(
+        "janitor acceptance check: ref %r resolved to %r in %s (branches: %s)", expected, resolved, workdir, branches
+    )
+    return [*argv[:-1], resolved] if resolved else argv
+
+
 def _resolve_branch_check_command(command: str, workdir: Path) -> str:
     """Rewrite a branch-check ``test_passes`` command to the ref that actually exists.
 
@@ -2220,25 +2242,29 @@ def _resolve_test_path_command(command: str, workdir: Path) -> str:
         resolvable missing test path replaced by the path that does exist.
     """
     try:
-        tokens = shlex.split(command)
+        argv = shlex.split(command)
     except ValueError:
-        # Unbalanced quotes: not the janitor's to repair. Run it verbatim.
         return command
+    resolved = _resolve_test_path_argv(argv, workdir)
+    return shlex.join(resolved) if resolved != argv else command
 
-    resolved_command = command
-    for token in tokens:
+
+def _resolve_test_path_argv(argv: list[str], workdir: Path) -> list[str]:
+    """Resolve each uniquely moved test path within its original argument."""
+    resolved = argv.copy()
+    for index, token in enumerate(argv[1:], start=1):
         if token.startswith("-"):
             continue
         # ``path::node_id`` selects one test inside a file; only the path half
         # is a filesystem claim, and the node id must survive the rewrite.
-        declared = token.split("::", 1)[0]
+        declared, separator, node_id = token.partition("::")
         if not declared.endswith(".py") or (workdir / declared).exists():
             continue
         parts = Path(declared).parts
         # Search only under the declared top-level directory (``tests``), never
         # from the project root: a bare or dot-relative filename would walk the
         # virtualenv and could match a file in an installed package.
-        if len(parts) < 2 or parts[0] in (".", "..") or Path(declared).is_absolute():
+        if len(parts) < 2 or ".." in parts or Path(declared).is_absolute():
             continue
         root = workdir / parts[0]
         if not root.is_dir():
@@ -2264,56 +2290,45 @@ def _resolve_test_path_command(command: str, workdir: Path) -> str:
             workdir,
             actual,
         )
-        resolved_command = resolved_command.replace(declared, actual)
-    return resolved_command
+        resolved[index] = actual + separator + node_id
+    return resolved
 
 
-def _check_test_passes(command: str, workdir: Path) -> bool:
-    """Run a shell command and check for exit code 0.
-
-    Args:
-        command: Shell command to execute (e.g. "pytest tests/unit/test_foo.py -x").
-        workdir: Working directory for the subprocess.
-
-    Returns:
-        True if exit code is 0.
-    """
+def _signal_timeout_s() -> int:
+    """Read the completion-signal timeout in seconds at check time."""
     try:
-        # SECURITY: shell=True required because janitor commands are internally
-        # constructed test invocations (e.g. "pytest tests/...") that may use shell
-        # features; not user input.
-        result = subprocess.run(
+        return max(1, int(os.environ.get("BERNSTEIN_SIGNAL_TIMEOUT_S", "120")))
+    except ValueError:
+        return 120
+
+
+def _check_test_passes(command: list[str], workdir: Path) -> bool:
+    """Run an operator-approved argv in an isolated, read-only checkout."""
+    from bernstein.core.sandbox.isolated_process import IsolationUnavailable, readonly_bind, run_isolated
+
+    image = os.environ.get("BERNSTEIN_COMPLETION_CHECK_IMAGE")
+    if not image:
+        logger.warning("janitor test_passes unavailable: configure an isolated check image")
+        return False
+
+    timeout_s = _signal_timeout_s()
+    try:
+        result = run_isolated(
+            image,
             command,
-            shell=True,  # nosemgrep: python.lang.security.audit.subprocess-shell-true.subprocess-shell-true
-            cwd=workdir,
-            capture_output=True,
-            timeout=120,
+            input_data=b"",
+            timeout=timeout_s,
+            workdir="/workspace",
+            mounts=(readonly_bind(workdir, "/workspace"),),
         )
         if result.returncode != 0:
-            logger.info(
-                "janitor test_passes FAIL: command=%r cwd=%s exit=%d stderr=%s stdout=%s",
-                command,
-                workdir,
-                result.returncode,
-                result.stderr.decode("utf-8", errors="replace")[-2000:],
-                result.stdout.decode("utf-8", errors="replace")[-2000:],
-            )
+            logger.warning("janitor test_passes FAIL: exit=%d", result.returncode)
         return result.returncode == 0
-    except subprocess.TimeoutExpired as exc:
-        logger.warning(
-            "janitor test_passes TIMEOUT: command=%r cwd=%s timeout=120s exc=%s",
-            command,
-            workdir,
-            exc,
-        )
+    except subprocess.TimeoutExpired:
+        logger.warning("janitor test_passes TIMEOUT: timeout=%ss", timeout_s)
         return False
-    except OSError as exc:
-        logger.warning(
-            "janitor test_passes ERROR: command=%r cwd=%s exc=%s",
-            command,
-            workdir,
-            exc,
-        )
+    except IsolationUnavailable:
+        logger.warning("janitor test_passes unavailable: isolated runner failed")
         return False
 
 

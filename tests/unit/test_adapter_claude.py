@@ -207,11 +207,20 @@ class TestSpawnCommandArgs:
     def test_bernstein_bridge_injected_when_no_user_mcp(self, tmp_path: Path) -> None:
         cmd, _, __ = self._spawn(tmp_path, mcp_config=None)
         assert "--mcp-config" in cmd
+        assert "--strict-mcp-config" in cmd
         parsed = json.loads(cmd[cmd.index("--mcp-config") + 1])
         assert "bernstein" in parsed["mcpServers"]
 
+    def test_strict_mcp_config_is_default_without_payload(self) -> None:
+        cmd = ClaudeCodeAdapter()._build_command(
+            ModelConfig(model="sonnet", effort="high"),
+            None,
+            "do something",
+        )
+        assert "--strict-mcp-config" in cmd
+
     def test_strict_mcp_config_rides_with_every_mcp_config(self, tmp_path: Path) -> None:
-        """`--strict-mcp-config` beside `--mcp-config`, and the payload is untouched (#5965).
+        """`--strict-mcp-config` is present and the payload is untouched (#5965).
 
         The flag stops Claude Code merging the servers it discovers itself
         (`claude mcp add` scopes, a repo's `.mcp.json`, plugins, connectors) on top
@@ -221,9 +230,10 @@ class TestSpawnCommandArgs:
         mcp = {"mcpServers": {"my-server": {"command": "npx"}}}
         cmd, _, __ = self._spawn(tmp_path, mcp_config=mcp)
 
-        assert cmd.index("--strict-mcp-config") == cmd.index("--mcp-config") + 2
+        assert "--strict-mcp-config" in cmd
         parsed = json.loads(cmd[cmd.index("--mcp-config") + 1])
         assert {"my-server", "bernstein"} <= set(parsed["mcpServers"])
+        assert parsed["mcpServers"]["my-server"] == {"command": "npx"}
 
     def test_bernstein_bridge_targets_the_package_entrypoint(self, tmp_path: Path) -> None:
         """The bridge spec must spawn a module that actually answers stdio (#4313).
@@ -750,6 +760,31 @@ class TestWrapperScriptCompletionMarker:
             timeout=5,
         )
         assert not marker_path.exists()
+
+    @pytest.mark.parametrize(
+        "status",
+        [
+            {"is_error": True, "api_error_status": 529},
+            {"is_error": False, "terminal_reason": "aborted_streaming"},
+            {"is_error": False, "api_error_status": None, "terminal_reason": "completed"},
+        ],
+    )
+    def test_completion_marker_preserves_explicit_terminal_status(self, tmp_path: Path, status: dict) -> None:
+        marker = tmp_path / "completion"
+        script = ClaudeCodeAdapter._wrapper_script(completion_path=str(marker))
+        event = {"type": "result", "subtype": "success", "result": "partial answer", **status}
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            input=json.dumps(event) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert proc.returncode == 0
+        payload = json.loads(marker.read_text())
+        assert payload["subtype"] == "success"
+        for name, value in status.items():
+            assert payload[name] == value
 
 
 # ---------------------------------------------------------------------------

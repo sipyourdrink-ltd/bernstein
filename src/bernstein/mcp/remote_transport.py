@@ -42,6 +42,7 @@ from bernstein.mcp.approval_gate import (
     refusal_payload,
 )
 from bernstein.mcp.capability import package_repo_url, package_version
+from bernstein.mcp.input_validation import build_contained_server_url, validate_url_path_segment
 from bernstein.mcp.streaming import InFlightRegistry, cancelled_envelope
 
 if TYPE_CHECKING:
@@ -91,10 +92,15 @@ def _header_checks_enabled() -> bool:
 
 
 def _supported_protocol_versions() -> tuple[str, ...]:
-    """The protocol revisions this deployment serves, from the pinned SDK."""
-    from mcp.shared.version import SUPPORTED_PROTOCOL_VERSIONS
+    """The handshake-era revisions this handwritten transport implements.
 
-    return tuple(SUPPORTED_PROTOCOL_VERSIONS)
+    SDK2's union also includes the modern per-request envelope. This transport
+    does not use its version-aware runner, so accepting that era would return
+    legacy shapes for a protocol requiring different response metadata.
+    """
+    from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
+
+    return tuple(HANDSHAKE_PROTOCOL_VERSIONS)
 
 
 def _origin_allowed(origin: str, allowed: list[str]) -> bool:
@@ -357,6 +363,19 @@ def _jsonrpc_result(
 # -- Tool definitions (mirrors the FastMCP tools in server.py) ---------------
 
 _TOOL_DEFS: list[dict[str, Any]] = [
+    {
+        "name": "bernstein_subscribe",
+        "description": "Wait once for a role task creation via SSE; closes on timeout or cancellation.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["role"],
+            "properties": {
+                "role": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$"},
+                "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 60, "default": 30},
+            },
+        },
+    },
     {
         "name": "bernstein_run",
         "description": (
@@ -901,7 +920,13 @@ class StreamableHTTPTransport:
     ) -> dict[str, Any]:
         """Handle 'tools/list' - return available tools."""
         _ = params
-        return {"tools": _TOOL_DEFS}
+        from bernstein.mcp.server import _output_schema_for  # pyright: ignore[reportPrivateUsage]
+
+        tools = [dict(tool) for tool in _TOOL_DEFS]
+        for tool in tools:
+            if tool["name"] == "bernstein_subscribe":
+                tool["outputSchema"] = _output_schema_for("bernstein_subscribe")
+        return {"tools": tools}
 
     async def _method_tools_call(
         self,
@@ -966,19 +991,24 @@ class StreamableHTTPTransport:
             meter_finalised = True
             logger.warning("Tool %s failed: %s", tool_name, exc)
             error_payload = wrap_envelope(json.dumps({"error": str(exc)}), meter)
-            return {
+            error_result: dict[str, Any] = {
                 "content": [{"type": "text", "text": error_payload}],
                 "isError": True,
             }
+            if tool_name == "bernstein_subscribe":
+                error_result["structuredContent"] = json.loads(error_payload)
+            return error_result
         finally:
             if req_id is not None:
                 await self._inflight.discard(req_id)
             if not meter_finalised:
                 with suppress(Exception):
                     meter_ctx.__exit__(None, None, None)
-        return {
-            "content": [{"type": "text", "text": wrap_envelope(text, meter)}],
-        }
+        payload = wrap_envelope(text, meter)
+        result: dict[str, Any] = {"content": [{"type": "text", "text": payload}]}
+        if tool_name == "bernstein_subscribe":
+            result["structuredContent"] = json.loads(payload)
+        return result
 
     async def _method_prompts_list(
         self,
@@ -1273,6 +1303,13 @@ class StreamableHTTPTransport:
 
             return _deprecated_alias_payload(name, await self._execute_deprecated_tool(name, arguments))
 
+        if name == "bernstein_subscribe":
+            from bernstein.mcp.server import _subscribe_impl  # pyright: ignore[reportPrivateUsage]
+
+            return await _subscribe_impl(
+                self._server_url, arguments.get("role", ""), arguments.get("timeout_seconds", 30)
+            )
+
         if name == "bernstein_status":
             return await self._folded_status(arguments)
 
@@ -1286,18 +1323,20 @@ class StreamableHTTPTransport:
             return self._shutdown_tool(arguments)
 
         if name == "bernstein_approve":
-            task_id = arguments["task_id"]
+            task_id = str(arguments["task_id"])
+            safe_task_id = validate_url_path_segment(task_id, field_name="task_id")
+            build_contained_server_url(self._server_url, "tasks", safe_task_id, "complete")
             note = arguments.get("note", "Approved via MCP")
             # The gate is the same one the in-process server enforces: read
             # the task first and refuse anything that is not holding a
             # finished result for sign-off, so the remote transport is not a
             # way around it.
-            raw_task = await self._proxy_get(f"/tasks/{task_id}")
+            raw_task = await self._proxy_get(f"/tasks/{safe_task_id}")
             current_status = str(json.loads(raw_task).get("status") or "")
             if not is_approvable(current_status):
                 return json.dumps(refusal_payload(task_id, current_status), indent=2)
             return await self._proxy_post(
-                f"/tasks/{task_id}/complete",
+                f"/tasks/{safe_task_id}/complete",
                 {"result_summary": note},
             )
 
@@ -1306,13 +1345,15 @@ class StreamableHTTPTransport:
             # reports the result of a task it holds, and a task that is
             # waiting on its subtasks or whose worker is gone is refused
             # rather than marked done on request.
-            task_id = arguments["task_id"]
-            raw_task = await self._proxy_get(f"/tasks/{task_id}")
+            task_id = str(arguments["task_id"])
+            safe_task_id = validate_url_path_segment(task_id, field_name="task_id")
+            build_contained_server_url(self._server_url, "tasks", safe_task_id, "complete")
+            raw_task = await self._proxy_get(f"/tasks/{safe_task_id}")
             current_status = str(json.loads(raw_task).get("status") or "")
             if not is_worker_completable(current_status):
                 return json.dumps(completion_refusal_payload(task_id, current_status), indent=2)
             return await self._proxy_post(
-                f"/tasks/{task_id}/complete",
+                f"/tasks/{safe_task_id}/complete",
                 {"result_summary": arguments["result_summary"]},
             )
 
@@ -1345,8 +1386,9 @@ class StreamableHTTPTransport:
             return self._shutdown_tool(arguments)
 
         # bernstein_create_subtask
+        safe_parent_sub = validate_url_path_segment(str(arguments["parent_task_id"]), field_name="parent_task_id")
         payload_sub: dict[str, Any] = {
-            "parent_task_id": arguments["parent_task_id"],
+            "parent_task_id": safe_parent_sub,
             "title": arguments["goal"][:120],
             "description": arguments["goal"],
             "role": arguments.get("role", "auto"),
@@ -1362,7 +1404,11 @@ class StreamableHTTPTransport:
         """The folded status body (#3087): liveness + counts + cost (+ tasks)."""
         status_filter = arguments.get("status") or None
         detail = bool(arguments.get("detail", False))
-        data = json.loads(await self._proxy_get("/status"))
+        try:
+            data = json.loads(await self._proxy_get("/status"))
+        except httpx.TransportError as exc:
+            logger.warning("MCP status could not reach the task server: %s", exc)
+            return json.dumps({"live": True, "error": str(exc), "hint": "Task server may be restarting"})
         tasks: list[dict[str, Any]] | None = None
         if status_filter:
             tasks = json.loads(await self._proxy_get("/tasks", params={"status": str(status_filter)}))
@@ -1381,6 +1427,10 @@ class StreamableHTTPTransport:
                 "per_role": [{"role": r["role"], "cost_usd": r.get("cost_usd", 0.0)} for r in per_role_raw],
             },
         }
+        from bernstein.mcp.server import _status_readiness  # pyright: ignore[reportPrivateUsage]
+
+        if (readiness := _status_readiness(data)) is not None:
+            body["readiness"] = readiness
         if detail:
             body["per_role"] = per_role_raw
         if tasks is not None:
@@ -1406,7 +1456,7 @@ class StreamableHTTPTransport:
         endpoint = "/tasks"
         parent = arguments.get("parent_task_id")
         if parent:
-            payload["parent_task_id"] = parent
+            payload["parent_task_id"] = validate_url_path_segment(str(parent), field_name="parent_task_id")
             endpoint = "/tasks/self-create"
         return await self._proxy_post(endpoint, payload)
 
@@ -1420,10 +1470,13 @@ class StreamableHTTPTransport:
         from bernstein.mcp.server import _CANCELLABLE_STATUSES  # pyright: ignore[reportPrivateUsage]
 
         task_id = str(arguments.get("task_id", ""))
+        safe_task_id = validate_url_path_segment(task_id, field_name="task_id")
+        task_url = build_contained_server_url(self._server_url, "tasks", safe_task_id)
+        cancel_url = build_contained_server_url(self._server_url, "tasks", safe_task_id, "cancel")
         reason = str(arguments.get("reason", ""))
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
             read = await client.get(
-                f"{self._server_url}/tasks/{task_id}",
+                task_url,
                 headers=_task_server_auth_headers(),
             )
             if read.status_code == 404:
@@ -1446,13 +1499,13 @@ class StreamableHTTPTransport:
                     }
                 )
             resp = await client.post(
-                f"{self._server_url}/tasks/{task_id}/cancel",
+                cancel_url,
                 json={"reason": reason},
                 headers=_task_server_auth_headers(),
             )
             if resp.status_code == 409:
                 reread = await client.get(
-                    f"{self._server_url}/tasks/{task_id}",
+                    task_url,
                     headers=_task_server_auth_headers(),
                 )
                 moved = str(reread.json().get("status") or "unknown") if reread.is_success else "unknown"

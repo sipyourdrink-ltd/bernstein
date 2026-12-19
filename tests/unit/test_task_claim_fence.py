@@ -1,38 +1,31 @@
-"""Claim fencing on the terminal endpoints (adversarial review F1/F2).
+"""Server-side claim checks for terminal task reports.
 
-A remote worker's terminal report is durable and replayed, so a report can
-reach the central long after it was produced. Three server behaviours combine
-to make that dangerous:
-
-* a departing node's in-flight claims are reopened (graceful unregister and
-  the heartbeat reaper);
-* ``/complete`` and ``/fail`` auto-claim a task that has reverted to OPEN;
-* ``DONE -> FAILED`` is a legal transition.
-
-Without a fence, a replayed report can therefore reopen-and-transition a task a
-*different* node now owns. The fence is an opaque ``claim_token`` minted when a
-claim is granted and compared **inside the store lock at transition time** --
-a GET before the POST cannot close this, because check-then-act is not atomic.
-
-These tests drive the real routes and pin both sides of the line the approved
-design requires: a late correction from the same execution claim is accepted,
-and a stale report against a newer claim is refused. Backward compatibility for
-clients that send no token is deliberate and asserted here too, so the residual
-risk is a tested property rather than an accident.
+A delayed report must leave a later claim untouched. A correction from the
+same execution may still change DONE to FAILED. Legacy callers may omit
+the token, including when a task has returned to the pool.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import json
+from typing import TYPE_CHECKING, cast
 
+import pytest
 from starlette.testclient import TestClient
 
 from bernstein.core.server import create_app
+from bernstein.core.server.server_models import TaskCreate
+from bernstein.core.tasks.contracts import RefusalKind, WorkerRefusal
+from bernstein.core.tasks.lifecycle import ClaimFenceError
+from bernstein.core.tasks.task_store_core import TaskStore
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from fastapi import FastAPI
+
+    from bernstein.core.tasks.contracts import ContractViolation
+    from bernstein.core.tasks.models import Task
 
 
 _TASK = {
@@ -46,8 +39,13 @@ _TASK = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _isolate_workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+
+
 def _client(tmp_path: Path) -> TestClient:
-    app: FastAPI = create_app(jsonl_path=tmp_path / "tasks.jsonl")
+    app: FastAPI = create_app(jsonl_path=tmp_path / ".sdd/runtime/tasks.jsonl")
     return TestClient(app)
 
 
@@ -73,14 +71,54 @@ def _status(client: TestClient, task_id: str) -> str:
 
 
 class TestClaimTokenIsIssued:
+    def test_legacy_snapshot_does_not_inherit_an_older_token(self, tmp_path: Path) -> None:
+        path = tmp_path / "runtime/tasks.jsonl"
+        path.parent.mkdir()
+        row = {**_TASK, "id": "task-1", "status": "claimed"}
+        fenced = {**row, "claimed_by_session": "node-a", "claim_token": "old"}
+        legacy = {**row, "claimed_by_session": "node-b"}
+        path.write_text(f"{json.dumps(fenced)}\n{json.dumps(legacy)}\n", encoding="utf-8")
+        store = TaskStore(path)
+        store.replay_jsonl()
+        current = store.get_task("task-1")
+        assert current is not None and current.claim_token is None
+
+    @pytest.mark.asyncio
+    async def test_replay_keeps_the_latest_claim_until_startup_requeues_it(self, tmp_path: Path) -> None:
+        path, archive = tmp_path / "runtime/tasks.jsonl", tmp_path / "archive.jsonl"
+        store = TaskStore(path, archive)
+        task = await store.create(TaskCreate.model_validate(_TASK))
+        first = await store.claim_next("backend")
+        assert first is not None and first.claim_token
+        previous = first.claim_token
+        await store.release(task.id)
+        assert await store.claim_batch([task.id], "node-b") == ([task.id], [])
+        current = task.claim_token
+        assert current and current != previous
+        done = await store.create(TaskCreate.model_validate(_TASK))
+        token = (await store.claim_by_id(done.id)).claim_token
+        assert token
+        await store.complete(done.id, "done", claim_token=token)
+        await store.flush_buffer()
+
+        restored = TaskStore(path, archive)
+        restored.replay_jsonl()
+        held = restored.get_task(task.id)
+        assert held is not None and held.claim_token == current
+        assert restored.recover_stale_claimed_tasks() == 1
+        assert held.claim_token is None
+        with pytest.raises(ClaimFenceError):
+            await restored.fail(task.id, "late", claim_token=current)
+        assert (await restored.fail(done.id, "correction", claim_token=token)).status.value == "failed"
+
     def test_grant_carries_a_token_and_reopening_clears_it(self, tmp_path: Path) -> None:
         """The token identifies one execution claim, not the task forever."""
         with _client(tmp_path) as client:
             task_id = _new_task(client)
             first = _claim(client, task_id)
 
-            # The token is readable off the task record, so a worker that
-            # restarts can recover the fence it owes reports for.
+            # A task response reflects its current claim, which may change
+            # after a worker records the token from its own grant.
             assert client.get(f"/tasks/{task_id}").json()["claim_token"] == first
 
             assert client.post(f"/tasks/{task_id}/release", json={"reason": "retry me"}).status_code == 200
@@ -91,7 +129,50 @@ class TestClaimTokenIsIssued:
 
 
 class TestStaleClaimIsRefused:
-    """F1: a replayed report must not touch a task a newer claim owns."""
+    """A replayed report must leave a newer claim untouched."""
+
+    @pytest.mark.asyncio
+    async def test_store_rechecks_after_a_new_grant(self, tmp_path: Path) -> None:
+        store = TaskStore(tmp_path / "runtime/tasks.jsonl", tmp_path / "archive.jsonl")
+        task = await store.create(TaskCreate.model_validate(_TASK))
+        old = (await store.claim_by_id(task.id, claimed_by_session="node-a")).claim_token
+        assert old
+        assert store.reopen_tasks_for_node("node-a") == 1
+        assert task.claim_token is None
+        await store.claim_by_id(task.id, claimed_by_session="node-b")
+        before = task.to_dict()
+        for summary in ("shipped", ""):
+            with pytest.raises(ClaimFenceError):
+                await store.complete(task.id, summary, claim_token=old)
+        with pytest.raises(ClaimFenceError):
+            await store.fail(task.id, "late", claim_token=old)
+        refusal = WorkerRefusal(RefusalKind.BLOCKED_ON_DEPENDENCY, "offline", blocking_dep="svc")
+        with pytest.raises(ClaimFenceError):
+            await store.refuse(task.id, refusal, claim_token=old)
+        assert task.to_dict() == before
+
+    def test_reclaim_during_contract_validation_leaves_the_new_claim_intact(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with _client(tmp_path) as client:
+            task_id = _new_task(client)
+            token = _claim(client, task_id)
+            store: TaskStore = cast("FastAPI", client.app).state.store
+            fail_invalid = store.fail_contract_violation
+
+            async def reclaim_then_fail(task_id: str, violation: ContractViolation, **kwargs: str | None) -> Task:
+                await store.release(task_id)
+                await store.claim_by_id(task_id, claimed_by_session="node-b")
+                return await fail_invalid(task_id, violation, **kwargs)
+
+            monkeypatch.setattr(store, "fail_contract_violation", reclaim_then_fail)
+            resp = client.post(f"/tasks/{task_id}/complete", json={"payload": {}, "claim_token": token})
+            assert resp.status_code == 409, resp.text
+            assert resp.json()["detail"]["error"] == "claim_superseded"
+            task = store.get_task(task_id)
+            assert task is not None and task.status.value == "claimed"
+            assert task.claimed_by_session == "node-b" and task.claim_token != token
+            assert "contract_validation" not in task.metadata
 
     def test_stale_completion_cannot_land_on_a_newer_claim(self, tmp_path: Path) -> None:
         with _client(tmp_path) as client:
@@ -174,6 +255,15 @@ class TestStaleClaimIsRefused:
 
 class TestSameClaimCorrectionIsAccepted:
     """The half that must keep working: a late failure from the live claim."""
+
+    def test_invalid_completion_from_current_grant_still_fails_task(self, tmp_path: Path) -> None:
+        with _client(tmp_path) as client:
+            task_id = _new_task(client)
+            token = _claim(client, task_id)
+            resp = client.post(f"/tasks/{task_id}/complete", json={"payload": {}, "claim_token": token})
+            assert resp.status_code == 422, resp.text
+            assert resp.json()["detail"]["error"] == "contract_violation"
+            assert _status(client, task_id) == "failed"
 
     def test_late_failure_from_the_same_claim_still_lands(self, tmp_path: Path) -> None:
         """DONE -> FAILED is preserved where the reporter holds the live claim.
@@ -260,26 +350,14 @@ class TestSameClaimCorrectionIsAccepted:
 
 
 class TestRequeueRetiresAClaim:
-    """N1: a requeued task is a fresh start, so the report that requeued it is spent.
-
-    Two paths move a task back to OPEN without going through ``release``, so
-    before this fix they left the old ``claim_token`` sitting in the column. An
-    OPEN task carries no live claim, yet the stale token matched itself and the
-    replayed report was accepted -- it could re-fail a task a retry had just put
-    back in the pool, or one a *different* node had since picked up.
-
-    Both paths are reproduced because they are separate callers of separate
-    code: batch retry mutates the task in ``batch_ops``, the unblock cascade
-    mutates it in the task store. Only the first was visible in the report.
-    """
+    """Batch retry and the dependency cascade bypass the normal release path."""
 
     def test_a_replayed_failure_cannot_land_on_a_batch_retried_task(self, tmp_path: Path) -> None:
         with _client(tmp_path) as client:
             task_id = _new_task(client)
             token = _claim(client, task_id)
 
-            # The report lands, but the acknowledgement is lost on the way back,
-            # so the node's outbox still considers it owed and will replay it.
+            # A worker receiving no acknowledgement may retry this report.
             failed = client.post(f"/tasks/{task_id}/fail", json={"reason": "agent exited 71", "claim_token": token})
             assert failed.status_code == 200, failed.text
             assert _status(client, task_id) == "failed"
@@ -288,6 +366,7 @@ class TestRequeueRetiresAClaim:
             resp = client.post("/tasks/batch-ops", json={"ids": [task_id], "action": "retry"})
             assert resp.status_code == 200, resp.text
             assert _status(client, task_id) == "open"
+            assert client.get(f"/tasks/{task_id}").json()["claim_token"] is None
 
             replay = client.post(f"/tasks/{task_id}/fail", json={"reason": "agent exited 71", "claim_token": token})
             assert replay.status_code == 409, f"a spent claim must not re-fail a requeued task: {replay.text}"
@@ -322,6 +401,7 @@ class TestRequeueRetiresAClaim:
             completed = client.post(f"/tasks/{upstream}/complete", json={"result_summary": "fixed on the second pass"})
             assert completed.status_code == 200, completed.text
             assert _status(client, downstream) == "open"
+            assert client.get(f"/tasks/{downstream}").json()["claim_token"] is None
 
             replay = client.post(
                 f"/tasks/{downstream}/fail", json={"reason": "late replay from node-a", "claim_token": token}
@@ -362,7 +442,8 @@ class TestUnfencedClientsStayAccepted:
             assert resp.status_code == 200, resp.text
             assert _status(client, task_id) == "done"
 
-    def test_a_supplied_but_bogus_token_is_refused_not_ignored(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("wrong_token", ["0" * 32, "ø", ""])
+    def test_a_supplied_but_bogus_token_is_refused_not_ignored(self, tmp_path: Path, wrong_token: str) -> None:
         """Sending a wrong token is not the same as sending none.
 
         Otherwise a truncated or mixed-up token would silently downgrade to the
@@ -374,7 +455,7 @@ class TestUnfencedClientsStayAccepted:
 
             resp = client.post(
                 f"/tasks/{task_id}/complete",
-                json={"result_summary": "forged", "claim_token": "0" * 32},
+                json={"result_summary": "forged", "claim_token": wrong_token},
             )
             assert resp.status_code == 409, resp.text
             assert resp.json()["detail"]["error"] == "claim_superseded"

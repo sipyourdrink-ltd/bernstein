@@ -98,7 +98,7 @@ async def test_create_app_wires_task_update_sse_publisher(tmp_path: Path) -> Non
     store: TaskStore = app.state.store
     sse_bus: SSEBus = app.state.sse_bus
 
-    queue = sse_bus.subscribe()
+    queue = sse_bus.subscribe(tenant_id="default")
 
     task_a = await store.create(TaskCreate(title="Task A", description="desc", role="backend"))
     task_b = await store.create(TaskCreate(title="Task B", description="desc", role="backend", depends_on=[task_a.id]))

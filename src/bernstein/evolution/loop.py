@@ -862,9 +862,7 @@ class EvolutionLoop:
             )
             # Close the GitHub issue now that a backlog task exists.
             closing_comment = (
-                "Bernstein has created a backlog task for this request. "
-                "Implementation will be tracked internally.\n\n"
-                "*Processed by `bernstein evolve run --community`*"
+                "Bernstein has created a backlog task for this request. Implementation will be tracked internally."
             )
             gh.close_issue(selected.number, comment=closing_comment)
         else:
@@ -992,7 +990,7 @@ class EvolutionLoop:
             logger.warning("Proposal %s application failed - attempting rollback", proposal.id)
             # Asked BEFORE the rollback, which writes `rolled_back` to history
             # and would flip the answer.
-            changed_something = self._executor.was_applied(proposal.id)
+            changed_something = self._executor.was_applied(proposal)
             if changed_something:
                 # Recorded BEFORE the rollback runs, not after it. The rollback
                 # writes `rolled_back` to history and retires the manifest, so

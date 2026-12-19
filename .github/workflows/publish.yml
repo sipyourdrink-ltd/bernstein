@@ -49,12 +49,33 @@ permissions: {}
 # name, the npm version, and the ref every job checks out.
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-  CHECKOUT_REF: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref != ''
-    && inputs.ref || inputs.tag) || github.ref }}
 
 jobs:
+  trusted-source:
+    if: >-
+      !startsWith(github.head_ref, 'fleet/carry-') &&
+      !startsWith(github.event.pull_request.head.ref, 'fleet/carry-') &&
+      !startsWith(github.ref, 'refs/heads/fleet/carry-')
+    permissions:
+      contents: read
+    uses: $/.github/workflows/verify-trusted-main-ref.yml
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref || inputs.tag) || github.ref }}
+
+  trusted-rpm-source:
+    if: >-
+      !startsWith(github.head_ref, 'fleet/carry-') &&
+      !startsWith(github.event.pull_request.head.ref, 'fleet/carry-') &&
+      !startsWith(github.ref, 'refs/heads/fleet/carry-')
+    permissions:
+      contents: read
+    uses: $/.github/workflows/verify-trusted-main-ref.yml
+    with:
+      ref: ${{ inputs.copr_only && github.ref || inputs.tag || github.ref }}
+
   # Protocol compatibility gate - blocks release if breaking changes found
   protocol-gate:
+    needs: trusted-source
     name: Protocol Compatibility Gate
     runs-on: ubuntu-latest
     # A single-channel republish re-releases nothing, so the release gates
@@ -66,12 +87,12 @@ jobs:
       contents: read
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.CHECKOUT_REF }}
+          ref: ${{ needs.trusted-source.outputs.sha }}
           persist-credentials: false
       - uses: ./.github/actions/bootstrap
         with:
@@ -146,6 +167,7 @@ jobs:
 
   # Safety: run tests before publishing even on manual tag push
   test:
+    needs: trusted-source
     name: Verify tests pass
     runs-on: ubuntu-latest
     if: ${{ !inputs.copr_only && !inputs.registry_only }}
@@ -154,12 +176,12 @@ jobs:
       contents: read
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.CHECKOUT_REF }}
+          ref: ${{ needs.trusted-source.outputs.sha }}
           persist-credentials: false
       - uses: ./.github/actions/bootstrap
         with:
@@ -170,6 +192,7 @@ jobs:
         run: uv run python scripts/run_tests.py -k release -x
 
   version-check:
+    needs: trusted-source
     name: Verify tag matches pyproject.toml
     runs-on: ubuntu-latest
     if: ${{ !inputs.copr_only && !inputs.registry_only }}
@@ -178,12 +201,12 @@ jobs:
       contents: read
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.CHECKOUT_REF }}
+          ref: ${{ needs.trusted-source.outputs.sha }}
           persist-credentials: false
       - name: Compare tag to pyproject.toml version
         run: |
@@ -199,24 +222,24 @@ jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
-    needs: [test, protocol-gate, version-check]
+    needs: [trusted-source, test, protocol-gate, version-check]
     timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.CHECKOUT_REF }}
+          ref: ${{ needs.trusted-source.outputs.sha }}
           persist-credentials: false
       - uses: ./.github/actions/bootstrap
         with:
           enable-uv-cache: "false"
       - run: uv build
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist
           path: dist/
@@ -224,7 +247,7 @@ jobs:
   publish:
     name: Publish to PyPI
     runs-on: ubuntu-latest
-    needs: build
+    needs: [trusted-source, build]
     timeout-minutes: 15
     permissions:
       contents: read
@@ -235,7 +258,7 @@ jobs:
       url: https://pypi.org/p/bernstein
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -255,14 +278,14 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "dist/*"
-      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           skip-existing: true
 
   github-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: build
+    needs: [trusted-source, build]
     timeout-minutes: 10
     # Approval stays only on the `publish` job below: that is the one job in
     # this graph whose OIDC exchange is scoped to the pypi environment (PyPI
@@ -276,19 +299,39 @@ jobs:
       # below (a release created with GITHUB_TOKEN does not emit
       # `release: published`, so none of them start on their own).
       actions: write
+      # id-token and attestations: the release assets get their own Sigstore
+      # bundle, attached to the release next to the files it covers.
+      id-token: write
+      attestations: write
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.CHECKOUT_REF }}
+          ref: ${{ needs.trusted-source.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist
           path: dist/
+      - name: Attest release assets (Sigstore)
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+      # The bundle is staged outside dist/ so no `dist/*` glob (the attestation
+      # above, any later upload) ever treats it as a distribution file. It is
+      # passed to the release explicitly, in the step below.
+      - name: Stage Sigstore bundle for the release
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-signatures
+          cp "$BUNDLE" "release-signatures/bernstein-${RELEASE_TAG#v}.sigstore.json"
+          ls -l release-signatures
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -316,9 +359,9 @@ jobs:
             -f tag_name="$TAG" --jq .body >> "$BODY"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" dist/* release-signatures/* --clobber
           else
-            gh release create "$TAG" dist/* \
+            gh release create "$TAG" dist/* release-signatures/* \
               --title "$TAG" \
               --notes-file "$BODY"
           fi
@@ -329,26 +372,20 @@ jobs:
             exit 1
           fi
 
-      # Three workflows fire on `release: published`, but a release created
+      # Follow-up workflows fire on `release: published`, but a release created
       # with GITHUB_TOKEN does not emit that event (loop-prevention on
       # token-authored events), so none of them would ever run for an
       # automated release. Dispatch each one explicitly. All three keep their
       # native `release: published` trigger for releases created by a human or
       # PAT; workflow_dispatch is exempt from the loop-prevention, and every
       # one of them is idempotent for a repeated run on the same tag (image
-      # push, formula commit, SBOM asset upload).
+      # push, formula commit, SBOM asset upload). Homebrew is dispatched below
+      # only after the PyPI upload also succeeds.
       - name: Dispatch docker publish (release event from GITHUB_TOKEN does not trigger it)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ env.RELEASE_TAG }}
         run: gh workflow run publish-docker.yml --ref main -f tag="$TAG"
-
-      # publish-homebrew.yml takes the bare version (3.12.0), not the tag.
-      - name: Dispatch Homebrew formula publish (release event from GITHUB_TOKEN does not trigger it)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ env.RELEASE_TAG }}
-        run: gh workflow run publish-homebrew.yml --ref main -f version="${TAG#v}"
 
       # sbom.yml takes the tag as its build ref and attaches both SBOMs to the
       # release it resolves for that ref.
@@ -357,6 +394,30 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ env.RELEASE_TAG }}
         run: gh workflow run sbom.yml --ref main -f ref="$TAG"
+
+  # Homebrew hashes the PyPI sdist. Wait for the actual upload, including its
+  # environment approval, rather than spending the propagation budget before
+  # the sdist exists. Normal needs semantics also skip single-channel replays.
+  dispatch-homebrew:
+    name: Dispatch Homebrew after PyPI publication
+    runs-on: ubuntu-latest
+    needs: [publish, github-release]
+    timeout-minutes: 5
+    environment: release-channels
+    permissions:
+      actions: write
+    steps:
+      - name: Harden runner (audit mode)
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+      # publish-homebrew.yml takes the bare version (3.12.0), not the tag.
+      - name: Dispatch Homebrew formula publish (release event from GITHUB_TOKEN does not trigger it)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ env.RELEASE_TAG }}
+        run: gh workflow run publish-homebrew.yml --ref main -f version="${TAG#v}"
 
   publish-npm:
     name: Publish npm wrapper
@@ -367,25 +428,25 @@ jobs:
     # long-lived NPM_TOKEN is stored anywhere. `id-token: write` is what mints
     # that token; the environment keeps the publisher binding narrow.
     environment: release-channels
-    needs: build
+    needs: [trusted-source, build]
     timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.CHECKOUT_REF }}
+          ref: ${{ needs.trusted-source.outputs.sha }}
           persist-credentials: false
       # zizmor cache-poisoning: explicit no-cache on tag-triggered npm publish
       # so a transitive lockfile bump can't be cached and re-served.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7 # zizmor: ignore[cache-poisoning]
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7 # zizmor: ignore[cache-poisoning]
         with:
-          node-version: 24
+          node-version: 26
           registry-url: https://registry.npmjs.org
       - name: Sync version from tag
         run: |
@@ -455,11 +516,11 @@ jobs:
   rpm-install-smoke:
     name: RPM install smoke (${{ matrix.image }})
     runs-on: ubuntu-latest
-    needs: publish
+    needs: [trusted-rpm-source, publish]
     # Mirrors the publish-copr condition: run on the tag path once PyPI has
     # published (the spec installs the release from PyPI at build time), and
     # on a channel-only republish where the upstream graph is skipped.
-    if: ${{ always() && (inputs.copr_only || needs.publish.result == 'success') }}
+    if: ${{ always() && needs.trusted-rpm-source.result == 'success' && (inputs.copr_only || needs.publish.result == 'success') }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -486,7 +547,7 @@ jobs:
           - "quay.io/centos/centos:stream10"
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -494,7 +555,7 @@ jobs:
           # Same ref logic as publish-copr below: a republished tag can
           # predate the smoke harness, so in that mode the packaging sources
           # come from the dispatch ref instead of the tag.
-          ref: ${{ inputs.copr_only && github.ref || inputs.tag || github.ref }}
+          ref: ${{ needs.trusted-rpm-source.outputs.sha }}
           persist-credentials: false
       - name: Wait for the release to be visible on PyPI
         run: |
@@ -526,13 +587,13 @@ jobs:
     # `copr` environment carries COPR_CONFIG and the same reviewer gate and
     # branch/tag restriction as `pypi`.
     environment: copr
-    needs: [publish, rpm-install-smoke]
+    needs: [trusted-rpm-source, publish, rpm-install-smoke]
     # `always()` so a channel-only republish still runs with the upstream
     # release graph skipped; the PyPI result still gates the normal tag path.
     # The install smoke gates both paths: Copr accepting a build says nothing
     # about whether the result installs, so a failed smoke must stop the
     # submission rather than let Copr publish a package that does not work.
-    if: ${{ always() && needs.rpm-install-smoke.result == 'success' && (inputs.copr_only || needs.publish.result == 'success') }}
+    if: always() && needs.trusted-rpm-source.result == 'success' && needs.rpm-install-smoke.result == 'success' && (inputs.copr_only || needs.publish.result == 'success')
     # Comfortably above COPR_WATCH_SECONDS below, so the watch always ends on
     # its own deadline rather than being cancelled part-way through.
     timeout-minutes: 30
@@ -542,16 +603,16 @@ jobs:
       COPR_PROJECT: alexchernysh/bernstein
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # A republished tag can predate the spec renderer, so in that mode the
           # packaging sources come from the dispatch ref instead of the tag.
-          ref: ${{ inputs.copr_only && github.ref || inputs.tag || github.ref }}
+          ref: ${{ needs.trusted-rpm-source.outputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - name: Install rpmbuild and copr-cli
@@ -628,11 +689,11 @@ jobs:
   publish-mcp-registry:
     name: Publish MCP registry listing
     runs-on: ubuntu-latest
-    needs: publish
+    needs: [trusted-source, publish]
     # Mirrors the publish-copr condition: run on the tag path once PyPI has
     # published, and on a registry-only republish where the upstream graph
     # is skipped.
-    if: ${{ always() && (inputs.registry_only || needs.publish.result == 'success') }}
+    if: always() && needs.trusted-source.result == 'success' && (inputs.registry_only || needs.publish.result == 'success')
     # Wider than the other publish jobs: the GHCR-image wait step below polls
     # for the OCI image the listing pins (built in parallel by
     # publish-docker.yml, up to ~14 min) before submitting.
@@ -650,12 +711,12 @@ jobs:
       id-token: write
     steps:
       - name: Harden runner (audit mode)
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.CHECKOUT_REF }}
+          ref: ${{ needs.trusted-source.outputs.sha }}
           persist-credentials: false
       # Stdlib only, on purpose: this job installs no dependencies, so a
       # step here must not import the package. Regenerating the manifests
@@ -737,7 +798,7 @@ jobs:
           echo "Rendered catalog payload for commit ${RELEASE_COMMIT}"
 
       - name: Upload rendered catalog payload
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: docker-mcp-catalog-rendered
           path: server.yaml.rendered

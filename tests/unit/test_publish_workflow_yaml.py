@@ -150,7 +150,7 @@ def test_copr_job_publishes_from_the_tag_trigger_not_the_release_event(workflow:
     # submission waits for the PyPI publish; the install smoke must also have
     # passed, because Copr accepting a build says nothing about whether the
     # result installs (#3559).
-    assert job.get("needs") == ["publish", SMOKE_JOB]
+    assert job.get("needs") == ["trusted-rpm-source", "publish", SMOKE_JOB]
 
 
 def test_copr_job_fails_the_workflow_when_the_submission_fails(workflow: dict[str, Any]) -> None:
@@ -321,7 +321,8 @@ def test_copr_replay_checks_out_packaging_sources_that_carry_the_builder(workflo
         for step in job["steps"]
         if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/checkout@")
     )
-    ref = checkout["with"]["ref"]
+    assert checkout["with"]["ref"] == "${{ needs.trusted-rpm-source.outputs.sha }}"
+    ref = workflow["jobs"]["trusted-rpm-source"]["with"]["ref"]
     assert "inputs.copr_only" in ref
 
 
@@ -359,9 +360,9 @@ def test_npm_missing_token_fails_the_job(workflow: dict[str, Any]) -> None:
     assert "exit " in run
 
 
-def test_github_release_dispatches_every_release_event_consumer(workflow: dict[str, Any]) -> None:
+def test_publish_graph_dispatches_every_release_event_consumer(workflow: dict[str, Any]) -> None:
     """A GITHUB_TOKEN release emits no `release: published`, so each consumer is dispatched."""
-    dispatched = _dispatches(workflow, "github-release")
+    dispatched = {target: inputs for job in workflow["jobs"] for target, inputs in _dispatches(workflow, job).items()}
 
     for consumer in RELEASE_EVENT_CONSUMERS:
         assert consumer in dispatched, f"{consumer} consumes `release: published` but is never dispatched"
@@ -369,7 +370,7 @@ def test_github_release_dispatches_every_release_event_consumer(workflow: dict[s
 
 def test_dispatched_inputs_match_the_target_workflow_inputs(workflow: dict[str, Any]) -> None:
     """Every `-f name=` passed on dispatch must be an input the target declares."""
-    dispatched = _dispatches(workflow, "github-release")
+    dispatched = {target: inputs for job in workflow["jobs"] for target, inputs in _dispatches(workflow, job).items()}
 
     for workflow_file, passed_inputs in dispatched.items():
         declared = _declared_dispatch_inputs(workflow_file)

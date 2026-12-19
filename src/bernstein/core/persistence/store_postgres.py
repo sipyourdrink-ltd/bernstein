@@ -34,6 +34,7 @@ from bernstein.core.tasks.lifecycle import ClaimFenceError
 from bernstein.core.tasks.models import (
     CompletionSignal,
     Complexity,
+    DispatchTier,
     RiskAssessment,
     RollbackPlan,
     Scope,
@@ -85,6 +86,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     estimated_minutes INTEGER     NOT NULL DEFAULT 30,
     status            TEXT        NOT NULL DEFAULT 'open',
     task_type         TEXT        NOT NULL DEFAULT 'standard',
+    dispatch_tier     TEXT        NOT NULL DEFAULT 'local',
     upgrade_details   JSONB,
     depends_on        TEXT[]      NOT NULL DEFAULT '{}',
     owned_files       TEXT[]      NOT NULL DEFAULT '{}',
@@ -109,6 +111,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS claimed_by_session TEXT;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS claim_token TEXT;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS dispatch_tier TEXT NOT NULL DEFAULT 'local';
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status        ON tasks (status);
 CREATE INDEX IF NOT EXISTS idx_tasks_role_status   ON tasks (role, status);
@@ -291,14 +294,12 @@ def _row_to_task(row: Any) -> Task:
         estimated_minutes=raw["estimated_minutes"],
         status=TaskStatus(raw["status"]),
         task_type=TaskType(raw["task_type"]),
+        dispatch_tier=DispatchTier(raw.get("dispatch_tier", "local")),
         upgrade_details=upgrade_details,
         depends_on=list(raw.get("depends_on") or []),
         owned_files=list(raw.get("owned_files") or []),
         assigned_agent=raw.get("assigned_agent"),
         claimed_by_session=raw.get("claimed_by_session"),
-        # Without this the grant would return no token, every worker would fall
-        # back to the unfenced path, and the fence would be silently disabled on
-        # exactly the backend multi-node deployments use.
         claim_token=raw.get("claim_token"),
         tenant_id=normalize_tenant_id(raw.get("tenant_id") or DEFAULT_TENANT_ID),
         result_summary=raw.get("result_summary"),
@@ -409,6 +410,7 @@ class PostgresTaskStore(BaseTaskStore):
             json.dumps(task.progress_log),  # type: ignore[reportUnknownMemberType]
             task.version,
             normalize_tenant_id(task.tenant_id),
+            task.dispatch_tier.value,
         )
 
     # -- task mutations ------------------------------------------------------
@@ -443,6 +445,7 @@ class PostgresTaskStore(BaseTaskStore):
             owned_files=req.owned_files,
             cell_id=req.cell_id,
             task_type=TaskType(req.task_type),
+            dispatch_tier=DispatchTier(getattr(req, "dispatch_tier", DispatchTier.LOCAL)),
             upgrade_details=_parse_upgrade_dict(req.upgrade_details),
             model=req.model,
             effort=req.effort,
@@ -471,10 +474,10 @@ class PostgresTaskStore(BaseTaskStore):
                     estimated_minutes, status, task_type, upgrade_details,
                     depends_on, owned_files, assigned_agent, result_summary,
                     cell_id, model, effort, completion_signals,
-                    created_at, progress_log, version, tenant_id
+                    created_at, progress_log, version, tenant_id, dispatch_tier
                 ) VALUES (
                     $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,
-                    $16,$17,$18,$19,$20,$21,$22,$23
+                    $16,$17,$18,$19,$20,$21,$22,$23,$24
                 )
                 """,
                 *self._task_params(task),
@@ -671,17 +674,8 @@ class PostgresTaskStore(BaseTaskStore):
     ) -> Task:
         """Apply a fenced terminal transition and write its archive record.
 
-        DONE and FAILED share one statement on purpose.  The fence predicate is
-        the thing standing between a replayed report from a dead claim and an
-        outcome a newer claim already recorded; expressing it twice is how one
-        path gets fixed and the other silently keeps the hole.
-
-        The check rides in the ``WHERE`` of the statement that performs the
-        transition, so it is evaluated by the same row lock that orders the
-        write - no window exists in which a concurrent re-claim can slip between
-        reading the fence and honouring it.  A ``claim_token`` of ``None`` is the
-        deliberately supported unfenced caller: the ``IS NULL`` arm admits it
-        unchanged, so legacy clients keep working.
+        The predicate in the UPDATE checks the token under the row lock.
+        Passing None retains the legacy unconditional update.
 
         Raises:
             KeyError: No such task.
