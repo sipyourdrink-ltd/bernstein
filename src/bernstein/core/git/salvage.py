@@ -12,9 +12,9 @@ state into a durable location *before* the worktree is removed:
    containing every tracked modification + untracked file (except
    ``.gitignore`` matches).  Preferred path - the branch is easy to inspect
    with ``git log`` / ``git diff`` and ``git checkout``.
-2. If the branch cannot be pushed to ``origin`` (no remote, network error,
-   etc.) a filesystem fallback writes the diff + untracked file inventory
-   to ``.sdd/runtime/salvage/<session-id>-<timestamp>/``.
+2. A filesystem fallback writes the diff and untracked files to
+   ``.sdd/runtime/salvage/<session-id>-<timestamp>/`` whether the branch
+   push succeeds, fails or is disabled.
 
 The functions here are intentionally best-effort: any exception raised by
 a salvage step is logged and swallowed so that cleanup itself never fails
@@ -211,6 +211,8 @@ def _try_salvage_branch(
     worktree_path: Path,
     repo_root: Path,
     session_id: str,
+    *,
+    push: bool,
 ) -> tuple[str | None, bool, list[str]]:
     """Attempt to capture dirty state as a ``salvage/<id>`` branch.
 
@@ -224,7 +226,7 @@ def _try_salvage_branch(
     3. Rename the current branch ref to ``salvage/<id>`` via
        ``git branch -M`` so the worktree's agent branch becomes the
        salvage branch (the worktree is about to be removed anyway).
-    4. Push ``salvage/<id>`` to the remote (best-effort).
+    4. If enabled, push ``salvage/<id>`` to the remote (best-effort).
 
     Args:
         worktree_path: Path to the dirty worktree.
@@ -232,6 +234,7 @@ def _try_salvage_branch(
             remote queries if needed - currently unused but kept for
             future extensions).
         session_id: Agent session identifier.
+        push: Whether to push the local salvage branch to ``origin``.
 
     Returns:
         Tuple of (branch name, pushed, errors).  ``branch`` is ``None``
@@ -319,6 +322,10 @@ def _try_salvage_branch(
         return None, False, errors
     logger.info("salvage step 3/4 ok (branch renamed to %s): session=%s", branch, session_id)
 
+    if not push:
+        logger.info("salvage step 4/4 skipped (push disabled): session=%s", session_id)
+        return branch, False, errors
+
     # 4. Push best-effort.
     push_r = run_git(
         ["push", "--set-upstream", "origin", branch],
@@ -401,11 +408,8 @@ def salvage_worktree(
 
     # 1. Try the branch path first (preferred).
     try:
-        branch, pushed, branch_errors = _try_salvage_branch(worktree_path, repo_root, session_id)
+        branch, pushed, branch_errors = _try_salvage_branch(worktree_path, repo_root, session_id, push=push)
         errors.extend(branch_errors)
-        if not push and branch is not None:
-            # Caller asked us not to push - reset the flag so the result is accurate.
-            pushed = False
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("salvage: branch path failed for %s: %s", session_id, exc)
         errors.append(f"branch path: {exc}")
