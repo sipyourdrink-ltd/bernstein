@@ -11,13 +11,11 @@ load-bearing:
   keyed by ``(mission_id, fire_time, mission_status_hash)``, so two operators
   provably fired the byte-identical digest for the byte-identical fire instant.
 * **Idempotent delivery** -- delivery is keyed on the digest receipt id, a pure
-  function of ``(mission_id, fire_time, digest_hash)``. :class:`DigestDeliveryLedger`
-  records the delivered receipt id durably (append-only, fsynced), so a restart
-  between fire computation and chat delivery does not double-post: a re-fire of
-  the same instant recomputes the identical digest and receipt id, sees it
-  already delivered, and is a no-op. A genuinely missed fire (never delivered)
-  is recomputable to the identical digest after restart and delivered exactly
-  once.
+  function of ``(mission_id, fire_time, digest_hash)``. Senders sharing a local
+  delivery ledger serialize attempts for the same receipt.
+  The append-only, fsynced ledger suppresses later replays after a successful
+  delivery. A crash after remote acceptance but before the local write leaves
+  the delivery unconfirmed.
 
 The digest travels only over :meth:`BridgeProtocol.send_message`, so delivery
 works uniformly across every shipped driver (Slack, Discord, Telegram) with no
@@ -26,8 +24,10 @@ driver-specific code path.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -37,8 +37,10 @@ from bernstein.core.orchestration.mission_digest import (
     render_digest_message,
 )
 from bernstein.core.orchestration.missions import project_mission_from_ledger
+from bernstein.core.persistence.file_locks import LockTimeout, cross_process_lock
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from bernstein.core.chat.bridge import BridgeProtocol
@@ -172,26 +174,39 @@ async def deliver_digest(
     verbatim digest projection is sent through the common bridge send path and
     the receipt id is durably recorded before returning.
     """
+    return await _deliver_once(bridge, thread_id, digest, ledger)
+
+
+async def _deliver_once(
+    bridge: BridgeProtocol,
+    thread_id: str,
+    digest: MissionDigest,
+    ledger: DigestDeliveryLedger,
+    *,
+    anchor: Callable[[], None] | None = None,
+) -> DeliveryOutcome:
     receipt_id = digest.receipt_id()
     digest_hash = digest.digest_hash()
-    if ledger.delivered(receipt_id):
-        return DeliveryOutcome(
-            receipt_id=receipt_id,
-            digest_hash=digest_hash,
-            posted=False,
-            message_id="",
-            reason="already_delivered",
-        )
-    text = render_digest_message(digest)
-    message_id = await bridge.send_message(thread_id, text)
-    ledger.mark_delivered(receipt_id, digest_hash=digest_hash, message_id=message_id, fire_time=digest.fire_time)
-    return DeliveryOutcome(
-        receipt_id=receipt_id,
-        digest_hash=digest_hash,
-        posted=True,
-        message_id=message_id,
-        reason="posted",
-    )
+    lock = ledger.path.parent / "locks" / f"{receipt_id}.lock"
+    with ExitStack() as held:
+        # A blocking flock here would stall another sender on this event loop.
+        # Only bound acquisition. A slow chat request retains the lock until it exits.
+        async with asyncio.timeout(60):
+            while True:
+                try:
+                    held.enter_context(cross_process_lock(lock, timeout=0))
+                except LockTimeout:
+                    await asyncio.sleep(0.05)
+                else:
+                    break
+
+        if ledger.delivered(receipt_id):
+            return DeliveryOutcome(receipt_id, digest_hash, False, "", "already_delivered")
+        if anchor is not None:
+            anchor()
+        message_id = await bridge.send_message(thread_id, render_digest_message(digest))
+        ledger.mark_delivered(receipt_id, digest_hash=digest_hash, message_id=message_id, fire_time=digest.fire_time)
+        return DeliveryOutcome(receipt_id, digest_hash, True, message_id, "posted")
 
 
 @dataclass(frozen=True)
@@ -247,32 +262,20 @@ async def run_digest_fire(
         recurrence=recurrence,
     )
 
-    if ledger.delivered(digest.receipt_id()):
-        return DigestFireResult(
-            digest=digest,
-            outcome=DeliveryOutcome(
-                receipt_id=digest.receipt_id(),
-                digest_hash=digest.digest_hash(),
-                posted=False,
-                message_id="",
-                reason="already_delivered",
-            ),
-            recorded_receipt=False,
+    def anchor() -> None:
+        record_digest_receipt(
+            chain,
+            digest,
+            schedule_id=f"mission-digest:{mission_id}",
+            recurrence=recurrence,
             fire_graph_hash=fire_graph,
         )
 
-    record_digest_receipt(
-        chain,
-        digest,
-        schedule_id=f"mission-digest:{mission_id}",
-        recurrence=recurrence,
-        fire_graph_hash=fire_graph,
-    )
-    outcome = await deliver_digest(bridge=bridge, thread_id=thread_id, digest=digest, ledger=ledger)
+    outcome = await _deliver_once(bridge, thread_id, digest, ledger, anchor=anchor)
     return DigestFireResult(
         digest=digest,
         outcome=outcome,
-        recorded_receipt=True,
+        recorded_receipt=outcome.posted,
         fire_graph_hash=fire_graph,
     )
 
