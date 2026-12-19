@@ -204,7 +204,7 @@ Gebruik `bernstein govern audit --format json` of `--format sarif` voor machinel
 `self-conformance-bench-v1` meet vijf manipulatieproeven voor benchmarkbundels met ondertekende controlevoorbeelden en offline herhaling; zie de [handleiding](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### hoe het werkt
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 Elk doel doorloopt vier fasen:
 
@@ -212,6 +212,8 @@ Elk doel doorloopt vier fasen:
 2. **Opstarten (Spawn)**. Een programmeersessie krijgt meestal een [Git-worktree](https://git-scm.com/docs/git-worktree). Een sessie met alleen artefacten krijgt een map.
 3. **Verifiëren (Verify)**. De controleur toetst de ingestelde voorwaarden, zoals geslaagde tests of vereiste bestanden.
 4. **Samenvoegen (Merge)**. Na de mergecontroles kunnen wijzigingen in de doelbranch komen. Het herhaalbeleid bepaalt wat er bij fouten gebeurt.
+
+Stuur bij het aanmaken van een deeltaak via REST de parameter [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split) mee. Gebruik bij een nieuwe poging dezelfde waarde als het antwoord verloren gaat.
 
 Waarom de planner in puur Python is geschreven en welke afwegingen daarbij horen: [waarom deterministisch](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 

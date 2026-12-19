@@ -213,6 +213,8 @@ Each goal moves through four stages:
 3. **Verify**. The janitor checks the configured conditions, such as passing tests or required files.
 4. **Merge**. Changes can reach the target branch after the merge gates pass. The retry policy governs failed tasks.
 
+When creating a subtask over REST, send an [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split) and reuse it if the response is lost.
+
 Why the scheduler is plain Python, and what that trades away: [why deterministic](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 The cost tracker’s `can_spawn()` check returns `False` when corrected cumulative spending reaches or exceeds the configured budget stop threshold, even if no new tokens were reported. After a restart, saved token counts alone cannot reconstruct the exact cumulative cost previously reported for a given agent, task and model.

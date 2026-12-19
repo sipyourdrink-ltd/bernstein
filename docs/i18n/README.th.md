@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` วัดการทดสอบการดัดแปลงชุดผลเบนช์มาร์กห้ารูปแบบ โดยใช้ตัวอย่างควบคุมที่ลงนามและการเล่นซ้ำแบบออฟไลน์ ดู[คู่มือ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md)
 
 ### การทำงานของระบบ
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 แต่ละเป้าหมายจะดำเนินผ่านสี่ขั้นตอน:
 
@@ -212,6 +212,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 2. **เริ่มกระบวนการ (Spawn)** เซสชันเขียนโค้ดมักจะได้ [Git worktree](https://git-scm.com/docs/git-worktree) ส่วนเซสชันที่มีเฉพาะชิ้นงานจะได้ไดเรกทอรี
 3. **ตรวจสอบความถูกต้อง (Verify)** ตัวตรวจสอบจะตรวจเงื่อนไขที่ตั้งไว้ เช่น การทดสอบผ่านหรือมีไฟล์ที่จำเป็น
 4. **รวมโค้ด (Merge)** เมื่อผ่านการตรวจสอบการผสานแล้ว การเปลี่ยนแปลงจึงเข้าสู่สาขาเป้าหมายได้ นโยบายการลองใหม่กำหนดวิธีจัดการงานที่ล้มเหลว
+
+เมื่อสร้างงานย่อยผ่าน REST ให้ส่ง [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split) ไปด้วย หากไม่ได้รับการตอบกลับ ให้ใช้ค่าเดิมเมื่อลองอีกครั้ง
 
 เหตุใดตัวจัดตารางงานจึงเป็น Python ล้วน และสิ่งที่ต้องแลกเปลี่ยน: [ทำไมต้องกำหนดผลลัพธ์แน่นอน](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)
 

@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` 透過已簽署的對照樣本與離線重播，測量五種基準測試封裝竄改情境；請見[指南](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md)。
 
 ### 運作原理
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 每個目標經歷四個階段：
 
@@ -212,6 +212,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 2. **孵化（Spawn）**。 程式開發工作階段通常取得一個 [Git 工作樹](https://git-scm.com/docs/git-worktree)。僅處理成品的工作階段則取得一個目錄。
 3. **驗證（Verify）**。 檢查程式會確認設定的條件，例如測試是否通過、必要檔案是否存在。
 4. **合併（Merge）**。 通過合併檢查後，變更可以併入目標分支。重試原則決定如何處理失敗的任務。
+
+透過 REST 建立子任務時，請傳入 [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split)。如果未收到回應，重試時請使用相同的值。
 
 排程器為什麼是純 Python，以及這換來什麼代價：[為什麼確定性](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)。
 

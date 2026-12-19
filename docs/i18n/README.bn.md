@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` স্বাক্ষরিত নিয়ন্ত্রণ নমুনা ও অফলাইন রিপ্লে দিয়ে বেঞ্চমার্ক বান্ডলে পরিবর্তন শনাক্ত করার পাঁচটি পরীক্ষা পরিমাপ করে; [নির্দেশিকা](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md) দেখুন।
 
 ### এটি কীভাবে কাজ করে
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 প্রতিটি লক্ষ্য চারটি ধাপ পেরোয়:
 
@@ -212,6 +212,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 2. **স্পন করা।** কোডিং সেশন সাধারণত একটি [Git ওয়ার্কট্রি](https://git-scm.com/docs/git-worktree) পায়। শুধু আর্টিফ্যাক্টের সেশন একটি ডিরেক্টরি পায়।
 3. **যাচাই করা।** পরীক্ষক নির্ধারিত শর্ত যাচাই করে, যেমন পরীক্ষায় উত্তীর্ণ হওয়া বা প্রয়োজনীয় ফাইল থাকা।
 4. **মার্জ করা।** মার্জের যাচাই পেরোলে পরিবর্তনগুলো লক্ষ্য ব্রাঞ্চে যেতে পারে। ব্যর্থ কাজের ক্ষেত্রে পুনঃচেষ্টার নীতি প্রযোজ্য।
+
+REST দিয়ে উপকাজ তৈরি করার সময় [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split) পাঠান। উত্তর না পেলে আবার চেষ্টা করার সময় একই মান ব্যবহার করুন।
 
 শিডিউলার কেন সাদামাটা Python, আর তার বিনিময়ে কী ছাড়া হলো: [কেন ডিটারমিনিস্টিক](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)।
 

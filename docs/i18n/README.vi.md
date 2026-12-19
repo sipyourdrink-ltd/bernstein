@@ -204,7 +204,7 @@ Dùng `bernstein govern audit --format json` hoặc `--format sarif` để xuấ
 `self-conformance-bench-v1` đo năm phép thử can thiệp vào gói kết quả benchmark, dùng mẫu đối chứng có chữ ký và phát lại ngoại tuyến; xem [hướng dẫn](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### cơ chế hoạt động
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 Mỗi mục tiêu trải qua bốn giai đoạn:
 
@@ -212,6 +212,8 @@ Mỗi mục tiêu trải qua bốn giai đoạn:
 2. **Khởi tạo (Spawn)**. Phiên lập trình thường được cấp một [cây làm việc Git](https://git-scm.com/docs/git-worktree). Phiên chỉ tạo sản phẩm được cấp một thư mục.
 3. **Kiểm định (Verify)**. Trình kiểm tra xét các điều kiện đã cấu hình, như vượt qua kiểm thử hoặc có đủ tệp bắt buộc.
 4. **Hợp nhất (Merge)**. Sau khi qua các bước kiểm tra hợp nhất, thay đổi có thể vào nhánh đích. Chính sách thử lại quy định cách xử lý tác vụ thất bại.
+
+Khi tạo tác vụ con qua REST, hãy gửi [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split). Nếu không nhận được phản hồi, hãy dùng lại giá trị đó khi thử lại.
 
 Lý do bộ lập lịch được xây dựng bằng Python thuần túy và các đánh đổi đi kèm: [tại sao tất định](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 

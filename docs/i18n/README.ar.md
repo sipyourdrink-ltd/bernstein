@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 يقيس `self-conformance-bench-v1` خمسة اختبارات لكشف العبث بحزمة نتائج القياس، باستخدام عينات ضابطة موقّعة وإعادة تشغيل دون اتصال؛ راجع [الدليل](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### كيف يعمل
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 يمر كل هدف عبر أربع مراحل:
 
@@ -212,6 +212,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 2. **التشغيل (Spawn)**. تحصل جلسة البرمجة عادة على [شجرة عمل Git](https://git-scm.com/docs/git-worktree). وتحصل جلسة المخرجات فقط على مجلد.
 3. **التحقق (Verify)**. يفحص المدقق الشروط المضبوطة مثل نجاح الاختبارات أو وجود الملفات المطلوبة.
 4. **الدمج (Merge)**. يمكن دمج التغييرات في الفرع المستهدف بعد اجتياز فحوص الدمج. تحدد سياسة إعادة المحاولة كيفية التعامل مع المهام الفاشلة.
+
+عند إنشاء مهمة فرعية عبر REST، أرسل [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split). إذا لم يصلك الرد، فاستخدم القيمة نفسها عند إعادة المحاولة.
 
 لماذا تم بناء المجدول بلغة Python الخالصة، وما المقايضات المترتبة على ذلك: [لماذا الحتمية](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 

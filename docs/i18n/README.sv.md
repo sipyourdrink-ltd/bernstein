@@ -204,7 +204,7 @@ Använd `bernstein govern audit --format json` eller `--format sarif` för maski
 `self-conformance-bench-v1` mäter fem manipulationstester för benchmarkpaket med signerade kontrollprov och återspelning offline; se [guiden](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### hur det fungerar
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 Varje mål rör sig genom fyra steg:
 
@@ -212,6 +212,8 @@ Varje mål rör sig genom fyra steg:
 2. **Starta (Spawn)**. En kodsession får normalt ett [Git-arbetsträd](https://git-scm.com/docs/git-worktree). En session med bara artefakter får en katalog.
 3. **Verifiera (Verify)**. Kontrollanten granskar de angivna villkoren, till exempel godkända tester eller obligatoriska filer.
 4. **Slå ihop (Merge)**. Efter sammanslagningskontrollerna kan ändringarna föras in i målgrenen. Policyn för nya försök styr hur fel hanteras.
+
+Skicka med [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split) när du skapar en deluppgift via REST. Om svaret försvinner använder du samma värde när du försöker igen.
 
 Varför schemaläggaren är i ren Python och vilka avvägningar det innebär: [varför deterministisk](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 

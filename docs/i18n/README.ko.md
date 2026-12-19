@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1`은 서명된 대조 자료와 오프라인 재실행으로 벤치마크 결과 묶음의 변조 사례 다섯 가지를 측정합니다. [안내](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md)를 참고하세요.
 
 ### 동작 방식
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 목표는 네 단계를 거친다:
 
@@ -212,6 +212,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 2. **띄운다**. 코딩 세션에는 보통 [Git 작업 트리](https://git-scm.com/docs/git-worktree)를, 산출물 전용 세션에는 디렉터리를 할당합니다.
 3. **검증한다**. 검사기는 테스트 통과나 필수 파일 유무 등 설정된 조건을 확인합니다.
 4. **머지한다**. 병합 검사를 통과한 변경 사항은 대상 브랜치에 반영할 수 있습니다. 실패한 작업은 재시도 정책에 따라 처리합니다.
+
+REST로 하위 작업을 만들 때 [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split)를 보내고, 응답을 받지 못해 다시 시도할 때는 같은 값을 사용하세요.
 
 스케줄러가 순수 Python인 이유와 그 대가로 포기한 것은 [왜 결정론적인가](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)에 있다.
 

@@ -204,7 +204,7 @@ Użyj `bernstein govern audit --format json` lub `--format sarif`, aby uzyskać 
 `self-conformance-bench-v1` mierzy pięć prób wykrywania manipulacji pakietem wyników, z podpisanymi próbkami kontrolnymi i odtwarzaniem offline; zobacz [przewodnik](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### jak to działa
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 Każdy cel realizowany jest w czterech etapach:
 
@@ -212,6 +212,8 @@ Każdy cel realizowany jest w czterech etapach:
 2. **Uruchomienie (Spawn)**. Sesja programistyczna zwykle dostaje [drzewo robocze Git](https://git-scm.com/docs/git-worktree). Sesja samych artefaktów dostaje katalog.
 3. **Weryfikacja (Verify)**. Kontroler sprawdza skonfigurowane warunki, na przykład zaliczenie testów lub obecność wymaganych plików.
 4. **Scalenie (Merge)**. Po przejściu kontroli scalania zmiany mogą trafić do gałęzi docelowej. Ponowienia zależą od przyjętych zasad.
+
+Tworząc podzadanie przez REST, wyślij [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split). Jeśli odpowiedź zaginie, ponów żądanie z tą samą wartością.
 
 Dlaczego harmonogram został zaimplementowany w czystym Pythonie i jakie niesie to kompromisy: [dlaczego determinizm](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 

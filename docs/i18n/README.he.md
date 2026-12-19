@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` בודק חמש דרכים לשיבוש חבילת תוצאות של מבחני ביצועים, באמצעות דגימות בקרה חתומות ואימות חוזר ללא חיבור לרשת; ראו [מדריך](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### איך זה עובד
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 כל יעד מתקדם דרך ארבעה שלבים:
 
@@ -212,6 +212,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 2. **הפעלה (Spawn)**. הפעלה שכוללת כתיבת קוד מקבלת בדרך כלל [עץ עבודה של Git](https://git-scm.com/docs/git-worktree). הפעלה לתוצרים בלבד מקבלת תיקייה.
 3. **אימות (Verify)**. רכיב הבקרה בודק את התנאים שהוגדרו, למשל הצלחה בבדיקות או קיום הקבצים הנדרשים.
 4. **מיזוג (Merge)**. לאחר מעבר בדיקות המיזוג אפשר למזג את השינויים לענף היעד. מדיניות הניסיונות החוזרים קובעת איך לטפל בכישלונות.
+
+בעת יצירת משימת משנה דרך REST, שלחו את [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split). אם התשובה לא התקבלה, השתמשו באותו ערך בניסיון החוזר.
 
 מדוע המתזמן נכתב ב-Python טהור ואילו פשרות נובעות מכך: [מדוע דטרמיניסטי](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
