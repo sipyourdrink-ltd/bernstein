@@ -91,6 +91,10 @@ expected_models:
      and refresh its lockfile with `npm install --package-lock-only --ignore-scripts
      --prefix .github/adapter-clis`. Commit all three files together. The daily
      check picks up a new npm release when its pin changes.
+     For Claude Code and Crush, Renovate tracks the exact quoted npm spec
+     in the contract alongside the manifest. Put the quoted spec directly
+     below the npm method on its own line. Each CLI update waits for both pins.
+     Update the canary record only after the new version runs successfully.
    * `curl` and `cargo` adapters fall back to "help-only" coverage in
      CI (the workflow notes this; the local binary check still runs
      when an operator pre-installs the CLI).
