@@ -1090,3 +1090,36 @@ def test_cli_gc_dry_run_does_not_prompt(repo_root: Path) -> None:
 
     assert result.exit_code == 0, result.output
     assert "Reap" not in result.output or "worktree(s)?" not in result.output
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_list_can_skip_size_without_changing_the_unsaved_work_veto(
+    repo_root: Path, monkeypatch: pytest.MonkeyPatch, dirty: bool
+) -> None:
+    """Skipping the byte count changes only the display, never deletion eligibility."""
+    from bernstein.core.worktrees import classifier
+
+    tree = _make_worktree_dir(repo_root, "list-only")
+    if dirty:
+        (tree / "draft.txt").write_text("keep me")
+    runner = CliRunner()
+    args = ["list", "--workdir", str(repo_root)]
+    normal = runner.invoke(worktrees_group, [*args, "--json"])
+    assert normal.exit_code == 0, normal.output
+    [before] = json.loads(normal.output)
+    assert before["size_bytes"] > 0
+    assert before["reapable"] is not dirty
+
+    def unexpected_walk(_path: Path) -> int:
+        pytest.fail("list --no-size must not walk the directory for a byte count")
+
+    monkeypatch.setattr(classifier, "_dir_size", unexpected_walk)
+    quick = runner.invoke(worktrees_group, [*args, "--no-size", "--json"])
+    assert quick.exit_code == 0, quick.output
+    [after] = json.loads(quick.output)
+    assert after["size_bytes"] is None
+    assert after["state"] == before["state"]
+    assert after["reapable"] == before["reapable"]
+    displayed = runner.invoke(worktrees_group, [*args, "--no-size"])
+    assert displayed.exit_code == 0, displayed.output
+    assert "?" in displayed.output
