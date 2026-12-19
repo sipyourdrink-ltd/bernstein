@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
@@ -83,7 +84,7 @@ def test_ubuntu_313_shards_upload_coverage_data(ci_doc: dict[str, object]) -> No
 
 
 def test_coverage_report_job_merges_shard_data(ci_doc: dict[str, object]) -> None:
-    """Full main runs combine shard data into a single coverage.xml."""
+    """Full coverage runs combine shard data into a single coverage.xml."""
     coverage_job = _jobs(ci_doc).get("coverage-report")
     assert isinstance(coverage_job, dict), "CI workflow must define a coverage-report job"
     assert coverage_job.get("name") == "Coverage report"
@@ -176,20 +177,66 @@ def test_only_complete_shards_produce_coverage_xml(ci_doc: dict, tmp_path: Path,
         assert {item.attrib["filename"] for item in ET.parse(report).iter("class")} == expected_sources
 
 
-@pytest.mark.parametrize(
+def _coverage_selected(condition: str, event: str, ref: str, message: str) -> bool:
+    """Evaluate the job's actual guard after a successful test matrix, without executing YAML as code."""
+    inputs = {
+        "needs.test.result": "success",
+        "github.event_name": event,
+        "github.ref": ref,
+        "github.event.head_commit.message": message,
+    }
+
+    def matches(expr: ast.expr) -> bool:
+        match expr:
+            case ast.BoolOp(op=op, values=values):
+                combine = all if isinstance(op, ast.And) else any
+                return combine(matches(value) for value in values)
+            case ast.Constant(value=True):
+                return True
+            case ast.Compare(left=field, ops=[ast.Eq()], comparators=[ast.Constant(value=str(value))]):
+                return inputs[ast.unparse(field)].casefold() == value.casefold()
+            case ast.Call(func=ast.Name(id="startsWith"), args=[field, ast.Constant(value=str(prefix))]):
+                return inputs[ast.unparse(field)].casefold().startswith(prefix.casefold())
+            case _:
+                pytest.fail(f"Unsupported coverage condition: {ast.unparse(expr)}")
+
+    guard = condition.replace("!cancelled()", "True").replace("&&", " and ").replace("||", " or ")
+    return matches(ast.parse(guard, mode="eval").body)
+
+
+_coverage_events = pytest.mark.parametrize(
     ("event", "ref", "head_commit_message", "coverage_required"),
     [
         ("workflow_dispatch", "refs/heads/main", "", True),
         ("push", "refs/heads/main", "chore(release): bump version", True),
         ("push", "refs/heads/main", "release: bump version", True),
+        ("push", "refs/heads/release/v4.1.1", "chore(release): prepare v4.1.1", True),
+        ("push", "refs/heads/release/4.x", "release: bump version", True),
+        ("push", "refs/heads/release/4.x", "fix: repair a regression", False),
         ("push", "refs/heads/main", "fix: repair a regression", False),
         ("pull_request", "refs/pull/123/merge", "", False),
         ("merge_group", "refs/heads/gh-readonly-queue/main/pr-123", "", False),
         ("workflow_dispatch", "refs/heads/topic", "", False),
+        ("workflow_dispatch", "refs/heads/release/4.x", "", False),
     ],
 )
+
+
+@_coverage_events
+def test_coverage_producer_matches_gate_policy(
+    ci_doc: dict, event: str, ref: str, head_commit_message: str, coverage_required: bool
+) -> None:
+    job = ci_doc["jobs"]["coverage-report"]
+    selected = _coverage_selected(job["if"], event, ref, head_commit_message)
+    assert selected is coverage_required
+    codecov = next(step for step in job["steps"] if step.get("name") == "Upload coverage to Codecov")
+    uploads = selected and _coverage_selected(codecov.get("if", "True"), event, ref, head_commit_message)
+    assert uploads is (coverage_required and ref == "refs/heads/main")
+
+
+@_coverage_events
 @pytest.mark.parametrize("coverage_result", ["success", "skipped", "failure", "cancelled"])
-def test_ci_gate_requires_coverage_report_on_full_main_runs(
+def test_ci_gate_requires_coverage_report_on_full_runs(
     ci_doc: dict[str, object],
     tmp_path: Path,
     event: str,
@@ -198,7 +245,7 @@ def test_ci_gate_requires_coverage_report_on_full_main_runs(
     coverage_required: bool,
     coverage_result: str,
 ) -> None:
-    """Coverage skips are accepted only on events outside the full main lane."""
+    """The shipped gate must reject missing reports on every full coverage run."""
     gate = _jobs(ci_doc).get("ci-gate")
     assert isinstance(gate, dict)
     needs = gate.get("needs")
