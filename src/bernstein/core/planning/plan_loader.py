@@ -237,7 +237,7 @@ def _parse_string_list_field(raw: object, field_name: str, context: str) -> list
     return parsed
 
 
-def load_plan(path: Path) -> tuple[PlanConfig, list[Task]]:
+def load_plan(path: Path, *, source: str | None = None) -> tuple[PlanConfig, list[Task]]:
     """Load a YAML plan file and return plan-level config plus a list of Task objects.
 
     The plan format uses ``stages`` and ``steps``. Stages run sequentially by
@@ -249,6 +249,7 @@ def load_plan(path: Path) -> tuple[PlanConfig, list[Task]]:
 
     Args:
         path: Path to the YAML plan file.
+        source: Optional text already read from this file.
 
     Returns:
         Tuple of (PlanConfig, list[Task]).  ``depends_on`` on each task contains
@@ -261,11 +262,13 @@ def load_plan(path: Path) -> tuple[PlanConfig, list[Task]]:
             fields, or a step's enum-typed field (``scope``, ``complexity``)
             carries a value outside the enum.
     """
-    if not path.exists():
-        raise PlanLoadError(f"Plan file not found: {path}")
+    if source is None:
+        if not path.exists():
+            raise PlanLoadError(f"Plan file not found: {path}")
+        source = path.read_text()
 
     try:
-        data = yaml.safe_load(path.read_text())
+        data = yaml.safe_load(source)
     except yaml.YAMLError as exc:
         raise PlanLoadError(f"Failed to parse YAML plan: {exc}") from exc
 
