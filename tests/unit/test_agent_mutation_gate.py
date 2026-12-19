@@ -6,6 +6,7 @@ bugs by running targeted mutation testing.
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -156,7 +157,7 @@ class TestBuildAgentMutationCommand:
 
 
 # ---------------------------------------------------------------------------
-# Gate integration - no-op paths (no subprocess required)
+# Gate integration - no-op paths with local Git evidence
 # ---------------------------------------------------------------------------
 
 
@@ -177,21 +178,35 @@ class TestRunAgentTestMutationGateSync:
 
         return Task(id="t1", title="test", description="d", role="qa", owned_files=owned_files or [])
 
+    def _empty_base(self, root: Path) -> None:
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "base",
+            ],
+            cwd=root,
+            check=True,
+        )
+
     def test_returns_pass_when_no_test_files_in_diff(self, tmp_path: Path) -> None:
         from bernstein.core.quality_gates import run_agent_test_mutation_gate_sync
 
         config = self._make_config()
         task = self._make_task()
-        # Patch _get_intent_diff so no subprocess is needed
-        diff = "--- a/src/foo.py\n+++ b/src/foo.py\n+def foo(): pass\n"
-        import bernstein.core.quality_gates as qg
-
-        original = qg._get_intent_diff
-        try:
-            qg._get_intent_diff = lambda *_: diff  # type: ignore[attr-defined]
-            passed, detail, score, evidence_status = run_agent_test_mutation_gate_sync(config, task, tmp_path)
-        finally:
-            qg._get_intent_diff = original
+        self._empty_base(tmp_path)
+        (tmp_path / "foo.py").write_text("def foo(): pass\n")
+        subprocess.run(["git", "add", "foo.py"], cwd=tmp_path, check=True)
+        passed, detail, score, evidence_status = run_agent_test_mutation_gate_sync(config, task, tmp_path)
 
         assert passed is True
         assert score is None
@@ -203,20 +218,17 @@ class TestRunAgentTestMutationGateSync:
 
         config = self._make_config()
         task = self._make_task()
-        diff = "+++ b/tests/unit/test_very_obscure_module.py\n@@ -0,0 +1 @@\n+pass\n"
-        import bernstein.core.quality_gates as qg
-
-        original = qg._get_intent_diff
-        try:
-            qg._get_intent_diff = lambda *_: diff  # type: ignore[attr-defined]
-            passed, detail, score, evidence_status = run_agent_test_mutation_gate_sync(config, task, tmp_path)
-        finally:
-            qg._get_intent_diff = original
+        self._empty_base(tmp_path)
+        test = tmp_path / "tests" / "unit" / "test_very_obscure_module.py"
+        test.parent.mkdir(parents=True)
+        test.write_text("pass\n")
+        subprocess.run(["git", "add", "tests"], cwd=tmp_path, check=True)
+        passed, detail, score, evidence_status = run_agent_test_mutation_gate_sync(config, task, tmp_path)
 
         assert passed is True
         assert score is None
         assert evidence_status is None
-        assert "Could not infer source files" in detail or "No agent-written test files" in detail
+        assert "Could not infer source files" in detail
 
     def test_config_fields_exist(self) -> None:
         from bernstein.core.quality_gates import QualityGatesConfig

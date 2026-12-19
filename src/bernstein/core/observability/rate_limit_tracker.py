@@ -247,6 +247,7 @@ class ThrottleState:
     throttled_until: float  # Unix timestamp when the throttle expires
     trigger_count: int = 1  # Increases on each consecutive throttle
     background_suppressed_until: float = 0.0  # Unix timestamp when background suppression ends
+    router_managed: bool = False
 
 
 class RateLimitTracker:
@@ -316,7 +317,10 @@ class RateLimitTracker:
         if state is None:
             return False
         if time.time() >= state.throttled_until:
-            del self._throttles[provider]
+            # A cascade can read expiry before the next orchestrator tick.
+            # Keep the row until that tick can clear RATE_LIMITED on the router.
+            if not state.router_managed:
+                del self._throttles[provider]
             return False
         return True
 
@@ -328,7 +332,7 @@ class RateLimitTracker:
         """Mark *provider* as throttled using exponential back-off.
 
         The first throttle lasts ``base_throttle_s`` seconds.  Each subsequent
-        call while the provider is still in the throttle map doubles the window,
+        call while the throttle window is active doubles the window,
         up to ``max_throttle_s``.
 
         Args:
@@ -338,10 +342,11 @@ class RateLimitTracker:
         Returns:
             Duration (seconds) of the throttle that was applied.
         """
+        now = time.time()
         existing = self._throttles.get(provider)
-        trigger_count = existing.trigger_count + 1 if existing else 1
+        trigger_count = existing.trigger_count + 1 if existing and now < existing.throttled_until else 1
         duration_s = min(self._base_s * (2 ** (trigger_count - 1)), self._max_s)
-        throttle_end = time.time() + duration_s
+        throttle_end = now + duration_s
         # Background suppression: first trigger only suppresses retries beyond
         # the first attempt (suppressed_until = throttle_end). Higher triggers
         # suppress for the background cooldown window.
@@ -355,6 +360,7 @@ class RateLimitTracker:
             throttled_until=throttle_end,
             trigger_count=trigger_count,
             background_suppressed_until=bg_suppressed_until,
+            router_managed=router is not None or (existing is not None and existing.router_managed),
         )
         logger.warning(
             "Provider %r throttled for %.0f s (trigger #%d)",

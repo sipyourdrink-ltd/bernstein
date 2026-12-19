@@ -147,9 +147,9 @@ See [`docs/security/bug-bounty.md`](docs/security/bug-bounty.md) for the full sa
 
 ## Supported Versions
 
-| Version | Supported |
-|---------|-----------|
-| 3.23.x  | Yes       |
-| < 3.23  | No        |
+| Version            | Supported           |
+|--------------------|---------------------|
+| 4.1.x              | Yes                 |
+| All other versions | No                  |
 
-Fixes ship on the current release line. There is no backport branch.
+Regular fixes ship on 4.1.x.

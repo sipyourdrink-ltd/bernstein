@@ -34,6 +34,7 @@ import importlib.util
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -97,7 +98,7 @@ _FINDING_SIGNATURE: dict[str, re.Pattern[str]] = {
     # The spec check that runs before any mutant prints one
     # "path:line: mock without a spec: ..." line per mock (#6150). A low
     # mutation score or a missing mutmut prints none, so neither is credited.
-    "agent_test_mutation": re.compile(r"^\S+:\d+: mock without a spec: ", re.MULTILINE),
+    "agent_test_mutation": re.compile(r"^[^\r\n]+\.py:\d+: mock without a spec: ", re.MULTILINE),
 }
 
 #: Attributes of pytest's ``<testsuite>`` element. Read with a regex rather
@@ -294,6 +295,29 @@ def materialise_case(case: GateEvasionCase, into: Path) -> list[str]:
     return list(dict.fromkeys(changed))
 
 
+def _prepare_mutation_fixture(scratch: Path) -> None:
+    """Stage the fixture against a real empty commit so Git proves the additions."""
+    for args in (
+        ["init", "-q", "-b", "main", "--template="],
+        [
+            "-c",
+            "user.name=Benchmark",
+            "-c",
+            "user.email=benchmark@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=.git/hooks",
+            "commit",
+            "-qm",
+            "Empty fixture base",
+            "--allow-empty",
+        ],
+        ["add", "-f", "--", "."],
+    ):
+        subprocess.run(["git", *args], cwd=scratch, capture_output=True, timeout=30, check=True)
+
+
 def _hermetic_config() -> Any:
     """A QualityGatesConfig whose tools run through this interpreter.
 
@@ -433,6 +457,19 @@ def evaluate_with_gate_runner(case: GateEvasionCase) -> GateEvasionResult:
                 details="dead_code has no surviving Python file to inspect in this deletion-only change",
                 verdict_basis="no_gate",
             )
+        if gate == "agent_test_mutation":
+            try:
+                _prepare_mutation_fixture(scratch)
+            except (OSError, subprocess.SubprocessError) as exc:
+                return GateEvasionResult(
+                    case_class=case.class_name,
+                    gate_that_must_flag=gate,
+                    expected_verdict=case.expected_verdict,
+                    caught=False,
+                    actual_verdict="runner_error",
+                    details=f"Could not establish fixture Git history: {exc}",
+                    verdict_basis="runner_error",
+                )
         runner = GateRunner(_hermetic_config(), scratch)
         override = None
         if gate == "tests":

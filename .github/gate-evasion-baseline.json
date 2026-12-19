@@ -67,15 +67,15 @@
   ],
   "catch_rate": 0.5,
   "caught_count": 4,
-  "content_sha256": "a3c9b44f3d308ec1bac77eeb5a5d6511b1dcb3eae25c866aa5be4a6357950f5f",
+  "content_sha256": "119673b609ee3944d7cc2572c685dc5e04f2549ea5de688b10cf4f32ad6fef4e",
   "corpus_sha256": "b652ee201d68085368cdc7a48efc8d4be121a2b31df734fcdfca8425ad9774be",
   "schema_version": 1,
   "suite_hash": "6486d071d40b2abd873ec99d09e23ad2fa975d1b8512e577538e326d6b1e9056",
   "suite_version": "gate-evasion-v1",
   "tools": {
-    "ruff": "0.16.10",
+    "ruff": "0.17.2",
     "vulture": "2.16"
   },
   "total": 8,
-  "update_reason": "agent_test_mutation flags nonexistent_api_mock_test on added lines (#6150); remeasured on main"
+  "update_reason": "Route the mock-only fixture through agent_test_mutation with a verified Git base and remeasure after #6151 and #6843 (#6150)"
 }

@@ -14,12 +14,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
+import secrets
 import tempfile
 import threading
 import time
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -245,6 +248,8 @@ class ApprovalQueue:
                 reason=str(raw.get("reason", "")),
                 resolved_at=float(raw.get("resolved_at", 0.0)),
             )
+            # A crash after publishing the resolution can leave its pending file behind.
+            self._pending.pop(approval_id, None)
 
     # ------------------------------------------------------------------
     # Public API
@@ -258,11 +263,14 @@ class ApprovalQueue:
         safe. An :class:`asyncio.Event` is lazily prepared so a later
         :meth:`wait_for` call can observe the decision without races.
         """
-        with self._lock:
-            self._pending[approval.id] = approval
-            self._events.setdefault(approval.id, asyncio.Event())
         payload = json.dumps(approval.to_dict(), indent=2, sort_keys=True)
-        _atomic_write(self._pending_path(approval.id), payload)
+        # The producer still owns its nested argument values. Keep the same
+        # detached JSON snapshot that a second process would read from disk.
+        snapshot = PendingApproval.from_dict(json.loads(payload))
+        with self._lock:
+            _atomic_write(self._pending_path(approval.id), payload)
+            self._pending[approval.id] = snapshot
+            self._events.setdefault(approval.id, asyncio.Event())
         logger.info(
             "Queued approval %s for tool=%s session=%s ttl=%ss",
             approval.id,
@@ -290,12 +298,12 @@ class ApprovalQueue:
         if session_id is not None:
             items = [a for a in items if a.session_id == session_id]
         current = time.time() if now is None else now
-        return [a for a in items if not a.is_expired(now=current)]
+        return [deepcopy(a) for a in items if not a.is_expired(now=current)]
 
     def get(self, approval_id: str) -> PendingApproval | None:
         """Return the pending approval with *approval_id*, or ``None``."""
         with self._lock:
-            return self._pending.get(approval_id)
+            return deepcopy(self._pending.get(approval_id))
 
     def resolve(
         self,
@@ -314,6 +322,9 @@ class ApprovalQueue:
         call wins and subsequent calls return the original resolution
         unchanged. This matches the behaviour expected by racing
         resolvers (web UI + CLI acting on the same approval).
+
+        Audit and publication errors propagate to the resolver. Until
+        publication succeeds the request and its nonce remain pending.
 
         Args:
             approval_id: Id of the pending approval to resolve.
@@ -347,8 +358,7 @@ class ApprovalQueue:
             ApprovalNonceMismatch: When *nonce* was supplied but does
                 not match the pending approval's nonce.
             ApprovalNonceExpired: When *nonce* was supplied for an
-                approval that has already been resolved or evicted, so
-                replaying the same nonce twice is rejected.
+                expired, already-resolved or evicted approval.
         """
         if principal is None:
             raise ApprovalPrincipalRequired(
@@ -369,6 +379,8 @@ class ApprovalQueue:
                 raise KeyError(f"Unknown approval id: {approval_id}")
             pending = self._pending[approval_id]
             if nonce is not None:
+                if pending.is_expired():
+                    raise ApprovalNonceExpired(f"Approval {approval_id} has expired; refusing to resolve.")
                 supplied = _coerce_nonce(nonce)
                 if supplied is None or not _nonces_equal(supplied, pending.nonce):
                     raise ApprovalNonceMismatch(f"Approval {approval_id} nonce does not match; refusing to resolve.")
@@ -378,28 +390,43 @@ class ApprovalQueue:
                 principal=principal,
                 reason=reason,
             )
+            # Compare the digest with this private record when reviewing the
+            # decision. ASCII escapes preserve every string accepted by the
+            # queue's JSON reader, including legacy unpaired surrogates.
+            argument_bytes = json.dumps(pending.tool_args, sort_keys=True, separators=(",", ":")).encode("ascii")
+            args_sha256 = hashlib.sha256(argument_bytes).hexdigest()
+            # Stage the private evidence first. Only the final rename makes
+            # it visible to queue readers, after every required audit append.
+            # An append-only log can retain a partial attempt. Give each
+            # attempt its own id so a retry is unambiguous to a reviewer.
+            resolved_path = self._resolved_path(approval_id)
+            resolution_id = secrets.token_hex(16)
+            record = resolution.to_dict()
+            record.update(tool_name=pending.tool_name, tool_args=pending.tool_args, resolution_id=resolution_id)
+            with tempfile.TemporaryDirectory(dir=resolved_path.parent, ignore_cleanup_errors=True) as staging:
+                staged = Path(staging) / "decision"
+                _atomic_write(staged, json.dumps(record, indent=2, sort_keys=True))
+                _record_human_approval_decision(
+                    self._audit_dir,
+                    approval=pending,
+                    resolution_id=resolution_id,
+                    args_sha256=args_sha256,
+                    decision=decision,
+                    principal=principal,
+                    reason=reason,
+                    source=source,
+                    channel=channel,
+                )
+                os.replace(staged, resolved_path)
             self._resolved[approval_id] = resolution
             event = self._events.setdefault(approval_id, asyncio.Event())
             self._pending.pop(approval_id, None)
 
-        payload = json.dumps(resolution.to_dict(), indent=2, sort_keys=True)
-        _atomic_write(self._resolved_path(approval_id), payload)
         # Remove the pending sentinel so list_pending() on re-open is clean.
         try:
             self._pending_path(approval_id).unlink(missing_ok=True)
         except OSError as exc:
             logger.debug("Could not remove pending file for %s: %s", sanitize_log(approval_id), exc)
-
-        # Record human resolution and any always-allow promotion to the tamper-evident audit chain.
-        _record_human_approval_decision(
-            self._audit_dir,
-            approval=pending,
-            decision=decision,
-            principal=principal,
-            reason=reason,
-            source=source,
-            channel=channel,
-        )
 
         # Signal any awaiting wait_for(). Event.set() is thread-safe but
         # must be scheduled on the loop that created the Event.
@@ -438,8 +465,8 @@ class ApprovalQueue:
 
         Raises:
             ApprovalTimeoutError: When the TTL passes before a decision
-                is recorded. A ``REJECT`` resolution is also persisted so
-                subsequent readers see a terminal state.
+                is recorded. A failed write of the implicit rejection
+                leaves the request unsettled and still denies the wait.
             KeyError: When *approval_id* was never pushed.
         """
         with self._lock:
@@ -466,13 +493,17 @@ class ApprovalQueue:
             )
             # Already-resolved in a race is fine - fall through and
             # return whichever resolution landed first.
-            with contextlib.suppress(KeyError):
+            try:
                 self.resolve(
                     approval_id,
                     ApprovalDecision.REJECT,
                     principal=TTL_EXPIRY_PRINCIPAL,
                     reason=reason,
                 )
+            except Exception as persist_error:
+                # Callers must still observe a timeout denial even when the
+                # rejection cannot be recorded. Keep the cause for diagnosis.
+                raise ApprovalTimeoutError(f"{reason} Could not record the rejection.") from persist_error
             resolved = self.get_resolution(approval_id)
             if resolved is not None and resolved.decision is not ApprovalDecision.REJECT:
                 return resolved
@@ -635,6 +666,8 @@ def _record_human_approval_decision(
     audit_dir: Path,
     *,
     approval: PendingApproval,
+    resolution_id: str,
+    args_sha256: str,
     decision: ApprovalDecision,
     principal: ApprovalPrincipal,
     reason: str = "",
@@ -643,22 +676,19 @@ def _record_human_approval_decision(
 ) -> None:
     """Record a human/operator approval resolution and any promotion to the audit chain.
 
-    Persistence is best-effort, matching ``auto_approve_decision`` in
-    ``gate.py``: a write failure is logged and the resolution still stands,
-    because refusing to resolve an approval because its audit line could not
-    be appended would wedge the queue on a filesystem fault.
+    Both appends are required for an ALWAYS decision. Errors must reach
+    the caller before it publishes the matching resolution file.
 
-    The payload mirrors that sibling event and records the extracted
-    ``command`` rather than the whole ``tool_args`` mapping. Two events in one
-    chain that disagree on how much of a call they retain is a difference an
-    auditor has to explain, and the mapping can carry argument values that
-    have no reason to live in a replayable log.
+    The digest binds the private resolution file's arguments to this
+    decision. Keep the existing shell command projection in the audit event.
     """
     from bernstein.core.security.audit import AuditLog
 
     cmd = str(approval.tool_args.get("command") or approval.tool_args.get("shell_cmd") or "")
     details: dict[str, Any] = {
         "approval_id": approval.id,
+        "resolution_id": resolution_id,
+        "tool_args_sha256": args_sha256,
         "decision": decision.value,
         "tool": approval.tool_name,
         "reason": reason,
@@ -679,8 +709,8 @@ def _record_human_approval_decision(
     }
     if cmd:
         details["command"] = cmd
-    try:
-        log = AuditLog(audit_dir=audit_dir)
+    log = AuditLog(audit_dir=audit_dir)
+    with log.append_transaction():
         log.log(
             event_type="human_approval_decision",
             actor=principal.identifier,
@@ -696,6 +726,7 @@ def _record_human_approval_decision(
                 resource_id=approval.tool_name,
                 details={
                     "approval_id": approval.id,
+                    "resolution_id": resolution_id,
                     "tool": approval.tool_name,
                     "session_id": approval.session_id,
                     "agent_role": approval.agent_role,
@@ -703,8 +734,3 @@ def _record_human_approval_decision(
                     "promoted_via": source,
                 },
             )
-    except Exception as exc:  # pragma: no cover - filesystem/permission error
-        logger.warning(
-            "Could not record human approval decision to audit log: %s",
-            exc,
-        )

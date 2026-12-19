@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import time
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +35,14 @@ if TYPE_CHECKING:
     from bernstein.core.models import Task
 
 # Import from sub-modules (facade re-exports)
+from bernstein.core.config.seed import resolve_launch_seed
+from bernstein.core.config.seed_config import (
+    NotifyConfig,
+    SeedConfig,
+    SeedOverrides,
+    github_backlog_sync_enabled,
+)
+from bernstein.core.config.seed_parser import parse_launch_seed as parse_seed
 from bernstein.core.config_path_validation import check_config_paths
 from bernstein.core.log_redact import install_pii_filter
 from bernstein.core.orchestration.preflight import (
@@ -42,6 +51,7 @@ from bernstein.core.orchestration.preflight import (
     check_adapter_configured,
     gemini_has_auth,
     preflight_checks,
+    resolve_effective_cli,
 )
 from bernstein.core.orchestration.process_utils import (
     LIVENESS_ALIVE,
@@ -51,12 +61,7 @@ from bernstein.core.orchestration.process_utils import (
     Liveness,
     classify_pidfile_liveness,
 )
-from bernstein.core.seed import (
-    NotifyConfig,
-    SeedConfig,
-    github_backlog_sync_enabled,
-    parse_seed,
-)
+from bernstein.core.server.orphan_watchdog import cluster_enabled_in_env
 from bernstein.core.server_launch import (
     _SERVER_READY_TIMEOUT_S,
     BootstrapResult,
@@ -245,9 +250,6 @@ def _register_mcp_discovery(workdir: Path) -> None:
     logger.debug("Registered Bernstein MCP server in %s", mcp_path)
 
 
-# Install PII redaction on the root logger so all handlers receive sanitised
-# messages - no email, phone, SSN, or credit-card number reaches disk/stdout.
-install_pii_filter()
 console = Console()
 
 # Constants - re-export for backward compat
@@ -624,6 +626,39 @@ def _record_team_manifest_lineage(seed: SeedConfig, workdir: Path) -> None:
         logger.warning("team manifest lineage recording failed for %r: %s", sanitize_log(name), exc)
 
 
+def _configure_run_services(seed: SeedConfig) -> bool:
+    """Configure the same services for goal, plan and seed launches."""
+    _apply_storage_env(seed)
+    _apply_compliance_env()
+    _register_ci_parsers()
+    _load_secrets_provider(seed)
+    return bool(seed.cluster is not None and seed.cluster.enabled) or cluster_enabled_in_env(os.environ)
+
+
+def _record_seed_path(workdir: Path, seed_path: Path) -> None:
+    # Persist the resolved seed path so downstream tooling (dashboard,
+    # `bernstein status`, debug bundles) can find the real seed file even
+    # when it doesn't live at the default ``workdir/bernstein.yaml``.
+    _seed_location_path = workdir / ".sdd" / "runtime" / "seed_location.json"
+    try:
+        _seed_location_path.parent.mkdir(parents=True, exist_ok=True)
+        import json as _json
+
+        _seed_location_path.write_text(_json.dumps({"seed_path": str(seed_path)}))
+        logger.info("persisted seed_path=%s to %s", seed_path, _seed_location_path)
+    except OSError as exc:
+        logger.warning("failed to persist seed_location.json: %s", exc)
+
+
+def _launch_overrides(
+    *, cli: str | None, model: str | None, cells: int | None, goal: str | None = None, from_plan: bool = False
+) -> SeedOverrides:
+    """Keep omitted options unset so the selected file remains authoritative."""
+    pinned = os.environ.get("BERNSTEIN_ADAPTER", "").strip() not in ("", "auto")
+    adapter = resolve_effective_cli(cli) if cli or pinned else None
+    return SeedOverrides(goal=goal, from_plan=from_plan, cli=adapter, model=model, cells=cells)
+
+
 def bootstrap_from_seed(
     seed_path: Path,
     workdir: Path,
@@ -636,6 +671,7 @@ def bootstrap_from_seed(
     model: str | None = None,
     ab_test: bool = False,
     worker_role: str | None = None,
+    open_ui: bool = False,
 ) -> BootstrapResult:
     """Full bootstrap: parse seed -> init .sdd -> start server -> plan -> orchestrate.
 
@@ -670,6 +706,9 @@ def bootstrap_from_seed(
         RuntimeError: If the server fails to start or respond, or if another
             Bernstein instance is already running in this directory.
     """
+    overrides = _launch_overrides(cli=cli, model=model, cells=cells)
+    seed = overrides.apply(parse_seed(seed_path))
+
     # Singleton guard: prevent two instances on the same workdir
     _acquire_pid_lock(workdir)
 
@@ -683,34 +722,16 @@ def bootstrap_from_seed(
     # 0. Pre-startup git hygiene - clean stale worktrees/branches from prior runs
     _run_git_hygiene(workdir)
 
-    # 1. Parse seed
-    seed = parse_seed(seed_path)
-    if cli is not None:
-        object.__setattr__(seed, "cli", cli)
-    if model is not None:
-        object.__setattr__(seed, "model", model)
     preflight_checks(seed.cli, port)
     check_config_paths(seed, workdir)
-    effective_cells = cells if cells is not None else seed.cells
 
     # Anchor the resolved team manifest (issue #2248) in the audit chain
     # and teams.lock so "which team produced this run" is answerable from
     # the chain.
     _record_team_manifest_lineage(seed, workdir)
 
-    # Persist the resolved seed path so downstream tooling (dashboard,
-    # `bernstein status`, debug bundles) can find the real seed file even
-    # when it doesn't live at the default ``workdir/bernstein.yaml``.
     _resolved_seed_path = seed_path.resolve()
-    _seed_location_path = workdir / ".sdd" / "runtime" / "seed_location.json"
-    try:
-        _seed_location_path.parent.mkdir(parents=True, exist_ok=True)
-        import json as _json
-
-        _seed_location_path.write_text(_json.dumps({"seed_path": str(_resolved_seed_path)}))
-        logger.info("bootstrap_from_seed: persisted seed_path=%s to %s", _resolved_seed_path, _seed_location_path)
-    except OSError as exc:
-        logger.warning("bootstrap_from_seed: failed to persist seed_location.json: %s", exc)
+    _record_seed_path(workdir, _resolved_seed_path)
 
     # 2. Workspace + catalog + index (silent - errors logged, not printed)
     ensure_sdd(workdir, model=seed.model)
@@ -720,21 +741,7 @@ def bootstrap_from_seed(
     _index_codebase_with_timeout(workdir)
     _check_safety_invariants(workdir)
 
-    # Storage + cluster config (env vars, no output)
-    _apply_storage_env(seed)
-
-    cluster_enabled = (seed.cluster is not None and seed.cluster.enabled) or os.environ.get(
-        "BERNSTEIN_CLUSTER_ENABLED", ""
-    ).lower() in ("1", "true", "yes")
-
-    _apply_compliance_env()
-
-    # Populate CI log parser registry so `bernstein ci fix` and pipeline
-    # self-healing can find GitHub Actions / GitLab CI parsers.
-    _register_ci_parsers()
-
-    # 3. Load secrets provider if configured
-    _load_secrets_provider(seed)
+    cluster_enabled = _configure_run_services(seed)
 
     # 4. Start server (compact output - single line)
     server_pid = supervised_server(
@@ -745,6 +752,7 @@ def bootstrap_from_seed(
         auth_token=auth_token,
         evolve_mode=evolve_mode,
         seed_path=_resolved_seed_path,
+        seed_overrides=overrides,
     )
     if not _wait_for_server(port, server_url=server_url):
         from bernstein.cli.errors import BernsteinError
@@ -756,6 +764,13 @@ def bootstrap_from_seed(
         ).print()
         raise SystemExit(1)
     console.print(f"  [dim]server[/dim]  :{port} [green]ready[/green]")
+    _surface_web_ui(
+        workdir=workdir,
+        port=port,
+        bind_host=bind_host,
+        auth_token=auth_token,
+        open_ui=open_ui,
+    )
 
     # Register Bernstein as a discoverable MCP server for Claude Code sessions
     with contextlib.suppress(OSError):
@@ -786,7 +801,7 @@ def bootstrap_from_seed(
     spawner_pid = _start_spawner(
         workdir,
         port,
-        cells=effective_cells,
+        cells=seed.cells,
         server_url=server_url,
         auth_token=auth_token,
         cluster_enabled=cluster_enabled,
@@ -794,6 +809,7 @@ def bootstrap_from_seed(
         adapter=_resolved_adapter,
         model=getattr(seed, "model", None) or None,
         seed_path=_resolved_seed_path,
+        seed_overrides=overrides,
     )
     _start_watchdog(
         workdir,
@@ -801,6 +817,8 @@ def bootstrap_from_seed(
         adapter=_resolved_adapter,
         model=getattr(seed, "model", None) or None,
         seed_path=_resolved_seed_path,
+        cluster_enabled=cluster_enabled,
+        seed_overrides=overrides,
     )
     console.print(f"  [dim]agents[/dim]  spawning (max {seed.max_agents})")
 
@@ -865,6 +883,8 @@ def _start_watchdog(
     adapter: str | None = None,
     model: str | None = None,
     seed_path: Path | None = None,
+    cluster_enabled: bool = False,
+    seed_overrides: SeedOverrides | None = None,
 ) -> int:
     """Launch the watchdog as a background process.
 
@@ -879,6 +899,7 @@ def _start_watchdog(
             watchdog-triggered spawner restarts (see ``_restart_spawner``) --
             otherwise a restarted spawner would re-derive
             ``workdir / "bernstein.yaml"`` and silently lose config.
+        cluster_enabled: Preserve cluster mode in recovery and its child processes.
 
     Returns:
         PID of the watchdog process.
@@ -913,9 +934,17 @@ def _start_watchdog(
         argv.extend(["--seed-path", str(seed_path)])
         logger.info("_start_watchdog: propagating seed_path=%s", seed_path)
 
+    env = os.environ.copy()
+    if cluster_enabled:
+        env["BERNSTEIN_CLUSTER_ENABLED"] = "1"
+    if seed_path is not None:
+        from bernstein.core.server.seed_selection import apply_selected_seed
+
+        apply_selected_seed(env, seed_path, seed_overrides)
     log_fh = log_path.open("w")
     proc = subprocess.Popen(
         argv,
+        env=env,
         stdout=log_fh,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -968,7 +997,7 @@ def _watchdog_check_process(
     unreadable pidfile. That is deliberate and it is the only safe default for a
     RECOVERY component: refusing to restart is the destructive choice here, and
     it is permanent, because nothing else recreates ``spawner.pid`` once it is
-    gone. ``bernstein doctor --fix`` / ``bernstein status --fix``
+    gone. ``bernstein doctor --fix``
     (``cli/commands/status_cmd.py::_fix_stale_pids``) deletes precisely the
     pidfile of a process that has already crashed, so "crashed, and then its
     stale pidfile was cleaned up" is an ordinary state that must still recover.
@@ -1156,6 +1185,8 @@ def run_watchdog(
     spawner_alive_since: float | None = None
     server_give_up_logged = False
     spawner_give_up_logged = False
+    cluster_enabled = cluster_enabled_in_env(os.environ)
+    stop_marker = spawner_pid_path.with_name("spawner-deliberate-stop")
 
     while True:
         time.sleep(poll_s)
@@ -1168,6 +1199,17 @@ def run_watchdog(
 
         # Check server
         server_liveness, server_pid = classify_pidfile_liveness(server_pid_path)
+        # Once spawner recovery has stopped, bringing back an orphaned local
+        # server would start an endless shutdown/restart cycle. Resume normal
+        # recovery as soon as a live spawner appears.
+        if (
+            not cluster_enabled
+            and server_liveness != LIVENESS_ALIVE
+            and (spawner_restarts >= max_restarts or stop_marker.exists())
+            and classify_pidfile_liveness(spawner_pid_path)[0] != LIVENESS_ALIVE
+        ):
+            continue
+
         server_alive_since, server_restarts, server_give_up_logged = _watchdog_check_process(
             name="Server",
             pid=server_pid,
@@ -1220,22 +1262,66 @@ def run_watchdog(
         )
 
 
+def _surface_web_ui(
+    *,
+    workdir: Path,
+    port: int,
+    bind_host: str,
+    auth_token: str | None,
+    open_ui: bool = False,
+) -> None:
+    """Print the Web GUI URL and token location without exposing the raw bearer."""
+    gui_index = Path(__file__).resolve().parents[2] / "gui" / "static" / "index.html"
+    if not gui_index.is_file():
+        return
+    from bernstein.core.server.dashboard_tokens import is_loopback_host
+
+    display_host = (
+        "127.0.0.1"
+        if bind_host in ("0.0.0.0", "::", "")
+        else (f"[{bind_host}]" if ":" in bind_host and not bind_host.startswith("[") else bind_host)
+    )
+    base_url = f"http://{display_host}:{port}/ui/"
+    token_file = workdir / ".sdd" / "runtime" / "auth.token"
+    if token_file.is_file():
+        hint = " (API token: .sdd/runtime/auth.token)"
+    elif auth_token:
+        hint = " (API token: $BERNSTEIN_AUTH_TOKEN)"
+    else:
+        hint = ""
+    console.print(f"  [dim]web ui[/dim]  {base_url}{hint}")
+
+    if open_ui and is_loopback_host(bind_host):
+        import webbrowser
+
+        open_url = f"{base_url}#t={auth_token}" if auth_token else base_url
+        with contextlib.suppress(Exception):
+            webbrowser.open(open_url)
+
+
+class _DefaultCli(StrEnum):
+    # Keep the public "auto" default distinct from an explicit --cli auto.
+    AUTO = "auto"
+
+
 def bootstrap_from_goal(
     goal: str,
     workdir: Path,
     port: int = 8052,
-    cli: str = "auto",
-    cells: int = 1,
+    cli: str | None = _DefaultCli.AUTO,
+    cells: int | None = None,
     force_fresh: bool = False,
     model: str | None = None,
     ab_test: bool = False,
     tasks: list[Task] | None = None,
+    open_ui: bool = False,
+    seed_path: Path | None = None,
+    from_plan: bool = False,
 ) -> BootstrapResult:
     """Bootstrap from an inline goal string (no YAML file needed).
 
-    Creates a minimal SeedConfig from the goal and delegates to the
-    standard bootstrap flow.  When ``cli="auto"`` (the default), the best
-    available CLI agent is detected automatically - no configuration required.
+    Apply explicit run arguments to the selected policy. With no seed
+    present, retain the zero-config first-run flow.
 
     Args:
         goal: Plain-text project goal.
@@ -1246,6 +1332,8 @@ def bootstrap_from_goal(
         force_fresh: Ignore any saved session and start from scratch.
         model: Optional model override (e.g. "opus", "sonnet").
         tasks: Pre-defined tasks to execute (skips LLM planning).
+        seed_path: An explicit selection takes precedence over discovery.
+        from_plan: Only a saved plan can supply an omitted seed goal.
 
     Returns:
         BootstrapResult with PIDs and task ID.
@@ -1254,12 +1342,15 @@ def bootstrap_from_goal(
         goal=goal,
         workdir=workdir,
         port=port,
-        cli=cli,
+        cli=None if cli is _DefaultCli.AUTO else cli,
         cells=cells,
         force_fresh=force_fresh,
         model=model,
         ab_test=ab_test,
         tasks=tasks,
+        open_ui=open_ui,
+        seed_path=seed_path,
+        from_plan=from_plan,
     )
 
 
@@ -1399,18 +1490,20 @@ def _bootstrap_from_goal_impl(
     goal: str,
     workdir: Path,
     port: int = 8052,
-    cli: str = "auto",
-    cells: int = 1,
+    cli: str | None = None,
+    cells: int | None = None,
     force_fresh: bool = False,
     model: str | None = None,
     ab_test: bool = False,
     tasks: list[Task] | None = None,
+    open_ui: bool = False,
+    seed_path: Path | None = None,
+    from_plan: bool = False,
 ) -> BootstrapResult:
     """Internal implementation of bootstrap_from_goal.
 
-    Creates a minimal SeedConfig from the goal and delegates to the
-    standard bootstrap flow.  When ``cli="auto"`` (the default), the best
-    available CLI agent is detected automatically - no configuration required.
+    Apply explicit run arguments to the selected policy. With no seed
+    present, retain the zero-config first-run flow.
 
     Args:
         goal: Plain-text project goal.
@@ -1421,44 +1514,25 @@ def _bootstrap_from_goal_impl(
         force_fresh: Ignore any saved session and start from scratch.
         model: Optional model override (e.g. "opus", "sonnet").
         tasks: Pre-defined tasks to execute (skips LLM planning).
+        seed_path: An explicit selection takes precedence over discovery.
+        from_plan: Only a saved plan can supply an omitted seed goal.
 
     Returns:
         BootstrapResult with PIDs and task ID.
     """
-    # Singleton guard: prevent two instances on the same workdir
+    seed_path = resolve_launch_seed(workdir, seed_path)
+    overrides = _launch_overrides(cli=cli, model=model, cells=cells, goal=goal, from_plan=from_plan)
+    policy = parse_seed(seed_path, from_plan=from_plan) if seed_path is not None else SeedConfig(goal=goal)
+    seed = overrides.apply(policy)
+    cli, model, cells = seed.cli, seed.model, seed.cells
     _acquire_pid_lock(workdir)
-
-    # 0. Pre-startup git hygiene - clean stale worktrees/branches/skip-worktree files from prior runs (#4394)
     _run_git_hygiene(workdir)
+    first_run = seed_path is None and not (workdir / ".sdd").exists()
+    if seed_path is not None:
+        check_config_paths(seed, workdir)
+        _record_team_manifest_lineage(seed, workdir)
+        _record_seed_path(workdir, seed_path)
 
-    # Issue #6081: inline goals should resolve quality_gates from bernstein.yaml
-    # if present, so run_started journals the same gate_config whether the goal
-    # came from the seed file or from -g. Read the existing config and extract
-    # gate-related fields to merge into the minimal seed.
-    from bernstein.core.config.seed import resolve_seed_path
-    from bernstein.core.config.seed_parser import parse_seed
-
-    _existing_gates = None
-    _existing_formal_verification = None
-    _seed_path = resolve_seed_path(workdir)
-    if _seed_path.exists():
-        try:
-            _existing = parse_seed(_seed_path)
-            _existing_gates = _existing.quality_gates
-            _existing_formal_verification = _existing.formal_verification
-        except Exception as exc:
-            logger.debug("Could not read quality_gates from %s: %s", _seed_path, exc)
-
-    seed = SeedConfig(
-        goal=goal,
-        cli=cli,
-        model=model,
-        quality_gates=_existing_gates,
-        formal_verification=_existing_formal_verification,
-    )  # type: ignore[call-arg]
-
-    # Detect first run: no .sdd/ and no bernstein.yaml yet
-    first_run = not (workdir / ".sdd").exists() and not (workdir / "bernstein.yaml").exists()
     if first_run and cli == "auto":
         from bernstein.core.agent_discovery import discover_agents_cached
         from bernstein.core.server_launch import _detect_project_type
@@ -1509,11 +1583,8 @@ def _bootstrap_from_goal_impl(
     else:
         console.print(f"[green]{_icons.arrow_right}[/green] Workspace ready")
 
-    # An inline goal carries no seed, so the orchestrator subprocess can only learn
-    # its adapter from a concrete ``cli`` or BERNSTEIN_ADAPTER. Checked after the
-    # workspace step so a first-run ``bernstein.yaml`` is already in place, and
-    # before the server and watchdog exist to be left running behind a dead run (#6126).
-    check_adapter_configured(cli, workdir)
+    if seed_path is None:
+        check_adapter_configured(cli, workdir)
 
     with Status("[bold]Loading agent catalog...[/bold]", console=console):
         _discover_catalog(workdir)
@@ -1543,15 +1614,22 @@ def _bootstrap_from_goal_impl(
                 console.print(f"  [red]{v}[/red]")
         write_lockfile(workdir)
 
-    # Populate CI log parser registry.
-    _register_ci_parsers()
+    cluster_enabled = _configure_run_services(seed)
 
     bind_host = _resolve_bind_host()
     auth_token = _resolve_auth_token(workdir)
     server_url = _resolve_server_url(port)
 
     with Status(f"[bold]Starting task server on {bind_host}:{port}...[/bold]", console=console):
-        server_pid = supervised_server(workdir, port, bind_host=bind_host)
+        server_pid = supervised_server(
+            workdir,
+            port,
+            bind_host=bind_host,
+            cluster_enabled=cluster_enabled,
+            auth_token=auth_token,
+            seed_path=seed_path,
+            seed_overrides=overrides,
+        )
         if not _wait_for_server(port, server_url=server_url):
             from bernstein.cli.errors import BernsteinError
 
@@ -1562,6 +1640,13 @@ def _bootstrap_from_goal_impl(
             ).print()
             raise SystemExit(1)
     console.print(f"[green]{_icons.arrow_right}[/green] Task server ready (PID {server_pid}, {bind_host}:{port})")
+    _surface_web_ui(
+        workdir=workdir,
+        port=port,
+        bind_host=bind_host,
+        auth_token=auth_token,
+        open_ui=open_ui,
+    )
 
     # Register Bernstein as a discoverable MCP server for Claude Code sessions
     with contextlib.suppress(OSError):
@@ -1597,8 +1682,19 @@ def _bootstrap_from_goal_impl(
             ab_test=ab_test,
             adapter=_resolved_adapter,
             model=model,
+            cluster_enabled=cluster_enabled,
+            seed_path=seed_path,
+            seed_overrides=overrides,
         )
-        _start_watchdog(workdir, port, adapter=_resolved_adapter, model=model)
+        _start_watchdog(
+            workdir,
+            port,
+            adapter=_resolved_adapter,
+            model=model,
+            seed_path=seed_path,
+            seed_overrides=overrides,
+            cluster_enabled=cluster_enabled,
+        )
     console.print(f"[green]{_icons.arrow_right}[/green] Spawning agents (PID {spawner_pid})")
 
     console.print("\n[bold green]Dashboard ready.[/bold green] Use [bold]bernstein stop[/bold] to stop.")
@@ -1649,6 +1745,7 @@ if __name__ == "__main__":
                 level=logging.INFO,
                 format="%(asctime)s %(levelname)s %(name)s: %(message)s",
             )
+        install_pii_filter()
         _watchdog_seed_path = Path(_args.seed_path) if _args.seed_path else None
         logger.info("watchdog __main__: starting with seed_path=%s", _watchdog_seed_path)
         run_watchdog(Path.cwd(), _args.port, adapter=_args.adapter, model=_args.model, seed_path=_watchdog_seed_path)

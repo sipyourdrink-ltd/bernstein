@@ -10,27 +10,39 @@ import contextlib
 import heapq
 import json
 import logging
+import os
+import shutil
+import stat
+import tempfile
 import time
 import uuid
 from collections import deque
-from dataclasses import asdict
+from copy import deepcopy
+from dataclasses import asdict, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NotRequired, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast
 
 from fastapi import HTTPException
-from typing_extensions import TypedDict
 
 from bernstein.core.defaults import TASK as _TASK_DEFAULTS
 from bernstein.core.hook_events import HookEvent
 from bernstein.core.log_safe import for_log
 from bernstein.core.persistence.anchored_write import anchored_append
+from bernstein.core.persistence.atomic_write import promote_atomic
 from bernstein.core.persistence.durable_write import fsynced_write
 from bernstein.core.persistence.runtime_state import rotate_log_file
 from bernstein.core.persistence.store import role_mismatch_error
 from bernstein.core.security.sanitize import sanitize_log
 from bernstein.core.tasks.artifacts import ArtifactSpec
+from bernstein.core.tasks.claim_admission import (
+    ClaimAction,
+    ClaimAdmissionController,
+    ClaimAdmissionStatus,
+    ClaimControlError,
+)
 from bernstein.core.tasks.errors import TaskDomainError
 from bernstein.core.tasks.lifecycle import (
+    UNSUCCESSFUL_TERMINAL_STATUSES,
     IllegalTransitionError,
     _validate_task_transition,
     transition_agent,
@@ -38,7 +50,9 @@ from bernstein.core.tasks.lifecycle import (
 )
 from bernstein.core.tasks.models import (
     AgentSession,
+    ApprovalSpec,
     CompletionSignal,
+    DispatchTier,
     ProgressSnapshot,
     RiskAssessment,
     RollbackPlan,
@@ -57,7 +71,9 @@ from bernstein.core.tenanting import ensure_tenant_layout, normalize_tenant_id, 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
+    from typing import IO
 
+    from bernstein.core.admission.models import PoolSpec
     from bernstein.core.security.audit_chain import AuditChainStore
     from bernstein.core.tasks.contracts import ContractViolation, WorkerCompletion, WorkerRefusal
 
@@ -133,6 +149,11 @@ class TaskRecord(TypedDict):
     description: str
     role: str
     priority: int
+    dispatch_tier: NotRequired[str]
+    model: NotRequired[str | None]
+    effort: NotRequired[str | None]
+    cli: NotRequired[str | None]
+    requires: NotRequired[list[str]]
     scope: str
     complexity: str
     estimated_minutes: int | None
@@ -151,6 +172,7 @@ class TaskRecord(TypedDict):
     batch_eligible: bool
     eu_ai_act_risk: str
     approval_required: bool
+    approval_spec: NotRequired[dict[str, Any] | None]
     risk_level: str
     slack_context: dict[str, Any] | None
     version: int
@@ -160,6 +182,9 @@ class TaskRecord(TypedDict):
     claimed_by_session: str | None
     parent_session_id: str | None
     subtask_wait_started_at: float | None
+    # Server-only fields on the initial child record. These are not user metadata.
+    split_key_digest: NotRequired[str]
+    split_request_digest: NotRequired[str]
     parent_context: str | None
     # typed retry bookkeeping (optional for backward compat).
     retry_count: NotRequired[int]
@@ -225,6 +250,7 @@ class TaskCreateRequest(Protocol):
     description: str
     role: str
     priority: int
+    dispatch_tier: DispatchTier
     scope: str
     complexity: str
     estimated_minutes: int | None
@@ -249,6 +275,10 @@ class TaskCreateRequest(Protocol):
     model: str | None
     effort: str | None
     cli: str | None
+
+    @property
+    def requires(self) -> Sequence[str]: ...
+
     batch_eligible: bool
     approval_required: bool
     eu_ai_act_risk: str
@@ -448,6 +478,13 @@ class EmptyCompletionError(TaskDomainError):
         )
 
 
+class AttachmentPreview(NamedTuple):
+    """Derived tasks and manifest digest returned by read-only attachment preview."""
+
+    tasks: tuple[Task, ...]
+    manifest_sha256: str
+
+
 class TaskStore:
     """Thread-safe in-memory task store with JSONL persistence.
 
@@ -474,7 +511,17 @@ class TaskStore:
         jsonl_path: Path,
         archive_path: Path = DEFAULT_ARCHIVE_PATH,
         metrics_jsonl_path: Path | None = None,
+        *,
+        claim_control_path: Path | None = None,
+        claim_controller_id: str | None = None,
     ) -> None:
+        if (claim_control_path is None) != (claim_controller_id is None):
+            raise ValueError("Claim control path and controller id must be configured together")
+        self._claim_controller = (
+            ClaimAdmissionController(claim_control_path, claim_controller_id, jsonl_path)
+            if claim_control_path is not None and claim_controller_id is not None
+            else None
+        )
         self._task_listeners: list[Callable[[Task], None]] = []
         self._task_created_listeners: list[Callable[[Task], None]] = []
         self._tasks: dict[str, Task] = {}
@@ -486,6 +533,12 @@ class TaskStore:
         # ``_by_status`` and ``_by_role_status`` inside ``self._lock`` so route
         # callers can count subtasks without walking the full task list.
         self._by_parent: dict[str, set[str]] = {}
+        # (tenant, key digest) -> (validated request digest, child id)
+        self._subtask_requests: dict[tuple[str, str], tuple[str, str]] = {}
+        # session_id -> set of task_ids (claimed_by_session / assigned_agent)
+        # and synthetic session id -> set of task_ids for O(1) tenant-gate lookups.
+        self._by_session: dict[str, set[str]] = {}
+        self._by_synthetic_session: dict[str, set[str]] = {}
         # Min-heaps keyed by (role, status) - entries are (priority, task_id)
         # Uses lazy deletion: stale entries are discarded in claim_next()
         self._priority_queues: dict[tuple[str, TaskStatus], list[tuple[int, str]]] = {}
@@ -518,6 +571,56 @@ class TaskStore:
         # is skipped rather than the transition refused.
         self._audit_chain: AuditChainStore | None = None
         self.administrative_runs: Any = None
+
+    def read_store_identity(self) -> str:
+        """Read a pre-initialized identity; never create or repair one."""
+        from bernstein.core.server.server_models import TaskStoreIdentity
+
+        try:
+            raw = Path(str(self._jsonl_path) + ".identity.json").read_bytes()
+            return TaskStoreIdentity.from_json(raw).store_id
+        except OSError as exc:
+            raise ValueError("missing or unreadable task store identity") from exc
+
+    async def initialize_store_identity(self) -> str:
+        """Explicit, create-once initialization, independent of task records."""
+        async with self._lock:
+            path = Path(str(self._jsonl_path) + ".identity.json")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with fsynced_write(path, mode="x") as handle:
+                    json.dump({"schema_version": "task-store-identity/v1", "store_id": uuid.uuid4().hex}, handle)
+            except FileExistsError:
+                pass
+            return self.read_store_identity()
+
+    async def preview_attachment(self, raw: str | bytes, pools: Mapping[str, PoolSpec]) -> AttachmentPreview:
+        """Validate and copy only selected tasks under the lock, without admission."""
+        from bernstein.core.admission.models import PoolSpec, Posture, canonical_name
+        from bernstein.core.server.server_models import AttachmentManifest
+
+        async with self._lock:
+            manifest = AttachmentManifest.from_json(raw)
+            if manifest.store_id != self.read_store_identity():
+                raise ValueError("attachment store_id mismatch")
+            name = manifest.limits.resources.pool
+            pool = pools.get(name)
+            if (
+                not isinstance(pool, PoolSpec)
+                or pool.name != name
+                or canonical_name(pool.name) != name
+                or pool.posture is not Posture.ENFORCE
+                or type(pool.slots) is not int
+                or pool.slots < 0
+            ):
+                raise ValueError("attachment requires an existing valid ENFORCE pool")
+            selected: list[Task] = []
+            for entry in sorted(manifest.tasks, key=lambda entry: entry.task_id):
+                task = self._tasks.get(entry.task_id)
+                if task is None or task.version != entry.version or task.tenant_id != manifest.tenant_id:
+                    raise ValueError(f"missing, stale or cross-tenant attachment task: {entry.task_id}")
+                selected.append(deepcopy(task))
+            return AttachmentPreview(tuple(selected), manifest.digest())
 
     # -- claim ledger --------------------------------------------------------
 
@@ -660,6 +763,13 @@ class TaskStore:
         if task.status == TaskStatus.OPEN:
             pq = self._priority_queues.setdefault(key, [])
             heapq.heappush(pq, (task.priority, task.id))
+        for sid in (task.claimed_by_session, task.assigned_agent):
+            if sid:
+                self._by_session.setdefault(sid, set()).add(task.id)
+        short = str(task.id).replace("-", "")[:8]
+        if short:
+            syn_key = f"synthetic-{task.role or 'agent'}-{short}"
+            self._by_synthetic_session.setdefault(syn_key, set()).add(task.id)
 
     def _index_remove(self, task: Task) -> None:
         """Remove *task* from secondary indices at its current status."""
@@ -668,6 +778,42 @@ class TaskStore:
         if ids is not None:
             with contextlib.suppress(ValueError):
                 ids.remove(task.id)
+        for sid in (task.claimed_by_session, task.assigned_agent):
+            if sid and (bucket := self._by_session.get(sid)) is not None:
+                bucket.discard(task.id)
+                if not bucket:
+                    self._by_session.pop(sid, None)
+        short = str(task.id).replace("-", "")[:8]
+        if short:
+            syn_key = f"synthetic-{task.role or 'agent'}-{short}"
+            if (syn_bucket := self._by_synthetic_session.get(syn_key)) is not None:
+                syn_bucket.discard(task.id)
+                if not syn_bucket:
+                    self._by_synthetic_session.pop(syn_key, None)
+
+    def session_task_ids(self, session_id: str) -> tuple[str, ...]:
+        """Return task IDs currently associated with *session_id* in O(1)."""
+        if not session_id:
+            return ()
+        out: list[str] = []
+        bucket = self._by_session.get(session_id)
+        if bucket:
+            for tid in tuple(bucket):
+                task = self._tasks.get(tid)
+                if task is not None and (task.claimed_by_session == session_id or task.assigned_agent == session_id):
+                    out.append(tid)
+        if session_id.startswith("synthetic-"):
+            syn_bucket = self._by_synthetic_session.get(session_id)
+            if syn_bucket:
+                for tid in tuple(syn_bucket):
+                    if tid in out:
+                        continue
+                    task = self._tasks.get(tid)
+                    if task is not None:
+                        short = str(task.id).replace("-", "")[:8]
+                        if short and f"synthetic-{task.role or 'agent'}-{short}" == session_id:
+                            out.append(tid)
+        return tuple(out)
 
     def _parent_index_add(self, task: Task) -> None:
         """Add *task* to the parent->children index.
@@ -775,15 +921,94 @@ class TaskStore:
                     task = self._tasks[task_id]
                     self._index_remove(task)
                     task.status = TaskStatus(record.get("status", task.status.value))
+                    if "dispatch_tier" in record:
+                        task.dispatch_tier = DispatchTier(record["dispatch_tier"])
+                    if "model" in record:
+                        task.model = record["model"]
+                    if "effort" in record:
+                        task.effort = record["effort"]
+                    if "cli" in record:
+                        task.cli = record["cli"]
+                    if "requires" in record:
+                        task.requires = list(record["requires"])
+                    if "approval_spec" in record:
+                        # Keep this whole field atomic: never clear a gate just
+                        # because the new value is unusable. A task that was
+                        # meant to wait for human sign-off must not quietly
+                        # become ungated after a corrupt journal line.
+                        raw_spec: object = record["approval_spec"]
+                        if raw_spec is None:
+                            task.approval_spec = None
+                        elif isinstance(raw_spec, dict):
+                            try:
+                                task.approval_spec = ApprovalSpec.from_dict(raw_spec)
+                            except (KeyError, TypeError, ValueError) as exc:
+                                logger.warning(
+                                    "Ignoring malformed approval_spec for task %s at %s:%d; "
+                                    "keeping the last valid policy: %s",
+                                    task_id,
+                                    self._jsonl_path,
+                                    line_num,
+                                    exc,
+                                )
+                        else:
+                            logger.warning(
+                                "Ignoring invalid approval_spec for task %s at %s:%d; "
+                                "expected a mapping or null, got %s: keeping the last valid policy",
+                                task_id,
+                                self._jsonl_path,
+                                line_num,
+                                type(raw_spec).__name__,
+                            )
                     task.assigned_agent = record.get("assigned_agent", task.assigned_agent)
+                    task.claimed_at = record.get("claimed_at", task.claimed_at)
+                    task.claimed_by_session = record.get("claimed_by_session", task.claimed_by_session)
                     task.result_summary = record.get("result_summary", task.result_summary)
+                    task.subtask_wait_started_at = record.get("subtask_wait_started_at", task.subtask_wait_started_at)
+                    if isinstance(version := record.get("version"), int):
+                        task.version = version
+                    task.terminal_reason = record.get("terminal_reason", task.terminal_reason)
+                    if isinstance(metadata := record.get("metadata"), dict):
+                        task.metadata = metadata
                     task.tenant_id = normalize_tenant_id(str(record.get("tenant_id", task.tenant_id) or task.tenant_id))
                     self._index_add(task)
                 else:
+                    # First-seen record is a task creation. Fail closed on a
+                    # malformed gate: skipping the line leaves no task with a
+                    # silently dropped approval requirement. A later valid
+                    # creation line for the same id can still replay normally.
+                    raw_spec: object = record.get("approval_spec")
+                    if raw_spec is not None:
+                        if isinstance(raw_spec, dict):
+                            try:
+                                ApprovalSpec.from_dict(raw_spec)
+                            except (KeyError, TypeError, ValueError) as exc:
+                                logger.warning(
+                                    "Skipping task creation with malformed approval_spec for task %s at %s:%d: %s",
+                                    task_id,
+                                    self._jsonl_path,
+                                    line_num,
+                                    exc,
+                                )
+                                continue
+                        else:
+                            logger.warning(
+                                "Skipping task creation with invalid approval_spec for task %s at %s:%d; "
+                                "expected a mapping or null, got %s",
+                                task_id,
+                                self._jsonl_path,
+                                line_num,
+                                type(raw_spec).__name__,
+                            )
+                            continue
                     task = Task.from_dict(cast("dict[str, Any]", record))
                     self._tasks[task_id] = task
                     self._index_add(task)
                     self._parent_index_add(task)
+                    key_digest = record.get("split_key_digest")
+                    request_digest = record.get("split_request_digest")
+                    if task.parent_task_id and key_digest and request_digest:
+                        self._subtask_requests[task.tenant_id, key_digest] = (request_digest, task.id)
         self.replay_progress()
 
     def recover_stale_claimed_tasks(self) -> int:
@@ -1189,6 +1414,11 @@ class TaskStore:
             "description": task.description,
             "role": task.role,
             "priority": task.priority,
+            "dispatch_tier": task.dispatch_tier.value,
+            "model": task.model,
+            "effort": task.effort,
+            "cli": task.cli,
+            "requires": list(task.requires),
             "scope": task.scope.value,
             "complexity": task.complexity.value,
             "estimated_minutes": task.estimated_minutes,
@@ -1207,6 +1437,7 @@ class TaskStore:
             "batch_eligible": task.batch_eligible is True,
             "eu_ai_act_risk": task.eu_ai_act_risk,
             "approval_required": task.approval_required,
+            "approval_spec": task.approval_spec.to_dict() if task.approval_spec is not None else None,
             "risk_level": task.risk_level,
             "slack_context": task.slack_context,
             "version": task.version,
@@ -1380,49 +1611,6 @@ class TaskStore:
         self._notify_task_updated(task)
         return True
 
-    async def _revive_blocked_dependents(self, *task_ids: str) -> None:
-        """Revive tasks stranded on *task_ids* now that a retry of them succeeded.
-
-        A failed dependency that is retried and then completes does not
-        automatically clear its stranded dependents: the cascade that ran
-        when it first failed moved them to ``BLOCKED_BY_FAILED_DEP`` naming
-        the original id, and the original id is still terminal. This walks
-        the same frontier as :meth:`_cascade_unblock_dependency` but seeds it
-        from ``retry_of`` links, so a dependent whose
-        ``blocking_task_id`` matches a retried-and-succeeded task is moved
-        back to ``OPEN``.
-
-        Only the direct dependent is rewired -- a task stranded on a task
-        that was itself stranded is not reachable through this path, and the
-        retry's own completion re-runs the transitive unblock. Mirrors
-        :meth:`_cascade_failed_dependency`, which strands the same ring in
-        the failure direction (issue #4376).
-
-        Must be called with ``self._lock`` held.
-        """
-        solved_blocker_ids: set[str] = set()
-        for tid in task_ids:
-            completed_task = self._tasks.get(tid)
-            if completed_task is None or not isinstance(completed_task.metadata, dict):
-                continue
-            retry_of = completed_task.metadata.get("retry_of")
-            if isinstance(retry_of, str) and retry_of:
-                solved_blocker_ids.add(retry_of)
-
-        frontier = set(solved_blocker_ids)
-        while frontier:
-            next_frontier: set[str] = set()
-            for candidate in sorted(self._tasks.values(), key=lambda t: t.id):
-                if candidate.status is not TaskStatus.BLOCKED_BY_FAILED_DEP:
-                    continue
-                blocker_id = (
-                    candidate.metadata.get("blocking_task_id") if isinstance(candidate.metadata, dict) else None
-                )
-                if blocker_id in solved_blocker_ids and await self._unblock_task(candidate, blocker_id):
-                    solved_blocker_ids.add(candidate.id)
-                    next_frontier.add(candidate.id)
-            frontier = next_frontier
-
     async def _cascade_unblock_dependency(self, *completed_task_ids: str) -> None:
         """Unblock tasks that were stranded by failed dependencies now succeeded by *completed_task_ids*.
 
@@ -1445,6 +1633,8 @@ class TaskStore:
                     solved_blocker_ids.add(retry_of)
 
         frontier = set(completed_task_ids)
+        completed = [*self._by_status[TaskStatus.DONE].values(), *self._by_status[TaskStatus.CLOSED].values()]
+        succeeded_ids = satisfied_dependency_ids(completed)
         while frontier:
             next_frontier: set[str] = set()
             for candidate in sorted(self._tasks.values(), key=lambda t: t.id):
@@ -1454,16 +1644,33 @@ class TaskStore:
                     candidate.metadata.get("blocking_task_id") if isinstance(candidate.metadata, dict) else None
                 )
                 blocker = self._tasks.get(blocker_id) if blocker_id else None
-                blocker_unblocked = blocker is not None and blocker.status not in (
-                    TaskStatus.BLOCKED_BY_FAILED_DEP,
-                    TaskStatus.FAILED,
-                    TaskStatus.CANCELLED,
-                    TaskStatus.REFUSED,
-                )
+                blocker_unblocked = blocker is not None and blocker.status not in UNSUCCESSFUL_TERMINAL_STATUSES
                 blocker_cleared = bool(blocker_id and (blocker_id in solved_blocker_ids or blocker_unblocked))
-                if (blocker_cleared or self._dependencies_satisfied(candidate)) and await self._unblock_task(
-                    candidate, blocker_id or candidate.id
-                ):
+                if not blocker_cleared and not self._dependencies_satisfied(candidate):
+                    continue
+
+                remaining_blocker = min(
+                    (
+                        dep_id
+                        for dep_id in candidate.depends_on
+                        if dep_id not in succeeded_ids
+                        and (dependency := self._tasks.get(dep_id)) is not None
+                        and dependency.status in UNSUCCESSFUL_TERMINAL_STATUSES
+                    ),
+                    default=None,
+                )
+                if remaining_blocker is not None:
+                    if remaining_blocker != blocker_id:
+                        candidate.metadata["blocking_task_id"] = remaining_blocker
+                        candidate.result_summary = (
+                            f"dependency {remaining_blocker} is {self._tasks[remaining_blocker].status.value}"
+                        )
+                        candidate.version += 1
+                        await self._append_jsonl(self._task_to_record(candidate))
+                        self._notify_task_updated(candidate)
+                    continue
+
+                if await self._unblock_task(candidate, blocker_id or candidate.id):
                     solved_blocker_ids.add(candidate.id)
                     next_frontier.add(candidate.id)
             frontier = next_frontier
@@ -1510,6 +1717,20 @@ class TaskStore:
         Raises:
             HTTPException: 422 if depends_on references a non-existent task or creates a cycle.
         """
+        task = self._prepare_task(req)
+        async with self._lock:
+            self._validate_creation(task)
+            self._tasks[task.id] = task
+            self._index_add(task)
+            self._parent_index_add(task)
+            await self._append_jsonl(self._task_to_record(task))
+
+        self._announce_creation(task)
+        return task
+
+    @staticmethod
+    def _prepare_task(req: TaskCreateRequest) -> Task:
+        """Construct a task without publishing it to readers or to the journal."""
         from bernstein.core.tasks.models import Complexity, Scope
 
         # Determine batch eligibility: use caller's flag, then auto-detect for non-critical tasks
@@ -1552,7 +1773,7 @@ class TaskStore:
             sanitize_log(req.title),
         )
 
-        task = Task(
+        return Task(
             id=getattr(req, "id", None) or uuid.uuid4().hex[:12],
             title=req.title,
             description=req.description,
@@ -1571,10 +1792,12 @@ class TaskStore:
             repo=getattr(req, "repo", None),
             depends_on_repo=getattr(req, "depends_on_repo", None),
             task_type=TaskType(req.task_type),
+            dispatch_tier=DispatchTier(getattr(req, "dispatch_tier", DispatchTier.LOCAL)),
             upgrade_details=_parse_upgrade_dict(req.upgrade_details),
             model=req.model,
             effort=req.effort,
             cli=getattr(req, "cli", None),
+            requires=list(getattr(req, "requires", ())),
             batch_eligible=batch_eligible,
             eu_ai_act_risk=getattr(req, "eu_ai_act_risk", "minimal"),
             approval_required=bool(getattr(req, "approval_required", False)),
@@ -1595,44 +1818,41 @@ class TaskStore:
             meta_messages=list(meta_messages_raw) if meta_messages_raw is not None else [],
             max_turns=int(max_turns_raw) if max_turns_raw is not None else None,
         )
-        async with self._lock:
-            admin_run_id = task.metadata.get("administrative_run_id")
-            if admin_run_id and self.administrative_runs is not None:
-                self.administrative_runs.require_open(str(admin_run_id), task.tenant_id)
-            if task.depends_on:
-                missing = [dep for dep in task.depends_on if dep not in self._tasks]
-                if missing:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=f"depends_on references non-existent task(s): {', '.join(missing)}",
-                    )
-                cycle = self._detect_cycle(self._tasks, task)
-                if cycle is not None:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Circular dependency detected: " + " -> ".join(cycle),
-                    )
-            if task.depends_on_repo is not None:
-                if not task.depends_on:
-                    raise HTTPException(
-                        status_code=422,
-                        detail="depends_on_repo requires at least one depends_on task id",
-                    )
-                mismatched = [
-                    dep
-                    for dep in task.depends_on
-                    if dep in self._tasks and self._tasks[dep].repo != task.depends_on_repo
-                ]
-                if mismatched:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=("depends_on_repo does not match dependency repo for task(s): " + ", ".join(mismatched)),
-                    )
-            self._tasks[task.id] = task
-            self._index_add(task)
-            self._parent_index_add(task)
-            await self._append_jsonl(self._task_to_record(task))
 
+    def _validate_creation(self, task: Task) -> None:
+        """Validate dependencies and run membership while holding the store lock."""
+        admin_run_id = task.metadata.get("administrative_run_id")
+        if admin_run_id and self.administrative_runs is not None:
+            self.administrative_runs.require_open(str(admin_run_id), task.tenant_id)
+        if task.depends_on:
+            missing = [dep for dep in task.depends_on if dep not in self._tasks]
+            if missing:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"depends_on references non-existent task(s): {', '.join(missing)}",
+                )
+            cycle = self._detect_cycle(self._tasks, task)
+            if cycle is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Circular dependency detected: " + " -> ".join(cycle),
+                )
+        if task.depends_on_repo is not None:
+            if not task.depends_on:
+                raise HTTPException(
+                    status_code=422,
+                    detail="depends_on_repo requires at least one depends_on task id",
+                )
+            mismatched = [
+                dep for dep in task.depends_on if dep in self._tasks and self._tasks[dep].repo != task.depends_on_repo
+            ]
+            if mismatched:
+                raise HTTPException(
+                    status_code=422,
+                    detail=("depends_on_repo does not match dependency repo for task(s): " + ", ".join(mismatched)),
+                )
+
+    def _announce_creation(self, task: Task) -> None:
         self._notify_task_created(task)
 
         # SOC 2 audit: log task creation (not a status transition, so lifecycle doesn't cover it)
@@ -1657,7 +1877,132 @@ class TaskStore:
                 },
             )
 
-        return task
+    async def _publish_subtask_split(self, lines: str) -> None:
+        """Commit flat task records through a single same-directory rename.
+
+        Other task log readers also expect ordinary JSONL rows. Stream the
+        existing log in bounded memory. Only staging runs in a thread, so a
+        cancelled request cannot leave a background rename racing a later
+        writer after lock release.
+        """
+        path = self._jsonl_path
+        original = path.lstat()
+        if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
+            raise OSError("Keyed splits require a regular task journal with one link")
+
+        def stage(output: IO[bytes]) -> None:
+            with path.open("rb") as source:
+                length = original.st_size
+                if length:
+                    source.seek(-1, os.SEEK_END)
+                    if source.read(1) != b"\n":
+                        raise OSError("Incomplete task journal tail")
+                    source.seek(0)
+                shutil.copyfileobj(source, output)
+                payload = lines.encode("utf-8")
+                output.write(payload)
+                output.flush()
+                if output.tell() != length + len(payload):
+                    raise OSError("Short task journal write")
+                os.fsync(output.fileno())
+
+        with contextlib.ExitStack() as cleanup:
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".task-split-", delete=False) as staged:
+                staging_path = Path(staged.name)
+                cleanup.callback(staging_path.unlink, missing_ok=True)
+                await asyncio.to_thread(stage, staged.file)
+            # The store lock covers all supported writers. Also reject
+            # observable external changes during the copy instead of losing them.
+            current = path.lstat()
+            if (
+                not os.path.samestat(current, original)
+                or current.st_size != original.st_size
+                or current.st_mtime_ns != original.st_mtime_ns
+                or current.st_nlink != 1
+            ):
+                raise OSError("Task journal changed during staging")
+            promote_atomic(staging_path, path)
+            cleanup.pop_all()
+
+    async def create_subtask_once(
+        self, req: TaskCreateRequest, *, key_digest: str, request_digest: str
+    ) -> tuple[Task, Task | None, bool]:
+        """Return the child, any newly waiting parent and whether this call created the child."""
+        child = self._prepare_task(req)
+        key = (child.tenant_id, key_digest)
+        async with self._lock:
+            parent = self._tasks.get(child.parent_task_id or "")
+            if parent is None or parent.tenant_id != child.tenant_id:
+                raise HTTPException(status_code=404, detail="Parent task not found")
+            prior = self._subtask_requests.get(key)
+            if prior is not None:
+                digest, task_id = prior
+                existing = self._tasks.get(task_id)
+                if (
+                    digest != request_digest
+                    or existing is None
+                    or existing.parent_task_id != parent.id
+                    or existing.tenant_id != child.tenant_id
+                ):
+                    raise HTTPException(status_code=409, detail="Subtask key already used for another request")
+                return existing, None, False
+
+            if child.id in self._tasks:
+                raise HTTPException(status_code=503, detail="Retry the split with the same key and body")
+            self._validate_creation(child)
+            row = self._task_to_record(child)
+            row["split_key_digest"] = key_digest
+            row["split_request_digest"] = request_digest
+            records = [row]
+            waiting = None
+            count = self.count_subtasks(parent.id) + 1
+            if parent.status != TaskStatus.WAITING_FOR_SUBTASKS:
+                try:
+                    _validate_task_transition(parent, TaskStatus.WAITING_FOR_SUBTASKS)
+                except IllegalTransitionError as exc:
+                    raise HTTPException(status_code=409, detail="Parent cannot wait for subtasks") from exc
+                waiting = replace(
+                    parent,
+                    status=TaskStatus.WAITING_FOR_SUBTASKS,
+                    version=parent.version + 1,
+                    result_summary=f"Split into {count} subtasks",
+                    subtask_wait_started_at=time.time(),
+                )
+                records.append(self._task_to_record(waiting))
+
+            lines = "".join(json.dumps(record, default=str) + "\n" for record in records)
+            try:
+                await self._flush_buffer_unlocked()
+                await self._publish_subtask_split(lines)
+            except (OSError, TaskStoreUnavailable) as exc:
+                raise HTTPException(status_code=503, detail="Retry the split with the same key and body") from exc
+
+            # No await between publication and installing the complete state.
+            self._tasks[child.id] = child
+            self._index_add(child)
+            self._parent_index_add(child)
+            self._subtask_requests[key] = (request_digest, child.id)
+            if waiting is not None:
+                self._index_remove(parent)
+                parent.version = waiting.version
+                parent.result_summary = waiting.result_summary
+                parent.subtask_wait_started_at = waiting.subtask_wait_started_at
+                try:
+                    transition_task(
+                        parent,
+                        TaskStatus.WAITING_FOR_SUBTASKS,
+                        actor="task_store",
+                        reason=f"split into {count} subtasks",
+                    )
+                finally:
+                    self._index_add(parent)
+                self._record_administrative_update(records[-1])
+            self._announce_creation(child)
+            try:
+                await self._append_tenant_backlog_record(row, lines)
+            except (OSError, TaskStoreUnavailable):
+                logger.exception("Tenant mirror unavailable for committed subtask %s", child.id)
+            return child, parent if waiting is not None else None, True
 
     # -- clearance-gate wiring (#2556) --------------------------------------
     # A ``blocker`` bulletin signal materializes a clearance task with a
@@ -2013,10 +2358,12 @@ class TaskStore:
                     repo=getattr(req, "repo", None),
                     depends_on_repo=getattr(req, "depends_on_repo", None),
                     task_type=TaskType(req.task_type),
+                    dispatch_tier=DispatchTier(getattr(req, "dispatch_tier", DispatchTier.LOCAL)),
                     upgrade_details=_parse_upgrade_dict(req.upgrade_details),
                     model=req.model,
                     effort=req.effort,
                     cli=getattr(req, "cli", None),
+                    requires=list(getattr(req, "requires", ())),
                     batch_eligible=batch_eligible,
                     eu_ai_act_risk=getattr(req, "eu_ai_act_risk", "minimal"),
                     approval_required=bool(getattr(req, "approval_required", False)),
@@ -2086,6 +2433,71 @@ class TaskStore:
 
         return created_tasks, skipped_titles
 
+    async def _claim_control_io(self, operation: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Keep the store lock until durable control I/O finishes, even on cancellation."""
+        operation_task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+        cancelled: asyncio.CancelledError | None = None
+        while True:
+            try:
+                result = await asyncio.shield(operation_task)
+                break
+            except asyncio.CancelledError as exc:
+                if operation_task.cancelled():
+                    raise
+                cancelled = exc
+        if cancelled is not None:
+            raise cancelled
+        return result
+
+    @property
+    def claim_admission_controlled(self) -> bool:
+        """Whether this store has explicitly configured claim admission control."""
+        return self._claim_controller is not None
+
+    async def _require_claim_admission(self) -> None:
+        """Called only while holding the claim/transition lock, before effects."""
+        if self._claim_controller is None:
+            return
+        try:
+            status = await self._claim_control_io(self._claim_controller.snapshot)
+        except ClaimControlError as exc:
+            raise HTTPException(
+                status_code=503, detail="Claim admission unavailable; operator action required"
+            ) from exc
+        if status["halted"]:
+            raise HTTPException(status_code=503, detail="Task claim admission is halted")
+
+    async def claim_admission_status(self) -> ClaimAdmissionStatus:
+        if self._claim_controller is None:
+            raise HTTPException(status_code=409, detail="Claim admission controller is not configured")
+        async with self._lock:
+            try:
+                return await self._claim_control_io(self._claim_controller.snapshot)
+            except ClaimControlError as exc:
+                raise HTTPException(
+                    status_code=503, detail="Claim admission unavailable; operator action required"
+                ) from exc
+
+    async def change_claim_admission(
+        self, action: ClaimAction, *, actor: str, reason: str, expected_revision: int
+    ) -> ClaimAdmissionStatus:
+        """Operator boundary; HTTP callers must authenticate before invoking it."""
+        if self._claim_controller is None:
+            raise HTTPException(status_code=409, detail="Claim admission controller is not configured")
+        async with self._lock:
+            try:
+                return await self._claim_control_io(
+                    self._claim_controller.transition,
+                    action,
+                    actor=actor,
+                    reason=reason,
+                    expected_revision=expected_revision,
+                )
+            except ClaimControlError as exc:
+                raise HTTPException(
+                    status_code=503, detail="Claim control transition refused; preserve state for operator recovery"
+                ) from exc
+
     async def claim_next(
         self,
         role: str,
@@ -2117,6 +2529,7 @@ class TaskStore:
             The claimed Task, or None if nothing is available.
         """
         async with self._lock:
+            await self._require_claim_admission()
             pq = self._priority_queues.get((role, TaskStatus.OPEN))
             if not pq:
                 return None
@@ -2213,6 +2626,7 @@ class TaskStore:
                 not in an OPEN state (already claimed / in progress / terminal).
         """
         async with self._lock:
+            await self._require_claim_admission()
             task = self._tasks.get(task_id)
             if task is None:
                 raise KeyError(task_id)
@@ -2279,6 +2693,7 @@ class TaskStore:
         failed: list[str] = []
         normalized_tenant = normalize_tenant_id(tenant_id) if tenant_id is not None else None
         async with self._lock:
+            await self._require_claim_admission()
             for task_id in task_ids:
                 task = self._tasks.get(task_id)
                 if task is None or task.status != TaskStatus.OPEN or not self._dependencies_satisfied(task):
@@ -2441,7 +2856,6 @@ class TaskStore:
             await self._append_jsonl(self._task_to_record(task))
             await self._append_archive(task, completed_at)
             await self._complete_parent_if_ready(task.parent_task_id)
-            await self._revive_blocked_dependents(task_id)
             await self._cascade_unblock_dependency(task_id)
         if completion is not None:
             self._audit_contract_outcome(task_id, outcome="valid")
@@ -2713,7 +3127,7 @@ class TaskStore:
         except OSError as exc:
             logger.warning("Contract audit event write failed for %s: %s", for_log(task_id), exc)
 
-    async def reopen(self, task_id: str, reason: str) -> Task:
+    async def reopen(self, task_id: str, reason: str, *, dispatch_tier: DispatchTier | None = None) -> Task:
         """Reopen a done task that failed janitor verification.
 
         Transitions DONE -> OPEN so the SAME task (same id) is re-claimed and
@@ -2724,6 +3138,7 @@ class TaskStore:
         Args:
             task_id: Task identifier.
             reason: Why the task is being reopened (e.g. failed janitor signals).
+            dispatch_tier: Explicit backend tier; omission preserves the current value.
 
         Returns:
             The updated Task.
@@ -2732,6 +3147,8 @@ class TaskStore:
             KeyError: If task_id does not exist.
             IllegalTransitionError: If the task is not in DONE status.
         """
+        if dispatch_tier is not None:
+            dispatch_tier = DispatchTier(dispatch_tier)
         async with self._lock:
             task = self._tasks.get(task_id)
             if task is None:
@@ -2742,6 +3159,13 @@ class TaskStore:
             transition_task(task, TaskStatus.OPEN, actor="task_store", reason=reason)
             reopen_count = int(task.metadata.get("janitor_reopen_count", 0) or 0) + 1
             task.metadata["janitor_reopen_count"] = reopen_count
+            if dispatch_tier is not None:
+                task.metadata["dispatch_tier_transition"] = {
+                    "old": task.dispatch_tier.value,
+                    "new": dispatch_tier.value,
+                    "reason": reason,
+                }
+                task.dispatch_tier = dispatch_tier
             task.claimed_at = None
             task.claimed_by_session = None
             task.assigned_agent = None
@@ -3591,14 +4015,15 @@ class TaskStore:
                 self._index_remove(task)
                 transition_task(task, TaskStatus.OPEN, actor="task_store", reason="force_claim")
                 task.priority = 0
+                task.claimed_by_session = None  # Clear ownership before re-indexing
                 self._index_add(task)
-            elif task.priority != 0:
-                # Already OPEN - re-index to refresh heap with priority=0.
+            elif task.priority != 0 or task.claimed_by_session is not None:
+                # Already OPEN - re-index to refresh heap/session buckets.
                 self._index_remove(task)
                 task.priority = 0
+                task.claimed_by_session = None  # Clear ownership before re-indexing
                 self._index_add(task)
             task.claimed_at = None  # Clear claim timestamp on force-claim
-            task.claimed_by_session = None  # Clear ownership on force-claim
             task.version += 1
             await self._append_jsonl(self._task_to_record(task))
             self._record_release_receipt(task, snapshot, release_path="force_claim", reason="force_claim")
@@ -3781,13 +4206,21 @@ class TaskStore:
 
     # -- agents / heartbeats ------------------------------------------------
 
-    def heartbeat(self, agent_id: str, role: str, status: Literal["starting", "working", "idle", "dead"]) -> float:
+    def heartbeat(
+        self,
+        agent_id: str,
+        role: str,
+        status: Literal["starting", "working", "idle", "dead"],
+        *,
+        tenant_id: str | None = None,
+    ) -> float:
         """Record agent heartbeat.
 
         Args:
             agent_id: Unique agent identifier.
             role: Agent's role.
             status: Agent's self-reported status.
+            tenant_id: Optional owning tenant identifier to bind onto the session.
 
         Returns:
             Server timestamp of the heartbeat.
@@ -3812,6 +4245,7 @@ class TaskStore:
                 role=role,
                 heartbeat_ts=now,
                 status=status,
+                tenant_id=tenant_id,
             )
         return now
 

@@ -205,6 +205,8 @@ if TYPE_CHECKING:
     from bernstein.core.container import ContainerConfig
     from bernstein.core.permission_mode import PermissionMode
     from bernstein.core.protocols.cluster.mesh_coordinator import MeshCoordinator
+    from bernstein.core.protocols.mcp.mcp_manager import MCPManager as _MCPManager
+    from bernstein.core.protocols.mcp.mcp_manager import MCPServerConfig
     from bernstein.core.quality.quality_gates import QualityGatesConfig
     from bernstein.core.security.sandbox import SandboxRuntime
     from bernstein.core.spawner import AgentSpawner
@@ -448,6 +450,8 @@ class Orchestrator:
         formal_verification_config: Any | None = None,
         data_class: str | None = None,
     ) -> None:
+        if config.hash_profile not in ("py-json-v1", "jcs-v2"):
+            raise ValueError(f"unknown hash_profile {config.hash_profile!r}")
         self._config = config
         self._spawner = spawner
         self._warm_pool = getattr(spawner, "_warm_pool", None)
@@ -797,7 +801,7 @@ class Orchestrator:
         # identity. Records by default (issue #2293); size is bounded by
         # BERNSTEIN_REPLAY_RETENTION over past runs rather than an on/off
         # gate.
-        self._recorder = EventJournal(run_id=run_id, sdd_dir=workdir / ".sdd")
+        self._recorder = EventJournal.resume(run_id=run_id, sdd_dir=workdir / ".sdd", hash_profile=config.hash_profile)
 
         # Last ``plan.graph`` digest appended this run (issue #3613). Empty
         # until the first normal tick records one. Held on the instance so a
@@ -1270,12 +1274,15 @@ class Orchestrator:
 
     def _current_capacity(self) -> NodeCapacity:
         """Build a NodeCapacity snapshot reflecting current agent usage."""
+        from bernstein.core.protocols.cluster.cluster import local_worker_capacity
+
         alive = sum(1 for a in self._agents.values() if a.status != "dead")
-        return NodeCapacity(
+        capacity = NodeCapacity(
             max_agents=self._config.max_agents,
             available_slots=max(0, self._config.max_agents - alive),
             active_agents=alive,
         )
+        return local_worker_capacity(self._workdir, capacity)
 
     @property
     def active_agents(self) -> dict[str, AgentSession]:
@@ -3192,27 +3199,32 @@ class Orchestrator:
         return signals_dir / name
 
     def _mark_finalization_started(self) -> None:
-        """Write the entry sentinel for demo teardown.
+        """Write the run-bound entry sentinel for teardown and ``--wait``.
 
-        Written *before* the seal/receipt so teardown can detect that
-        finalization is in progress. Without this, teardown cannot
-        distinguish "finalization hasn't started yet" from "already done"
-        from "crashed" — all three present as "no completion marker exists."
+        Written *before* ``run_completed`` and the seal/receipt so teardown and
+        ``--wait`` can detect that finalization is in progress without racing
+        the ``run_completed`` journal write or trusting a prior run's sentinel.
         """
         try:
-            self._finalization_marker(".finalizing").touch()
+            self._finalization_marker(".finalizing").write_text(
+                json.dumps({"run_id": self._run_id, "ts": time.time()}),
+                encoding="utf-8",
+            )
         except OSError as exc:
             logger.warning("failed to write .finalizing marker: %s", exc)
 
     def _mark_finalization_done(self) -> None:
-        """Write the completion sentinel for demo teardown.
+        """Write the run-bound completion sentinel for teardown and ``--wait``.
 
         Written in a finally so it appears on both success and failure.
-        A missing .finalized always means "still running", never "failed
-        silently" — that is what makes it safe to wait on.
+        A missing or mismatched ``.finalized`` always means "still running",
+        never "failed silently" — that is what makes it safe to wait on.
         """
         try:
-            self._finalization_marker(".finalized").write_text(json.dumps({"ts": time.time()}))
+            self._finalization_marker(".finalized").write_text(
+                json.dumps({"run_id": self._run_id, "ts": time.time()}),
+                encoding="utf-8",
+            )
         except OSError as exc:
             logger.warning("failed to write .finalized marker: %s", exc)
 
@@ -3283,6 +3295,9 @@ class Orchestrator:
         # longer exist.  Must happen after the server is confirmed reachable but
         # before the first tick.
         self._reconcile_claimed_tasks()
+        for stale_sentinel in (".finalizing", ".finalized"):
+            with contextlib.suppress(OSError):
+                (self._workdir / ".sdd" / "runtime" / stale_sentinel).unlink(missing_ok=True)
         self._record_run_started()
         # The owner record names the ``run_started`` row itself: recovery
         # verifies it against the journal's first event, so it is published
@@ -3511,16 +3526,17 @@ class Orchestrator:
         self._regenerate_final_retrospective(trigger_path="tick-loop-drain")
 
         self._post_bulletin("status", "run stopped")
-        self._recorder.record(
-            "run_completed",
-            run_id=self._run_id,
-            ticks=self._tick_count,
-            fingerprint=self._recorder.fingerprint(),
-            outcome=self._closure_outcome.value,
-        )
         self._mark_finalization_started()
         try:
+            self._recorder.record(
+                "run_completed",
+                run_id=self._run_id,
+                ticks=self._tick_count,
+                fingerprint=self._recorder.fingerprint(),
+                outcome=self._closure_outcome.value,
+            )
             self._record_run_quiescence()
+            self._finalize_delegation_manifest()
             self._seal_journal_into_lineage_spine()
             if self._otel_stream is not None:
                 self._otel_stream.finalize()
@@ -3532,6 +3548,20 @@ class Orchestrator:
             self._recorder.path,
             self._recorder.fingerprint()[:16] + "...",
         )
+
+    def _finalize_delegation_manifest(self) -> None:
+        """Declare the delegation tail after cleanup, before final run receipts.
+
+        A failed atomic write leaves the startup manifest incomplete; it must
+        never be presented as a complete delegation chain by the verifier.
+        """
+        try:
+            from bernstein.core.identity.delegation import default_ledger
+
+            sdd_dir = self._workdir / ".sdd"
+            default_ledger(sdd_dir / "audit").finalize_manifest(sdd_dir, self._run_id)
+        except Exception as exc:
+            logger.warning("Delegation manifest not finalized for run %s: %s", self._run_id, sanitize_log(str(exc)))
 
     def _record_run_quiescence(self) -> None:
         """Record whether every process the run started had exited.
@@ -3658,7 +3688,9 @@ class Orchestrator:
         try:
             from bernstein.core.replay.run_receipt import write_run_receipt_if_configured
 
-            receipt_path = write_run_receipt_if_configured(self._run_id, self._workdir / ".sdd")
+            receipt_path = write_run_receipt_if_configured(
+                self._run_id, self._workdir / ".sdd", hash_profile=self._recorder.hash_profile
+            )
         except Exception as exc:
             logger.warning("Failed to write run receipt: %s", sanitize_log(str(exc)))
         else:
@@ -4393,6 +4425,7 @@ class Orchestrator:
             session_id=session.id if session is not None else None,
             role_model_policy=getattr(self._spawner, "role_model_policy", None),
             run_pinned_model=getattr(self._spawner, "default_model", None),
+            default_adapter_name=getattr(self._spawner, "default_adapter_name", None),
         )
 
     def _handle_anomaly_signal(self, signal: object) -> None:
@@ -4525,7 +4558,8 @@ class Orchestrator:
         """
         from bernstein.core.cost.cost import read_tokens_sidecar_totals  # local: avoid import cycle
 
-        any_change = False
+        budget_changed = False
+        new_sidecar_account = False
         for session in self._agents.values():
             if session.status == "dead":
                 continue
@@ -4535,7 +4569,8 @@ class Orchestrator:
             # the orchestrator root (never inside a per-task worktree).
             sidecar_path = self._workdir / ".sdd" / "runtime" / f"{session.id}.tokens"
             sidecar_in, sidecar_out = read_tokens_sidecar_totals(sidecar_path)
-            if sidecar_in > 0 or sidecar_out > 0:
+            runner_sidecar = sidecar_in > 0 or sidecar_out > 0
+            if runner_sidecar:
                 total_in, total_out = sidecar_in, sidecar_out
                 token_source = str(sidecar_path)
             elif session.tokens_used > 0:
@@ -4558,6 +4593,8 @@ class Orchestrator:
             # Issue #1320: tag the call with the session's role so the
             # ledger can attribute spend by role without an extra lookup.
             role_label = getattr(session, "role", "") or ""
+            if runner_sidecar and not self._cost_tracker.has_runner_sidecar_account(session.id):
+                new_sidecar_account = True
             delta_cost = self._cost_tracker.record_cumulative(
                 agent_id=session.id,
                 task_id=task_id,
@@ -4565,9 +4602,11 @@ class Orchestrator:
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
                 role=role_label,
+                cost_tags={"model_call_id": session.model_call_id} if session.model_call_id else None,
+                runner_sidecar=runner_sidecar,
             )
             if delta_cost > 0:
-                any_change = True
+                budget_changed = True
 
             if (
                 self._config.max_cost_per_agent > 0
@@ -4575,15 +4614,19 @@ class Orchestrator:
                 and self._cost_tracker.spent_for_agent(session.id) >= self._config.max_cost_per_agent
             ):
                 self._kill_agent_for_cost_cap(session)
-                any_change = True
+                budget_changed = True
 
-        if not any_change:
+        # A legacy snapshot may already include the observed tokens. Save its
+        # stream identity without reporting a budget change that never happened.
+        if not budget_changed and not new_sidecar_account:
             return
 
         try:
             self._cost_tracker.save(self._workdir / ".sdd")
         except OSError as exc:
             logger.warning("Failed to persist live cost tracker: %s", exc)
+        if not budget_changed:
+            return
         status = self._cost_tracker.status()
         self._post_bulletin(
             "status",
@@ -6226,6 +6269,10 @@ class Orchestrator:
                 endpoint_base_url=session.endpoint_base_url,
                 endpoint_profile_name=session.endpoint_profile_name,
             )
+            # Existing artifact events become signed, hop-scoped Trust Record
+            # references. These are evidence pointers, never admission inputs.
+            for reference in session.agent_manifest_references:
+                self._recorder.record("artifact_produced", agent_id=session.id, **reference)
             # Issue #3375: pin the declared context files the spawner resolved
             # for this session at their content addresses. Recorded only when
             # the tasks declared something, so undeclared runs journal exactly
@@ -6807,6 +6854,25 @@ def _stand_down_watchdog(workdir: Path, reason: str) -> None:
         marker.write_text(reason)
 
 
+def _start_mcp_manager(
+    configs: list[MCPServerConfig], *, signing_mode: Any, audit_enabled: bool, workdir: Path
+) -> _MCPManager:
+    """Start MCP only after enabled auditing has been successfully initialized."""
+    from bernstein.core.mcp_manager import MCPManager, _resolve_signing_mode
+
+    chain = None
+    if audit_enabled and _resolve_signing_mode(mode=signing_mode) != "off":
+        try:
+            from bernstein.core.security.audit_chain import AuditChainStore
+
+            chain = AuditChainStore(workdir / ".sdd" / "audit")
+        except Exception:
+            raise RuntimeError("MCP audit initialization failed") from None
+    manager = MCPManager(configs, signing_mode=signing_mode, audit_chain=chain)
+    manager.start_all()
+    return manager
+
+
 if __name__ == "__main__":
     import argparse
     import sys
@@ -6814,7 +6880,7 @@ if __name__ == "__main__":
     from pathlib import Path
 
     from bernstein.adapters.registry import get_adapter
-    from bernstein.core.seed import SeedConfig, parse_seed
+    from bernstein.core.seed import SeedConfig, SeedError, parse_seed
     from bernstein.core.spawner import AgentSpawner
 
     parser = argparse.ArgumentParser()
@@ -6849,21 +6915,6 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    print(f"[SPAWNER-DEBUG] orchestrator __main__: parsed CLI args={vars(args)!r}", file=sys.stderr, flush=True)
-    print(
-        f"[SPAWNER-DEBUG] orchestrator __main__: BERNSTEIN_SEED_PATH env var="
-        f"{os.environ.get('BERNSTEIN_SEED_PATH', '<unset>')!r}",
-        file=sys.stderr,
-        flush=True,
-    )
-    print(
-        f"[SPAWNER-DEBUG] orchestrator __main__: BERNSTEIN_ADAPTER env var="
-        f"{os.environ.get('BERNSTEIN_ADAPTER', '<unset>')!r}, BERNSTEIN_MODEL env var="
-        f"{os.environ.get('BERNSTEIN_MODEL', '<unset>')!r}",
-        file=sys.stderr,
-        flush=True,
-    )
-
     workdir = Path.cwd()
 
     # Configure logging so errors are visible in spawner.log (stdout/stderr)
@@ -6889,6 +6940,10 @@ if __name__ == "__main__":
                 ),
             ],
         )
+
+    from bernstein.core.observability.log_redact import install_pii_filter
+
+    install_pii_filter()
 
     # Apply deterministic random seed if requested via env var.
     _deterministic_seed_env = os.environ.get("BERNSTEIN_DETERMINISTIC_SEED", "").strip()
@@ -6929,7 +6984,6 @@ if __name__ == "__main__":
             )
         except ReplayRecordingMissingError as exc:
             logger.error("FATAL: %s", exc)
-            print(f"[FATAL] {exc}", file=sys.stderr, flush=True)
             sys.exit(1)
         set_active_store(_det_store)
         logger.info(
@@ -6945,7 +6999,6 @@ if __name__ == "__main__":
         # the real store is set after the orchestrator assigns its run_id below.
         pass  # store will be set after orchestrator is instantiated
 
-    print("[SPAWNER-DEBUG] orchestrator __main__: entering top-level try block", file=sys.stderr, flush=True)
     try:
         # Try to load adapter from seed if available
         adapter_name = args.adapter
@@ -6958,11 +7011,6 @@ if __name__ == "__main__":
         )
         seed: SeedConfig | None = None
         if seed_path.exists():
-            print(
-                f"[SPAWNER-DEBUG] orchestrator __main__: seed file exists at {seed_path}, attempting parse_seed()",
-                file=sys.stderr,
-                flush=True,
-            )
             try:
                 seed = parse_seed(seed_path)
                 # An explicit --adapter / BERNSTEIN_ADAPTER wins over the
@@ -6971,50 +7019,18 @@ if __name__ == "__main__":
                 # (which exports BERNSTEIN_ADAPTER=mock) is silently overridden
                 # by the seed default and spawns real Claude agents.
                 adapter_name = _resolve_spawner_adapter_name(args.adapter, getattr(seed, "cli", None))
-                _seed_role_model_policy = getattr(seed, "role_model_policy", None)
-                if not _seed_role_model_policy:
-                    print(
-                        "[SPAWNER-DEBUG] orchestrator __main__: role_model_policy is None/empty "
-                        f"after seed parse (seed_path={seed_path})",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                else:
-                    print(
-                        "[SPAWNER-DEBUG] orchestrator __main__: parsed role_model_policy="
-                        f"{json.dumps(_seed_role_model_policy, default=str)}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                print(
-                    "[SPAWNER-DEBUG] orchestrator __main__: seed parse SUCCESS - cli="
-                    f"{getattr(seed, 'cli', None)!r}, top-level model="
-                    f"{getattr(seed, 'model', None)!r}",
-                    file=sys.stderr,
-                    flush=True,
-                )
                 logger.info(
-                    "orchestrator __main__: parsed seed from %s (cli=%s, model=%s, role_model_policy=%s)",
-                    seed_path,
+                    "Parsed seed adapter configuration: cli=%s model=%s has_role_model_policy=%s",
                     getattr(seed, "cli", None),
                     getattr(seed, "model", None),
-                    getattr(seed, "role_model_policy", None),
+                    bool(getattr(seed, "role_model_policy", None)),
                 )
+            except SeedError as exc:
+                logger.error("Invalid seed configuration: error_type=%s", type(exc).__name__)
+                _stand_down_watchdog(workdir, "invalid-seed-configuration")
+                sys.exit(1)
             except Exception as exc:
-                print(
-                    f"[SPAWNER-DEBUG] orchestrator __main__: seed parse FAILED for {seed_path}: "
-                    f"{exc!r}\n{traceback.format_exc()}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                logger.warning("Failed to parse seed for adapter config: %s", exc)
-        else:
-            print(
-                f"[SPAWNER-DEBUG] orchestrator __main__: seed file does NOT exist at {seed_path} "
-                "- role_model_policy and model will be unset from seed",
-                file=sys.stderr,
-                flush=True,
-            )
+                logger.warning("Failed to parse seed for adapter config: error_type=%s", type(exc).__name__)
 
         if not adapter_name:
             # Name --cli, not --adapter. --adapter is this module's own argparse
@@ -7033,14 +7049,6 @@ if __name__ == "__main__":
         # so child-task spawns can coerce Claude tier names for non-Claude
         # adapters instead of passing them through literally.
         run_model: str | None = args.model or (getattr(seed, "model", None) if seed else None)
-        print(
-            f"[SPAWNER-DEBUG] orchestrator __main__: resolved run_model={run_model!r} "
-            f"(args.model={args.model!r}, seed.model="
-            f"{getattr(seed, 'model', None) if seed else '<no seed>'!r})",
-            file=sys.stderr,
-            flush=True,
-        )
-
         if adapter_name == "auto":
             # Auto mode: default to Claude Code (primary), others used via routing
             adapter_inst = get_adapter("claude")
@@ -7118,6 +7126,20 @@ if __name__ == "__main__":
             if mcp_config:
                 logger.info("Loaded MCP config with %d server(s)", len(mcp_config.get("mcpServers", {})))
 
+        # Resolve compliance config: env var > run_config > seed config
+        compliance_config = None
+        compliance_preset_env = os.environ.get("BERNSTEIN_COMPLIANCE")
+        if compliance_preset_env:
+            from bernstein.core.compliance import ComplianceConfig, CompliancePreset
+
+            compliance_config = ComplianceConfig.from_preset(CompliancePreset(compliance_preset_env.lower()))
+        elif seed and seed.compliance:
+            compliance_config = seed.compliance
+        else:
+            from bernstein.core.compliance import load_compliance_config
+
+            compliance_config = load_compliance_config(workdir / ".sdd")
+
         # Initialize MCPManager from seed mcp_servers config
         from bernstein.core.mcp_manager import MCPManager, parse_server_configs
 
@@ -7130,11 +7152,13 @@ if __name__ == "__main__":
                 # BERNSTEIN_MCP_SIGNING_MODE env-var still wins inside
                 # MCPManager - see _resolve_signing_mode.
                 signing_mode = getattr(seed, "mcp_signing_mode", "warn")
-                mcp_manager = MCPManager(
+                mcp_manager = _start_mcp_manager(
                     mcp_server_configs,
                     signing_mode=signing_mode,
+                    workdir=workdir,
+                    audit_enabled=os.environ.get("BERNSTEIN_AUDIT") == "1"
+                    or bool(compliance_config and compliance_config.audit_logging),
                 )
-                mcp_manager.start_all()
                 logger.info(
                     "MCPManager started %d server(s) with signing_mode=%s: %s",
                     len(mcp_server_configs),
@@ -7389,17 +7413,6 @@ if __name__ == "__main__":
             ),
         )
 
-        _spawner_role_model_policy = seed.role_model_policy if seed else None
-        _spawner_policy_repr = (
-            json.dumps(_spawner_role_model_policy, default=str) if _spawner_role_model_policy else "<None/empty>"
-        )
-        print(
-            "[SPAWNER-DEBUG] orchestrator __main__: constructing AgentSpawner with "
-            f"role_model_policy={_spawner_policy_repr}, "
-            f"default_model={run_model!r}, adapter={adapter_inst!r}",
-            file=sys.stderr,
-            flush=True,
-        )
         spawner = AgentSpawner(
             adapter=adapter_inst,
             templates_dir=get_templates_dir(workdir) / "roles",
@@ -7468,20 +7481,6 @@ if __name__ == "__main__":
         # Env var override for workflow mode
         workflow_mode = os.environ.get("BERNSTEIN_WORKFLOW", workflow_mode or "") or None
 
-        # Resolve compliance config: env var > run_config > seed config
-        compliance_config = None
-        compliance_preset_env = os.environ.get("BERNSTEIN_COMPLIANCE")
-        if compliance_preset_env:
-            from bernstein.core.compliance import ComplianceConfig, CompliancePreset
-
-            compliance_config = ComplianceConfig.from_preset(CompliancePreset(compliance_preset_env.lower()))
-        elif seed and seed.compliance:
-            compliance_config = seed.compliance
-        else:
-            from bernstein.core.compliance import load_compliance_config
-
-            compliance_config = load_compliance_config(workdir / ".sdd")
-
         # Compliance can force governed workflow mode
         if compliance_config and compliance_config.governed_workflow and not workflow_mode:
             workflow_mode = "governed"
@@ -7519,6 +7518,8 @@ if __name__ == "__main__":
                 # Carried through the env override too: dropping the pins here
                 # would leave a MESH node folding nothing from its peers (#2997).
                 gossip_peer_keys=(cluster_cfg.gossip_peer_keys if cluster_cfg else ()),
+                shards=(cluster_cfg.shards if cluster_cfg else ()),
+                shard_vnodes=(cluster_cfg.shard_vnodes if cluster_cfg else 128),
             )
 
         # Topology branch (#2558): MESH starts a leaderless coordinator instead
@@ -7534,6 +7535,7 @@ if __name__ == "__main__":
 
         config = OrchestratorConfig(
             server_url=server_url,
+            hash_profile=seed.hash_profile if seed else "py-json-v1",
             max_agents=seed.max_agents if seed else 6,
             budget_usd=budget_usd,
             dry_run=dry_run,
@@ -7649,14 +7651,11 @@ if __name__ == "__main__":
                 _teardown_docker_sandbox()
                 if mcp_manager is not None:
                     mcp_manager.stop_all()
-    except Exception:
-        _crash_tb = traceback.format_exc()
-        print(
-            f"[SPAWNER-DEBUG] orchestrator __main__: FATAL uncaught exception:\n{_crash_tb}",
-            file=sys.stderr,
-            flush=True,
-        )
-        logger.exception("Orchestrator crashed")
+    except Exception as exc:
+        from bernstein.core.observability.log_redact import redact_sensitive_text
+
+        _crash_tb = redact_sensitive_text(traceback.format_exc())
+        logger.error("Orchestrator crashed: error_type=%s", type(exc).__name__)
         _failed_orchestrator = locals().get("orchestrator")
         if isinstance(_failed_orchestrator, Orchestrator):
             _failed_orchestrator._closure_outcome = RunClosureOutcome.FAILED
@@ -7669,17 +7668,9 @@ if __name__ == "__main__":
                 _crash_fh.write(f"\n=== spawner crash at {datetime.now(UTC).isoformat()} ===\n")
                 _crash_fh.write(_crash_tb)
                 _crash_fh.write("\n")
-            print(
-                f"[SPAWNER-DEBUG] orchestrator __main__: crash traceback appended to {_crash_log_path}",
-                file=sys.stderr,
-                flush=True,
-            )
-        except Exception as _log_exc:  # pragma: no cover - crash logging must never itself crash the reporting path
-            print(
-                f"[SPAWNER-DEBUG] orchestrator __main__: FAILED to write spawner_crash.log: {_log_exc!r}",
-                file=sys.stderr,
-                flush=True,
-            )
+            logger.error("Crash traceback appended to %s", _crash_log_path)
+        except Exception as log_exc:  # pragma: no cover - best-effort crash reporting
+            logger.error("Could not write spawner_crash.log: error_type=%s", type(log_exc).__name__)
         sys.exit(1)
 # ---------------------------------------------------------------------------
 # Meta-messages for orchestrator nudges (T567)

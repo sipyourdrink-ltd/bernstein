@@ -1,11 +1,10 @@
 # Sandbox backends
 
-Bernstein isolates every spawned agent in a sandbox so multiple agents
-running against the same repository cannot stomp on each other's
-files, processes, or secrets. Historically the only sandbox type was
-a local git worktree. The choice of sandbox is now pluggable - agents
-can run inside worktrees, Docker containers, E2B microVMs, Modal
-sandboxes, or any backend a plugin author registers.
+Bernstein gives coding agents separate workspaces by default. The
+selected backend determines which files, processes and network resources
+an agent can access. The default Git worktree shares the host. Use it
+for trusted code. Other options include Docker containers, E2B microVMs,
+Modal sandboxes and registered plugins.
 
 This document covers:
 
@@ -115,6 +114,23 @@ Object-store mount entries (`S3Mount`, `GCSMount`, `AzureBlobMount`,
   only `modal` exposes GPU today.
 - **Supported exec semantics.** Every first-party backend handles
   argv-based exec with exit-code, stdout, and stderr capture.
+
+### What a `worktree` session can see
+
+A local worktree separates checked-out files. The session's `read`,
+`write` and `ls` methods and the `cwd` argument to `exec` resolve paths
+under the worktree root. These checks apply to the arguments of those
+methods.
+
+`WorktreeSandboxSession.exec` starts a host subprocess with the caller's
+permissions. It inherits the process environment and applies manifest
+and call-specific overrides. The subprocess can use the host filesystem
+and network wherever the operating system permits. The worktree backend
+ignores cloud artifact mounts and does not advertise `SCOPED_MOUNT`.
+
+For jobs that require a read-only directory or isolation from host
+secrets, choose an execution environment that enforces those limits.
+Check its mounts, environment and network settings before starting work.
 
 ### What a `docker` session can see
 
@@ -542,6 +558,35 @@ Third-party backends must:
    `TYPE_CHECKING`) so importing the backend module never crashes on
    a missing SDK.
 
+### Optional removal contract
+
+`bernstein.core.sandbox.SandboxRemovalBackend` is a separate,
+runtime-checkable protocol. Its async methods are
+`reattach_for_removal(session_id: str, *, evidence: Mapping[str, str]) -> SandboxReattachResult`
+and `destroy_for_removal(session: SandboxSession, *, evidence: Mapping[str, str]) -> SandboxRemovalResult`.
+Required methods, capabilities and conformance remain unchanged; without
+this extension a backend is unavailable for removal.
+
+Sessions may supply `removal_evidence: Mapping[str, str] | None` (default
+`None`): backend-specific, non-secret identity evidence, copied into create-event
+`details["removal_evidence"]` when present. Legacy records omit it; no migration.
+The spawner validates and copies a mapping with string keys and values. Invalid
+evidence is omitted with a warning; the create event is still emitted and sandbox
+execution and teardown continue normally. The removal protocol, status enums and
+result classes are also available directly from `bernstein.core.sandbox`.
+
+`SandboxReattachStatus` values are `attached`, `unsupported`, `not_found`,
+`identity_mismatch`, `error`. Only `attached` requires and permits a session;
+the backend must verify it matches both the requested id and evidence.
+`SandboxRemovalStatus` values are `removed`, `not_found`, `identity_mismatch`,
+`error`. Only `removed` confirms removal; absence is not confirmation.
+The frozen results default `detail` to `""` and reattachment `session` to `None`;
+invalid statuses and status/handle combinations are rejected. Backends must
+reject malformed evidence and recheck identity before removal. Invalid results
+and exceptions must expose no removable handle or confirmation. Reattachment
+must never provision a resource or fall back to `create` or `resume(snapshot_id)`.
+Provider implementations and removal execution are separate follow-up work.
+
 ## Integration
 
 - `SandboxBackend` / `SandboxSession` / `SandboxCapability` /
@@ -603,7 +648,31 @@ can mislead it; a `sandbox.session_destroy` appended by someone without the
 audit key would hide a real leak from the listing. Run `bernstein audit verify`
 before a listing drives a removal; it rejects such a record. Removing a leaked
 session is left to the backend's own tooling (for example `docker rm`) after
-checking it holds nothing you need.
+checking it holds nothing you need. For a combined worktree/sandbox inventory
+use `bernstein sandbox sweep` (alias of `worktrees sweep`). Sandbox lanes are
+report-only (removal: #6571): sweep never stops or removes their containers.
+Only worktrees support gated removal; apply rechecks the worktree plan under
+the GC lock, verifies the audit chain and journals removal with task ids. See
+the [task-terminal lane workflow](../operations/worktrees.md#task-terminal-lane-sweep)
+for worktree removal approvals and read-only sandbox disk measurement.
+
+The separate Python API `prepare_sandbox_removal_proposal(workdir,
+sandbox_session_id, create_hmac=...)` prepares read-only evidence for one
+leaked lifetime. It requires `AuditLog.verify_detailed(include_events=True).ok`
+and projects records from the same immutable segment bytes verified by that
+call, without a second journal read. A damaged chain or unreadable archived
+segment refuses the proposal with its reason.
+Acknowledged tears also refuse preparation: acknowledgement does not
+authenticate records from damaged spans.
+It reuses the listing's lifetime pairing and strict task-log replay, including
+`LANE_FINISHED_STATUSES`, so a reopened task or torn task-log line cannot
+produce a proposal. Excluded, superseded, missing and ambiguous selections
+are refused. Supply the create record's HMAC to distinguish reused session
+ids. The immutable proposal binds that HMAC, backend, sandbox session id,
+agent session id and owning task ids. It makes no backend call, grants no
+removal approval and writes no journal. It describes the state at preparation;
+later removal still needs its own approval and fresh checks. The advisory
+`sandbox leaks` command retains its existing output, cost and exit codes.
 
 ## Observability
 

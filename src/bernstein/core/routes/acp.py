@@ -22,7 +22,6 @@ from pydantic import BaseModel, Field
 
 from bernstein.core.security.auth_middleware import enforce_agent_task_scope_for_ids
 from bernstein.core.server import TaskCreate, TaskStore
-from bernstein.core.tenanting import request_tenant_id
 
 if TYPE_CHECKING:
     from bernstein.core.acp import ACPHandler
@@ -175,11 +174,20 @@ async def create_acp_run(body: ACPRunCreateRequest, request: Request) -> ACPRunR
     if body.agent_id != "bernstein":
         raise HTTPException(status_code=400, detail=f"Unknown ACP agent '{body.agent_id}'")
 
+    from bernstein.core.security.tenant_gate import resolve_request_effective_tenant
+
+    try:
+        effective_tenant = resolve_request_effective_tenant(request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+
     store = _get_store(request)
     handler = _get_acp_handler(request)
 
     # Create ACP run
-    run = handler.create_run(input_text=body.input, role=body.role)
+    run = handler.create_run(input_text=body.input, role=body.role, tenant_id=effective_tenant)
 
     # Create linked Bernstein task
     bernstein_task = await store.create(
@@ -187,7 +195,7 @@ async def create_acp_run(body: ACPRunCreateRequest, request: Request) -> ACPRunR
             title=f"[ACP] {body.input[:80]}",
             description=body.input,
             role=body.role,
-            tenant_id=request_tenant_id(request),
+            tenant_id=effective_tenant,
         )
     )
     handler.link_bernstein_task(run.id, bernstein_task.id)

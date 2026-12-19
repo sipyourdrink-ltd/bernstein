@@ -21,6 +21,8 @@ home screen.
 
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -50,6 +52,9 @@ def mount(app: FastAPI) -> None:
         raise RuntimeError(
             f"GUI static assets not found at {STATIC_DIR}. Build them with: `cd web && npm install && npm run build`"
         )
+    if getattr(app.state, "_bernstein_gui_mounted", False):
+        return
+    app.state._bernstein_gui_mounted = True
 
     # Bidirectional parity: register on BOTH the root app AND under /api/v1/.
     # AUDIT-126's ``test_every_v1_route_has_root_counterpart`` asserts every
@@ -77,6 +82,8 @@ def mount(app: FastAPI) -> None:
                     "version": _package_version(),
                     "commit": _git_sha(),
                     "build_time": _build_time(),
+                    "runner_active": _is_runner_active(app),
+                    "readonly": bool(getattr(app.state, "readonly", False)),
                 },
             )
 
@@ -94,12 +101,6 @@ def mount(app: FastAPI) -> None:
     # ------------------------------------------------------------------
 
     manifest_payload = pwa.build_manifest()
-
-    # Pre-render icons once at mount time - small (a few KB) and the
-    # generator is deterministic, so caching the bytes here is a wash
-    # vs. a disk read.
-    icon_192 = pwa.render_icon_png(192)
-    icon_512 = pwa.render_icon_png(512)
 
     # The closure-defined handlers are registered with FastAPI via the
     # ``@app.get`` decorator; pyright cannot see that traversal so it flags
@@ -137,13 +138,26 @@ def mount(app: FastAPI) -> None:
     def pwa_offline() -> HTMLResponse:  # pyright: ignore[reportUnusedFunction]
         return HTMLResponse(content=pwa.OFFLINE_HTML)
 
-    @app.get("/ui/icon-192.png", include_in_schema=False)
-    def pwa_icon_192() -> Response:  # pyright: ignore[reportUnusedFunction]
-        return Response(content=icon_192, media_type="image/png")
+    # App icons. Vite copies them from web/public into the bundle root, which
+    # the /ui/assets mount above does not cover, so each gets an explicit
+    # route registered before the SPA catch-all below would answer it with
+    # index.html. /favicon.ico is the path browsers probe on their own.
+    def _icon_route(path: str, file: Path, media_type: str) -> None:
+        @app.get(path, include_in_schema=False, response_class=FileResponse)
+        def pwa_icon() -> FileResponse:  # pyright: ignore[reportUnusedFunction]
+            return FileResponse(file, media_type=media_type)
 
-    @app.get("/ui/icon-512.png", include_in_schema=False)
-    def pwa_icon_512() -> Response:  # pyright: ignore[reportUnusedFunction]
-        return Response(content=icon_512, media_type="image/png")
+    for icon_name, icon_media_type in pwa.ICON_FILES.items():
+        icon_file = STATIC_DIR / icon_name
+        if icon_file.is_file():
+            _icon_route(f"/ui/{icon_name}", icon_file, icon_media_type)
+
+    # Cached manifests still name the original sizes. Keep the former
+    # 192px icon because the new 180px touch icon is too small.
+    _icon_route("/ui/icon-192.png", STATIC_DIR / "icon-192.png", "image/png")
+    _icon_route("/ui/icon-512.png", STATIC_DIR / "favicon-512.png", "image/png")
+    if (STATIC_DIR / "favicon.ico").is_file():
+        _icon_route("/favicon.ico", STATIC_DIR / "favicon.ico", pwa.ICON_FILES["favicon.ico"])
 
     @app.get("/ui", include_in_schema=False, response_class=FileResponse)
     @app.get("/ui/{full_path:path}", include_in_schema=False, response_class=FileResponse)
@@ -164,18 +178,36 @@ def _package_version() -> str:
         return "dev"
 
 
+_COMMIT_RE = re.compile(r"[0-9a-f]{7,40}")
+
+
 def _git_sha() -> str:
+    """Commit of the running build, or ``"unknown"``.
+
+    ``BERNSTEIN_BUILD_SHA`` wins: container images and wheels carry no ``.git``,
+    so the build stamps the commit there. Otherwise ask git, but only when this
+    package sits in a Bernstein source checkout (``<root>/src/bernstein``); an
+    installed wheel's ``parents[3]`` is a site-packages ancestor that may belong
+    to an unrelated repository, whose HEAD is not this build.
+    """
+    stamped = os.environ.get("BERNSTEIN_BUILD_SHA", "").strip().lower()
+    if _COMMIT_RE.fullmatch(stamped):
+        return stamped
+    root = Path(__file__).resolve().parents[3]
+    if not (root / "src" / "bernstein").is_dir():
+        return "unknown"
     try:
         import subprocess
 
-        return subprocess.check_output(
+        sha = subprocess.check_output(
             ["git", "rev-parse", "HEAD"],
-            cwd=Path(__file__).resolve().parents[3],
+            cwd=root,
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
     except Exception:
         return "unknown"
+    return sha if _COMMIT_RE.fullmatch(sha) else "unknown"
 
 
 def _build_time() -> str:
@@ -185,3 +217,42 @@ def _build_time() -> str:
     import datetime as _dt
 
     return _dt.datetime.fromtimestamp(marker.stat().st_mtime).isoformat(timespec="seconds")
+
+
+def _read_pid_file(path: Path) -> int | None:
+    """Read an integer PID from *path*, returning None if absent or malformed."""
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        return int(raw) if raw else None
+    except (OSError, ValueError):
+        return None
+
+
+def _is_pid_alive(pid: int | None) -> bool:
+    """Return True when *pid* corresponds to a running process."""
+    if pid is None or pid <= 0:
+        return False
+    try:
+        from bernstein.core.config.platform_compat import process_alive
+    except ImportError:  # pragma: no cover - minimal GUI wheel without core
+        import os
+
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    return process_alive(pid)
+
+
+def _is_runner_active(app: FastAPI) -> bool:
+    """Return True when an active task runner is attached to *app*."""
+    explicit = getattr(app.state, "runner_active", None)
+    if isinstance(explicit, bool):
+        return explicit
+    sdd_dir = getattr(app.state, "sdd_dir", None)
+    if not isinstance(sdd_dir, Path):
+        return False
+    return _is_pid_alive(_read_pid_file(sdd_dir / "runtime" / "spawner.pid"))

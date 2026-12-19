@@ -14,6 +14,7 @@ import fnmatch
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -39,10 +40,13 @@ from bernstein.core.models import (
     TriggerFireRecord,
     TriggerTaskTemplate,
 )
+from bernstein.core.security.declaration_quarantine import DeclarationQuarantineEntry, declaration_id
+from bernstein.core.security.redactor import redact_text
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from bernstein.core.security.declaration_quarantine import DeclarationQuarantineStore
     from bernstein.core.task_store import TaskStore
 
 _FIRE_LOG_FILENAME = "fire_log.jsonl"
@@ -81,11 +85,18 @@ def _parse_task_template(raw: dict[str, Any]) -> TriggerTaskTemplate:
     )
 
 
-def load_trigger_configs(path: Path) -> list[TriggerConfig]:
+def load_trigger_configs(
+    path: Path,
+    *,
+    quarantine_store: DeclarationQuarantineStore | None = None,
+    quarantined_sources: dict[str | None, str] | None = None,
+) -> list[TriggerConfig]:
     """Load trigger rules from a YAML config file.
 
     Args:
         path: Path to ``triggers.yaml``.
+        quarantine_store: Persist named declaration failures in runtime callers.
+        quarantined_sources: Collect enabled quarantined rules for direct task gating.
 
     Returns:
         List of parsed TriggerConfig objects.
@@ -94,8 +105,6 @@ def load_trigger_configs(path: Path) -> list[TriggerConfig]:
         FileNotFoundError: If the config file does not exist.
         ValueError: If the config is malformed.
     """
-    if not path.exists():
-        raise FileNotFoundError(f"Trigger config not found: {path}")
     try:
         with path.open() as f:
             data = yaml.safe_load(f)
@@ -105,20 +114,22 @@ def load_trigger_configs(path: Path) -> list[TriggerConfig]:
     if not isinstance(data, dict) or "triggers" not in data:
         raise ValueError("Trigger config must have a top-level 'triggers' key")
 
+    if not isinstance(data["triggers"], list):
+        raise ValueError("Trigger config 'triggers' must be a list")
+
+    origin = str(path.resolve())
+    disabled = {entry.declaration_id for entry in quarantine_store.load()} if quarantine_store is not None else set()
     configs: list[TriggerConfig] = []
     for raw in data["triggers"]:
-        if not isinstance(raw, dict) or "name" not in raw or "source" not in raw:
-            logger.warning("Skipping malformed trigger entry: %r", raw)
+        if not isinstance(raw, dict) or not isinstance(raw.get("name"), str) or not raw["name"]:
+            logger.warning("Skipping trigger entry without a usable name")
             continue
-        # Presence is not type. Both fields are load-bearing: name is joined
-        # into the dedup key, where a non-string raises, and source is only
-        # ever compared against string literals, so a non-string one loads
-        # clean and is silently inert.
-        if not isinstance(raw["name"], str) or not raw["name"]:
-            logger.warning("Skipping trigger entry with a non-string or empty name: %r", raw["name"])
-            continue
-        if not isinstance(raw["source"], str) or not raw["source"]:
-            logger.warning("Skipping trigger %r: source must be a non-empty string, got %r", raw["name"], raw["source"])
+        name = raw["name"]
+        entry_id = declaration_id("routine", name, origin, None)
+        source = raw.get("source")
+        if entry_id in disabled:
+            if quarantined_sources is not None and raw.get("enabled", True):
+                quarantined_sources[source if isinstance(source, str) and source else None] = name
             continue
         # TriggerConfig.schedule is str | None, but YAML hands back whatever was
         # written: `schedule: 30` unquoted arrives as an int and used to be
@@ -127,7 +138,7 @@ def load_trigger_configs(path: Path) -> list[TriggerConfig]:
         # the truth. Syntax is still the evaluator's business - validating it
         # needs croniter, which is optional.
         schedule = raw.get("schedule")
-        if raw["source"] == "cron":
+        if source == "cron":
             if schedule is not None and not isinstance(schedule, str):
                 logger.warning(
                     "Cron trigger %r has a %s schedule, not a string; it will never fire",
@@ -138,19 +149,49 @@ def load_trigger_configs(path: Path) -> list[TriggerConfig]:
             elif not schedule:
                 # The evaluator skips these on a falsy check every tick, silently.
                 logger.warning("Cron trigger %r has no usable schedule and will never fire", raw["name"])
-        task_raw = raw.get("task", {})
-        configs.append(
-            TriggerConfig(
-                name=raw["name"],
-                source=raw["source"],
+        try:
+            if not isinstance(source, str) or not source:
+                raise ValueError("source must be a non-empty string")
+            config = TriggerConfig(
+                name=name,
+                source=source,
                 enabled=raw.get("enabled", True),
                 filters=dict(raw.get("filters", {})),
                 conditions=dict(raw.get("conditions", {})),
-                task=_parse_task_template(task_raw),
+                task=_parse_task_template(raw.get("task", {})),
                 schedule=schedule,
             )
-        )
-    return configs
+        except (AttributeError, OverflowError, TypeError, ValueError) as exc:
+            reason, _ = redact_text(str(exc))
+            logger.warning("Skipping trigger %r: %s", name, reason)
+            if quarantine_store is not None:
+                disabled.add(entry_id)
+                if quarantined_sources is not None and raw.get("enabled", True):
+                    quarantined_sources[source if isinstance(source, str) and source else None] = name
+                try:
+                    quarantine_store.record_failure(
+                        DeclarationQuarantineEntry(
+                            declaration_id=entry_id,
+                            kind="routine",
+                            source_name=name,
+                            origin=origin,
+                            skill_name=None,
+                            reason=reason,
+                            error_type=type(exc).__name__,
+                            at=time.time(),
+                        )
+                    )
+                except Exception:
+                    logger.exception("Could not persist quarantine for trigger %r", name)
+            continue
+        configs.append(config)
+    active = []
+    for config in configs:
+        if declaration_id("routine", config.name, origin, None) not in disabled:
+            active.append(config)
+        elif quarantined_sources is not None and config.enabled:
+            quarantined_sources[config.source] = config.name
+    return active
 
 
 # ---------------------------------------------------------------------------
@@ -185,19 +226,30 @@ def _glob_match_any(patterns: list[str], values: list[str]) -> bool:
     return any(_glob_match(p, v) for p in patterns for v in values)
 
 
-def _matches_filter(event: TriggerEvent, trigger: TriggerConfig) -> bool:
-    """Evaluate whether a TriggerEvent passes a trigger's filters."""
-    filters = trigger.filters
+def _str_list_filter(filters: dict[str, Any], key: str, default: list[str] | None = None) -> list[str]:
+    """Return a validated ``list[str]`` filter entry or raise ``ValueError``."""
+    raw = filters.get(key, default if default is not None else [])
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError(f"Trigger filter {key!r} must be a list of strings")
+    return raw
 
-    # Sender exclusion (applies to all sources)
-    exclude_senders = filters.get("exclude_senders", []) + _DEFAULT_EXCLUDE_SENDERS
-    if event.sender and event.sender in exclude_senders:
-        logger.debug("Trigger %s: sender %r excluded", trigger.name, event.sender)
-        return False
 
+def _matches_source_filter(
+    event: TriggerEvent,
+    trigger: TriggerConfig,
+    *,
+    include_default_exclusions: bool = True,
+) -> bool:
+    """Evaluate source-specific scope filters without sender exclusion."""
+    if trigger.source == "github_push":
+        return _matches_github_push(
+            event,
+            trigger,
+            include_default_exclusions=include_default_exclusions,
+        )
     _SOURCE_MATCHERS: dict[str, Callable[[TriggerEvent, TriggerConfig], bool]] = {
-        "github_push": _matches_github_push,
         "github_workflow_run": _matches_github_workflow_run,
+        "gitlab_webhook": _matches_gitlab_webhook,
         "slack": _matches_slack,
         "file_watch": _matches_file_watch,
         "webhook": _matches_webhook,
@@ -208,6 +260,31 @@ def _matches_filter(event: TriggerEvent, trigger: TriggerConfig) -> bool:
     return True
 
 
+def _matches_filter(
+    event: TriggerEvent,
+    trigger: TriggerConfig,
+    *,
+    include_default_exclusions: bool = True,
+) -> bool:
+    """Evaluate whether a TriggerEvent passes a trigger's filters."""
+    filters = trigger.filters
+
+    # Sender exclusion (applies to all sources)
+    configured_excluded = _str_list_filter(filters, "exclude_senders")
+    exclude_senders = (
+        configured_excluded + _DEFAULT_EXCLUDE_SENDERS if include_default_exclusions else configured_excluded
+    )
+    if event.sender and event.sender in exclude_senders:
+        logger.debug("Trigger %s: sender %r excluded", trigger.name, event.sender)
+        return False
+
+    return _matches_source_filter(
+        event,
+        trigger,
+        include_default_exclusions=include_default_exclusions,
+    )
+
+
 def _exclude_all_paths(changed_files: frozenset[str], exclude_paths: list[str]) -> bool:
     """Return True when every changed file matches an exclude pattern."""
     from pathlib import PurePath
@@ -216,19 +293,25 @@ def _exclude_all_paths(changed_files: frozenset[str], exclude_paths: list[str]) 
     return not remaining
 
 
-def _matches_github_push(event: TriggerEvent, trigger: TriggerConfig) -> bool:
+def _matches_github_push(
+    event: TriggerEvent,
+    trigger: TriggerConfig,
+    *,
+    include_default_exclusions: bool = True,
+) -> bool:
     """Filter logic for github_push triggers."""
     filters = trigger.filters
-    branches = filters.get("branches", [])
+    branches = _str_list_filter(filters, "branches")
     if branches and event.branch not in branches:
         return False
-    paths = filters.get("paths", [])
+    paths = _str_list_filter(filters, "paths")
     if paths and not _glob_match_any(paths, list(event.changed_files)):
         return False
-    exclude_paths = filters.get("exclude_paths", [])
+    exclude_paths = _str_list_filter(filters, "exclude_paths")
     if exclude_paths and event.changed_files and _exclude_all_paths(event.changed_files, exclude_paths):
         return False
-    exclude_commit_patterns = filters.get("exclude_commit_patterns", _DEFAULT_EXCLUDE_COMMIT_PATTERNS)
+    default_patterns = _DEFAULT_EXCLUDE_COMMIT_PATTERNS if include_default_exclusions else []
+    exclude_commit_patterns = _str_list_filter(filters, "exclude_commit_patterns", default=default_patterns)
     if event.message:
         for pattern in exclude_commit_patterns:
             if re.search(pattern, event.message):
@@ -241,50 +324,80 @@ def _matches_github_workflow_run(event: TriggerEvent, trigger: TriggerConfig) ->
     """Filter logic for github_workflow_run triggers."""
     filters = trigger.filters
     conclusion = filters.get("conclusion")
+    if conclusion is not None and not isinstance(conclusion, str):
+        raise ValueError("Trigger filter 'conclusion' must be a string")
     if conclusion and event.metadata.get("conclusion") != conclusion:
         return False
-    workflow_names = filters.get("workflow_names", [])
+    workflow_names = _str_list_filter(filters, "workflow_names")
     if workflow_names and event.metadata.get("workflow_name") not in workflow_names:
         return False
-    exclude_workflow_names = filters.get("exclude_workflow_names", [])
+    exclude_workflow_names = _str_list_filter(filters, "exclude_workflow_names")
     return event.metadata.get("workflow_name") not in exclude_workflow_names
+
+
+_SLACK_MENTION_RE = re.compile(r"<@[UW][A-Z0-9]+(?:\|[^>]*)?>")
+
+
+def _has_slack_mention(event: TriggerEvent) -> bool:
+    """Return True if *event* mentions the configured Slack bot or ``@bernstein``."""
+    message = event.message or ""
+    if not message:
+        return False
+    if "@bernstein" in message:
+        return True
+    bot_user_id = event.metadata.get("bot_user_id")
+    if isinstance(bot_user_id, str) and bot_user_id:
+        return f"<@{bot_user_id}>" in message
+    return bool(_SLACK_MENTION_RE.search(message))
 
 
 def _matches_slack(event: TriggerEvent, trigger: TriggerConfig) -> bool:
     """Filter logic for slack triggers."""
     filters = trigger.filters
-    channels = filters.get("channels", [])
+    channels = _str_list_filter(filters, "channels")
     if channels and event.metadata.get("channel") not in channels:
         return False
-    if filters.get("mention_required") and event.message and "@bernstein" not in event.message:
+    if filters.get("mention_required") and not _has_slack_mention(event):
         return False
     msg_pattern = filters.get("message_pattern")
+    if msg_pattern is not None and not isinstance(msg_pattern, str):
+        raise ValueError("Trigger filter 'message_pattern' must be a string")
     return not (msg_pattern and event.message and not re.search(msg_pattern, event.message))
 
 
 def _matches_file_watch(event: TriggerEvent, trigger: TriggerConfig) -> bool:
     """Filter logic for file_watch triggers."""
     filters = trigger.filters
-    patterns = filters.get("patterns", [])
+    patterns = _str_list_filter(filters, "patterns")
     if patterns and not _glob_match_any(patterns, list(event.changed_files)):
         return False
-    exclude_patterns = filters.get("exclude_patterns", [])
+    exclude_patterns = _str_list_filter(filters, "exclude_patterns")
     if exclude_patterns and event.changed_files and _exclude_all_paths(event.changed_files, exclude_patterns):
         return False
-    allowed_events = filters.get("events", [])
+    allowed_events = _str_list_filter(filters, "events")
     return not (allowed_events and event.metadata.get("event_type") not in allowed_events)
+
+
+def _matches_gitlab_webhook(event: TriggerEvent, trigger: TriggerConfig) -> bool:
+    event_types = _str_list_filter(trigger.filters, "events")
+    if event_types and event.metadata.get("event_type") not in event_types:
+        return False
+    branches = _str_list_filter(trigger.filters, "branches")
+    return not branches or _glob_match_any(branches, [event.branch])
 
 
 def _matches_webhook(event: TriggerEvent, trigger: TriggerConfig) -> bool:
     """Filter logic for webhook triggers."""
     filters = trigger.filters
     path_filter = filters.get("path")
-    if path_filter and event.metadata.get("request_path") != path_filter:
+    if path_filter and not _glob_match_any([path_filter], [event.metadata.get("request_path", "")]):
         return False
     method_filter = filters.get("method")
     if method_filter and event.metadata.get("request_method") != method_filter:
         return False
     header_filters: dict[str, str] = filters.get("headers", {})
+    if event.metadata.get("webhook_headers_unverified"):
+        return True
     request_headers: dict[str, str] = event.metadata.get("request_headers", {})
     return all(request_headers.get(key, "") == expected for key, expected in header_filters.items())
 
@@ -306,6 +419,41 @@ def compute_dedup_key(trigger_name: str, event: TriggerEvent) -> str:
         parts.append(event.metadata["channel"])
     if event.metadata.get("request_path"):
         parts.append(event.metadata["request_path"])
+    if event.source == "gitlab_webhook" and event.metadata.get("delivery_identity"):
+        parts.append(event.metadata["delivery_identity"])
+    if event.source == "slack":
+        tenant_scope = event.metadata.get("cooldown_scope") or event.metadata.get("tenant_id")
+        if isinstance(tenant_scope, str) and tenant_scope:
+            parts.append(tenant_scope)
+        team_id = event.metadata.get("team_id")
+        if isinstance(team_id, str) and team_id:
+            parts.append(team_id)
+        event_id = event.metadata.get("event_id")
+        slack_ts = event.metadata.get("slack_ts")
+        if isinstance(event_id, str) and event_id:
+            parts.append(f"event_id:{event_id}")
+        elif isinstance(slack_ts, str) and slack_ts:
+            parts.append(f"ts:{slack_ts}")
+    if event.source == "github_workflow_run":
+        tenant_scope = event.metadata.get("cooldown_scope") or event.metadata.get("tenant_id")
+        if isinstance(tenant_scope, str) and tenant_scope:
+            parts.append(tenant_scope)
+        if event.repo:
+            parts.append(event.repo)
+        run_id = event.metadata.get("workflow_run_id")
+        if isinstance(run_id, (int, str)) and not isinstance(run_id, bool) and str(run_id):
+            parts.append(f"run:{run_id}")
+            run_attempt = event.metadata.get("run_attempt")
+            attempt_str = (
+                str(run_attempt)
+                if isinstance(run_attempt, (int, str)) and not isinstance(run_attempt, bool) and str(run_attempt)
+                else "1"
+            )
+            parts.append(f"attempt:{attempt_str}")
+        else:
+            workflow_name = event.metadata.get("workflow_name")
+            if isinstance(workflow_name, str) and workflow_name:
+                parts.append(f"workflow:{workflow_name}")
     # For sources without a unique key (cron, file_watch), use a 60s bucket
     if event.source in ("cron", "file_watch"):
         bucket = str(int(event.timestamp) // 60)
@@ -427,12 +575,15 @@ class TriggerGateResult:
     skip creating its task. When it is not suppressed, the caller must create
     the task and then call :meth:`TriggerManager.record_fire` with
     ``dedup_key`` so later cooldown/dedup checks see this fire.
+    ``dedup_expires_at`` identifies the particular reservation, so a reused
+    key cannot be confirmed by an outcome from an expired reservation.
     """
 
     trigger_name: str | None
     suppressed: bool
     reason: str | None
     dedup_key: str | None
+    dedup_expires_at: float | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +599,13 @@ class TriggerManager:
     limits), and creates tasks.
     """
 
-    def __init__(self, sdd_dir: Path, store: TaskStore | None = None) -> None:
+    def __init__(
+        self,
+        sdd_dir: Path,
+        store: TaskStore | None = None,
+        *,
+        quarantine_store: DeclarationQuarantineStore | None = None,
+    ) -> None:
         self._sdd_dir = sdd_dir
         self._store = store
         self._config_path = sdd_dir / "config" / "triggers.yaml"
@@ -457,6 +614,10 @@ class TriggerManager:
 
         self._configs: list[TriggerConfig] = []
         self._config_mtime: float = 0.0
+        self._quarantine_store = quarantine_store
+        self._quarantine_mtime: int | None = None
+        self._quarantined_sources: dict[str | None, str] = {}
+        self._config_unreadable = False
 
         # In-memory rate limiter: list of fire timestamps in the last 60s
         self._fire_timestamps: list[float] = []
@@ -487,23 +648,42 @@ class TriggerManager:
 
     def _try_reload_config(self) -> None:
         """Load or hot-reload trigger configs if the file changed."""
-        if not self._config_path.exists():
-            self._configs = []
-            return
         try:
-            mtime = self._config_path.stat().st_mtime
-            if mtime != self._config_mtime:
-                self._configs = load_trigger_configs(self._config_path)
-                self._config_mtime = mtime
+            try:
+                mtime = self._config_path.stat().st_mtime
+            except (FileNotFoundError, NotADirectoryError):
+                self._configs = []
+                self._quarantined_sources.clear()
+                self._config_unreadable = False
+                self._config_mtime = 0.0
+                return
+            quarantine_mtime = None
+            if self._quarantine_store is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    quarantine_mtime = self._quarantine_store.path.stat().st_mtime_ns
+            if self._config_unreadable or mtime != self._config_mtime or quarantine_mtime != self._quarantine_mtime:
+                quarantined_sources: dict[str | None, str] = {}
+                configs = load_trigger_configs(
+                    self._config_path, quarantine_store=self._quarantine_store, quarantined_sources=quarantined_sources
+                )
                 # Read global defaults
                 with self._config_path.open() as f:
                     data = yaml.safe_load(f)
                 defaults = data.get("defaults", {}) if isinstance(data, dict) else {}
+                if not isinstance(defaults, dict):
+                    raise ValueError("Trigger config 'defaults' must be a mapping")
                 self._max_tasks_per_minute = int(defaults.get("max_tasks_per_minute", _DEFAULT_MAX_TASKS_PER_MINUTE))
+                self._configs = configs
+                self._quarantined_sources = quarantined_sources
+                self._config_unreadable = False
+                self._config_mtime = mtime
+                self._quarantine_mtime = quarantine_mtime
                 logger.info("Loaded %d trigger configs from %s", len(self._configs), self._config_path)
-        except (ValueError, FileNotFoundError) as exc:
-            logger.error("Failed to load trigger config: %s", exc)
+        except (OSError, OverflowError, TypeError, ValueError, yaml.YAMLError) as exc:
+            reason, _ = redact_text(str(exc))
+            logger.error("Failed to load trigger config: %s", reason)
             self._configs = []
+            self._config_unreadable = self._quarantine_store is not None
 
     @property
     def configs(self) -> list[TriggerConfig]:
@@ -620,12 +800,27 @@ class TriggerManager:
         loaded at construction and says nothing about what another process
         claimed since.
         """
+        return self._claim_dedup_reservation(dedup_key, ttl_s)[0]
+
+    def _claim_dedup_reservation(self, dedup_key: str, ttl_s: int) -> tuple[bool, float]:
+        """Return the claim decision and its reservation expiry under one lock."""
         with self._dedup_lock():
             self._load_dedup_cache()
             expiry = self._dedup_cache.get(dedup_key)
             if expiry is not None and expiry > time.time():
+                return False, expiry
+            expiry = time.time() + ttl_s
+            self._dedup_cache[dedup_key] = expiry
+            self._save_dedup_cache()
+            return True, expiry
+
+    def release_dedup_reservation(self, dedup_key: str, expected_expiry: float) -> bool:
+        """Release *dedup_key* only when the ledger still holds *expected_expiry*."""
+        with self._dedup_lock():
+            self._load_dedup_cache()
+            if self._dedup_cache.get(dedup_key) != expected_expiry:
                 return False
-            self._dedup_cache[dedup_key] = time.time() + ttl_s
+            del self._dedup_cache[dedup_key]
             self._save_dedup_cache()
             return True
 
@@ -686,13 +881,18 @@ class TriggerManager:
 
     # -- Fire log -----------------------------------------------------------
 
-    def _record_fire(self, record: TriggerFireRecord) -> None:
+    def _record_fire(self, record: TriggerFireRecord, *, dedup_expires_at: float | None = None) -> None:
         """Append a fire record to the fire log."""
         path = self._runtime_dir / _FIRE_LOG_FILENAME
+        entry = asdict(record)
+        if record.cooldown_scope is None:
+            entry.pop("cooldown_scope")
+        if dedup_expires_at is not None:
+            entry["dedup_expires_at"] = dedup_expires_at
         with path.open("a") as f:
-            f.write(json.dumps(asdict(record)) + "\n")
+            f.write(json.dumps(entry) + "\n")
 
-    def _last_fire_time(self, trigger_name: str) -> float | None:
+    def _last_fire_time(self, trigger_name: str, *, scope: str | None = None, strict: bool = False) -> float | None:
         """Return the most recent PRODUCTIVE fire timestamp for a trigger, or None.
 
         The cooldown clock is driven from this, and a fire that produced nothing
@@ -706,21 +906,35 @@ class TriggerManager:
         existed were all real fires that created a task.
         """
         path = self._runtime_dir / _FIRE_LOG_FILENAME
-        if not path.exists():
-            return None
         last: float | None = None
         try:
             for line in path.read_text().strip().split("\n"):
                 if not line:
                     continue
                 entry = json.loads(line)
-                if entry.get("trigger_name") == trigger_name and entry.get("produced", True):
+                if not isinstance(entry, dict):
+                    if strict:
+                        raise ValueError("Invalid trigger history row")
+                    continue
+                if (
+                    entry.get("trigger_name") == trigger_name
+                    and entry.get("produced", True)
+                    and (scope is None or entry.get("cooldown_scope") == scope)
+                ):
                     last = entry.get("fired_at")
+                    if strict and (
+                        not isinstance(last, (int, float)) or isinstance(last, bool) or not math.isfinite(last)
+                    ):
+                        raise ValueError("Invalid trigger history timestamp")
+        except FileNotFoundError:
+            return None
         except (json.JSONDecodeError, OSError):
+            if strict:
+                raise
             logger.warning("Error reading fire log")
         return last
 
-    def get_fire_history(self, limit: int = 50) -> list[dict[str, Any]]:
+    def get_fire_history(self, limit: int | None = 50) -> list[dict[str, Any]]:
         """Return the most recent fire log entries."""
         path = self._runtime_dir / _FIRE_LOG_FILENAME
         if not path.exists():
@@ -733,7 +947,7 @@ class TriggerManager:
                 entries.append(json.loads(line))
         except (json.JSONDecodeError, OSError):
             return []
-        return entries[-limit:]
+        return entries if limit is None else entries[-limit:]
 
     # -- Rate limiting ------------------------------------------------------
 
@@ -752,8 +966,21 @@ class TriggerManager:
     def _check_conditions(self, trigger: TriggerConfig, event: TriggerEvent) -> str | None:
         """Check trigger conditions. Returns suppression reason or None if all pass."""
         conditions = trigger.conditions
+        if (
+            event.source == "webhook"
+            and event.metadata.get("webhook_headers_unverified")
+            and trigger.filters.get("headers")
+        ):
+            return "header filters require authenticated headers"
 
-        reason = self._check_cooldown(trigger.name, conditions)
+        scope = (
+            event.metadata.get("cooldown_scope")
+            if event.source in {"gitlab_webhook", "webhook", "slack", "github_workflow_run"}
+            else None
+        )
+        reason = self._check_cooldown(
+            trigger.name, conditions, scope=scope, strict=bool(event.metadata.get("webhook_headers_unverified"))
+        )
         if reason:
             return reason
 
@@ -771,12 +998,16 @@ class TriggerManager:
 
         return None
 
-    def _check_cooldown(self, trigger_name: str, conditions: dict[str, Any]) -> str | None:
+    def _check_cooldown(
+        self, trigger_name: str, conditions: dict[str, Any], *, scope: str | None = None, strict: bool = False
+    ) -> str | None:
         """Return suppression reason if cooldown has not elapsed."""
         cooldown_s = conditions.get("cooldown_s", 0)
+        if type(cooldown_s) not in (int, float) or not math.isfinite(cooldown_s):
+            raise ValueError("Invalid webhook cooldown")
         if cooldown_s <= 0:
             return None
-        last = self._last_fire_time(trigger_name)
+        last = self._last_fire_time(trigger_name, scope=scope, strict=strict)
         if last is not None and (time.time() - last) < cooldown_s:
             return f"cooldown (last fired {int(time.time() - last)}s ago, cooldown={cooldown_s}s)"
         return None
@@ -787,6 +1018,8 @@ class TriggerManager:
         min_commits = conditions.get("min_commits")
         if min_commits is None:
             return None
+        if type(min_commits) is not int:
+            raise ValueError("Invalid trigger min_commits")
         commits = event.raw_payload.get("commits", [])
         if len(commits) < min_commits:
             return f"min_commits ({len(commits)} < {min_commits})"
@@ -795,7 +1028,11 @@ class TriggerManager:
     def _check_max_retries(self, conditions: dict[str, Any], trigger: TriggerConfig) -> str | None:
         """Return suppression reason if retry limit reached."""
         max_retries = conditions.get("max_retries")
-        if max_retries is None or self._store is None:
+        if max_retries is None:
+            return None
+        if type(max_retries) is not int:
+            raise ValueError("Invalid trigger max_retries")
+        if self._store is None:
             return None
         from bernstein.core.models import TaskStatus
 
@@ -933,6 +1170,8 @@ class TriggerManager:
         summary: str,
         *,
         produced: bool = True,
+        cooldown_scope: str | None = None,
+        dedup_expires_at: float | None = None,
     ) -> None:
         """Record a trigger fire after task creation succeeds.
 
@@ -952,8 +1191,9 @@ class TriggerManager:
             dedup_key=dedup_key,
             event_summary=summary,
             produced=produced,
+            cooldown_scope=cooldown_scope,
         )
-        self._record_fire(record)
+        self._record_fire(record, dedup_expires_at=dedup_expires_at)
 
     # -- Direct-route governance ---------------------------------------------
 
@@ -980,27 +1220,54 @@ class TriggerManager:
         for trigger in self._configs:
             if not trigger.enabled or trigger.source != event.source:
                 continue
-            if not _matches_filter(event, trigger):
+            # Evaluate positive source scope filters WITHOUT _DEFAULT_EXCLUDE_SENDERS
+            # ("bernstein[bot]", "github-actions[bot]") or _DEFAULT_EXCLUDE_COMMIT_PATTERNS.
+            # On direct routes, a filter non-match is an ungoverned pass-through, so
+            # applying evaluate()'s loop-prevention defaults here inverted them and let
+            # bot-triggered pushes and workflow_run failures bypass cooldown and dedup.
+            if not _matches_source_filter(event, trigger, include_default_exclusions=False):
                 continue
+            explicit_exclude_senders = _str_list_filter(trigger.filters, "exclude_senders")
+            if event.sender and event.sender in explicit_exclude_senders:
+                logger.info("Trigger %s suppressed a direct %s task: sender excluded", trigger.name, event.source)
+                return TriggerGateResult(trigger.name, True, "sender excluded", None)
 
             # An enabled trigger for this source has matching filters -
             # governance now applies to this event.
-            reason = self._check_conditions(trigger, event)
             dedup_key = compute_dedup_key(trigger.name, event)
-            if reason is None and self._check_dedup(dedup_key):
-                reason = "deduplicated"
+            dedup_expires_at = None
+            if event.source in {"gitlab_webhook", "webhook", "slack", "github_workflow_run"}:
+                # A reserved delivery is reconciled even when cooldown history is unavailable.
+                with self._dedup_lock():
+                    self._load_dedup_cache()
+                    reserved = self._check_dedup(dedup_key)
+                    if reserved:
+                        dedup_expires_at = self._dedup_cache[dedup_key]
+                reason = "deduplicated" if reserved else self._check_conditions(trigger, event)
+            else:
+                reason = self._check_conditions(trigger, event)
+                if reason is None and self._check_dedup(dedup_key):
+                    reason = "deduplicated"
             if reason is not None:
                 logger.info("Trigger %s suppressed a direct %s task: %s", trigger.name, event.source, reason)
-                return TriggerGateResult(trigger.name, True, reason, None)
+                return TriggerGateResult(trigger.name, True, reason, None, dedup_expires_at)
 
             cooldown_s = trigger.conditions.get("cooldown_s", 300)
-            if not self.claim_dedup(dedup_key, max(cooldown_s, 300)):
+            if type(cooldown_s) not in (int, float) or not math.isfinite(cooldown_s):
+                raise ValueError("Invalid webhook cooldown")
+            claimed, dedup_expires_at = self._claim_dedup_reservation(dedup_key, int(max(cooldown_s, 300)))
+            if not claimed:
                 logger.info("Trigger %s suppressed a direct %s task: deduplicated", trigger.name, event.source)
-                return TriggerGateResult(trigger.name, True, "deduplicated", None)
+                return TriggerGateResult(trigger.name, True, "deduplicated", None, dedup_expires_at)
             self._record_rate()
             logger.info("Trigger %s governance passed for a direct %s task", trigger.name, event.source)
-            return TriggerGateResult(trigger.name, False, None, dedup_key)
+            return TriggerGateResult(trigger.name, False, None, dedup_key, dedup_expires_at)
 
+        if self._config_unreadable:
+            return TriggerGateResult("triggers.yaml", True, "trigger policy unavailable", None)
+        for source, name in self._quarantined_sources.items():
+            if source is None or source == event.source:
+                return TriggerGateResult(name, True, "declaration quarantined", None)
         return TriggerGateResult(None, False, None, None)
 
     # -- Cron evaluation (called from orchestrator tick) ---------------------

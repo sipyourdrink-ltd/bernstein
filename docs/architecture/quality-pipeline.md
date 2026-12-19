@@ -34,7 +34,7 @@ The janitor evaluates each `CompletionSignal` declared on the task
 | ---------------- | ----------------------------------------------------------------------- |
 | `path_exists`    | File or directory exists at the given relative path.                    |
 | `glob_exists`    | At least one file matches the glob.                                     |
-| `test_passes`    | The named shell command exits 0 (e.g. `pytest tests/foo.py`).            |
+| `test_passes`    | The operator-approved check ID resolves to an isolated argv invocation that exits 0.            |
 | `file_contains`  | The file exists and contains the given substring (value `path :: needle`). |
 | `llm_review`     | Synchronous LLM review against a written rubric.                        |
 | `llm_judge`      | Async LLM judge (`judge_task()` in `janitor.py`); used for ambiguous tasks. |
@@ -184,28 +184,22 @@ in the receipt with a reason code (`missing-annotation`,
 `behavior_probe_per_callable_timeout_s`, `behavior_probe_gate_timeout_s` and
 the two probe caps.
 
-`agent_test_mutation` checks the changed tests before it runs any mutant
-(`mock_spec.py`, #6150). Every `Mock`, `MagicMock`, `AsyncMock`,
-`NonCallableMock` or `NonCallableMagicMock` the change adds must be given a
-spec (a first positional argument, `spec=` or `spec_set=`, or
-`create_autospec(...)`), and every added `patch("<first-party target>")` must
-pass `autospec=`, `spec=`, `spec_set=`, `new=` or `new_callable=`, or a
-replacement as its second argument. A value that binds nothing (`spec=None`,
-`autospec=False`, `new=DEFAULT`) does not count. A spec-less mock answers to any
-attribute name, so a test can assert on an API the code does not have and still
-pass. A spec makes that an `AttributeError` at run time. The gate fails with one
-`path:line: mock without a spec: ...` line per mock and does not run mutmut.
+`agent_test_mutation` checks new and changed mock calls before running
+mutmut (#6150). A bare mock accepts attributes that the real object lacks.
+Give `Mock`, `MagicMock`, `AsyncMock`, `NonCallableMock` and
+`NonCallableMagicMock` a positional spec, `spec=` or `spec_set=`. You can
+also use `create_autospec(...)`. For `patch("first_party.symbol")`, use
+`autospec=True`, `spec=`, `spec_set=`, a replacement in `new=` or the
+second positional argument, or `new_callable=`. Values such as `spec=None`,
+`autospec=False` and `new=DEFAULT` leave the mock unrestricted.
 
-Only added lines are judged, and a call counts if any of its lines was added.
-An old bare mock on an untouched line passes, because adding a spec to it is not
-a neutral edit. An untracked test file counts as all added. A pure rename adds
-nothing. With no readable diff the gate scans whole files and says so in its
-detail: it cannot tell old from new, and a miss is the worse failure. Paths that
-are deleted, unreadable or outside the worktree are skipped and logged at debug
-level.
-
-Not checked: third-party patch targets, `patch.object`, `patch.multiple`, a
-non-literal target such as `patch(f"{MOD}.f")`, and `conftest.py`.
+The gate compares call expressions with Git, so an unrelated assertion edit
+leaves a legacy mock alone. Removing the only spec from a multiline call
+counts as a change. Each violation produces a
+`path:line: mock without a spec: ...` finding and stops the mutation run.
+If Git evidence or test source is unavailable, the verdict is
+`inconclusive`. A required step blocks until the evidence is available.
+See the [comparison rules and exclusions](../sdd/agent-test-mutation.md).
 
 Gate conditions (`VALID_GATE_CONDITIONS` in `gate_pipeline.py`) gate execution by what changed:
 `always`, `python_changed`, `tests_changed`, `any_changed`, `deps_changed`.
@@ -381,7 +375,18 @@ quality_gates:
   import_cycle_check: false
   merge_conflict_check: false
   mutation_testing: false
+  mutation_command: "uv run mutmut run"
+  mutation_threshold: 0.50
   dep_audit: false
+  dep_audit_command: "pip-audit"
+  large_file_check: false
+  large_file_threshold: 500
+  migration_reversibility_check: false
+  test_expansion: false
+  agent_test_mutation: false
+  agent_test_mutation_threshold: 0.70
+  integration_test_gen: false
+  review_rubric: false
   benchmark:
     enabled: false
 
@@ -390,6 +395,11 @@ quality_gates:
     model: "google/gemini-flash-1.5"
     block_on_no: true
 ```
+
+Every field of `QualityGatesConfig` is read from this section; a key the
+parser does not know is accepted by the schema and ignored, so
+`tests/unit/test_quality_gates.py` pins the parser's keyword list against the
+dataclass and fails when a field is added without its parser line.
 
 When `pipeline:` is omitted, Bernstein synthesises one from the booleans
 above. To override the order (or insert custom gates), declare an
