@@ -324,6 +324,15 @@ def retro(
     archive_path = Path(archive)
     runtime_dir = workdir / ".sdd" / "runtime"
 
+    # Reject an explicitly named missing path or directory (#7959).
+    # Existing JSONL streams and the default empty workspace still use the archive loader.
+    source = click.get_current_context().get_parameter_source("archive")
+    if source is not click.core.ParameterSource.DEFAULT and (archive_path.is_dir() or not archive_path.exists()):
+        reason = "is a directory" if archive_path.is_dir() else "does not exist"
+        raise click.BadParameter(
+            f"{archive_path} {reason}; pass the path of a tasks.jsonl archive file", param_hint="--archive"
+        )
+
     since_ts: float | None = None
     if since is not None:
         since_ts = _time.time() - since * 3600
