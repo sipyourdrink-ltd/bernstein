@@ -99,7 +99,13 @@ jobs:
 
       - name: Package extension
         working-directory: packages/vscode
-        run: npx vsce package --no-dependencies
+        env:
+          TZ: UTC
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          npx vsce package --no-dependencies
+          sha256sum ./*.vsix
 
       - name: Find VSIX file
         id: vsix
