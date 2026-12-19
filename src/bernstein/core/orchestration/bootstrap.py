@@ -58,6 +58,7 @@ from bernstein.core.seed import (
     github_backlog_sync_enabled,
     parse_seed,
 )
+from bernstein.core.server.orphan_watchdog import cluster_enabled_in_env
 from bernstein.core.server_launch import (
     _SERVER_READY_TIMEOUT_S,
     BootstrapResult,
@@ -722,9 +723,7 @@ def bootstrap_from_seed(
     # Storage + cluster config (env vars, no output)
     _apply_storage_env(seed)
 
-    cluster_enabled = (seed.cluster is not None and seed.cluster.enabled) or os.environ.get(
-        "BERNSTEIN_CLUSTER_ENABLED", ""
-    ).lower() in ("1", "true", "yes")
+    cluster_enabled = (seed.cluster is not None and seed.cluster.enabled) or cluster_enabled_in_env(os.environ)
 
     _apply_compliance_env()
 
@@ -807,6 +806,7 @@ def bootstrap_from_seed(
         adapter=_resolved_adapter,
         model=getattr(seed, "model", None) or None,
         seed_path=_resolved_seed_path,
+        cluster_enabled=cluster_enabled,
     )
     console.print(f"  [dim]agents[/dim]  spawning (max {seed.max_agents})")
 
@@ -871,6 +871,7 @@ def _start_watchdog(
     adapter: str | None = None,
     model: str | None = None,
     seed_path: Path | None = None,
+    cluster_enabled: bool = False,
 ) -> int:
     """Launch the watchdog as a background process.
 
@@ -885,6 +886,7 @@ def _start_watchdog(
             watchdog-triggered spawner restarts (see ``_restart_spawner``) --
             otherwise a restarted spawner would re-derive
             ``workdir / "bernstein.yaml"`` and silently lose config.
+        cluster_enabled: Preserve cluster mode in recovery and its child processes.
 
     Returns:
         PID of the watchdog process.
@@ -922,6 +924,7 @@ def _start_watchdog(
     log_fh = log_path.open("w")
     proc = subprocess.Popen(
         argv,
+        env={**os.environ, "BERNSTEIN_CLUSTER_ENABLED": "1"} if cluster_enabled else None,
         stdout=log_fh,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -1162,6 +1165,8 @@ def run_watchdog(
     spawner_alive_since: float | None = None
     server_give_up_logged = False
     spawner_give_up_logged = False
+    cluster_enabled = cluster_enabled_in_env(os.environ)
+    stop_marker = spawner_pid_path.with_name("spawner-deliberate-stop")
 
     while True:
         time.sleep(poll_s)
@@ -1174,6 +1179,17 @@ def run_watchdog(
 
         # Check server
         server_liveness, server_pid = classify_pidfile_liveness(server_pid_path)
+        # Once spawner recovery has stopped, bringing back an orphaned local
+        # server would start an endless shutdown/restart cycle. Resume normal
+        # recovery as soon as a live spawner appears.
+        if (
+            not cluster_enabled
+            and server_liveness != LIVENESS_ALIVE
+            and (spawner_restarts >= max_restarts or stop_marker.exists())
+            and classify_pidfile_liveness(spawner_pid_path)[0] != LIVENESS_ALIVE
+        ):
+            continue
+
         server_alive_since, server_restarts, server_give_up_logged = _watchdog_check_process(
             name="Server",
             pid=server_pid,

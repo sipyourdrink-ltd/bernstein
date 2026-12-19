@@ -269,7 +269,12 @@ def _fail_closed_precheck(payload: dict[str, Any], jwks: dict[str, Any]) -> tupl
     that does not resolve in the JWKS. Returns ``None`` when the prechecks pass;
     the caller then runs the full conformance profile.
     """
-    from bernstein.core.interop.a2a_conformance import _parse_jws_header, resolve_jwk
+    from bernstein.core.interop.a2a_conformance import (
+        _parse_jws_header,
+        _signature_entry,
+        agent_card_profile,
+        resolve_jwk,
+    )
 
     signatures = payload.get("signatures") if isinstance(payload, dict) else None
     if not isinstance(signatures, list) or not signatures:
@@ -277,6 +282,7 @@ def _fail_closed_precheck(payload: dict[str, Any], jwks: dict[str, Any]) -> tupl
     for idx, sig in enumerate(signatures):
         if not isinstance(sig, dict):
             return ("malformed", f"signatures[{idx}] is not an object")
+        sig = _signature_entry(sig, modern=agent_card_profile(payload) == "a2a-agent-card-v1")
         if sig.get("alg") != "EdDSA":
             return ("unknown_alg", f"signatures[{idx}] alg {sig.get('alg')!r} is not EdDSA")
         kid = str(sig.get("kid", ""))
@@ -322,7 +328,7 @@ def verify_inbound_agent_card_v1(
         identical ``(payload, jwks, now)`` so the verdict can be anchored as a
         signed receipt and recomputed offline.
     """
-    from bernstein.core.interop.a2a_conformance import check_agent_card_v1_conformance, report_hash
+    from bernstein.core.interop.a2a_conformance import agent_card_profile, check_agent_card_v1_conformance, report_hash
 
     report = check_agent_card_v1_conformance(payload, jwks=jwks, now=now)
     r_hash = report_hash(report)
@@ -371,7 +377,7 @@ def verify_inbound_agent_card_v1(
     return InboundCardVerdict(
         accepted=True,
         reason_code="",
-        detail="card verified under the v1.0 profile and its issuer is trusted",
+        detail=f"card verified under the {agent_card_profile(payload)} profile and its issuer is trusted",
         issuer=issuer,
         fingerprint=fingerprint,
         report_hash=r_hash,

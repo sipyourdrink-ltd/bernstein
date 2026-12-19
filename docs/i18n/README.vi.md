@@ -32,14 +32,14 @@
 Bernstein là tầng governance mã nguồn mở cho AI agent. Nó chạy trên policy as code: bạn viết chính sách - ai được làm gì, cái gì cần phê duyệt, cái gì phải được ghi lại - và Bernstein thực thi chính sách đó và tạo ra bản ghi có thể xác minh. Bộ lập lịch tất định - không có model trong vòng lặp điều phối - chạy các agent song song, chặn kiểm những gì chúng tạo ra qua các gate và ghi lại từng bước, nên một lần chạy có thể được xác minh về sau, offline, chỉ từ các artefact. Các CLI coding agent chạy được ngay (Claude Code, Codex, Gemini CLI), và cùng tầng đó governe mọi workload agent: sản phẩm có thể là một diff, một báo cáo nghiên cứu, một dataset hay một gói bằng chứng kiểm toán. Kèm sẵn hồ sơ cài đặt air-gap. Apache-2.0.
 
 ### tổng quan nhanh
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 Bạn có thể chạy bộ lập lịch và lưu nhật ký ngay trên máy.
 
 - **Không có LLM trong vòng lặp điều phối.** Bộ lập lịch Python dựa vào kế hoạch và trạng thái hiện tại để xác định tác vụ nào đã sẵn sàng.
 - **Bằng chứng khóa phần cứng.** Bộ xác minh ngoại tuyến về lưu giữ PIV và phê duyệt FIDO2 dùng chung giao thức biên nhận, với nguồn tin cậy được ghim và thời gian rõ ràng. Việc giữ token không nâng mức tin cậy TRACE. [Bằng chứng khóa phần cứng](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Có thể kiểm tra lại sau khi thực thi.** Việc xác minh phát lại báo điểm khác biệt đầu tiên tìm thấy trong nhật ký. Đặt `BERNSTEIN_AUDIT=1` để ghi thêm nhật ký kiểm toán liên kết bằng HMAC.
-- **Không gian làm việc** Theo mặc định, một nhóm có tác vụ lập trình được cấp cây làm việc Git. Nhóm chỉ tạo sản phẩm được cấp thư mục trong `.sdd/workspaces/`. Khi tắt cây làm việc, các phiên dùng chung bản sao. Xem [tùy chọn cách ly](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Không gian làm việc** Theo mặc định, một nhóm có tác vụ lập trình được cấp cây làm việc Git. Nhóm chỉ tạo sản phẩm được cấp thư mục trong `.sdd/workspaces/`. Khi tắt cây làm việc, các phiên dùng chung bản sao. Xem [tùy chọn cách ly](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). Bản sao làm việc được tách riêng, nhưng các lệnh vẫn chạy với quyền của máy chủ.
 - **Chọn bộ điều hợp** `bernstein adapters list` liệt kê 55 tên có thể chọn, bao gồm trình bao `--prompt`.
 
 Danh sách đầy đủ có tại [trang năng lực](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); [ma trận tính năng](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) là bảng mục lục toàn diện.
@@ -132,7 +132,7 @@ Trong đoạn này, `assemble-pack` có vai trò `docs`. Giai đoạn `validate`
 Các lần thử lại giữ nguyên `dispatch_tier`; khi mở lại tác vụ, có thể chọn cấp một cách tường minh. Xem [hợp đồng cấp điều phối](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen).
 
 ### cài đặt và chạy
-<!-- l10n: en="install and run" hash="sha256:d301ca4317a6" -->
+<!-- l10n: en="install and run" hash="sha256:2606d7923489" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -145,7 +145,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json --public-key demo.p
 
 Chạy tác vụ từ một nhánh làm việc. Bernstein hợp nhất các thay đổi đã được kiểm tra vào nhánh hiện tại và dừng những lượt chạy có thể hợp nhất thay đổi vào nhánh mặc định. Hãy xem lại thay đổi trên nhánh làm việc trước khi mở yêu cầu hợp nhất.
 
-pipx, pip, brew, dnf, npm và Docker được trình bày trong [hướng dẫn cài đặt](https://docs.bernstein.run/en/latest/getting-started/install/); gói cài đặt cách ly mạng có [hướng dẫn air-gap](https://docs.bernstein.run/en/latest/installation/air-gap/) riêng.
+pipx, pip, brew, dnf, npm và Docker được trình bày trong [hướng dẫn cài đặt](https://docs.bernstein.run/en/latest/getting-started/install/); gói cài đặt cách ly mạng có [hướng dẫn air-gap](https://docs.bernstein.run/en/latest/installation/air-gap/) riêng. Kiểm tra vận hành: `doctor --json`, `worktrees list --no-size`, `worktrees sweep`, [doctor](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/doctor.md), [worktrees](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/worktrees.md#task-terminal-lane-sweep), [quarantine](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/declaration-quarantine.md).
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
@@ -204,7 +204,7 @@ Dùng `bernstein govern audit --format json` hoặc `--format sarif` để xuấ
 `self-conformance-bench-v1` đo năm phép thử can thiệp vào gói kết quả benchmark, dùng mẫu đối chứng có chữ ký và phát lại ngoại tuyến; xem [hướng dẫn](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### cơ chế hoạt động
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 Mỗi mục tiêu trải qua bốn giai đoạn:
 
@@ -213,6 +213,8 @@ Mỗi mục tiêu trải qua bốn giai đoạn:
 3. **Kiểm định (Verify)**. Trình kiểm tra xét các điều kiện đã cấu hình, như vượt qua kiểm thử hoặc có đủ tệp bắt buộc.
 4. **Hợp nhất (Merge)**. Sau khi qua các bước kiểm tra hợp nhất, thay đổi có thể vào nhánh đích. Chính sách thử lại quy định cách xử lý tác vụ thất bại.
 
+Khi tạo tác vụ con qua REST, hãy gửi [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split). Nếu không nhận được phản hồi, hãy dùng lại giá trị đó khi thử lại.
+
 Lý do bộ lập lịch được xây dựng bằng Python thuần túy và các đánh đổi đi kèm: [tại sao tất định](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Phép kiểm tra `can_spawn()` của bộ theo dõi chi phí trả về `False` khi tổng chi phí lũy kế sau điều chỉnh đạt hoặc vượt ngưỡng dừng đã đặt cho ngân sách, ngay cả khi không có token mới nào được báo cáo. Sau khi khởi động lại, chỉ dựa vào số token đã lưu thì không thể khôi phục chính xác chi phí lũy kế đã được báo cáo trước đó cho một tổ hợp tác nhân, tác vụ và mô hình cụ thể.
@@ -220,7 +222,7 @@ Phép kiểm tra `can_spawn()` của bộ theo dõi chi phí trả về `False` 
 Khi một worker chạy trong cùng tiến trình tự kết thúc, sổ ghi các lần gọi mô hình ghi lại việc worker thành công hay thất bại và lưu phần cuối còn có thể đọc được của nhật ký. [Xem bản ghi của một lần gọi mô hình](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### lệnh thông dụng
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
 
 ```bash
 cd your-project
@@ -233,7 +235,7 @@ bernstein stop                    # graceful shutdown with drain
 
 Nếu một tác vụ trong lượt chạy SSH tách khỏi thiết bị đầu cuối kết thúc với mã thoát khác 0, cả tác vụ và lượt chạy đều thất bại. Biên nhận của tác vụ ghi lại mã thoát và các tác vụ tiếp theo vẫn ở trạng thái chờ.
 
-Toàn bộ tập lệnh điều hành (tự động hóa PR, lịch trình, cầu nối trò chuyện, tiến trình nền autofix) có tại [lệnh điều hành](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md).
+Toàn bộ tập lệnh điều hành (tự động hóa PR, lịch trình, cầu nối trò chuyện, tiến trình nền autofix) có tại [lệnh điều hành](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md). [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) cảnh báo nếu một ID được quản lý khác có cùng cấu hình khởi chạy và phiên bản.
 
 `bernstein workflow` chạy các DAG YAML khai báo gồm các nút tác tử, lệnh và vòng lặp — với khả năng tiếp tục cho các phiên chạy bị gián đoạn:
 
@@ -260,24 +262,27 @@ Kết hợp mô hình cục bộ và đám mây trong một lần chạy. `berns
 Khi dùng Codex, hãy dùng `--model` để chọn mô hình có sẵn cho tài khoản của bạn. Sau khi tác vụ Codex hoàn tất, Bernstein có thể lấy số lượng token từ nhật ký phiên.
 
 ### xa hơn trang nhất
-<!-- l10n: en="beyond the front page" hash="sha256:5d1033ee607b" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 Mọi tài liệu chuyên sâu đều có tại [trang tài liệu](https://docs.bernstein.run/):
 
 | trang | nội dung bao quát |
 |---|---|
 | [capabilities](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | toàn bộ danh mục năng lực: chế độ MCP server, thẻ tác tử có chữ ký, sandbox backends, nơi lưu tạo tác, ánh xạ tuân thủ quy định |
-| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `agent-manifest==0.12.0` |
+| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [who this is for](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | nơi giá trị được phát huy và trường hợp Bernstein không phải là công cụ phù hợp |
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | các DAG YAML khai báo gồm các nút tác tử / lệnh / vòng lặp |
 | [web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | bảng điều khiển trình duyệt chạy trên cùng API mà TUI sử dụng (tạo và xem xét tác vụ) |
 | [tình trạng nút xử lý](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | Nút tạm ngừng nhận tác vụ mới khi dung lượng đĩa trống, mức sử dụng bộ nhớ hoặc độ trễ mạng nằm ngoài ngưỡng đã đặt. |
+| [Prometheus và Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | Thu thập số liệu từ `/metrics` và nhập bảng điều khiển hiển thị số tác vụ được xử lý mỗi phút, các tác nhân đang hoạt động, độ dài hàng đợi và chi phí. |
 | [datasources](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | biên lai truy vấn chỉ đọc cùng trình điều khiển truy vấn liên kết từng kết quả với ảnh chụp nhanh lược đồ tương ứng |
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | trỏ vai trò tới định nghĩa tác tử ngoài các mẫu dựng sẵn — thư mục YAML/SKILL.md tổng quát hoặc cấu trúc plugin Claude Code |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | bảng điểm đánh giá, kiểm thử ngẫu nhiên (fuzzing), tăng cường bảo mật |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | nguyên lý hoạt động chi tiết bên trong |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | chỉ ghi nhận mức tiết kiệm từ việc nén chủ động sau khi máy chủ tác vụ xác nhận mô tả mới |
 | [Nguồn nhắc đến dự án](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Danh mục, bản tin và trích dẫn |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | giao diện tác vụ A2A 1.0 được bật tùy chọn, giữ khả năng tương thích với 0.3 |
 
 ### nguồn gốc tên gọi?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

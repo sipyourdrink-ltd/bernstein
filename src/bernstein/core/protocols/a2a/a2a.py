@@ -288,6 +288,7 @@ class A2ATask:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     tenant_id: str | None = None
+    context_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialise to a JSON-compatible dict."""
@@ -303,6 +304,8 @@ class A2ATask:
         }
         if self.tenant_id is not None:
             payload["tenant_id"] = self.tenant_id
+        if self.context_id is not None:
+            payload["context_id"] = self.context_id
         return payload
 
 
@@ -330,6 +333,7 @@ def _task_from_dict(data: dict[str, Any]) -> A2ATask:
         created_at=float(data.get("created_at", 0.0)),
         updated_at=float(data.get("updated_at", 0.0)),
         tenant_id=str(raw_tenant_id) if isinstance(raw_tenant_id, str) and raw_tenant_id.strip() else None,
+        context_id=data.get("context_id") or None,
     )
 
 
@@ -496,6 +500,7 @@ class A2AHandler:
         role: str = "backend",
         *,
         tenant_id: str | None = None,
+        context_id: str | None = None,
     ) -> A2ATask:
         """Create a new A2A task from an external request.
 
@@ -516,6 +521,7 @@ class A2AHandler:
             sender=sender,
             message=message,
             tenant_id=tenant_id,
+            context_id=context_id,
         )
         with self._state_lock:
             self._tasks[task.id] = task
@@ -569,9 +575,10 @@ class A2AHandler:
             raise KeyError(a2a_task_id)
         new_status = _BERNSTEIN_TO_A2A.get(bernstein_status, A2ATaskStatus.SUBMITTED)
         with self._state_lock:
-            task.status = new_status
-            task.updated_at = time.time()
-            self._save_state()
+            if task.status != new_status:
+                task.status = new_status
+                task.updated_at = time.time()
+                self._save_state()
         return new_status
 
     def add_artifact(

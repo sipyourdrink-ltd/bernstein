@@ -940,7 +940,7 @@ def _doctor_check_auth(checks: list[dict[str, Any]], *, env: Mapping[str, str] |
         "Auth: claude",
         claude_authed,
         claude_detail,
-        "export ANTHROPIC_API_KEY=key or: claude login" if not claude_authed else "",
+        "export ANTHROPIC_API_KEY=key or: claude auth login" if not claude_authed else "",
     )
 
     # Codex

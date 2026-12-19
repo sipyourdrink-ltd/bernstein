@@ -245,6 +245,10 @@ shows **Bugs fixed** with **4 / 4** and exits with code 0.
 
 For a task in your own repository, follow **[First run](first-run.md)**.
 
+If you want a coding assistant to guide your setup, use the
+[installation prompt](https://bernstein.run/#quick-install). We recommend Claude Code.
+You can also use another coding assistant.
+
 For platform-specific notes, see also:
 
 - [Linux install (COPR / Homebrew / pip / Docker)](install-linux.md)

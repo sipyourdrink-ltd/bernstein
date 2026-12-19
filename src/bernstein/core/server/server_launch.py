@@ -21,6 +21,7 @@ from bernstein.core.process_utils import is_process_alive
 from bernstein.core.router import TierAwareRouter, load_providers_from_yaml
 from bernstein.core.runtime_state import rotate_log_file
 from bernstein.core.seed import SeedConfig, seed_to_initial_task
+from bernstein.core.server.orphan_watchdog import configure_orphan_watchdog
 from bernstein.core.server.seed_selection import _apply_selected_seed
 
 if TYPE_CHECKING:
@@ -346,6 +347,7 @@ def _start_server(
     if cluster_enabled:
         env["BERNSTEIN_CLUSTER_ENABLED"] = "1"
     env["BERNSTEIN_BIND_HOST"] = bind_host
+    configure_orphan_watchdog(env)
     env["BERNSTEIN_LOOPBACK_HOST_GUARD"] = "1" if is_loopback_host(bind_host) else "0"
     if auth_token:
         env["BERNSTEIN_AUTH_TOKEN"] = auth_token

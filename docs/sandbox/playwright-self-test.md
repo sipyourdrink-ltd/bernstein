@@ -41,9 +41,11 @@ Step types supported in v1:
 | `click`          | `selector`                 | CSS / Playwright selector.                                         |
 | `type`           | `selector`, `text`         | Uses `page.fill` for deterministic input.                          |
 | `assert_visible` | `selector`                 | Waits for the element to become visible.                           |
-| `screenshot`     | (`name` optional)          | Captures a full-page screenshot. Failed steps also screenshot.     |
+| `screenshot`     | (`name` optional)          | Captures a full-page screenshot. A capture failure fails the step. |
 
-`timeout_ms` is overridable per step; default is 30000.
+`timeout_ms` defaults to 30000 and can be overridden per step. It includes
+the capture for a `screenshot` step. For other failed steps, the runner
+attempts a separate diagnostic capture and preserves the original error.
 
 ```yaml
 scenarios:
