@@ -13,9 +13,34 @@ from __future__ import annotations
 import pytest
 
 from bernstein.core.cost.cost import MODEL_COSTS_PER_1M_TOKENS, UsagePriceResult, price_model_usage
+from bernstein.core.cost.cost_tracker import estimate_cost
+from bernstein.core.cost.model_prices import model_cost_is_known
+from bernstein.core.cost.scheduling.price_table import DEFAULT_PRICE_TABLE
 
 
 class TestPriceModelUsage:
+    def test_astra_usage_and_plan_are_priced(self) -> None:
+        model = "gpt-6.2-astra"
+        result = price_model_usage(model, input_tokens=10_000, output_tokens=2_000)
+        assert result.priced and model_cost_is_known(model)
+        assert result.cost_usd == pytest.approx(0.16)
+
+    def test_astra_cache_tiers_agree_across_budget_and_scheduler(self) -> None:
+        # Disjoint counts at Standard rates, with 30-minute cache writes.
+        counts = dict(input_tokens=10_000, output_tokens=2_000, cache_read_tokens=30_000, cache_write_tokens=2_500)
+        model = "gpt-6.2-astra"
+        assert estimate_cost(model, **counts) == pytest.approx(0.197)
+        scheduled = DEFAULT_PRICE_TABLE.price_call(model, **counts)
+        assert scheduled.priced
+        assert scheduled.cost_usd == pytest.approx(0.197)
+
+    def test_unknown_gpt_variant_still_warns_once(self, caplog: pytest.LogCaptureFixture) -> None:
+        model = "gpt-6.2-unlisted-test-model"
+        for _ in range(2):
+            result = price_model_usage(model, input_tokens=10_000, output_tokens=2_000)
+            assert not result.priced and result.cost_usd == 0.0
+        assert sum(model in message and "no pricing-table entry" in message for message in caplog.messages) == 1
+
     def test_priced_model_returns_nonzero_cost(self) -> None:
         result = price_model_usage("minimax-m3", input_tokens=10_000, output_tokens=2_000)
         assert isinstance(result, UsagePriceResult)
