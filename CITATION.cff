@@ -32,7 +32,7 @@ keywords:
   - gemini-cli
   - aider
   - software-engineering
-version: "4.1.1"
+version: "4.1.2"
 date-released: "2026-12-19"
 preferred-citation:
   type: software
