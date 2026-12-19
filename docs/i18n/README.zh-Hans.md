@@ -32,14 +32,14 @@
 Bernstein 是面向 AI 智能体的开源治理层。它运行在 policy as code 之上:你编写策略——谁可以做什么、什么需要审批、什么必须被记录——Bernstein 据此执行并生成可验证的记录。确定性调度器 - 协调环路中没有模型 - 并行运行智能体,用门禁把关它们的产出,并记录每一步,因此一次运行可以在事后离线验证,仅凭工件本身。CLI 编码智能体开箱即用(Claude Code, Codex, Gemini CLI),同一治理层管辖任何智能体工作负载:交付物可以是 diff、研究报告、数据集,或一份审计证据包。附带 air-gap 安装配置。Apache-2.0。
 
 ### 一览
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 你可以在本地运行调度器并保存运行记录。
 
 - **协调循环中没有 LLM。** Python 调度器根据计划和任务的当前状态决定哪些任务可以开始。
 - **硬件密钥证据.** 离线 PIV 保管证明和 FIDO2 批准验证器共用收据协议，使用固定信任和明确时间。令牌保管不会提升 TRACE 信任级别。 [硬件密钥证据](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **事后可核查。** 回放验证会报告发现的第一处日志差异。设置 `BERNSTEIN_AUDIT=1` 还会记录由 HMAC 串联的审计日志。
-- **会话工作区** 默认情况下，包含编码任务的批次使用 Git 工作树，仅含制品的批次使用 `.sdd/workspaces/` 下的目录。禁用工作树后，各会话共用同一工作副本。参阅[沙箱选项](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)。
+- **会话工作区** 默认情况下，包含编码任务的批次使用 Git 工作树，仅含制品的批次使用 `.sdd/workspaces/` 下的目录。禁用工作树后，各会话共用同一工作副本。参阅[沙箱选项](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)。 工作副本彼此独立，但命令仍使用宿主机权限运行。
 - **适配器选择** `bernstein adapters list` 列出 55 个可选名称，包括 `--prompt` 包装器。
 
 完整列表见[能力页面](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md)；[功能矩阵](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md)是详尽的索引。

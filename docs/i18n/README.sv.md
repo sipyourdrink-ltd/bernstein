@@ -32,14 +32,14 @@
 Bernstein är governance-lagret med öppen källkod för AI-agenter. Det körs på policy as code: du skriver policyn - vem som får göra vad, vad som kräver godkännande, vad som måste loggas - och Bernstein tillämpar den och tar fram det verifierbara beviset. En deterministisk schemaläggare - ingen modell i koordinationsloopen - kör agenter parallellt, grindar det de producerar och loggar varje steg, så att en körning kan verifieras i efterhand, offline, enbart från artefakterna. CLI-kodagenter fungerar direkt (Claude Code, Codex, Gemini CLI), och samma lager governar vilken agentlast som helst: leveransen kan vara en diff, en forskningsrapport, ett dataset eller ett paket med revisionsbevis. Air-gap-installationsprofil ingår. Apache-2.0.
 
 ### i korthet
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 Du kan köra schemaläggaren och spara körloggen lokalt.
 
 - **Ingen LLM i koordineringsloopen.** Schemaläggaren i Python avgör utifrån planen och uppgifternas status vilka som är redo.
 - **Bevis för hårdvarunycklar.** Offlineverifierare för PIV-förvaring och FIDO2-godkännanden delar kvittoprotokollet, med fastlagd tillit och explicit tid. Tokenförvaring höjer inte TRACE:s tillitsnivåer. [Bevis för hårdvarunycklar](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Verifierbar i efterhand.** Kontrollen av uppspelningen visar den första avvikelsen i journalen. Ange `BERNSTEIN_AUDIT=1` för att även skapa en HMAC-kedjad granskningslogg.
-- **Arbetsytor** En grupp med koduppgifter får normalt ett Git-arbetsträd. En grupp med bara artefakter får en katalog under `.sdd/workspaces/`. Utan arbetsträd delar sessionerna arbetskopian. Se [alternativ för isolering](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Arbetsytor** En grupp med koduppgifter får normalt ett Git-arbetsträd. En grupp med bara artefakter får en katalog under `.sdd/workspaces/`. Utan arbetsträd delar sessionerna arbetskopian. Se [alternativ för isolering](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). Arbetskopian är separat, men kommandon körs fortfarande med värdens behörigheter.
 - **Val av adapter** `bernstein adapters list` visar 55 valbara namn inklusive omslaget `--prompt`.
 
 Hela listan finns på [funktionssidan](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); [funktionsmatrisen](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) är det fullständiga indexet.

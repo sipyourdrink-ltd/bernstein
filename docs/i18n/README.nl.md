@@ -32,14 +32,14 @@
 Bernstein is de open-source governancelaag voor AI-agents. Het draait op policy as code: jij schrijft het beleid - wie wat mag doen, wat goedkeuring nodig heeft, wat vastgelegd moet worden - en Bernstein handhaaft dat en levert het verifieerbare bewijs. Een deterministische scheduler - geen model in de coördinatielus - draait agents parallel, toetst wat ze opleveren aan gates en legt elke stap vast, zodat een run achteraf te verifiëren is: offline, puur uit de artefacten. CLI-code-agents werken out of the box (Claude Code, Codex, Gemini CLI), en dezelfde laag governt elke agent-workload: het resultaat kan een diff zijn, een onderzoeksrapport, een dataset of een audit-evidence-pack. Air-gap-installatieprofiel inbegrepen. Apache-2.0.
 
 ### in het kort
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 Je kunt de planner lokaal uitvoeren en het logboek lokaal bewaren.
 
 - **Geen LLM in de coördinatielus.** De Python-planner bepaalt aan de hand van het plan en de taakstatus welke taken klaarstaan.
 - **Bewijs voor hardwaresleutels.** Offline verificateurs voor PIV-bewaring en FIDO2-goedkeuring delen het ontvangstprotocol, met vastgelegde vertrouwensankers en expliciete tijd. Tokenbewaring verhoogt de TRACE-vertrouwensniveaus niet. [Bewijs voor hardwaresleutels](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Achteraf controleerbaar.** De controle van de herhaling meldt het eerste gevonden verschil in het journaal. Stel `BERNSTEIN_AUDIT=1` in om ook een via HMAC gekoppeld auditlog te bewaren.
-- **Werkruimten** Een batch met programmeertaken krijgt standaard een Git-worktree. Een batch met alleen artefacten krijgt een map onder `.sdd/workspaces/`. Zonder worktrees delen sessies de werkmap. Zie [sandboxopties](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Werkruimten** Een batch met programmeertaken krijgt standaard een Git-worktree. Een batch met alleen artefacten krijgt een map onder `.sdd/workspaces/`. Zonder worktrees delen sessies de werkmap. Zie [sandboxopties](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). De werkmap is gescheiden, maar opdrachten draaien nog steeds met de rechten van de host.
 - **Adapters kiezen** `bernstein adapters list` toont 55 beschikbare namen, inclusief de wrapper `--prompt`.
 
 De volledige lijst staat op de [mogelijkhedenpagina](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); de [functiematrix](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) is de uitputtende index.

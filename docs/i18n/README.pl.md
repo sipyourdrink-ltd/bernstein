@@ -32,14 +32,14 @@
 Bernstein to otwartoźródłowa warstwa governance dla agentów AI. Działa na policy as code: ty piszesz politykę - kto co może robić, co wymaga zatwierdzenia, co musi zostać zapisane - a Bernstein ją egzekwuje i tworzy weryfikowalny zapis. Deterministyczny scheduler - bez modelu w pętli koordynacji - uruchamia agentów równolegle, filtruje ich wyniki bramkami i zapisuje każdy krok, więc przebieg można zweryfikować po fakcie, offline, wyłącznie z artefaktów. Agenci CLI do kodu działają od ręki (Claude Code, Codex, Gemini CLI), a ta sama warstwa governuje dowolne obciążenie agentowe: rezultatem może być diff, raport badawczy, dataset albo pakiet dowodów audytowych. Profil instalacji air-gap w zestawie. Apache-2.0.
 
 ### w skrócie
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 Harmonogram można uruchomić lokalnie i zachować dziennik wykonania na miejscu.
 
 - **Brak LLM w pętli koordynacyjnej.** Planista w Pythonie ustala gotowość zadań na podstawie planu i ich aktualnego stanu.
 - **Dowody kluczy sprzętowych.** Weryfikatory offline przechowywania PIV i zatwierdzeń FIDO2 współdzielą protokół pokwitowań, z przypiętym zaufaniem i jawnym czasem. Przechowywanie tokena nie podnosi poziomów zaufania TRACE. [Dowody kluczy sprzętowych](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Weryfikowalność po fakcie.** Weryfikacja odtworzenia zgłasza pierwszą wykrytą rozbieżność w dzienniku. Ustaw `BERNSTEIN_AUDIT=1`, aby zapisywać też dziennik audytu z łańcuchem HMAC.
-- **Obszary robocze** Partia z zadaniami programistycznymi domyślnie dostaje drzewo robocze Git. Partia samych artefaktów dostaje katalog w `.sdd/workspaces/`. Po wyłączeniu drzew sesje współdzielą kopię roboczą. Zobacz [opcje izolacji](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Obszary robocze** Partia z zadaniami programistycznymi domyślnie dostaje drzewo robocze Git. Partia samych artefaktów dostaje katalog w `.sdd/workspaces/`. Po wyłączeniu drzew sesje współdzielą kopię roboczą. Zobacz [opcje izolacji](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). Kopia robocza jest oddzielna, ale polecenia nadal działają z uprawnieniami hosta.
 - **Wybór adaptera** `bernstein adapters list` wyświetla 55 nazw do wyboru, w tym nakładkę `--prompt`.
 
 Pełna lista znajduje się na [stronie możliwości](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); [macierz funkcji](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) stanowi wyczerpujący spis.

@@ -32,14 +32,14 @@
 Bernstein es la capa de gobernanza open source para agentes de IA. Funciona con policy as code: tú escribes la política - quién puede hacer qué, qué necesita aprobación, qué debe quedar registrado - y Bernstein la aplica y produce el registro verificable. Un planificador determinista - sin modelo en el bucle de coordinación - ejecuta agentes en paralelo, filtra lo que producen con gates y registra cada paso, de modo que una ejecución puede verificarse a posteriori, offline, solo con los artefactos. Los agentes CLI de código funcionan de serie (Claude Code, Codex, Gemini CLI), y la misma capa gobierna cualquier carga agéntica: el entregable puede ser un diff, un informe de investigación, un dataset o un paquete de evidencias de auditoría. Perfil de instalación air-gap incluido. Apache-2.0.
 
 ### de un vistazo
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 Puedes ejecutar el planificador y guardar el registro de la ejecución localmente.
 
 - **Sin LLM en el bucle de coordinación.** El planificador de Python usa el plan y el estado actual de las tareas para determinar cuáles están listas.
 - **Evidencia de claves físicas.** Los verificadores sin conexión de custodia PIV y aprobación FIDO2 comparten el protocolo de recibos, con confianza fijada y tiempo explícito. La custodia del token no eleva los niveles de confianza TRACE. [Evidencia de claves físicas](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Verificable a posteriori.** La verificación de la reproducción indica la primera discrepancia que detecta en el diario. Activa `BERNSTEIN_AUDIT=1` para guardar también un registro de auditoría encadenado con HMAC.
-- **Espacios de trabajo por sesión** Por defecto, un lote que incluye tareas de programación recibe un worktree de Git. Un lote solo de artefactos recibe un directorio en `.sdd/workspaces/`. Si desactivas los worktrees, las sesiones comparten la copia de trabajo. Consulta las [opciones de aislamiento](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Espacios de trabajo por sesión** Por defecto, un lote que incluye tareas de programación recibe un worktree de Git. Un lote solo de artefactos recibe un directorio en `.sdd/workspaces/`. Si desactivas los worktrees, las sesiones comparten la copia de trabajo. Consulta las [opciones de aislamiento](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). La copia de trabajo está separada, pero los comandos siguen ejecutándose con los permisos del host.
 - **Selección de adaptadores** `bernstein adapters list` muestra 55 nombres disponibles, incluido el adaptador genérico `--prompt`.
 
 La lista completa está en la [página de capacidades](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); la [matriz de características](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) es el índice exhaustivo.

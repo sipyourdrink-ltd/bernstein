@@ -32,14 +32,14 @@
 Bernstein là tầng governance mã nguồn mở cho AI agent. Nó chạy trên policy as code: bạn viết chính sách - ai được làm gì, cái gì cần phê duyệt, cái gì phải được ghi lại - và Bernstein thực thi chính sách đó và tạo ra bản ghi có thể xác minh. Bộ lập lịch tất định - không có model trong vòng lặp điều phối - chạy các agent song song, chặn kiểm những gì chúng tạo ra qua các gate và ghi lại từng bước, nên một lần chạy có thể được xác minh về sau, offline, chỉ từ các artefact. Các CLI coding agent chạy được ngay (Claude Code, Codex, Gemini CLI), và cùng tầng đó governe mọi workload agent: sản phẩm có thể là một diff, một báo cáo nghiên cứu, một dataset hay một gói bằng chứng kiểm toán. Kèm sẵn hồ sơ cài đặt air-gap. Apache-2.0.
 
 ### tổng quan nhanh
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 Bạn có thể chạy bộ lập lịch và lưu nhật ký ngay trên máy.
 
 - **Không có LLM trong vòng lặp điều phối.** Bộ lập lịch Python dựa vào kế hoạch và trạng thái hiện tại để xác định tác vụ nào đã sẵn sàng.
 - **Bằng chứng khóa phần cứng.** Bộ xác minh ngoại tuyến về lưu giữ PIV và phê duyệt FIDO2 dùng chung giao thức biên nhận, với nguồn tin cậy được ghim và thời gian rõ ràng. Việc giữ token không nâng mức tin cậy TRACE. [Bằng chứng khóa phần cứng](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Có thể kiểm tra lại sau khi thực thi.** Việc xác minh phát lại báo điểm khác biệt đầu tiên tìm thấy trong nhật ký. Đặt `BERNSTEIN_AUDIT=1` để ghi thêm nhật ký kiểm toán liên kết bằng HMAC.
-- **Không gian làm việc** Theo mặc định, một nhóm có tác vụ lập trình được cấp cây làm việc Git. Nhóm chỉ tạo sản phẩm được cấp thư mục trong `.sdd/workspaces/`. Khi tắt cây làm việc, các phiên dùng chung bản sao. Xem [tùy chọn cách ly](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Không gian làm việc** Theo mặc định, một nhóm có tác vụ lập trình được cấp cây làm việc Git. Nhóm chỉ tạo sản phẩm được cấp thư mục trong `.sdd/workspaces/`. Khi tắt cây làm việc, các phiên dùng chung bản sao. Xem [tùy chọn cách ly](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). Bản sao làm việc được tách riêng, nhưng các lệnh vẫn chạy với quyền của máy chủ.
 - **Chọn bộ điều hợp** `bernstein adapters list` liệt kê 55 tên có thể chọn, bao gồm trình bao `--prompt`.
 
 Danh sách đầy đủ có tại [trang năng lực](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); [ma trận tính năng](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) là bảng mục lục toàn diện.

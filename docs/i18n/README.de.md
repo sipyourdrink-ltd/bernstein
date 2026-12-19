@@ -32,14 +32,14 @@
 Bernstein ist die Open-Source-Governance-Schicht für KI-Agenten. Es läuft auf policy as code: Du schreibst die Policy - wer was tun darf, was eine Freigabe braucht, was protokolliert werden muss -, und Bernstein setzt sie durch und erzeugt den verifizierbaren Nachweis. Ein deterministischer Scheduler - kein Modell in der Koordinationsschleife - führt Agenten parallel aus, prüft ihre Ergebnisse an Gates und protokolliert jeden Schritt, sodass sich ein Lauf im Nachhinein verifizieren lässt: offline, allein aus den Artefakten. CLI-Coding-Agenten laufen ab Werk (Claude Code, Codex, Gemini CLI), und dieselbe Schicht governt jede Agenten-Workload: das Ergebnis kann ein Diff sein, ein Forschungsbericht, ein Datensatz oder ein Audit-Evidence-Pack. Air-Gap-Installationsprofil inklusive. Apache-2.0.
 
 ### auf einen Blick
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 Sie können den Scheduler lokal ausführen und das Laufprotokoll vor Ort speichern.
 
 - **Kein LLM in der Koordinationsschleife.** Der Python-Scheduler ermittelt anhand des Plans und des aktuellen Aufgabenstatus, welche Aufgaben bereit sind.
 - **Nachweise für Hardwareschlüssel.** Offline-Prüfer für PIV-Verwahrung und FIDO2-Freigaben nutzen dasselbe Belegprotokoll mit festgelegten Vertrauensankern und expliziter Zeit. Token-Verwahrung erhöht keine TRACE-Vertrauensstufen. [Nachweise für Hardwareschlüssel](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Nachträglich überprüfbar.** Die Wiedergabeprüfung meldet die erste gefundene Abweichung im Journal. Mit `BERNSTEIN_AUDIT=1` entsteht zusätzlich ein per HMAC verkettetes Auditprotokoll.
-- **Arbeitsbereiche pro Sitzung** Standardmäßig erhält ein Paket mit Programmieraufgaben einen Git-Worktree. Ein reines Artefaktpaket erhält ein Verzeichnis unter `.sdd/workspaces/`. Bei deaktivierten Worktrees teilen sich die Sitzungen den Checkout. Siehe [Sandbox-Optionen](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Arbeitsbereiche pro Sitzung** Standardmäßig erhält ein Paket mit Programmieraufgaben einen Git-Worktree. Ein reines Artefaktpaket erhält ein Verzeichnis unter `.sdd/workspaces/`. Bei deaktivierten Worktrees teilen sich die Sitzungen den Checkout. Siehe [Sandbox-Optionen](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). Die Arbeitskopie ist getrennt, aber Befehle laufen weiterhin mit den Berechtigungen des Hosts.
 - **Adapterwahl** `bernstein adapters list` zeigt 55 wählbare Namen einschließlich des Wrappers `--prompt`.
 
 Die vollständige Liste befindet sich auf der [Funktionsübersicht](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); die [Feature-Matrix](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) bietet den vollständigen Index.

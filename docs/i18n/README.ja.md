@@ -32,14 +32,14 @@
 Bernstein は AI エージェントのためのオープンソース・ガバナンスレイヤーです。policy as code の上で動きます。誰が何をしてよいか・何に承認が要るか・何を記録すべきかをポリシーとして書けば、Bernstein がそれを適用し、検証可能な記録を作ります。決定論的スケジューラ - 調整ループにモデルは入らない - がエージェントを並列に走らせ、成果物をゲートで検査し、全ステップを記録します。だから実行は事後に、オフラインで、アーティファクトだけから検証できます。CLI コーディングエージェントはそのまま動き(Claude Code, Codex, Gemini CLI)、同じレイヤーがあらゆるエージェントワークロードをガバナンスします: 成果物は diff でも、調査レポートでも、データセットでも、監査エビデンスパックでも構いません。エアギャップ用インストールプロファイル同梱。Apache-2.0。
 
 ### 概要
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 スケジューラーの実行も記録の保存もローカルで行えます。
 
 - **協調ループに LLM がいない。** Python のスケジューラーが計画と現在のタスク状態から、開始できるタスクを判断します。
 - **ハードウェア鍵の証拠.** オフラインの PIV 保管証明と FIDO2 承認検証は、信頼先の固定と明示的な時刻を用い、共通のレシートプロトコルに従います。トークンの保管は TRACE の信頼レベルを引き上げません。 [ハードウェア鍵の証拠](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **事後に検証できる。** リプレイの検証では、ジャーナル内で最初に見つかった不一致を報告します。`BERNSTEIN_AUDIT=1` を設定すると HMAC で連結した監査ログも記録されます。
-- **セッションの作業領域** 既定では、コード作業を含むバッチに Git ワークツリーを、成果物だけのバッチに `.sdd/workspaces/` 以下のディレクトリを割り当てます。ワークツリーを無効にするとチェックアウトを共有します。[サンドボックスの選択肢](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)を参照してください。
+- **セッションの作業領域** 既定では、コード作業を含むバッチに Git ワークツリーを、成果物だけのバッチに `.sdd/workspaces/` 以下のディレクトリを割り当てます。ワークツリーを無効にするとチェックアウトを共有します。[サンドボックスの選択肢](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)を参照してください。 チェックアウトは分離されていますが、コマンドは引き続きホストの権限で実行されます。
 - **アダプターの選択** `bernstein adapters list` は `--prompt` ラッパーを含む 55 個の選択可能な名前を表示します。
 
 全一覧は[ケーパビリティのページ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md)に、網羅的な索引は[機能マトリクス](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md)にある。

@@ -32,14 +32,14 @@
 Bernstein on avoimen lähdekoodin governance-kerros AI-agenteille. Se toimii policy as code -periaatteella: sinä kirjoitat käytännön - kuka saa tehdä mitä, mikä vaatii hyväksynnän, mikä on kirjattava - ja Bernstein toteuttaa sen ja tuottaa todennettavan tallenteen. Deterministinen skeduloija - ei mallia koordinaatiosilmukassa - ajaa agentteja rinnakkain, portittaa niiden tuotokset ja kirjaa jokaisen askeleen, joten ajon voi verifioida jälkikäteen, offline, pelkistä artefakteista. CLI-koodiagentit toimivat suoraan (Claude Code, Codex, Gemini CLI), ja sama kerros governoi mitä tahansa agenttikuormaa: tulos voi olla diff, tutkimusraportti, datasetti tai auditointievidenssipaketti. Air-gap-asennusprofiili mukana. Apache-2.0.
 
 ### lyhyesti
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 Voit käyttää ajoitinta ja säilyttää ajolokin paikallisesti.
 
 - **Ei kielimallia koordinointisilmukassa.** Python-ajoitin päättelee suunnitelmasta ja tehtävien tilasta, mitkä tehtävät ovat valmiita alkamaan.
 - **Laitteistoavainten todisteet.** PIV-säilytyksen ja FIDO2-hyväksynnän offline-tarkistimet jakavat kuittiprotokollan, kiinnitetyt luottamusankkurit ja nimenomaisen ajan. Tokenin säilytys ei nosta TRACE-luottamustasoja. [Laitteistoavainten todisteet](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Tarkistettavissa jälkikäteen.** Toiston tarkistus ilmoittaa ensimmäisen löytämänsä eron tapahtumalokissa. Asetus `BERNSTEIN_AUDIT=1` ottaa käyttöön myös HMAC-ketjutetun tarkastuslokin.
-- **Työtilat** Koodaustehtäviä sisältävä erä saa oletuksena Git-työpuun. Pelkkiä tuotoksia sisältävä erä saa alihakemiston hakemistosta `.sdd/workspaces/`. Ilman työpuita istunnot käyttävät samaa työkopiota. Katso [eristysvaihtoehdot](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Työtilat** Koodaustehtäviä sisältävä erä saa oletuksena Git-työpuun. Pelkkiä tuotoksia sisältävä erä saa alihakemiston hakemistosta `.sdd/workspaces/`. Ilman työpuita istunnot käyttävät samaa työkopiota. Katso [eristysvaihtoehdot](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). Työkopio on erillinen, mutta komennot suoritetaan edelleen isäntäkoneen käyttöoikeuksilla.
 - **Sovittimen valinta** `bernstein adapters list` näyttää 55 valittavaa nimeä, myös yleiskäyttöisen `--prompt`-sovittimen.
 
 Täydellinen luettelo löytyy [kyvykkyyssivulta](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); [ominaisuusmatriisi](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) toimii kattavana hakemistona.

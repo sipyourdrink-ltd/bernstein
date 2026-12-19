@@ -32,14 +32,14 @@
 Bernstein est la couche de gouvernance open source pour agents IA. Il fonctionne en policy as code : vous écrivez la politique - qui a le droit de faire quoi, ce qui exige une approbation, ce qui doit être consigné - et Bernstein l'applique et produit l'enregistrement vérifiable. Un ordonnanceur déterministe - aucun modèle dans la boucle de coordination - exécute les agents en parallèle, filtre ce qu'ils produisent derrière des gates et consigne chaque étape, si bien qu'une exécution se vérifie après coup, hors ligne, à partir des seuls artefacts. Les agents CLI de code fonctionnent d'emblée (Claude Code, Codex, Gemini CLI), et la même couche gouverne toute charge agentique : le livrable peut être un diff, un rapport de recherche, un dataset ou un dossier de preuves d'audit. Profil d'installation air-gap inclus. Apache-2.0.
 
 ### en un coup d'œil
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 Vous pouvez exécuter l’ordonnanceur et conserver le journal en local.
 
 - **Aucun LLM dans la boucle de coordination.** L’ordonnanceur Python détermine les tâches prêtes en fonction du plan et de leur état actuel.
 - **Preuves de clés matérielles.** Les vérificateurs hors ligne de garde PIV et d’approbation FIDO2 partagent le protocole de reçus, avec une confiance épinglée et un instant explicite. La garde du jeton n’élève pas les niveaux de confiance TRACE. [Preuves de clés matérielles](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Vérifiable a posteriori.** La vérification de la relecture signale le premier écart trouvé dans le journal. Activez `BERNSTEIN_AUDIT=1` pour enregistrer aussi un journal d’audit chaîné par HMAC.
-- **Espaces de travail des sessions** Par défaut, un lot comprenant du code reçoit un worktree Git. Un lot limité aux artefacts reçoit un répertoire sous `.sdd/workspaces/`. Désactiver les worktrees partage la copie de travail. Voir les [options d’isolation](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Espaces de travail des sessions** Par défaut, un lot comprenant du code reçoit un worktree Git. Un lot limité aux artefacts reçoit un répertoire sous `.sdd/workspaces/`. Désactiver les worktrees partage la copie de travail. Voir les [options d’isolation](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). La copie de travail est séparée, mais les commandes conservent les permissions de l’hôte.
 - **Choix des adaptateurs** `bernstein adapters list` indique les 55 noms disponibles, dont l’adaptateur générique `--prompt`.
 
 La liste complète figure sur la [page des capacités](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) ; la [matrice des fonctionnalités](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) en est l'index exhaustif.

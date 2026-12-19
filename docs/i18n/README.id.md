@@ -32,14 +32,14 @@
 Bernstein adalah lapisan governance open source untuk agen AI. Berjalan di atas policy as code: kamu menulis kebijakannya - siapa boleh melakukan apa, apa yang butuh persetujuan, apa yang harus dicatat - dan Bernstein menegakkannya serta menghasilkan catatan yang bisa diverifikasi. Penjadwal deterministik - tanpa model di loop koordinasi - menjalankan agen secara paralel, menyaring hasilnya lewat gate, dan mencatat setiap langkah, sehingga sebuah run bisa diverifikasi setelahnya, offline, hanya dari artefaknya. Agen CLI untuk kode langsung jalan (Claude Code, Codex, Gemini CLI), dan lapisan yang sama menggoverne beban kerja agen apa pun: hasilnya bisa berupa diff, laporan riset, dataset, atau paket bukti audit. Profil instalasi air-gap disertakan. Apache-2.0.
 
 ### sekilas pandang
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 Anda dapat menjalankan penjadwal dan menyimpan catatan eksekusi secara lokal.
 
 - **Tanpa LLM dalam loop koordinasi.** Penjadwal Python menentukan tugas yang siap berdasarkan rencana dan status terkini setiap tugas.
 - **Bukti kunci perangkat keras.** Pemverifikasi offline penguasaan PIV dan persetujuan FIDO2 berbagi protokol tanda terima, dengan kepercayaan yang dipatok dan waktu eksplisit. Penguasaan token tidak meningkatkan tingkat kepercayaan TRACE. [Bukti kunci perangkat keras](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Dapat diaudit setelah selesai.** Verifikasi pemutaran ulang melaporkan perbedaan pertama yang ditemukan di jurnal. Tetapkan `BERNSTEIN_AUDIT=1` untuk mencatat log audit berantai HMAC juga.
-- **Ruang kerja sesi** Secara default, kelompok tugas yang mencakup pemrograman mendapat worktree Git. Kelompok yang hanya menghasilkan artefak mendapat direktori di bawah `.sdd/workspaces/`. Jika worktree dinonaktifkan, sesi berbagi salinan kerja. Lihat [opsi isolasi](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Ruang kerja sesi** Secara default, kelompok tugas yang mencakup pemrograman mendapat worktree Git. Kelompok yang hanya menghasilkan artefak mendapat direktori di bawah `.sdd/workspaces/`. Jika worktree dinonaktifkan, sesi berbagi salinan kerja. Lihat [opsi isolasi](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). Salinan kerja terpisah, tetapi perintah tetap berjalan dengan izin host.
 - **Pilihan adaptor** `bernstein adapters list` menampilkan 55 nama yang dapat dipilih, termasuk pembungkus `--prompt`.
 
 Daftar lengkap ada di [halaman kemampuan](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); [matriks fitur](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) adalah indeks lengkapnya.
