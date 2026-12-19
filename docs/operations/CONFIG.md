@@ -749,9 +749,12 @@ Clearing the flag publishes the backlog. The first merge-back after it is
 unset runs `git push <remote> <branch>`, and that push sends every merge made
 on the branch while the flag was set, not just the new one.
 
-It does not cover the salvage push of a `salvage/<id>` branch when a dirty
-worktree is captured, or evolve mode's push to `main`; both still reach the
-remote.
+`BERNSTEIN_LOCAL_ONLY` leaves evolve mode's push to `main` and worktree
+salvage unchanged. By default, cleanup tries to push a dirty worktree's
+`salvage/<id>` branch to `origin`. Python callers can pass
+`salvage_push=False` to `WorktreeManager` or `push=False` to `salvage_worktree`
+to skip that push while retaining the local recovery branch and filesystem
+patch.
 
 ---
 
