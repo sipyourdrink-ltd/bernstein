@@ -315,3 +315,60 @@ def test_uninstall_emits_audit_event(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert service.uninstall("fs-readonly") is True
     assert any(e[0] == "mcp_catalog.uninstall" and e[1] == "fs-readonly" for e in auditor.events)
     assert service.uninstall("fs-readonly") is False
+
+
+@pytest.mark.parametrize(
+    ("override", "warn"),
+    [
+        ({}, True),
+        ({"args": ["other-tool"]}, False),
+        ({"command": "other-bin"}, False),
+        ({"env": {"MODE": "other"}}, False),
+        ({"version_pin": "2.0.0"}, False),
+    ],
+)
+def test_cli_install_warns_only_on_an_identical_managed_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: dict[str, Any], warn: bool
+) -> None:
+    from click.testing import CliRunner
+
+    from bernstein.cli.commands import mcp_catalog_cmd
+
+    captured = _stub_preview(monkeypatch, exit_code=0)
+    payload = _good_catalog()
+    original, alias = payload["entries"]
+    for entry in (original, alias):
+        entry.update(command="run-tool", args=["tool"], env={"MODE": "synthetic-value"})
+    alias.update(override)
+    service, _ = _build_service(tmp_path, catalog_payload=payload)
+    monkeypatch.setattr(mcp_catalog_cmd, "_build_service", lambda: service)
+    runner = CliRunner()
+    first = runner.invoke(mcp_catalog_cmd.catalog_group, ["install", original["id"], "--yes"])
+    assert first.exit_code == 0, first.output
+    assert "same launch settings" not in first.output
+    reinstall = runner.invoke(mcp_catalog_cmd.catalog_group, ["install", original["id"], "--yes"])
+    assert reinstall.exit_code == 0, reinstall.output
+    assert "same launch settings" not in reinstall.output
+    second = runner.invoke(mcp_catalog_cmd.catalog_group, ["install", alias["id"], "--yes"])
+    assert second.exit_code == 0, second.output
+    assert ("same launch settings" in second.output) is warn
+    if warn:
+        assert original["id"] in second.output
+        assert second.output.index("same launch settings") < second.output.index("Installed")
+    assert "synthetic-value" not in second.output
+    assert len(captured) == 3
+    assert {item.id for item in service.list_installed()} == {original["id"], alias["id"]}
+
+
+def test_cli_install_ignores_missing_launch_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from click.testing import CliRunner
+
+    from bernstein.cli.commands import mcp_catalog_cmd
+
+    _stub_preview(monkeypatch, exit_code=0)
+    service, _ = _build_service(tmp_path)
+    monkeypatch.setattr(mcp_catalog_cmd, "_build_service", lambda: service)
+    for slug in ("fs-readonly", "auto-upgradable"):
+        result = CliRunner().invoke(mcp_catalog_cmd.catalog_group, ["install", slug, "--yes"])
+        assert result.exit_code == 0, result.output
+        assert "same launch settings" not in result.output
