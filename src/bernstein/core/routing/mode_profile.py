@@ -32,6 +32,12 @@ logger = logging.getLogger(__name__)
 class ModeProfile:
     """Mode-specific configuration applied after model selection.
 
+    ``temperature``, ``top_p``, and ``top_k`` express profile defaults,
+    subject to adapter policy. ``openai_agents`` omits them even when set in
+    a profile YAML, but retains a supplied ``max_tokens`` as an output cap.
+    Explicit sampling overrides for that adapter belong in role policy or
+    per-spawn config.
+
     Attributes:
         name: Profile identifier (``smart``, ``deep``, ``fast``).
         system_prompt_preamble: Text prepended to the agent's system prompt.
@@ -39,9 +45,8 @@ class ModeProfile:
         temperature: Sampling temperature target for the adapter.
         top_p: Optional nucleus-sampling target. ``None`` leaves the
             provider default in place (the profile expresses no preference).
-        top_k: Optional top-k sampling target, forwarded to
-            OpenAI-compatible endpoints that accept it. ``None`` leaves the
-            provider default in place.
+        top_k: Optional top-k sampling target, subject to adapter policy.
+            ``None`` leaves the provider default in place.
         max_tokens: Optional per-run output-token cap. ``None`` leaves the
             adapter's own default in place.
         max_turns: Upper bound on conversation turns for this profile.

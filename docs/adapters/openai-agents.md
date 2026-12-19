@@ -76,6 +76,38 @@ as an unpriced row in cost reports.
 
 ## Usage in plan.yaml
 
+For single-model runs using `gpt-5-mini` or `gpt-5-mini-2025-08-07`, a
+completion limit supplied through `max_tokens` is sent as
+`max_completion_tokens` when a per-role `base_url` selects Chat Completions.
+The standard Responses route continues to use `max_output_tokens`; other
+custom-endpoint models retain `max_tokens`. Council candidates and judges
+still send explicit completion limits as `max_tokens`, including GPT-5 mini
+members on custom endpoints; the token-field mapping applies only to
+single-model runs.
+
+Set an output limit through `role_model_policy.<role>.max_tokens`, a mode
+profile's `max_tokens`, or the per-spawn `mcp_config`. When none supplies a
+limit, the adapter leaves it to the provider. `ModelConfig.max_tokens` is a
+routing budget and is no longer used as an implicit output limit, including
+its `200000` default. An explicitly configured output limit of `200000` is
+still forwarded.
+
+Mode-profile `temperature`, `top_p`, and `top_k` defaults are omitted for all
+models, including custom aliases and council requests. Explicit per-role and
+per-spawn sampling settings are forwarded to custom endpoints, even when
+equal to a profile default; the provider validates those settings. Explicit
+`top_k` travels in the SDK's `extra_body` so it reaches the endpoint instead
+of being rejected as an unknown SDK argument. The standard
+GPT-5 mini Responses route continues to omit `temperature` and `top_p` as in
+[#6975](https://github.com/sipyourdrink-ltd/bernstein/pull/6975).
+
+For this adapter, sampling values from a mode-profile YAML remain implicit
+defaults even when the operator set them in that file. To send sampling
+values explicitly, configure them per role or per spawn. A supplied
+mode-profile `max_tokens` is retained as an output cap; mode profiles have no
+default output cap. This distinction applies even when sampling values and
+`max_tokens` come from the same profile file.
+
 ```yaml
 stages:
   - name: implement
