@@ -32,14 +32,14 @@
 Bernstein 是面向 AI 智能体的开源治理层。它运行在 policy as code 之上:你编写策略——谁可以做什么、什么需要审批、什么必须被记录——Bernstein 据此执行并生成可验证的记录。确定性调度器 - 协调环路中没有模型 - 并行运行智能体,用门禁把关它们的产出,并记录每一步,因此一次运行可以在事后离线验证,仅凭工件本身。CLI 编码智能体开箱即用(Claude Code, Codex, Gemini CLI),同一治理层管辖任何智能体工作负载:交付物可以是 diff、研究报告、数据集,或一份审计证据包。附带 air-gap 安装配置。Apache-2.0。
 
 ### 一览
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 你可以在本地运行调度器并保存运行记录。
 
 - **协调循环中没有 LLM。** Python 调度器根据计划和任务的当前状态决定哪些任务可以开始。
 - **硬件密钥证据.** 离线 PIV 保管证明和 FIDO2 批准验证器共用收据协议，使用固定信任和明确时间。令牌保管不会提升 TRACE 信任级别。 [硬件密钥证据](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **事后可核查。** 回放验证会报告发现的第一处日志差异。设置 `BERNSTEIN_AUDIT=1` 还会记录由 HMAC 串联的审计日志。
-- **会话工作区** 默认情况下，包含编码任务的批次使用 Git 工作树，仅含制品的批次使用 `.sdd/workspaces/` 下的目录。禁用工作树后，各会话共用同一工作副本。参阅[沙箱选项](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)。
+- **会话工作区** 默认情况下，包含编码任务的批次使用 Git 工作树，仅含制品的批次使用 `.sdd/workspaces/` 下的目录。禁用工作树后，各会话共用同一工作副本。参阅[沙箱选项](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)。 工作副本彼此独立，但命令仍使用宿主机权限运行。
 - **适配器选择** `bernstein adapters list` 列出 55 个可选名称，包括 `--prompt` 包装器。
 
 完整列表见[能力页面](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md)；[功能矩阵](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md)是详尽的索引。
@@ -132,7 +132,7 @@ flowchart LR
 重试会保留 `dispatch_tier`；重新打开任务时可以显式选择层级。参见[调度层级契约](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen)。
 
 ### 安装与运行
-<!-- l10n: en="install and run" hash="sha256:d301ca4317a6" -->
+<!-- l10n: en="install and run" hash="sha256:2606d7923489" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -145,7 +145,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json --public-key demo.p
 
 请在工作分支上运行任务。Bernstein 会将通过验证的更改合并到当前分支。如果当前是默认分支，它会停止可能合并更改的运行。请在工作分支上检查更改，再创建拉取请求。
 
-pipx、pip、brew、dnf、npm 和 Docker 都涵盖在[安装指南](https://docs.bernstein.run/en/latest/getting-started/install/)中；离线 wheelhouse 有单独的 [air-gap 指南](https://docs.bernstein.run/en/latest/installation/air-gap/)。
+pipx、pip、brew、dnf、npm 和 Docker 都涵盖在[安装指南](https://docs.bernstein.run/en/latest/getting-started/install/)中；离线 wheelhouse 有单独的 [air-gap 指南](https://docs.bernstein.run/en/latest/installation/air-gap/)。 运维检查: `doctor --json`, `worktrees list --no-size`, `worktrees sweep`, [doctor](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/doctor.md), [worktrees](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/worktrees.md#task-terminal-lane-sweep), [quarantine](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/declaration-quarantine.md).
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` 通过签名对照样本和离线重放，测量五种基准测试封装篡改情形；参阅[指南](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md)。
 
 ### 工作原理
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 每个目标经历四个阶段：
 
@@ -213,6 +213,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 3. **验证（Verify）**。 检查程序核验配置的条件，例如测试是否通过、必需的文件是否存在。
 4. **合并（Merge）**。 通过合并检查后，更改可以进入目标分支。重试策略决定如何处理失败的任务。
 
+通过 REST 创建子任务时，请传入 [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split)。如果未收到响应，重试时请使用相同的值。
+
 调度器为什么是纯 Python，以及这换来什么代价：[为什么确定性](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)。
 
 如果更正后的累计支出达到或超过配置的预算停止阈值，即使没有报告新增的词元，费用跟踪器的 `can_spawn()` 检查也会返回 `False`。重启后，仅凭保存的词元计数无法还原此前针对特定智能体、任务和模型组合报告的确切累计费用。
@@ -220,7 +222,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 当同一进程内的工作线程自行退出时，模型调用账本会记录其执行成功还是失败，并保留可获取的日志末尾部分。[查看一条模型调用记录](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring)。
 
 ### 日常命令
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
 
 ```bash
 cd your-project
@@ -233,7 +235,7 @@ bernstein stop                    # graceful shutdown with drain
 
 在与终端分离的 SSH 运行中，如果某个任务以非零退出码结束，该任务和整次运行都会失败。任务回执会记录退出码，后续任务保持待处理状态。
 
-完整的操作界面（PR 自动化、定时任务、聊天桥接、autofix 守护进程）见[操作命令](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md)。
+完整的操作界面（PR 自动化、定时任务、聊天桥接、autofix 守护进程）见[操作命令](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md)。 [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) 当另一个受管 ID 的启动设置和版本相同时发出警告.
 
 `bernstein workflow` 运行智能体/命令/循环节点的声明式 YAML DAG——支持恢复中断的运行：
 
@@ -260,7 +262,7 @@ Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goo
 使用 Codex 时，请通过 `--model` 选择你的账户可用的模型。Codex 任务完成后，Bernstein 可以从会话日志中获取令牌用量。
 
 ### 首页之外
-<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 所有深入内容都在[文档站点](https://docs.bernstein.run/)上：
 
@@ -273,10 +275,12 @@ Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goo
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | 智能体/命令/循环节点的声明式 YAML DAG |
 | [web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | 与 TUI 使用同一 API 的浏览器仪表盘 (创建和查看任务) |
 | [集群工作节点健康状态](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | 当可用磁盘空间、内存使用率或网络延迟超出设定范围时，工作节点暂停领取新任务。 |
+| [Prometheus 和 Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | 从 `/metrics` 抓取指标，导入仪表盘以查看每分钟处理的任务数、活跃智能体、队列长度和费用。 |
 | [datasources](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | 只读查询收据，外加把每个结果绑定到其推导时所依据的 schema 快照的查询驱动 |
 | [智能体目录](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | 让角色指向内置模板之外的智能体定义：通用的 YAML/SKILL.md 目录，或 Claude Code 插件布局的目录树 |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard、模糊测试、加固 |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | 底层工作原理 |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | 仅在任务服务器确认新描述后记录主动压缩节省量 |
 | [收录的提及](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | 目录、通讯和引文 |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | 可选启用的 A2A 1.0 任务接口，保留对 0.3 的兼容性 |
 

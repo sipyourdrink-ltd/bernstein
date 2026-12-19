@@ -6,6 +6,7 @@ with actionable error messages if prerequisites are missing.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -121,20 +122,28 @@ def _check_binary(cli: str, *, env: Mapping[str, str] | None = None) -> None:
 
 
 def _claude_has_oauth_session(*, env: Mapping[str, str] | None = None) -> bool:
-    """Check if Claude Code has an active OAuth session (no API key needed)."""
+    """Check the sign-in state visible to a spawned Claude Code worker."""
+    from bernstein.core.agents.spawner_env import build_spawner_env
+
+    worker_env = build_spawner_env("claude", base_env=env)
+    binary = shutil.which("claude", path=worker_env.get("PATH", ""))
+    if binary is None:
+        return False
     try:
         result = subprocess.run(
-            ["claude", "--version"],
+            [binary, "auth", "status", "--json"],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             timeout=5,
-            env=dict(env) if env is not None else None,
+            env=worker_env,
         )
-        # If claude --version works, the binary is functional.
-        # Claude Code with OAuth doesn't need ANTHROPIC_API_KEY.
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+        if result.returncode != 0:
+            return False
+        status = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
+    return isinstance(status, dict) and status.get("loggedIn") is True
 
 
 def _gemini_has_gcloud_auth() -> bool:
@@ -313,7 +322,7 @@ def _check_claude_auth(env: Mapping[str, str] | None = None) -> tuple[str, str, 
         return (
             "No Claude authentication found",
             "Neither ANTHROPIC_API_KEY nor an active OAuth session was detected",
-            "export ANTHROPIC_API_KEY=your-key, or log in via: claude login",
+            "export ANTHROPIC_API_KEY=your-key, or log in via: claude auth login",
         )
     return None
 

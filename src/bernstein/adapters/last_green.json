@@ -8,59 +8,59 @@
     },
     "aider": {
       "binary": "aider",
-      "receipt_sha256": "8d3c5e231f62d14885ad05d539d62f29cd311c7443ef5b611e1a271d40ce4db5",
-      "recorded_at": "2026-12-17T11:18:32Z",
+      "receipt_sha256": "2c0517493fcb441dfe85dda7ae5cb9ba69f24b369a72bbe7f13279636eb6c8ed",
+      "recorded_at": "2026-12-18T11:02:15Z",
       "version": "0.86.2"
     },
     "claude": {
       "binary": "claude",
-      "receipt_sha256": "225725b8adda3111a778f338f466eae8230aa54ac79e155bcc7b8bf725339c22",
-      "recorded_at": "2026-12-17T11:18:32Z",
+      "receipt_sha256": "61148ad45bd5a33438f54208f426cc223ee02080dd4d1d35c14705b27ed88f0d",
+      "recorded_at": "2026-12-18T11:02:15Z",
       "version": "2.1.328"
     },
     "codex": {
       "binary": "codex",
-      "receipt_sha256": "64a6f0905cb7aa92f5b85021352308f676de739c07b872a1b43b5294b7e88443",
-      "recorded_at": "2026-12-17T11:18:32Z",
+      "receipt_sha256": "941fb5210adb8016e2379a536d4715bd5d8756849479f73ee8d242ad7073185c",
+      "recorded_at": "2026-12-18T11:02:15Z",
       "version": "0.171.0"
     },
     "copilot": {
       "binary": "copilot",
-      "receipt_sha256": "1940c5223b8a2a0160a4d95e4daff66bbeaaad1dadea1c8d5d63b849831d46b6",
-      "recorded_at": "2026-12-17T11:18:32Z",
+      "receipt_sha256": "70974ee3a43ccd27184d91edd6dde1f11a6d3e206d63b15006910e8c78b9bac5",
+      "recorded_at": "2026-12-18T11:02:15Z",
       "version": "1.0.128"
     },
     "gemini": {
       "binary": "gemini",
-      "receipt_sha256": "a674a1642ea689423a32834f81a741fe5ddaf4f2a4645431523429440c296c7e",
-      "recorded_at": "2026-12-17T11:18:32Z",
+      "receipt_sha256": "1c16e737f1d689da28192afbe5aaba59a909e5d2c495b3710cef7802c7d44ab6",
+      "recorded_at": "2026-12-18T11:02:15Z",
       "version": "0.70.0"
     },
     "kimi": {
       "binary": "kimi",
-      "receipt_sha256": "44c5231e347952dbd4e46661024f1775a953acc1b2f7d8814b084438ad5d0fb8",
-      "recorded_at": "2026-12-17T11:18:32Z",
+      "receipt_sha256": "afe64e2228b5e6a20e34eb39a34bac94dce52c9712127abc21e0b2654afeba20",
+      "recorded_at": "2026-12-18T11:02:15Z",
       "version": "1.51.0"
     },
     "opencode": {
       "binary": "opencode",
-      "receipt_sha256": "c4bcae6d4b01311b8d7c9aaf8a0577efcd1497643230a3c307bbe0c34d567197",
-      "recorded_at": "2026-12-17T11:18:32Z",
+      "receipt_sha256": "737ea6d8f36062f7f163d6acd8fd93b697772a9903f300370f99adf4c71385a1",
+      "recorded_at": "2026-12-18T11:02:15Z",
       "version": "1.19.6"
     },
     "pydantic_ai": {
       "binary": "clai",
-      "receipt_sha256": "b4c62788c8632e660a0d4810aab7f37174b7e3209cb0bfc1d0a0062e4d42496f",
-      "recorded_at": "2026-12-17T11:18:32Z",
+      "receipt_sha256": "55c54b690f0bccf39116a9539bf3e9afc26bb2ab36300a31cd6bb748e5d7a1cf",
+      "recorded_at": "2026-12-18T11:02:15Z",
       "version": "2.82.0"
     },
     "qwen": {
       "binary": "qwen",
-      "receipt_sha256": "84d9721ff3083986b52456552c4152342dc60337515dcb3b9ae28ed0c4546f2a",
-      "recorded_at": "2026-12-17T11:18:32Z",
+      "receipt_sha256": "fd2f2be29b2838fa23815557bb630d341f612ea5972e4444878d3dbdb9c0ec58",
+      "recorded_at": "2026-12-18T11:02:15Z",
       "version": "0.28.0"
     }
   },
-  "projection_sha256": "0cec2df5f550b853ef6aa214de89f25960e66f260293eff76273121173ec57d5",
+  "projection_sha256": "8828b7c3323c1d0902d3b3204b67a38eb534dc2984004dfa10696bc10a731efb",
   "schema_version": 2
 }
