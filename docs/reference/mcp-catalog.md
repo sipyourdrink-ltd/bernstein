@@ -104,6 +104,13 @@ Install an MCP server into your user MCP config.
 5. Otherwise Bernstein prompts: `Apply this install to the user MCP config?`. Use `--yes` to skip the prompt.
 6. On confirmation, Bernstein writes the entry into the bernstein-managed block of the user MCP config.
 
+Before the preview, the CLI warns if a different managed ID already has
+the same nonempty command, ordered arguments, environment and version pin.
+It displays the first matching ID, escaping control characters and
+shortening long IDs with `...`. The warning omits arguments and environment
+values. A shared repository URL alone never triggers a warning. The check
+also runs with `--yes` and leaves the install decision to you.
+
 The audit log records the install with a HMAC-chained event so the trail is tamper-evident.
 
 ```bash

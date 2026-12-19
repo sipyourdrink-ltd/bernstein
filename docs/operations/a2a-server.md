@@ -173,7 +173,7 @@ Three surfaces are supported; pass `--surface` (repeatable) to select:
 | --- | --- | --- |
 | `a2a-card` | The signed capability card (JWS per RFC 7515 over RFC 8785 bytes). | The card's own Ed25519 key. |
 | `mcp-registry` | A `server.json` carrying the `ed25519/<fp>` publisher block the MCP verifier already parses. | The card's own Ed25519 key. |
-| `agntcy-ads` | A local signed wrapper containing an OASF 1.2.0 record in `descriptor`. | A distinct provenance key (Sigstore bundle, or a local Ed25519 fallback). |
+| `agntcy-ads` | A local signed wrapper containing an OASF 1.2.0 record in `descriptor`. | The CLI uses a separate Ed25519 provenance key. |
 
 The default publish emits `a2a-card` and `mcp-registry`. The AGNTCY ADS surface
 is opt-in — it signs its OASF descriptor with a provenance key distinct from the
@@ -190,8 +190,10 @@ card and provenance; it is not itself an OASF record.
 
 The descriptor uses the [OASF 1.2.0 record schema](https://schema.oasf.outshift.com/schema/1.2.0/objects/record),
 including `schema_version`, a digest-based record `version`, the card's
-RFC 3339 creation time, and URL locators. Three known tools map to actual
-taxonomy entries: `task_orchestration`, `agent_spawning`, and `code_review`.
+RFC 3339 creation time, and URL locators. Pass an absolute URL with a host to
+`--endpoint`. The exporter rejects invalid ports, whitespace in the URL and
+creation times the platform cannot represent in UTC. The tools
+`task_orchestration`, `agent_spawning`, and `code_review` map to taxonomy entries.
 Other tool names remain in the string-valued `bernstein.advertised_tools`
 annotation, alongside policy and card-identity annotations. A card with no known
 mapping is refused instead of emitting an invalid empty skill list. No arbitrary
@@ -201,11 +203,14 @@ the schema's limits and are refused; they are never silently truncated.
 The Bernstein capability card is a different document from a standard A2A
 AgentCard, so this projection does not claim an `integration/a2a` module artifact.
 
-The CLI uses a persisted Ed25519 provenance key distinct from the card key.
-The Python builder also accepts a supplied Sigstore bundle; its offline verifier
-checks the subject digest, while full Sigstore trust verification belongs to the
-consumer. `verify_publication_record()` rebuilds the exact deterministic
-projection and checks the provenance. Saved historical `0.3.1` private
+For CLI exports, `verify_publication_record()` rebuilds the projection and
+checks the card and descriptor signatures offline. The Python builder can
+instead carry a caller-supplied Sigstore bundle. In that case, the offline
+verifier checks the card signature, the projection, the wrapper's descriptor
+digest and the presence of a bundle object. Verify the bundle itself, including
+its subject digest and signer identity, before relying on Sigstore provenance.
+
+Saved historical `0.3.1` private
 projections still verify, but new publications always emit the current record
 shape. The official schema and a saved legacy publication are pinned in offline
 tests. Republishing the same card and endpoint produces identical bytes.

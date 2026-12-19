@@ -348,6 +348,13 @@ class TaskSelfCreate(BaseModel):
     """
 
     parent_task_id: str
+    idempotency_key: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+        description="Per-tenant key for atomic subtask creation. Reuse only with the same request.",
+    )
     title: str
     description: str
     role: str = "auto"

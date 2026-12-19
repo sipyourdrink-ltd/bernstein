@@ -579,9 +579,8 @@ class ResolvedCapability:
             advertised.
         surface: The record's surface (``a2a-card``, ``mcp-registry``,
             ``agntcy-ads``).
-        trust_root: How the record was authenticated -
-            ``ed25519-card`` for the card-anchored surfaces, or the ADS
-            provenance trust root (``sigstore`` / ``ed25519-fallback``).
+        trust_root: The record's declared trust root. A ``sigstore`` bundle
+            requires separate verification by the consumer.
         endpoint: The endpoint peers send A2A traffic to (when present).
         publisher_fingerprint: The card key fingerprint the record verified
             against, or ``None`` when the card could not be parsed.
@@ -610,9 +609,9 @@ def resolve_publication_record(
     confirm capability`` (the remaining ``send task -> verify receipt`` half is
     the A2A message + receipt path). It verifies the record offline via
     :func:`~bernstein.core.protocols.a2a.publish.verify_publication_record`
-    (which, for an ADS record, checks the OASF descriptor against the pinned
-    schema version and validates its Sigstore provenance), then confirms the
-    requested capability is advertised.
+    (which checks the ADS projection and wrapper digest), then confirms the
+    requested capability is advertised. Consumers of a supplied Sigstore
+    bundle must independently verify its signature and subject binding.
 
     Args:
         record: A record produced by one of the ``build_*`` publication

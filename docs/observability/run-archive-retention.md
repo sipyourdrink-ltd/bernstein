@@ -27,6 +27,10 @@ result = verify_archive(archive)
 assert result.ok, result
 ```
 
+The writer records sizes and hashes from the bytes copied into the ZIP. It
+publishes the archive at the requested path after closing it, so an interrupted
+export leaves any previous archive available.
+
 ## What an archive contains
 
 Sections are defined in `ARCHIVE_SECTIONS` (`src/bernstein/cli/run_archive.py`)

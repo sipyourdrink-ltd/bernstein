@@ -51,6 +51,8 @@ land without holding a queue slot.
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -272,6 +274,62 @@ def test_macos_nightly_does_not_duplicate_push_runs_and_covers_wheel_smokes() ->
     assert "uv build --wheel" in run_script
     assert "pipx install" in run_script
     assert "uv tool install" in run_script
+
+
+@pytest.mark.parametrize(
+    ("existing", "fail", "actions"),
+    [
+        ("", "", ["list", "create"]),
+        ("42", "", ["list", "comment"]),
+        ("", "list", ["list"]),
+        ("", "create", ["list", "create"]),
+        ("42", "comment", ["list", "comment"]),
+    ],
+)
+def test_macos_nightly_reports_failures_without_a_checkout(
+    tmp_path: Path, existing: str, fail: str, actions: list[str]
+) -> None:
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("the nightly reporter runs in Bash")
+    nightly = yaml.safe_load(MACOS_NIGHTLY_WF.read_text(encoding="utf-8"))
+    steps = nightly["jobs"]["open-failure-issue"]["steps"]
+    script = next(step["run"] for step in steps if step.get("name") == "Open or update issue")
+    # Run the shipped step in an empty directory with no real CLI on PATH.
+    stub = r"""
+date() { echo 2026-01-01T00:00:00Z; }
+gh() {
+    printf '%s\n' "$*" >> calls.log
+    [[ " $* " == *" --repo example/project "* ]] || { echo "no repository" >&2; return 90; }
+    if [[ "$2" == "$FAIL" ]]; then echo "failed $2" >&2; return 17; fi
+    if [[ "$2" == list ]]; then echo "$MATCH"; fi
+}
+"""
+    result = subprocess.run(
+        [bash, "-c", stub + script],
+        cwd=tmp_path,
+        env={
+            "PATH": str(tmp_path),
+            "GITHUB_REPOSITORY": "example/project",
+            "RUN_URL": "https://github.com/example/project/actions/runs/101",
+            "EVENT_NAME": "schedule",
+            "MATCH": existing,
+            "FAIL": fail,
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == (17 if fail else 0), result.stderr
+    assert result.stderr.strip() == (f"failed {fail}" if fail else "")
+    calls = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+    assert [call.split()[1] for call in calls] == actions
+    assert "--label ci-macos-nightly" in calls[0] and "--state open" in calls[0]
+    if existing:
+        assert "issue comment 42 " in calls[-1]
+    elif "create" in actions:
+        assert "--label ci-macos-nightly" in calls[-1]
 
 
 def test_macos_jobs_target_intel_pool_not_saturated_arm64_pool() -> None:

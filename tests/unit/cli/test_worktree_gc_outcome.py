@@ -34,8 +34,10 @@ def row(tmp_path: Path) -> ClassifiedWorktree:
 
 
 @pytest.fixture
-def gc_calls(monkeypatch: pytest.MonkeyPatch) -> Mock:
+def gc_calls(monkeypatch: pytest.MonkeyPatch, row: ClassifiedWorktree) -> Mock:
     calls = Mock()
+    # This suite isolates reporting; real Git safety checks live in test_worktrees_cmd.
+    monkeypatch.setattr(worktrees_cmd, "_classify_one", Mock(return_value=row))
     monkeypatch.setattr(worktrees_cmd, "lock_gc", Mock(return_value=nullcontext()))
     monkeypatch.setattr(worktrees_cmd, "worktree_fingerprint", Mock(return_value=WorktreeFingerprint(None, None)))
     monkeypatch.setattr(worktrees_cmd, "_open_audit_log", Mock(side_effect=AssertionError("use the injected log")))

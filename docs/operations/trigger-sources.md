@@ -45,6 +45,11 @@ GitHub issue-opened, issue-labeled, issue-comment and PR review-comment
 deliveries still go directly to their task mappers. Their rule integration
 is tracked in [#4545](https://github.com/sipyourdrink-ltd/bernstein/issues/4545).
 
+For GitHub pushes, `bernstein triggers history` lists both created tasks and
+suppressed deliveries. The full record in `.sdd/runtime/triggers/fire_log.jsonl`
+includes the suppression reason, an empty task ID and `"produced": false`.
+Only a push that created a task starts the cooldown.
+
 ## Template-based triggers
 
 `TriggerManager.evaluate()` builds task payloads from the template of each
@@ -112,6 +117,12 @@ to the task server.
 (`src/bernstein/cli/commands/triggers_cmd.py`)
 
 ## Adapter inventory and wiring status
+
+The GitHub and GitLab routes normalize verified events in
+`core/routes/webhooks.py` using their existing parsers. The separate
+`trigger_sources/github.py` and `trigger_sources/gitlab.py` adapters were
+removed. The generic HTTP route uses `trigger_sources/webhook.py` as shown
+below.
 
 The built-in adapters have the following runtime consumers.
 

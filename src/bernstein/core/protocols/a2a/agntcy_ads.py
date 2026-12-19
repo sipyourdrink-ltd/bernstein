@@ -10,11 +10,8 @@ OASF record. This module does not register anything with an external service.
   descriptor pinned to a stated OASF schema version
   (:data:`OASF_SCHEMA_VERSION`), so registry-schema churn is absorbed by our
   own versioned projection rather than tracked implicitly.
-* **Trust root.** The other surfaces anchor trust on the card's own Ed25519
-  key (the publisher fingerprint). This wrapper carries a *distinct*
-  attestation, signed by a provenance key that is not the card key. The card key binds
-  what the node advertises; the provenance binds who published this descriptor
-  and by which trust root.
+* **Trust root.** The CLI signs the descriptor with a separate Ed25519
+  provenance key. The card signature covers the node's advertised capabilities.
 
 Two independent checks make a record tamper-evident offline:
 
@@ -23,16 +20,10 @@ Two independent checks make a record tamper-evident offline:
 2. The provenance is a detached JWS (RFC 7515 A.5) over the descriptor's
    RFC 8785 canonical bytes, so mutating the descriptor breaks the signature.
 
-Sigstore path
--------------
-Following the same pattern as
-:mod:`bernstein.core.security.sigstore_attestation`, the provenance step tries
-a real Sigstore keyless bundle when one is supplied and falls back to a local
-Ed25519 signature otherwise. The ``trust_root`` field records which path was
-taken (``"sigstore"`` or ``"ed25519-fallback"``). The Ed25519 fallback is
-deterministic and fully offline-verifiable; a Sigstore bundle is verified for
-its subject-digest binding offline, with full transparency-log verification
-left to a network-capable verifier.
+The Python builder can instead carry a caller-supplied Sigstore bundle.
+For this path, the offline check compares the wrapper's descriptor digest
+and requires a bundle object. Consumers must independently verify the bundle,
+including its subject digest, signer identity and transparency evidence.
 """
 
 from __future__ import annotations
@@ -40,6 +31,7 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC, datetime
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from bernstein.core.interop.a2a_card import (
     SignedCapabilityCard,
@@ -121,6 +113,8 @@ def build_oasf_descriptor(card: SignedCapabilityCard, *, endpoint: str) -> dict[
     Raises:
         ValueError: If no advertised tool has a reviewed OASF skill mapping.
         ValueError: If the signed name or description exceeds the schema limit.
+        ValueError: If the endpoint is not an absolute URL or the card timestamp
+            cannot be represented as a UTC date.
     """
     body = card.card
     for field_name, limit in (("name", 2000), ("description", 10000)):
@@ -132,13 +126,26 @@ def build_oasf_descriptor(card: SignedCapabilityCard, *, endpoint: str) -> dict[
     ]
     if not skills:
         raise ValueError("OASF publication requires at least one advertised tool with a known OASF skill mapping")
+    # The upstream locator requires a URL even though its JSON Schema only
+    # checks the item type. Keep the original spelling in the signed record.
+    try:
+        locator = urlsplit(endpoint)
+        _ = locator.port  # urlsplit defers port validation until access.
+    except ValueError as exc:
+        raise ValueError("OASF endpoint must be an absolute URL with a valid host and port") from exc
+    if not locator.scheme or not locator.hostname or " " in endpoint or not endpoint.isprintable():
+        raise ValueError("OASF endpoint must be an absolute URL without whitespace")
+    try:
+        created_at = datetime.fromtimestamp(body.created_at, UTC)
+    except (ValueError, OverflowError, OSError) as exc:
+        raise ValueError("OASF creation timestamp cannot be represented in UTC") from exc
     return {
         "schema_version": OASF_SCHEMA_VERSION,
         "name": body.name,
         "version": _card_content_hash(card),
         "description": body.description,
         "authors": [body.issuer],
-        "created_at": datetime.fromtimestamp(body.created_at, UTC).isoformat().replace("+00:00", "Z"),
+        "created_at": created_at.isoformat().replace("+00:00", "Z"),
         "locators": [{"type": "url", "urls": [endpoint]}],
         "skills": skills,
         "annotations": {
@@ -267,7 +274,7 @@ def build_agntcy_ads_record(
 ) -> dict[str, Any]:
     """Return the local publication wrapper with an OASF record in ``descriptor``.
 
-    The record carries the OASF descriptor, its Sigstore provenance, and the
+    The record carries the OASF descriptor, its provenance, and the
     full signed capability card (so a consumer verifies the projection without
     fetching anything).
 
@@ -331,9 +338,8 @@ def _verify_provenance(descriptor: dict[str, Any], provenance: dict[str, Any]) -
         ):
             errors.append("provenance signature does not verify over the descriptor")
     elif trust_root == "sigstore":
-        # A real Sigstore bundle: its subject-digest binding is checkable
-        # offline (above); full transparency-log verification needs a
-        # network-capable verifier and is out of scope here.
+        # The digest above belongs to the wrapper. Consumers verify the
+        # supplied bundle itself, including its binding to the descriptor.
         if not isinstance(provenance.get("bundle"), dict):
             errors.append("sigstore provenance is missing its bundle")
     else:
@@ -350,8 +356,8 @@ def verify_agntcy_ads_record(record: dict[str, Any]) -> list[str]:
     * the embedded capability card signature,
     * that the descriptor is the exact deterministic projection of that card,
       pinned to :data:`OASF_SCHEMA_VERSION`, and
-    * that the provenance covers the descriptor and verifies against its own
-      trust root.
+    * the wrapper's descriptor digest and either its Ed25519 signature or
+      the presence of a Sigstore bundle for independent verification.
     """
     errors: list[str] = []
 

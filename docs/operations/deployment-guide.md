@@ -402,6 +402,10 @@ docker run -d \
 
 The included `docker-compose.yaml` runs a full cluster: task server, orchestrator, scalable workers, PostgreSQL, Redis, Prometheus, and Grafana.
 
+The provisioned Bernstein Orchestrator dashboard uses the task server's
+Prometheus scrape. The Done + Failed panel sums only the aggregate done and failed
+series. Queue depth and in-progress tasks use their current-state gauges.
+
 ### Setup
 
 ```bash
@@ -1277,7 +1281,7 @@ Common causes:
 | Symptom | Likely cause | Fix |
 |---------|-------------|-----|
 | `AuthenticationError` in log | API key missing or expired | Re-export `ANTHROPIC_API_KEY` etc. |
-| Agent exits with code 1 immediately | CLI not authenticated | Run `claude login` / `codex login` |
+| Agent exits with code 1 immediately | CLI not authenticated | Run `claude auth login` / `codex login` |
 | `Connection refused` to task server | Server not started | Check `bernstein status` |
 | Agent claims task then fails it | Task prompt too long | Reduce `scope` in task config |
 

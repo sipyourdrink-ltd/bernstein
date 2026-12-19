@@ -520,6 +520,27 @@ class TestToolExecution:
         assert data["result"]["isError"] is True
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("tool", ["bernstein_run", "bernstein_create_subtask"])
+    async def test_subtask_proxy_preserves_parent_wait_warning(
+        self, transport: StreamableHTTPTransport, tool: str
+    ) -> None:
+        created = {
+            "id": "sub-1",
+            "parent_task_id": "t-parent",
+            "parent_wait_status": "unconfirmed",
+            "parent_wait_message": "Check the parent. Do not create another subtask.",
+        }
+        args = {"goal": "split work", "parent_task_id": "t-parent"}
+        request = _jsonrpc_request("tools/call", {"name": tool, "arguments": args})
+        reply = httpx.Response(201, json=created, request=httpx.Request("POST", "http://test/tasks/self-create"))
+        with patch("bernstein.mcp.remote_transport.httpx.AsyncClient.post", return_value=reply) as post:
+            status, _, response = await transport.handle_request("POST", "/mcp", {}, request)
+        assert status == 200
+        assert post.await_args.args[0].endswith("/tasks/self-create")
+        body = _tool_result(json.loads(response)["result"]["content"][0]["text"])
+        assert (body["result"] if tool == "bernstein_create_subtask" else body) == created
+
+    @pytest.mark.anyio
     async def test_status_tool_proxies(self, transport: StreamableHTTPTransport) -> None:
         mock_response = AsyncMock()
         mock_response.text = '{"total": 5}'

@@ -1,15 +1,14 @@
-"""AGNTCY ADS publication surface: OASF descriptor + Sigstore provenance (#2676).
+"""AGNTCY ADS publication surface: OASF descriptor and provenance (#2676).
 
 AGNTCY ADS is a third registry surface with its own record schema (OASF) and
-its own trust root (Sigstore provenance), distinct from the ``a2a-card`` and
+its own provenance key, distinct from the ``a2a-card`` and
 ``mcp-registry`` surfaces which anchor on the card's own Ed25519 key.
 
 Covered here:
 
 * The OASF capability descriptor is a deterministic projection of the node's
   signed capability card, pinned to a stated OASF schema version.
-* The record carries a Sigstore-style provenance attestation over the
-  descriptor, signed by a trust root distinct from the card key.
+* The CLI's record carries a descriptor signature from a separate Ed25519 key.
 * ``verify_publication_record`` verifies an ``agntcy-ads`` record offline and
   rejects a tampered descriptor.
 """
@@ -116,6 +115,15 @@ def test_descriptor_validates_against_the_official_oasf_1_2_schema(signed_card: 
     jsonschema.Draft7Validator(schema).validate(descriptor)
 
 
+@pytest.mark.parametrize(
+    "endpoint", ["", "relative/a2a", "https:///a2a", "https://node.example:bad/a2a", "https://node.example/a 2a"]
+)
+def test_oasf_locator_requires_an_absolute_endpoint_url(signed_card: SignedCapabilityCard, endpoint: str) -> None:
+    """The upstream locator requires a URL even though JSON Schema only checks string type."""
+    with pytest.raises(ValueError, match="endpoint"):
+        build_oasf_descriptor(signed_card, endpoint=endpoint)
+
+
 @pytest.mark.parametrize(("field", "limit"), [("name", 2000), ("description", 10000)])
 @pytest.mark.parametrize("over_limit", [False, True])
 def test_signed_card_text_respects_oasf_schema_boundaries(field: str, limit: int, over_limit: bool) -> None:
@@ -176,6 +184,12 @@ def test_saved_legacy_publications_still_verify_and_resolve() -> None:
     resolved = resolve_publication_record(record, require_capability="code_review")
     assert resolved.ok, resolved.errors
     assert resolved.advertised_tools == ("task_orchestration", "code_review")
+    # Projecting the saved card again uses its signed timestamp and the new schema.
+    card = SignedCapabilityCard.from_dict(record["capabilityCard"])
+    current = build_oasf_descriptor(card, endpoint=record["endpoint"])
+    assert current["created_at"] == "1970-01-01T00:00:01Z"
+    assert current["schema_version"] == "1.2.0" and "oasf_schema_version" not in current
+    assert not verify_publication_record({**record, "oasf_schema_version": "1.2.0"}).ok
     record["descriptor"]["name"] = "changed after signing"
     assert not verify_publication_record(record).ok
 
@@ -191,7 +205,7 @@ def test_descriptor_is_deterministic(signed_card: SignedCapabilityCard) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_record_carries_sigstore_provenance(
+def test_record_carries_ed25519_provenance(
     signed_card: SignedCapabilityCard,
     provenance_key: tuple[bytes, bytes],
 ) -> None:
@@ -206,7 +220,7 @@ def test_record_carries_sigstore_provenance(
     assert record["surface"] == "agntcy-ads"
     assert record["oasf_schema_version"] == OASF_SCHEMA_VERSION
     provenance = record["provenance"]
-    assert provenance["trust_root"] in {"sigstore", "ed25519-fallback"}
+    assert provenance["trust_root"] == "ed25519-fallback"
     assert provenance["descriptor_digest"].startswith("sha256:")
     # The provenance JWS binds its own context, not the card's.
     assert AGNTCY_ADS_PROVENANCE_TYP != "a2a-capability+jws"
@@ -243,6 +257,7 @@ def test_record_verifies(
     )
     result = verify_publication_record(record)
     assert result.ok, result.errors
+    assert not verify_publication_record({**record, "oasf_schema_version": "0.3.1"}).ok
 
 
 @pytest.mark.parametrize("timestamp_error", [ValueError, OverflowError, OSError])
@@ -265,11 +280,14 @@ def test_platform_timestamp_failure_is_rejected(
     )
     # Windows can report an unrepresentable timestamp as OSError instead of
     # the ValueError/OverflowError returned by other platforms.
-    with patch("bernstein.core.protocols.a2a.agntcy_ads.datetime") as platform_datetime:
+    with patch("bernstein.core.protocols.a2a.agntcy_ads.datetime", autospec=True) as platform_datetime:
         platform_datetime.fromtimestamp.side_effect = timestamp_error("timestamp is not supported")
         for result in (verify_publication_record(record), resolve_publication_record(record)):
             assert not result.ok
             assert any("cannot be projected" in error for error in result.errors)
+        # The CLI handles publication errors as ValueError on every platform.
+        with pytest.raises(ValueError, match="timestamp"):
+            build_oasf_descriptor(signed_card, endpoint=record["endpoint"])
 
 
 def test_tampered_descriptor_field_is_rejected(
