@@ -262,7 +262,7 @@ Combineer lokale modellen en cloudmodellen in één uitvoering. `bernstein integ
 Kies bij Codex met `--model` een model dat voor je account beschikbaar is. Na afloop van een Codex-taak kan Bernstein de aantallen tokens uit het sessielogboek halen.
 
 ### voorbij de voorpagina
-<!-- l10n: en="beyond the front page" hash="sha256:20166933b97f" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 Alle diepgaande documentatie staat op de [documentatiesite](https://docs.bernstein.run/):
 
@@ -280,6 +280,7 @@ Alle diepgaande documentatie staat op de [documentatiesite](https://docs.bernste
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | verwijs rollen naar externe agentdefinities buiten de ingebouwde sjablonen — een generieke YAML/SKILL.md-map of een Claude Code-plugin-structuur |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, fuzzing, beveiliging |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | hoe het onder de motorkap werkt |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | registreert besparingen door proactieve compactie pas nadat de taakserver de nieuwe beschrijving heeft bevestigd |
 | [Geregistreerde vermeldingen](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Gidsen, nieuwsbrieven en citaten |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | optioneel te activeren A2A 1.0-taakinterface met behoud van compatibiliteit met 0.3 |
 

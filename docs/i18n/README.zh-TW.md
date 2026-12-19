@@ -262,7 +262,7 @@ Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goo
 使用 Codex 時，請透過 `--model` 選擇你的帳號可用的模型。Codex 任務完成後，Bernstein 可以從工作階段記錄中取得權杖用量。
 
 ### 首頁之外
-<!-- l10n: en="beyond the front page" hash="sha256:20166933b97f" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 所有深入內容都在[文件網站](https://docs.bernstein.run/)上：
 
@@ -280,6 +280,7 @@ Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goo
 | [代理目錄](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | 讓角色指向內建範本以外的代理定義：通用的 YAML/SKILL.md 目錄，或 Claude Code 外掛佈局的目錄樹 |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard、模糊測試、強化 |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | 底層運作原理 |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | 僅在任務伺服器確認新描述後記錄主動壓縮節省量 |
 | [提及本專案的來源](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | 目錄、電子報和引文 |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | 可選啟用的 A2A 1.0 任務介面，保留對 0.3 的相容性 |
 

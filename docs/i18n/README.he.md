@@ -262,7 +262,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 ב־Codex אפשר לבחור מודל שזמין בחשבון שלך באמצעות `--model`. לאחר השלמת משימה ב־Codex, אפשר לשחזר באמצעות Bernstein את מספר הטוקנים מיומן ההפעלה.
 
 ### מעבר לעמוד הראשי
-<!-- l10n: en="beyond the front page" hash="sha256:20166933b97f" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 כל החומר המעמיק נמצא ב[אתר התיעוד](https://docs.bernstein.run/):
 
@@ -280,6 +280,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | הפנה תפקידים להגדרות סוכנים מחוץ לתבניות המובנות — ספריית YAML/SKILL.md כללית או מבנה תוסף של Claude Code |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | כרטיס ניקוד, בדיקות עמידות (fuzzing), הקשחה |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | כיצד המערכת פועלת מתחת למכסה המנוע |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | מתעד חיסכון מכיווץ יזום רק לאחר ששרת המשימות מאשר את התיאור החדש |
 | [אזכורים שתועדו](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | מדריכים, עלונים וציטוטים |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | ממשק משימות A2A 1.0 בהפעלה לפי בחירה, עם שמירת תאימות ל־0.3 |
 

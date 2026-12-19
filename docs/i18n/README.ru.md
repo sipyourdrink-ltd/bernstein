@@ -262,7 +262,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 Для Codex укажите через `--model` модель, доступную в вашей учётной записи. После завершения задачи Codex Bernstein может восстановить количество токенов по журналу сеанса.
 
 ### за пределами первой страницы
-<!-- l10n: en="beyond the front page" hash="sha256:20166933b97f" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 Всё глубокое живёт на [сайте документации](https://docs.bernstein.run/):
 
@@ -280,6 +280,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 | [каталоги агентов](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | направь роли на определения агентов вне встроенных шаблонов — обычный каталог YAML/SKILL.md или дерево в раскладке плагина Claude Code |
 | [безопасность](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, фаззинг, харденинг |
 | [архитектура](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | как оно устроено внутри |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | записывает экономию от упреждающего сжатия только после подтверждения нового описания сервером задач |
 | [Упоминания проекта](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Каталоги, рассылки и цитирования |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | включаемый по желанию интерфейс задач A2A 1.0 с сохранением совместимости с 0.3 |
 

@@ -281,6 +281,7 @@ Everything deep lives on the [docs site](https://docs.bernstein.run/):
 | [plugins](https://github.com/sipyourdrink-ltd/bernstein/blob/main/community/awesome-bernstein-plugins.md) | plugin list and installation instructions |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, fuzzing, hardening |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | how it works under the hood |
+| [Compaction receipts](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | `bernstein compaction log` records proactive savings only after the task server confirms the new description |
 | [Tracked mentions](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Directories, newsletters and citations |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | opt-in A2A 1.0 task interface with retained 0.3 compatibility |
 

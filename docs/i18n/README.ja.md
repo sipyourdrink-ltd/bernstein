@@ -262,7 +262,7 @@ Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goo
 Codex では、`--model` でお使いのアカウントで利用できるモデルを選択してください。Codex のタスクが完了すると、Bernstein はセッションログからトークン数を取得できます。
 
 ### 表紙の先へ
-<!-- l10n: en="beyond the front page" hash="sha256:20166933b97f" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 踏み込んだ内容はすべて[ドキュメントサイト](https://docs.bernstein.run/)にある:
 
@@ -280,6 +280,7 @@ Codex では、`--model` でお使いのアカウントで利用できるモデ�
 | [エージェントカタログ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | 組み込みテンプレート以外のエージェント定義をロールから参照する。汎用の YAML/SKILL.md ディレクトリ、または Claude Code のプラグインレイアウトのツリー |
 | [セキュリティ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | スコアカード、ファジング、ハードニング |
 | [アーキテクチャ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | 内部の仕組み |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | タスクサーバーが新しい説明を確認した後にのみ、先行コンパクションによる削減量を記録します |
 | [紹介記事と引用](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | ディレクトリ、ニュースレター、引用 |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | 明示的に有効化する A2A 1.0 タスクインターフェース。0.3 との互換性を維持 |
 

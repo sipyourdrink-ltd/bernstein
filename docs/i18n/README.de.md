@@ -262,7 +262,7 @@ Kombinieren Sie lokale und Cloud-Modelle in einem Lauf. `bernstein integrations 
 Wähle bei Codex mit `--model` ein Modell, das für dein Konto verfügbar ist. Nach Abschluss einer Codex-Aufgabe kann Bernstein die Tokenzahlen aus dem Sitzungsprotokoll auslesen.
 
 ### hinter den Kulissen
-<!-- l10n: en="beyond the front page" hash="sha256:20166933b97f" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 Alle weiterführenden Details finden sich auf der [Dokumentations-Website](https://docs.bernstein.run/):
 
@@ -280,6 +280,7 @@ Alle weiterführenden Details finden sich auf der [Dokumentations-Website](https
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | Rollen auf externe Agentendefinitionen verweisen lassen – generische YAML/SKILL.md-Verzeichnisse oder Claude Code Plugin-Layouts |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | Scorecard, Fuzzing, Härtung |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | technische Funktionsweise im Detail |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | protokolliert Einsparungen durch proaktive Kompaktierung erst, wenn der Aufgabenserver die neue Beschreibung bestätigt |
 | [Erfasste Erwähnungen](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Verzeichnisse, Newsletter und Zitate |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | optional aktivierbare A2A-1.0-Aufgabenschnittstelle mit erhaltener 0.3-Kompatibilität |
 
