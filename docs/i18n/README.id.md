@@ -222,7 +222,7 @@ Pemeriksaan `can_spawn()` pada pelacak biaya mengembalikan `False` ketika pengel
 Saat pekerja yang berjalan di dalam proses yang sama berhenti dengan sendirinya, buku besar panggilan model mencatat apakah pekerja itu berhasil atau gagal dan menyimpan bagian akhir log yang tersedia. [Periksa catatan panggilan model](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### perintah sehari-hari
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
 
 ```bash
 cd your-project
@@ -235,7 +235,7 @@ bernstein stop                    # graceful shutdown with drain
 
 Jika tugas dalam proses SSH yang berjalan terpisah berakhir dengan kode keluar selain nol, tugas dan proses tersebut gagal. Bukti pelaksanaan tugas mencatat kode keluar, dan tugas berikutnya tetap menunggu.
 
-Seluruh antarmuka operator (otomatisasi PR, jadwal, jembatan obrolan, daemon autofix) terdapat dalam [perintah operator](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md).
+Seluruh antarmuka operator (otomatisasi PR, jadwal, jembatan obrolan, daemon autofix) terdapat dalam [perintah operator](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md). [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) memperingatkan jika ID terkelola lain memiliki pengaturan peluncuran dan versi yang sama.
 
 `bernstein workflow` menjalankan DAG YAML deklaratif dari node agent, command, dan loop - dengan dukungan untuk melanjutkan eksekusi yang terinterupsi:
 

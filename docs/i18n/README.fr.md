@@ -222,7 +222,7 @@ La vérification `can_spawn()` du module de suivi des coûts renvoie `False` lor
 Lorsqu’un worker exécuté dans le même processus se termine de lui-même, le journal des appels au modèle consigne sa réussite ou son échec et conserve la fin disponible de son journal d’exécution. [Consulter un enregistrement d’appel au modèle](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### commandes courantes
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
 
 ```bash
 cd your-project
@@ -235,7 +235,7 @@ bernstein stop                    # graceful shutdown with drain
 
 Si une tâche d’une exécution SSH détachée se termine avec un code de sortie non nul, la tâche et l’exécution échouent. Le reçu de la tâche consigne le code de sortie et les tâches suivantes restent en attente.
 
-L'ensemble des commandes opérateur (automatisation de PR, planifications, passerelles de discussion, démon d'autofix) est détaillé dans [commandes opérateur](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md).
+L'ensemble des commandes opérateur (automatisation de PR, planifications, passerelles de discussion, démon d'autofix) est détaillé dans [commandes opérateur](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md). [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) avertit si un autre ID géré utilise les mêmes paramètres de lancement et la même version.
 
 `bernstein workflow` exécute des DAGs déclaratifs en YAML composés de nœuds agent, command et loop - avec prise en charge de la reprise pour les exécutions interrompues :
 

@@ -24,6 +24,7 @@ For session monitoring commands (`live`, `dashboard`, `status`, `ps`, `cost`, `d
 | `bernstein connect <provider>` / `bernstein creds` | Stores and rotates API credentials in the OS keychain. Agents inherit scoped keys per-run. |
 | `bernstein sandbox web-test <task-id> --url <url> --scenarios <yaml>` | Drives a Playwright self-test against the dev server. A missing requested screenshot fails the scenario. See [Playwright self-test](../sandbox/playwright-self-test.md). |
 | `bernstein sandbox leaks [--all] [--json]` | Lists sandbox sessions that were created but never destroyed and whose owning task is recorded terminal in the task log. Read-only. See [docs/architecture/sandbox.md](../architecture/sandbox.md#leaked-sessions). |
+| `bernstein mcp catalog install <id>` | Preview an install. If another managed ID has matching launch settings and version, review the warning before confirming. See [MCP catalog](../reference/mcp-catalog.md). |
 | `bernstein agents-md` | Generates a canonical AAIF AGENTS.md for the repo and rewrites it into each CLI's native shape (`CLAUDE.md`, `.cursor/rules/*.mdc`, `CONVENTIONS.md`, `.goosehints`). `generate`, `write`, `sync`, `verify`, `diff`. |
 | `bernstein scaffold "<prompt>"` | Bootstraps a project skeleton from a single goal prompt. `--template auto\|python-cli\|...`, `--output <dir>`, `--force`. |
 | `bernstein wiki build` | Renders `WIKI.md` for the current repo from the AST symbol graph, preserving Unicode filenames in symbol paths. Local, no LLM call, no cloud round-trip. |

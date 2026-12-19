@@ -222,7 +222,7 @@ Kustannusseurannan `can_spawn()`-tarkistus palauttaa arvon `False`, kun korjatut
 Kun samassa prosessissa toimiva työntekijä päättyy itsestään, mallikutsujen kirjanpito tallentaa, onnistuiko vai epäonnistuiko suoritus, ja säilyttää lokin saatavilla olevan loppuosan. [Tarkastele mallikutsun tietuetta](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### arkipäiväiset komennot
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
 
 ```bash
 cd your-project
@@ -235,7 +235,7 @@ bernstein stop                    # graceful shutdown with drain
 
 Jos irrotetun SSH-ajon tehtävä päättyy nollasta poikkeavaan paluukoodiin, sekä tehtävä että ajo epäonnistuvat. Tehtävän kuittiin kirjataan paluukoodi, ja myöhemmät tehtävät jäävät odottamaan.
 
-Koko operaattoripinta (PR-automaatio, aikataulut, chat-sillat, autofix-taustaprosessi) löytyy sivulta [operaattorin komennot](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md).
+Koko operaattoripinta (PR-automaatio, aikataulut, chat-sillat, autofix-taustaprosessi) löytyy sivulta [operaattorin komennot](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md). [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) varoittaa, jos toisella hallitulla ID:llä on samat käynnistysasetukset ja versio.
 
 `bernstein workflow` ajaa deklaratiivisia YAML DAG -rakenteita, jotka koostuvat agentti-, komento- ja silmukkasolmuista - tukien keskeytyneiden ajojen jatkamista:
 
