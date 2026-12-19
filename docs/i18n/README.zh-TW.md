@@ -10,7 +10,7 @@
 > *"To achieve great things, two things are needed: a plan and not quite enough time."* - [attributed to](https://quoteinvestigator.com/2020/08/19/plan-time/) Leonard Bernstein (listen to the maestro [here](https://patefona.com/), completely free)
 
 ### 面向 AI 代理的開源治理層
-<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:69231cdb4aee" -->
+<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:e4e35335c3e2" -->
 
 [![CI](https://img.shields.io/github/actions/workflow/status/sipyourdrink-ltd/bernstein/ci.yml?branch=main&label=CI)](https://github.com/sipyourdrink-ltd/bernstein/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/bernstein)](https://pypi.org/project/bernstein/)
@@ -27,20 +27,20 @@
 
 ---
 
-> **狀態：beta。** 由單人維護，正在積極開發中。版本號計的是發布次數，而非成熟度——次版本（minor）可能變更介面。凡有依賴請鎖定版本；回歸問題會被儘快修復，[歡迎回報](https://github.com/sipyourdrink-ltd/bernstein/issues)。
+> **狀態：beta。** Bernstein 由一人維護。次版本更新可能會改變介面。請固定使用的版本。[回報迴歸問題](https://github.com/sipyourdrink-ltd/bernstein/issues)。
 
 Bernstein 是面向 AI 代理的開源治理層。它運作在 policy as code 之上:你撰寫政策——誰可以做什麼、什麼需要核准、什麼必須被記錄——Bernstein 據此執行並產生可驗證的紀錄。確定性排程器 - 協調迴圈中沒有模型 - 平行執行代理,以閘門把關它們的產出,並記錄每一步,因此一次執行可以事後離線驗證,僅憑工件本身。CLI 編碼代理開箱即用(Claude Code, Codex, Gemini CLI),同一治理層治理任何代理工作負載:交付物可以是 diff、研究報告、資料集,或一份稽核證據包。附帶 air-gap 安裝設定。Apache-2.0。
 
 ### 一覽
-<!-- l10n: en="at a glance" hash="sha256:3c95f239d9cf" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
-五點使它與眾不同；其餘都是細節。
+你可以在本機執行排程器並保存執行紀錄。
 
-- **協調迴圈中沒有 LLM。** 排程是純 Python，因此執行可以端到端重現。重播昨天的計畫，得到昨天的任務圖。
+- **協調迴圈中沒有 LLM。** Python 排程器根據計畫和任務目前的狀態決定哪些任務可以開始。
 - **硬體金鑰證據.** 離線 PIV 保管證明與 FIDO2 核准驗證器共用收據協定，使用固定信任與明確時間。權杖保管不會提升 TRACE 信任等級。 [硬體金鑰證據](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
-- **事後可核查。** 重播日誌記錄每一次執行，常駐的血統脊柱記錄每個產生血統的步驟；選用的 HMAC 鏈式稽核日誌（`BERNSTEIN_AUDIT=1`）增加了可離線驗證的收據。不確定性會在精確步驟處以雜湊失配的形式浮出水面，而不是一次偶發的重跑。非程式碼交付物也享有同樣待遇：任務可以宣告產物契約（報告、資料集、動作日誌、維運結果），並以簽署的血統收據而非 git 提交來宣告完成。
-- **構造上即隔離。** 每個編碼任務在合併門禁之後獲得自己的 git worktree；產物模式任務在 `.sdd/workspaces/` 下獲得工作目錄。代理之間預設不共享可變的工作區；唯一共享的狀態是任務積壓，並以原子方式認領。更嚴格的檔案系統強制是選用的，來自[沙箱後端](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)（停用 worktree 會在共享檢出中執行每個任務）。
-- **廣泛且本地。** 55 個可選擇的 CLI 代理適配器名稱，包括通用 `--prompt` 包裝器。 基於檔案的狀態、無 SaaS 跳轉、無第三方資料平面。
+- **事後可核查。** 重播驗證會回報找到的第一處日誌差異。設定 `BERNSTEIN_AUDIT=1` 還會記錄由 HMAC 串接的稽核日誌。
+- **工作階段的工作區** 預設情況下，含程式設計任務的批次使用 Git 工作樹，只有成品的批次則使用 `.sdd/workspaces/` 下的目錄。停用工作樹後，各工作階段共用同一份工作副本。請參閱[沙箱選項](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)。 工作副本彼此獨立，但命令仍使用主機權限執行。
+- **選擇介面卡** `bernstein adapters list` 列出 55 個可選名稱，包含 `--prompt` 包裝器。
 
 完整清單見[能力頁面](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md)；[功能矩陣](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md)是詳盡的索引。
 
@@ -49,9 +49,9 @@ Bernstein 是面向 AI 代理的開源治理層。它運作在 policy as code �
 角色介面卡原則支援為未列出的角色設定選用的預設允許清單；請參閱[指南](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/role-adapter-policy.md)。
 
 ### 一次執行長什麼樣
-<!-- l10n: en="what a run looks like" hash="sha256:8279488abf5a" -->
+<!-- l10n: en="what a run looks like" hash="sha256:09e9d6914342" -->
 
-一個 YAML 檔宣告整次執行:階段、角色、相依,以及節點在什麼條件下才會執行。排程器把它當作純 Python 執行 - 檔案裡沒有任何提示詞,也沒有模型決定下一步發生什麼。這張圖產出一份稽核證據包;完整檔案在 [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml)。
+在 [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml) 查看階段、角色與相依關係。於儲存庫根目錄執行 `bernstein workflow run audit-evidence-pack --dry-run` 預覽計畫。
 
 ```yaml
 name: audit-evidence-pack
@@ -127,12 +127,12 @@ flowchart LR
     gate -->|done| sign[sign-and-deliver]
 ```
 
-每個節點由角色獲該階段允許的代理認領;無論代理在任務內做什麼,角色圍欄與核准閘門始終有效。程式碼節點在自己的 git worktree 裡、合併閘門之後完成。上面這些節點的完成方式不同:[工件契約](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md)指明交付物(報告、資料集、掃描、操作日誌),節點以簽章的 lineage 收據而非提交收尾。同一個排程器、同一份日誌、同樣的離線驗證 - 無論圖裡裝的是程式碼、研究、維運變更,還是三者混合。面向軟體、研究、文件、企業與貢獻者工作流的現成圖都在 [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios)。
+這段範例中，`assemble-pack` 的角色是 `docs`。`validate` 階段只允許 `qa` 和 `security`，因此角色篩選會排除此任務。[成品契約](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md)指定交付項目和檢查條件。更多範例請見 [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios)。
 
 重試會保留 `dispatch_tier`；重新開啟任務時可以明確選擇層級。請參閱[調度層級契約](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen)。
 
-### 30 秒安裝
-<!-- l10n: en="install in 30 seconds" hash="sha256:5c07d56ff232" -->
+### 安裝與執行
+<!-- l10n: en="install and run" hash="sha256:2606d7923489" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -145,22 +145,22 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json --public-key demo.p
 
 請在工作分支上執行任務。Bernstein 會將通過驗證的變更合併到目前的分支。如果目前是預設分支，它會停止可能合併變更的執行作業。請先在工作分支上檢查變更，再建立提取要求。
 
-pipx、pip、brew、dnf、npm 和 Docker 都涵蓋在[安裝指南](https://docs.bernstein.run/en/latest/getting-started/install/)中；離線 wheelhouse 有單獨的 [air-gap 指南](https://docs.bernstein.run/en/latest/installation/air-gap/)。
+pipx、pip、brew、dnf、npm 和 Docker 都涵蓋在[安裝指南](https://docs.bernstein.run/en/latest/getting-started/install/)中；離線 wheelhouse 有單獨的 [air-gap 指南](https://docs.bernstein.run/en/latest/installation/air-gap/)。 維運檢查: `doctor --json`, `worktrees list --no-size`, `worktrees sweep`, [doctor](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/doctor.md), [worktrees](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/worktrees.md#task-terminal-lane-sweep), [quarantine](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/declaration-quarantine.md).
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
-<img alt="A real bernstein demo run: mock agents fix four seeded bugs, ending on the run's signed receipt verifying offline" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
+<img alt="模擬代理程式修正四個預設錯誤，接著操作員離線驗證示範收據" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
 
-上面的錄影是真實執行，並且自帶證明：錄製檔、從那次執行的日誌導出的簽署執行收據，以及將其釘死的公開金鑰，一起存放在 [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run) 中。離線驗證你剛看到的執行：
+錄影、收據與公開金鑰都在 [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run)。以下指令使用示範金鑰離線驗證錄下的執行過程。
 
 ```bash
 bernstein verify receipt docs/assets/demo-run/run-receipt.json \
     --public-key docs/assets/demo-run/run-receipt.pub.pem
 ```
 
-已儲存的收據可隨時用上述指令重新驗證；遭竄改的副本無法通過同樣的檢查。 `scripts/record_demo.sh` 從一次全新的真實執行重新產生錄影、收據和金鑰；終端機裡沒有任何內容是合成的。
+`scripts/record_demo.sh` 會簽署收據、串接示範和驗證片段，並調整播放速度。驗證修改過的收據時可能傳回 `2` (`TAMPER DETECTED`)。
 
-執行中的任務可從任一操作介面觀看。兩者讀取同一個任務 API，因此彼此都不是對方的落後鏡像。
+兩個面板都從任務 API 讀取資料。在 `bernstein live` 中，兩欄可各自捲動。
 
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
@@ -171,7 +171,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 如果伺服器要求身分驗證，請為終端機設定 `BERNSTEIN_AUTH_TOKEN`，並在瀏覽器登入畫面輸入已獲授權的權杖。 [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### 證明一次執行
-<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
+<!-- l10n: en="prove a run" hash="sha256:19086befa83d" -->
 
 這裡的確定性是你要去核查的東西，而不是憑空相信。啟用稽核執行一次，然後驗證記錄的內容：
 
@@ -182,20 +182,20 @@ bernstein replay latest --verify      # recompute the journal head, name the fir
 bernstein lineage verify <run_id>     # recompute the always-on lineage spine
 bernstein audit verify                # HMAC chain + Merkle seal (written because audit was enabled)
 bernstein audit diagnose <run_id> --signal gate --sign-key KEY
-                                      # name the exact step a failure entered the run, as a signed receipt
+                                      # sign the diagnosis with the supplied key
 bernstein verify run <run_id> --signing-key-path key.pem   # sign one portable run receipt
 bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offline: file only
 ```
 
 日誌在每次執行時寫入；血統脊柱始終開啟，在每個產生血統的步驟上增加一條記錄，因此一次很短的執行可能以有效但為空的脊柱結束。`bernstein audit verify` 只有在執行以 `BERNSTEIN_AUDIT=1`、合規預設或 `bernstein run --audit` 啟動時才有鏈可查。`--audit` 旗標屬於 `bernstein run`；在上面的 `bernstein -g` 形式中，請設定環境變數。
 
-執行收據在一個 Ed25519 簽署主體下綁定日誌頭部、執行寫入脊柱條目時的血統脊柱頭部，以及選用的稽核鏈範圍，並內嵌公開金鑰。持有該檔案與操作者公開金鑰的審查者可以確認其中嵌入的動作與鏈未被更動：無需 HMAC 金鑰，無需活躍的 `.sdd/`，竄改時以退出碼 `2` 命名第一個分歧步驟。收據標識的是它所嵌入的那一份日誌狀態；要證明該狀態就是完整收尾的日誌，還需要一份獨立的頭部／筆數封印。僅憑檔案（不釘 `--public-key`）時，檢查只是完整性檢查：它證明收據內部自洽，而非誰簽署的，結論也會如實說明。詳見[確定性重播](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification)。
+設定簽署金鑰後，Bernstein 會簽署[執行收據](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification)，其中包含日誌頭、存在時的來源鏈頭及選用的稽核範圍。用 `--public-key` 指定操作員的 Ed25519 公開金鑰即可離線驗證簽章。未指定時只檢查完整性。偵測到竄改會傳回 `2`。要證明日誌毫無遺漏，還需要獨立封存日誌頭和事件總數。
 
 在網頁介面中，開啟 **Governance** 並使用 **Verify a receipt** 在伺服器上驗證執行收據。瀏覽器會顯示僅針對完整性的驗證結果和金鑰來源。請參閱 [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt)。
 
 對於已發布的產出，[第 50 條證據包](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack)會收集指定 UTC 日期範圍所對應的已簽發內容憑證，並列出證據缺口。稽核人員可以離線驗證 ZIP 檔及其簽章。
 
-同樣的可核查性也適用於評估數字。`bernstein bench run <suite> --reliability k`（也寫作 `bernstein eval --reliability k`）在固定協調下把每個任務執行 `k` 次，然後報告 `pass^k` 下限（所有 `k` 次嘗試都必須通過）以及 `pass@1` 上限。該結果封裝在一份簽署的收據中，`bernstein bench reliability-verify` 可離線重算，因此偽造的下限會驗證失敗。詳情：[pass^k 可靠性下限](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md)。
+用 `bernstein bench run golden-v1 --reliability 3 --stub-signer --out reliability.json` 試做一份[可靠性收據](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md)。模擬介面卡每次嘗試都成功。`pass^3` 表示三次皆成功的任務比例，`pass@1` 表示至少成功一次的任務比例。使用 `bernstein bench reliability-verify reliability.json` 離線驗證。別名 `bernstein eval --reliability` 也需要 `--stub-signer`。
 
 使用 `bernstein govern audit --format json` 或 `--format sarif` 輸出機器可讀的檢查結果，使用 `--strict --quiet` 作為 CI 檢查門檻。請參閱 [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). `cosai` 證據包包含固定版本的 2026-01-08 文件中的 MCP 威脅類別，並說明尚未涵蓋的範圍。
 
@@ -204,14 +204,16 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` 透過已簽署的對照樣本與離線重播，測量五種基準測試封裝竄改情境；請見[指南](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md)。
 
 ### 運作原理
-<!-- l10n: en="how it works" hash="sha256:85299c28d3d8" -->
+<!-- l10n: en="how it works" hash="sha256:826a5064ea8c" -->
 
 每個目標經歷四個階段：
 
-1. **分解（Decompose）**。管理者把你的目標分解為帶角色、歸屬檔案和完成訊號的任務。一次 LLM 呼叫，然後全是純 Python。
-2. **孵化（Spawn）**。代理在隔離的 [git worktrees](https://git-scm.com/docs/git-worktree) 中啟動，每個編碼任務一個；產物模式任務獲得普通工作目錄。主分支保持乾淨。
-3. **驗證（Verify）**。janitor 檢查具體訊號：測試通過、檔案存在、lint 乾淨、型別正確。
-4. **合併（Merge）**。驗證過的工作落入 main。失敗的任務被重試或路由到不同模型。
+1. **分解（Decompose）**。 管理程式將目標拆成任務，並指定角色、檔案和完成條件。
+2. **孵化（Spawn）**。 程式開發工作階段通常取得一個 [Git 工作樹](https://git-scm.com/docs/git-worktree)。僅處理成品的工作階段則取得一個目錄。
+3. **驗證（Verify）**。 檢查程式會確認設定的條件，例如測試是否通過、必要檔案是否存在。
+4. **合併（Merge）**。 通過合併檢查後，變更可以併入目標分支。重試原則決定如何處理失敗的任務。
+
+透過 REST 建立子任務時，請傳入 [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split)。如果未收到回應，重試時請使用相同的值。
 
 排程器為什麼是純 Python，以及這換來什麼代價：[為什麼確定性](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)。
 
@@ -222,7 +224,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 當同一程序內的工作執行緒自行結束時，模型呼叫帳本會記錄執行成功或失敗，並保留可取得的日誌末段。[查看一筆模型呼叫記錄](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring)。
 
 ### 日常命令
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
 
 ```bash
 cd your-project
@@ -235,7 +237,7 @@ bernstein stop                    # graceful shutdown with drain
 
 在與終端機分離的 SSH 執行中，若某項工作以非零結束碼結束，該工作與整次執行都會失敗。工作的回執會記錄結束碼，後續工作維持待處理狀態。
 
-完整的操作介面（PR 自動化、定時任務、聊天橋接、autofix 守護行程）見[操作命令](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md)。
+完整的操作介面（PR 自動化、定時任務、聊天橋接、autofix 守護行程）見[操作命令](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md)。 [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) 當另一個受管 ID 的啟動設定和版本相同時發出警告.
 
 `bernstein workflow` 執行由代理、命令和迴圈節點組成的宣告式 YAML DAG——支援在執行中斷後續跑：
 
@@ -253,32 +255,36 @@ bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non
 儲存庫衛生門禁：`bernstein readme-l10n verify` 會讓翻譯版 README 偏離英文來源的 PR 失敗（並指出過期的章節），`bernstein readme-l10n sync` 在英文修改後重新綁定它們。見 [readme-l10n](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/playbooks/readme-l10n.md)。
 
 ### 支援的代理
-<!-- l10n: en="supported agents" hash="sha256:c86804fb4647" -->
+<!-- l10n: en="supported agents" hash="sha256:a485539ca836" -->
 
 Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goose、Muse Code、OpenAI Agents SDK、Amp、Cody、Continue、Devin Terminal、Junie、Kilo、Kiro、AWS Q Developer、Ollama、OpenCode、OpenHands、Open Interpreter、gptme、Plandex、AIChat、Letta Code、Qwen 等等。[介面卡索引](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/adapters/index.md)為其中 30 個提供安裝命令。`bernstein integrations list` 從 `src/bernstein/adapters/registry.py` 中的登錄檔列舉全部 57 個已接線整合，該檔案是「什麼能解析」的唯一事實來源。其中 55 個是可選擇的代理介面卡，另外兩列是 `mock` 測試樁和 `self-hosted-endpoints` 端點設定檔。任何帶 `--prompt` 旗標的其他工具都可以透過通用包裝器運作。 `bernstein adapters list` → `Selectable CLI agent adapter names: 55` (`generic`; `agy` = `antigravity`).
 
-在同一執行中混用代理：用便宜的本地模型處理樣板，用更重的雲端模型處理架構。`bernstein integrations list --installed` 顯示你的機器上可用的內容。
+一次執行可混用本機和雲端模型。`bernstein integrations list --installed` 列出在 `PATH` 中找得到執行檔的介面卡。
 
 使用 Codex 時，請透過 `--model` 選擇你的帳號可用的模型。Codex 任務完成後，Bernstein 可以從工作階段記錄中取得權杖用量。
 
 ### 首頁之外
-<!-- l10n: en="beyond the front page" hash="sha256:63d7eefff374" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 所有深入內容都在[文件網站](https://docs.bernstein.run/)上：
 
 | 頁面 | 內容 |
 |---|---|
 | [capabilities](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | 完整能力清單：MCP 伺服器模式、簽署的代理卡片、沙箱後端、產物儲存、監管對映 |
-| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `agent-manifest==0.12.0` |
+| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [who this is for](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | 價值落在哪裡，以及 Bernstein 何時是錯誤工具 |
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | 代理/命令/迴圈節點的宣告式 YAML DAG |
 | [web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | 與 TUI 使用同一 API 的瀏覽器儀表板 (建立和檢視任務) |
 | [叢集工作節點健康狀態](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | 可用磁碟空間、記憶體使用率或網路延遲超出設定範圍時，工作節點會暫停領取新任務。 |
+| [Prometheus 與 Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | 從 `/metrics` 擷取指標，匯入儀表板以查看每分鐘處理的任務數、使用中的代理、佇列長度和費用。 |
 | [datasources](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | 唯讀查詢收據，外加把每個結果綁定到其推導時所依據的 schema 快照的查詢驅動 |
 | [代理目錄](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | 讓角色指向內建範本以外的代理定義：通用的 YAML/SKILL.md 目錄，或 Claude Code 外掛佈局的目錄樹 |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard、模糊測試、強化 |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | 底層運作原理 |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | 僅在任務伺服器確認新描述後記錄主動壓縮節省量 |
+| [提及本專案的來源](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | 目錄、電子報和引文 |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | 可選啟用的 A2A 1.0 任務介面，保留對 0.3 的相容性 |
 
 ### 為什麼叫這個名字？
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

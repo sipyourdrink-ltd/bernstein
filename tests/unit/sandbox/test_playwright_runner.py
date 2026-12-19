@@ -274,8 +274,8 @@ async def test_runner_executes_all_steps_and_writes_artefacts(
     page.goto.side_effect = fake_goto
 
     # Ensure screenshot path is created so the runner records it.
-    async def fake_screenshot(path: str, full_page: bool) -> None:
-        _ = full_page
+    async def fake_screenshot(path: str, full_page: bool, timeout: int) -> None:
+        _ = full_page, timeout
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_bytes(b"\x89PNG fake")
 
@@ -322,6 +322,48 @@ async def test_runner_executes_all_steps_and_writes_artefacts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["exception", "missing", "empty", "stale"])
+async def test_runner_fails_when_a_requested_screenshot_cannot_be_captured(
+    failure: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = _install_fake_playwright(monkeypatch)
+    target = tmp_path / "capture-home" / "home.png"
+    if failure == "exception":
+        page.screenshot.side_effect = RuntimeError("capture failed")
+    elif failure == "empty":
+        page.screenshot.side_effect = lambda **kwargs: Path(kwargs["path"]).touch()
+    elif failure == "stale":
+        target.parent.mkdir()
+        target.write_bytes(b"previous")
+    scenario = PlaywrightScenario(
+        name="capture home",
+        steps=(
+            PlaywrightStep(type="screenshot", name="home.png", timeout_ms=250),
+            PlaywrightStep(type="click", selector="button"),
+        ),
+    )
+    runner = PlaywrightRunner(base_url="http://localhost:5173", output_dir=tmp_path)
+
+    result = await runner.run([scenario])
+
+    assert result.passed is False
+    assert result.scenarios[0].screenshots == []
+    (step,) = result.scenarios[0].steps
+    assert step.status == "failed"
+    assert step.error == "Screenshot capture failed"
+    assert step.screenshot_path is None
+    assert json.loads(Path(result.summary_path).read_text())["passed"] is False
+    page.screenshot.assert_awaited_once()
+    assert page.screenshot.await_args.kwargs["timeout"] == 250
+    assert page.screenshot.await_args.kwargs["full_page"] is True
+    if failure == "stale":
+        assert target.read_bytes() == b"previous"
+    page.click.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_runner_records_step_failure_and_screenshots_diagnostically(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -329,8 +371,8 @@ async def test_runner_records_step_failure_and_screenshots_diagnostically(
     page = _install_fake_playwright(monkeypatch)
     page.click.side_effect = RuntimeError("element not found")
 
-    async def fake_screenshot(path: str, full_page: bool) -> None:
-        _ = full_page
+    async def fake_screenshot(path: str, full_page: bool, timeout: int) -> None:
+        _ = full_page, timeout
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_bytes(b"x")
 

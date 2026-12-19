@@ -190,15 +190,15 @@ jobs:
           set -euo pipefail
           TITLE="macOS nightly CI failing"
           BODY="The macOS safety-net workflow failed (trigger: ${EVENT_NAME}) on $(date -u +%Y-%m-%dT%H:%M:%SZ). Run: ${RUN_URL}. See #1468 for the gating policy."
-          # Find an existing open issue first so we do not create a new
-          # one every night while the underlying break persists.
-          EXISTING=$(gh issue list --label ci-macos-nightly --state open \
-            --json number --jq '.[0].number' 2>/dev/null || echo "")
+          # This job has no checkout. Only an empty, successful lookup should
+          # create an issue. A failed lookup or write must fail the step.
+          EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --label ci-macos-nightly \
+            --state open --limit 1 --json number --jq '.[].number')
           if [ -n "$EXISTING" ]; then
-            gh issue comment "$EXISTING" --body "$BODY" || true
+            gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$BODY"
           else
-            gh issue create \
+            gh issue create --repo "$GITHUB_REPOSITORY" \
               --title "$TITLE" \
               --label ci-macos-nightly \
-              --body "$BODY" || true
+              --body "$BODY"
           fi

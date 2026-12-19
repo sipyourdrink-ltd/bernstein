@@ -119,7 +119,7 @@ class ClassifiedWorktree:
             from its ``ctime`` (creation when the FS reports it,
             metadata-change otherwise).
         size_bytes: Recursive size on disk in bytes (best effort -
-            unreadable entries are skipped silently).
+            unreadable entries are skipped silently), or ``None`` when the caller skips measurement.
         pid: Worker PID read from the task record, or ``None``.
         pid_alive: Whether ``os.kill(pid, 0)`` succeeded. ``False`` when
             ``pid`` is ``None``.
@@ -140,7 +140,7 @@ class ClassifiedWorktree:
     task_id: str | None
     state: WorktreeState
     age_seconds: float
-    size_bytes: int
+    size_bytes: int | None
     pid: int | None
     pid_alive: bool
     last_trace_mtime: float | None
@@ -222,8 +222,10 @@ def iter_worktree_dirs(repo_root: Path) -> list[Path]:
     return entries
 
 
-def format_size(size_bytes: int) -> str:
+def format_size(size_bytes: int | None) -> str:
     """Render a byte count as a short human-readable string."""
+    if size_bytes is None:
+        return "?"
     units = ("B", "KB", "MB", "GB", "TB")
     size = float(size_bytes)
     for unit in units:
@@ -245,6 +247,7 @@ def classify_worktrees(
     *,
     now: float | None = None,
     stale_trace_age_s: int = STALE_TRACE_AGE_S,
+    measure_size: bool = True,
 ) -> list[ClassifiedWorktree]:
     """Classify every Bernstein worktree under ``repo_root``.
 
@@ -252,6 +255,7 @@ def classify_worktrees(
         repo_root: Absolute path to the repository root.
         now: Override the wall-clock for tests; defaults to ``time.time()``.
         stale_trace_age_s: Trace freshness threshold in seconds.
+        measure_size: Set to False to skip only the recursive byte count.
 
     Returns:
         One :class:`ClassifiedWorktree` per directory, sorted by name.
@@ -263,6 +267,7 @@ def classify_worktrees(
             repo_root=repo_root,
             now=clock,
             stale_trace_age_s=stale_trace_age_s,
+            measure_size=measure_size,
         )
         for path in iter_worktree_dirs(repo_root)
     ]
@@ -275,9 +280,10 @@ def _classify_one(
     repo_root: Path,
     now: float,
     stale_trace_age_s: int,
+    measure_size: bool = True,
 ) -> ClassifiedWorktree:
     session_id = path.name
-    size_bytes = _dir_size(path)
+    size_bytes = _dir_size(path) if measure_size else None
     age_seconds = _dir_age(path, now=now)
 
     # 1. Corrupt - directory exists but git can't see a .git anchor.

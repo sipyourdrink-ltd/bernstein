@@ -139,9 +139,14 @@ tests below are proposals, not implemented or reported as passing:
 
 A hosted, read-only instance of the streamable transport is served at
 `https://mcp.bernstein.run/mcp`; it verifies run receipts and lists the
-shipped presets and adapters without installing anything. Connect with
-`claude mcp add --transport http bernstein https://mcp.bernstein.run/mcp`;
-nothing is stored and no secret is needed. The same verifier is also served as a form at `https://mcp.bernstein.run/verify`.
+shipped presets and adapters without installing anything. We recommend Claude
+Code for setup. You can also use another MCP client that supports Streamable HTTP.
+
+```bash
+claude mcp add --transport http bernstein https://mcp.bernstein.run/mcp
+```
+
+Nothing is stored and no secret is needed. The same verifier is also served as a form at `https://mcp.bernstein.run/verify`.
 
 The streamable HTTP transport binds to loopback by default. Binding to a
 public interface requires a bearer token (see Auth) and is otherwise refused
@@ -492,6 +497,19 @@ the task it watched corresponds to the audited run.
    Because `receiptHash` is a deterministic digest over the projected status,
    the journal head, and the chain head, a forged progress claim fails
    verification: the handle *is* the proof, not a view onto it.
+
+### Subtask created with an unconfirmed parent update
+
+With `parent_task_id`, `bernstein_run` uses `POST /tasks/self-create`.
+HTTP 201 confirms creation of the child. If the server could not confirm
+the separate parent update, the response includes
+`parent_wait_status: "unconfirmed"` and `parent_wait_message`. The ordinary
+MCP handle preserves both fields. Native task handles include the warning
+in `task.statusMessage`.
+
+Keep the child ID. Check the parent with `GET /tasks/{parent_task_id}`
+and verify whether it is waiting for its subtasks. Do not repeat the
+creation request. Repeating it can create a duplicate child.
 
 ### Task-augmented calls (native task handles)
 

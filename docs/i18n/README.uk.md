@@ -10,7 +10,7 @@
 > *"To achieve great things, two things are needed: a plan and not quite enough time."* - [attributed to](https://quoteinvestigator.com/2020/08/19/plan-time/) Leonard Bernstein (listen to the maestro [here](https://patefona.com/), completely free)
 
 ### опенсорсний governance-шар для AI-агентів
-<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:69231cdb4aee" -->
+<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:e4e35335c3e2" -->
 
 [![CI](https://img.shields.io/github/actions/workflow/status/sipyourdrink-ltd/bernstein/ci.yml?branch=main&label=CI)](https://github.com/sipyourdrink-ltd/bernstein/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/bernstein)](https://pypi.org/project/bernstein/)
@@ -27,20 +27,20 @@
 
 ---
 
-> **Статус: бета.** Підтримується однією людиною, в активній розробці. Номер версії рахує релізи, а не зрілість — мінорні версії можуть змінювати інтерфейси. Фіксуйте версію для всього, від чого залежите; регресії виправляються швидко, [повідомляйте про них](https://github.com/sipyourdrink-ltd/bernstein/issues).
+> **Статус: бета.** Bernstein підтримує один розробник. Мінорні випуски можуть змінювати інтерфейси. Зафіксуйте потрібну версію. [Повідомити про регресію](https://github.com/sipyourdrink-ltd/bernstein/issues).
 
 Bernstein — опенсорсний governance-шар для AI-агентів. Працює на policy as code: ти пишеш політику — хто що може робити, що потребує погодження, що має фіксуватися — а Bernstein застосовує її і формує запис, який можна перевірити. Детермінований планувальник — без моделі в циклі координації — запускає агентів паралельно, перевіряє результат на гейтах і записує кожен крок, тож запуск можна верифікувати постфактум, офлайн, лише за артефактами. CLI-агенти для коду працюють з коробки (Claude Code, Codex, Gemini CLI), і той самий шар говернить будь-яке агентне навантаження: результатом може бути диф, дослідницький звіт, датасет або пакет аудиторських свідчень. Профіль установки для air-gap у комплекті. Apache-2.0.
 
 ### короткий огляд
-<!-- l10n: en="at a glance" hash="sha256:3c95f239d9cf" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
-Його вирізняють п’ять речей; решта — деталі.
+Планувальник можна запускати локально й зберігати журнал у себе.
 
-- **Жодних LLM у циклі координації.** Планування здійснюється чистою мовою Python, тому виконання є повністю відтворюваним від початку до кінця. Відтворіть учорашній план і отримайте вчорашній граф завдань.
+- **Жодних LLM у циклі координації.** Планувальник на Python визначає готові завдання за планом та їхнім поточним станом.
 - **Свідчення апаратного ключа.** Офлайн-перевірки володіння PIV та схвалень FIDO2 використовують спільний протокол квитанцій із закріпленою довірою та явним часом. Володіння токеном не підвищує рівні довіри TRACE. [Свідчення апаратного ключа](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
-- **Перевірка постфактум.** Журнал відтворення записує кожне виконання, а завжди активний хребет походження (lineage spine) фіксує кожен крок, що несе історію походження; опціональний журнал аудиту, зв'язаний через HMAC (`BERNSTEIN_AUDIT=1`), додає квитанції (receipts), які можна верифікувати офлайн. Недетермінізм виявляється як розбіжність хешу на конкретному кроці, а не як нестабільність повторного запуску. Результати, що не є кодом, проходять таку саму перевірку: завдання може оголосити контракт на артефакт (звіт, набір даних, журнал дій, результат операцій) і завершується підписаною квитанцією походження замість git-коміту.
-- **Ізольованість за конструкцією.** Кожне завдання з кодування отримує власний git worktree за гейтами злиття; завдання в режимі артефактів отримують робочий каталог у `.sdd/workspaces/`. За замовчуванням агенти не мають спільного змінного робочого простору; єдиним спільним станом є беклог завдань, що резервується атомарно. Більш суворі обмеження файлової системи є опціональними завдяки [бекендам пісочниці](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). Якщо вимкнути worktree, кожне завдання виконуватиметься у спільному робочому каталозі.
-- **Широкий та локальний.** 55 доступних для вибору імен CLI-адаптерів агентів, включно з універсальною обгорткою `--prompt`. стан на основі файлів, без проміжних SaaS-сервісів, без сторонніх платформ обробки даних.
+- **Перевірка постфактум.** Перевірка відтворення повідомляє про першу знайдену розбіжність у журналі. Установіть `BERNSTEIN_AUDIT=1` для додаткового журналу аудиту з ланцюжком HMAC.
+- **Робочі простори сеансів** Типово група із завданнями програмування отримує робоче дерево Git. Група лише з артефактами отримує каталог у `.sdd/workspaces/`. Якщо вимкнути робочі дерева, сеанси матимуть спільну робочу копію. Див. [варіанти ізоляції](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). Робочу копію відокремлено, але команди й далі виконуються з правами хоста.
+- **Вибір адаптера** `bernstein adapters list` показує 55 доступних назв, зокрема обгортку `--prompt`.
 
 Повний список наведено на [сторінці можливостей](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); [матриця функцій](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) є вичерпним покажчиком.
 
@@ -49,9 +49,9 @@ Bernstein — опенсорсний governance-шар для AI-агентів.
 У політиці адаптерів можна задати типовий список дозволених адаптерів для ролей, не вказаних окремо; див. [посібник](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/role-adapter-policy.md).
 
 ### як виглядає запуск
-<!-- l10n: en="what a run looks like" hash="sha256:8279488abf5a" -->
+<!-- l10n: en="what a run looks like" hash="sha256:09e9d6914342" -->
 
-Один YAML-файл оголошує весь запуск: фази, ролі, залежності та умови, за яких вузол узагалі виконується. Планувальник виконує його як звичайний Python — у файлі немає жодного промпта, і жодна модель не вирішує, що буде далі. Цей граф збирає пакет аудиторських свідчень; повний файл лежить у [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml).
+Етапи, ролі й залежності описано в [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml). Щоб переглянути план, виконайте `bernstein workflow run audit-evidence-pack --dry-run` у корені репозиторію.
 
 ```yaml
 name: audit-evidence-pack
@@ -127,12 +127,12 @@ flowchart LR
     gate -->|done| sign[sign-and-deliver]
 ```
 
-Кожен вузол забирає агент, чия роль дозволена фазою; рольові обмеження та гейти схвалення тримаються незалежно від того, що агент робить усередині задачі. Кодовий вузол завершується за merge-гейтами у власному git worktree. Вузли вище завершуються інакше: [контракт артефакту](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md) називає результат (звіт, датасет, скан, лог дій), і вузол закривається підписаною lineage-квитанцією замість коміту. Той самий планувальник, той самий журнал, та сама офлайн-верифікація — чи несе граф код, дослідження, ops-зміну або все разом. Готові графи для софту, досліджень, документації, ентерпрайзу та контриб'юторських процесів лежать у [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios).
+У цьому уривку завдання `assemble-pack` має роль `docs`. Етап `validate` дозволяє лише `qa` і `security`, тож фільтр ролей відсіює це завдання. [Контракт артефакту](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md) визначає результат і перевірки. Інші приклади є в [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios).
 
 Повторні спроби зберігають `dispatch_tier`; під час повторного відкриття завдання можна явно вибрати рівень. Див. [контракт рівнів виконання](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen).
 
-### встановлення за 30 секунд
-<!-- l10n: en="install in 30 seconds" hash="sha256:5c07d56ff232" -->
+### встановлення й запуск
+<!-- l10n: en="install and run" hash="sha256:2606d7923489" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -145,22 +145,22 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json --public-key demo.p
 
 Запускайте завдання з робочої гілки. Bernstein зливає перевірені зміни з поточною гілкою. У гілці за замовчуванням він зупиняє запуски, які можуть призвести до злиття. Перегляньте зміни в робочій гілці перед створенням pull request.
 
-pipx, pip, brew, dnf, npm та Docker описані в [посібнику зі встановлення](https://docs.bernstein.run/en/latest/getting-started/install/); ізольований wheelhouse має власний [посібник з air-gap](https://docs.bernstein.run/en/latest/installation/air-gap/).
+pipx, pip, brew, dnf, npm та Docker описані в [посібнику зі встановлення](https://docs.bernstein.run/en/latest/getting-started/install/); ізольований wheelhouse має власний [посібник з air-gap](https://docs.bernstein.run/en/latest/installation/air-gap/). Операційні перевірки: `doctor --json`, `worktrees list --no-size`, `worktrees sweep`, [doctor](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/doctor.md), [worktrees](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/worktrees.md#task-terminal-lane-sweep), [quarantine](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/declaration-quarantine.md).
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
-<img alt="A real bernstein demo run: mock agents fix four seeded bugs, ending on the run's signed receipt verifying offline" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
+<img alt="Імітатори агентів виправляють чотири навмисно додані помилки, а оператор перевіряє квитанцію без мережі" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
 
-Наведений вище запис демонструє реальне виконання і містить власне підтвердження. Запис сесії, підписана квитанція виконання, згенерована з журналу цього запуску, та відкритий ключ зберігаються у [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run). Перевірте щойно переглянутий запуск в офлайн-режимі:
+Запис, квитанція й відкритий ключ містяться в [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run). Ця команда перевіряє записаний запуск без мережі за допомогою демонстраційного ключа.
 
 ```bash
 bernstein verify receipt docs/assets/demo-run/run-receipt.json \
     --public-key docs/assets/demo-run/run-receipt.pub.pem
 ```
 
-Збережену квитанцію можна повторно перевірити будь-коли командою вище; змінена копія не пройде ту саму перевірку. `scripts/record_demo.sh` генерує запис, квитанцію та ключ заново з чистого реального запуску; нічого в терміналі не синтезується штучно.
+`scripts/record_demo.sh` підписує квитанцію, об’єднує записи демонстрації та перевірки й налаштовує швидкість відтворення. Перевірка зміненої квитанції може повернути `2` (`TAMPER DETECTED`).
 
-За запуском у процесі можна спостерігати з будь-якого інтерфейсу оператора. Обидва зчитують один і той самий API завдань, тому жоден з них не відстає від іншого. У `bernstein live` ліва та права колонки прокручуються незалежно як цілісні панелі, тому віджети залишаються доступними навіть у коротких вікнах термінала.
+Обидві панелі читають дані з API завдань. У `bernstein live` стовпці прокручуються незалежно.
 
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
@@ -171,7 +171,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 Якщо сервер вимагає автентифікацію, задайте `BERNSTEIN_AUTH_TOKEN` для термінала й введіть дозволений токен на екрані входу в браузері. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### підтвердження виконання
-<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
+<!-- l10n: en="prove a run" hash="sha256:19086befa83d" -->
 
 Детермінізм тут — це властивість, яку ви перевіряєте, а не те, що приймається на віру. Запустіть один раз з увімкненим аудитом, а потім перевірте збережені записи:
 
@@ -182,20 +182,20 @@ bernstein replay latest --verify      # recompute the journal head, name the fir
 bernstein lineage verify <run_id>     # recompute the always-on lineage spine
 bernstein audit verify                # HMAC chain + Merkle seal (written because audit was enabled)
 bernstein audit diagnose <run_id> --signal gate --sign-key KEY
-                                      # name the exact step a failure entered the run, as a signed receipt
+                                      # sign the diagnosis with the supplied key
 bernstein verify run <run_id> --signing-key-path key.pem   # sign one portable run receipt
 bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offline: file only
 ```
 
 Журнал записується під час кожного запуску; хребет походження завжди активний і додає запис для кожного кроку з історією походження, тому коротке виконання може завершитися дійсним, порожнім хребтом. `bernstein audit verify` перевіряє ланцюг лише тоді, коли запуск було ініційовано з `BERNSTEIN_AUDIT=1`, пресетом відповідності або `bernstein run --audit`. Прапорець `--audit` належить команді `bernstein run`; у формі `bernstein -g` вище встановіть змінну середовища.
 
-Квитанція виконання об'єднує заголовок журналу, заголовок хребта походження (якщо записувалися події) та, опціонально, діапазон ланцюга аудиту під єдиним суб'єктом, підписаним Ed25519 із вбудованим відкритим ключем. Рецензент із цим файлом та відкритим ключем оператора може переконатися, що вбудовані дії та ланцюги не змінювалися: без ключа HMAC, без активного `.sdd/`, і з кодом виходу `2` із зазначенням першого відмінного кроку в разі підробки. Ця квитанція ідентифікує стан журналу, який вона містить; доведення того, що цей стан є повним завершеним журналом, додатково вимагає незалежної печатки заголовка/кількості. З одним лише файлом без `--public-key` перевірка стосується виключно внутрішньої цілісності. Подробиці у розділі [детерміноване відтворення](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification).
+За наявності ключа Bernstein підписує [квитанцію запуску](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification) з кінцевим значенням журналу, кінцем ланцюжка походження за його наявності й необов’язковим діапазоном аудиту. Перевірте підпис без мережі за допомогою `--public-key` та відкритого ключа Ed25519 оператора. Без зазначеного ключа перевіряється лише цілісність. Якщо виявлено підміну, команда повертає `2`. Доказ повноти також потребує незалежної печатки кінцевого значення журналу та кількості подій.
 
 У вебінтерфейсі відкрийте **Governance** і виберіть **Verify a receipt**, щоб перевірити квитанцію виконання на сервері. Браузер показує результат перевірки лише цілісності й джерело ключа. Див. [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt).
 
 Для опублікованих артефактів [пакет доказів за статтею 50](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack) збирає раніше видані посвідчення походження вмісту за вказаний діапазон дат у UTC і показує прогалини в покритті. Аудитор може перевірити ZIP-архів та його підписи без підключення до мережі.
 
-Така ж перевірюваність застосовується до оціночних показників. `bernstein bench run <suite> --reliability k` (також записується як `bernstein eval --reliability k`) запускає кожне завдання `k` разів за фіксованої координації, а потім звітує про нижню межу `pass^k` (усі `k` спроб мають бути успішними) разом із верхньою межею `pass@1`. Цей результат запечатується в підписаній квитанції, яку `bernstein bench reliability-verify` перераховує офлайн, тому сфальсифікована нижня межа не пройде верифікацію. Подробиці: [нижня межа надійності pass^k](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
+Створіть [квитанцію надійності](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md) командою `bernstein bench run golden-v1 --reliability 3 --stub-signer --out reliability.json`. Імітатор успішно проходить кожну спробу. `pass^3` показує частку завдань із трьома успішними спробами, а `pass@1` — частку завдань принаймні з однією. Перевірте результат без мережі командою `bernstein bench reliability-verify reliability.json`. Псевдонім `bernstein eval --reliability` також потребує `--stub-signer`.
 
 Для машинозчитуваних результатів перевірок використовуйте `bernstein govern audit --format json` або `--format sarif`, а для перевірки в CI — `--strict --quiet`. Докладніше: [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). Пакет доказів `cosai` містить класи загроз MCP із зафіксованої версії документа від 2026-01-08 і вказує на решту прогалин у покритті.
 
@@ -204,14 +204,16 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` вимірює п’ять перевірок підміни пакета результатів із підписаними контрольними зразками та офлайн-відтворенням; див. [посібник](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### як це працює
-<!-- l10n: en="how it works" hash="sha256:85299c28d3d8" -->
+<!-- l10n: en="how it works" hash="sha256:826a5064ea8c" -->
 
 Кожна мета проходить чотири етапи:
 
-1. **Декомпозиція (Decompose)**. Менеджер розбиває вашу мету на завдання з ролями, закріпленими файлами та сигналами завершення. Один виклик LLM, а далі — виключно чистий Python.
-2. **Запуск (Spawn)**. Агенти стартують в ізольованих [git worktrees](https://git-scm.com/docs/git-worktree), по одному на кожне завдання кодування; завдання в режимі артефактів отримують звичайний робочий каталог. Головна гілка залишається чистою.
-3. **Верифікація (Verify)**. Модуль верифікації (janitor) перевіряє конкретні сигнали: тести проходять, файли існують, лінтер чистий, типи правильні.
-4. **Злиття (Merge)**. Перевірена робота потрапляє в main. Невдалі завдання повторюються або перенаправляються на іншу модель.
+1. **Декомпозиція (Decompose)**. Менеджер розбиває ціль на завдання з ролями, файлами й умовами завершення.
+2. **Запуск (Spawn)**. Сеанс роботи з кодом зазвичай отримує [робоче дерево Git](https://git-scm.com/docs/git-worktree). Сеанс лише з артефактами отримує каталог.
+3. **Верифікація (Verify)**. Перевіряються налаштовані умови, зокрема проходження тестів або наявність потрібних файлів.
+4. **Злиття (Merge)**. Після перевірок злиття зміни можуть потрапити до цільової гілки. У разі збоїв діють правила повторних спроб.
+
+Створюючи підзавдання через REST, передайте [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split). Якщо відповідь загубиться, повторіть запит із тим самим ключем.
 
 Чому планувальник написаний чистою мовою Python і на які компроміси це спирається: [чому детермінізм](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
@@ -222,7 +224,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 Коли виконавець, що працює в тому самому процесі, самостійно завершує роботу, реєстр викликів моделі фіксує успіх чи збій і зберігає доступну кінцеву частину журналу виконавця. [Переглянути запис про виклик моделі](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### повсякденні команди
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
 
 ```bash
 cd your-project
@@ -235,7 +237,7 @@ bernstein stop                    # graceful shutdown with drain
 
 Якщо завдання у від’єднаному запуску SSH завершується з ненульовим кодом виходу, і завдання, і весь запуск позначаються як невдалі. Код виходу зберігається у квитанції завдання, а наступні завдання залишаються в очікуванні.
 
-Повний набір інструментів оператора (автоматизація PR, розклади, чат-мости, демон автофіксу) описано в [командах оператора](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md).
+Повний набір інструментів оператора (автоматизація PR, розклади, чат-мости, демон автофіксу) описано в [командах оператора](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md). [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) попереджає, якщо інший керований ID має ті самі параметри запуску та версію.
 
 `bernstein workflow` виконує декларативні YAML DAG із вузлів agent / command / loop — з підтримкою відновлення перерваних запусків:
 
@@ -253,32 +255,36 @@ bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non
 Гейти гігієни репозиторію: `bernstein readme-l10n verify` блокує PR, перекладені README якого відстали від англійського оригіналу (називаючи застарілий розділ), а `bernstein readme-l10n sync` оновлює зв'язки після змін в англійському тексті. Дивіться [readme-l10n](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/playbooks/readme-l10n.md).
 
 ### підтримувані агенти
-<!-- l10n: en="supported agents" hash="sha256:c86804fb4647" -->
+<!-- l10n: en="supported agents" hash="sha256:a485539ca836" -->
 
 Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Muse Code, OpenAI Agents SDK, Amp, Cody, Continue, Devin Terminal, Junie, Kilo, Kiro, AWS Q Developer, Ollama, OpenCode, OpenHands, Open Interpreter, gptme, Plandex, AIChat, Letta Code, Qwen та інші. [Індекс адаптерів](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/adapters/index.md) містить команди встановлення для 30 з них. Команда `bernstein integrations list` перелічує всі 57 підключені інтеграції з файлу `src/bernstein/adapters/registry.py`, єдиного джерела істини. 55 з них — це доступні для вибору адаптери агентів; інші два рядки — тестова заглушка `mock` та профіль кінцевих точок `self-hosted-endpoints`. Будь-який інший інструмент із прапорцем `--prompt` працює через універсальну обгортку. `bernstein adapters list` → `Selectable CLI agent adapter names: 55` (`generic`; `agy` = `antigravity`).
 
-Комбінуйте агентів в одному запуску: дешеві локальні моделі для шаблонного коду, потужніші хмарні моделі для архітектури. Команда `bernstein integrations list --installed` показує, що доступно на вашому комп'ютері.
+Поєднуйте локальні й хмарні моделі в одному запуску. `bernstein integrations list --installed` показує адаптери, виконувані файли яких є в `PATH`.
 
 У Codex виберіть доступну для вашого облікового запису модель за допомогою `--model`. Після завершення завдання Codex Bernstein може відновити кількість токенів із журналу сеансу.
 
 ### за межами головної сторінки
-<!-- l10n: en="beyond the front page" hash="sha256:63d7eefff374" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 Усі докладні відомості розміщено на [сайті документації](https://docs.bernstein.run/):
 
 | сторінка | що вона охоплює |
 |---|---|
 | [capabilities](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | повний список можливостей: режим MCP-сервера, підписані картки агентів, бекенди пісочниці, приймачі артефактів, регуляторна відповідність |
-| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `agent-manifest==0.12.0` |
+| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [who this is for](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | де виникає цінність і коли Bernstein не є потрібним інструментом |
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | декларативні YAML DAG із вузлів agent / command / loop |
 | [web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | браузерна панель на тому ж API, який використовує TUI (створення й перегляд завдань) |
 | [стан робочих вузлів кластера](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | Вузол припиняє брати нові завдання, доки обсяг вільного місця на диску, використання пам’яті чи затримка мережі виходять за встановлені межі. |
+| [Prometheus і Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | Налаштуйте збір метрик із `/metrics` та імпортуйте панель, що показує кількість оброблених завдань за хвилину, активних агентів, довжину черги й витрати. |
 | [datasources](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | квитанції запитів тільки для читання, а також драйвер запитів, який зв'язує кожен результат зі знімком схеми |
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | спрямовуйте ролі на визначення агентів за межами вбудованих шаблонів — загальний каталог YAML/SKILL.md або дерево плагінів Claude Code |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | картка оцінки (scorecard), фазинг, посилення захисту |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | як система влаштована зсередини |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | записує економію від випереджального стиснення лише після підтвердження нового опису сервером завдань |
+| [Згадки про проєкт](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Каталоги, розсилки й цитування |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | інтерфейс завдань A2A 1.0, що вмикається за бажанням, зі збереженням сумісності з 0.3 |
 
 ### чому саме така назва?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

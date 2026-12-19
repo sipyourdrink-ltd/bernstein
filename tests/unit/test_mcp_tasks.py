@@ -657,6 +657,32 @@ async def test_task_augmented_call_returns_create_task_result(mock_client: Async
 
 
 @pytest.mark.asyncio
+async def test_augmented_subtask_preserves_parent_wait_warning(mock_client: AsyncMock) -> None:
+    created = _make_task_dict("sub-1")
+    created.update(
+        parent_task_id="t-parent",
+        parent_wait_status="unconfirmed",
+        parent_wait_message="Check the parent. Do not create another subtask.",
+    )
+    response = MagicMock()
+    response.json.return_value = created
+    mock_client.post = AsyncMock(return_value=response)
+    mcp = create_mcp_server()
+    with patch("bernstein.mcp.server.httpx.AsyncClient", return_value=mock_client):
+        async with _tasks_capable_session(mcp) as session:
+            res = await session.call_tool_as_task("bernstein_run", {"goal": "split work", "parent_task_id": "t-parent"})
+
+    assert isinstance(res, CreateTaskResult)
+    assert res.task.task_id == "sub-1"
+    assert res.task.status == "working"
+    assert res.task.ttl == 86_400_000
+    assert res.task.poll_interval == 5000
+    assert res.task.status_message is not None
+    assert "parent_wait_status=unconfirmed" in res.task.status_message
+    assert created["parent_wait_message"] in res.task.status_message
+
+
+@pytest.mark.asyncio
 async def test_tools_list_advertises_task_support() -> None:
     """``execution.task_support`` must survive the wire into tools/list."""
     mcp = create_mcp_server()

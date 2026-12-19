@@ -1,6 +1,7 @@
 """Composition-only Agent Manifest export with explicit operator declarations.
 
-The optional SDK is pinned to python-v0.12.0 (9478b56). This is a snapshot of
+The optional SDK is pinned to python-v0.15.0 (2f1b9f5). New exports use the
+version 0.2 COSE envelope. This is a snapshot of
 Bernstein's composed prompt, before adapter-specific additions, not a complete
 runtime identity. Exported documents are evidence and never admission inputs.
 """
@@ -13,7 +14,7 @@ import json
 import re
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -30,8 +31,8 @@ if TYPE_CHECKING:
 
     from bernstein.core.security.key_custody import KMSAdapter
 
-SDK_VERSION = "0.12.0"
-UPSTREAM_SHA = "9478b56cc349bef01441db4e17e61849c8d69d6f"
+SDK_VERSION = "0.15.0"
+UPSTREAM_SHA = "2f1b9f53551b15fdad21e25f3ee1e698d2920fd8"
 COMPANION_TYP = "bernstein-agent-manifest-availability+jws"
 UNBOUND_SLOTS = (
     "policy_bundle",
@@ -53,7 +54,7 @@ class CompositionDeclarations(BaseModel):
     manifest_id: str = Field(min_length=1)
     agent_id: str = Field(min_length=1)
     issuer: str = Field(min_length=1)
-    version: Literal["0.1"]
+    version: Literal["0.2"]
     issued_at: AwareDatetime
     expires_at: AwareDatetime
     signed_at: AwareDatetime
@@ -121,7 +122,8 @@ def build_composition_export(
     """Bind only the supplied composed-prompt bytes; import the extra on use."""
     require_manifest_sdk()
     try:
-        from agent_manifest import SIGNED_FIELDS, Manifest, signing_pre_image
+        import cbor2
+        from agent_manifest import Manifest, cose_payload, verify_cose_manifest
     except ImportError as exc:
         raise ValueError(f"Agent Manifest export cannot import agent-manifest=={SDK_VERSION}") from exc
 
@@ -149,32 +151,43 @@ def build_composition_export(
             }
         },
     }
-    # Preserve the upstream 0.1 JSON signing preimage, including its null rules.
+    # The upstream helper defines the complete canonical v0.2 payload.
     Manifest.model_validate(body)
-    unsigned = canonicalize_jcs(body)
+    unsigned = cose_payload(body)
     jwk = signer.public_key_jwk()
     if jwk.get("kty") != "OKP" or jwk.get("crv") != "Ed25519":
         raise ValueError("Agent Manifest export requires an Ed25519 custody signer")
     raw_public = base64.urlsafe_b64decode(jwk["x"] + "==")
     if len(raw_public) != 32:
         raise ValueError("Ed25519 public key must contain 32 bytes")
-    key_id = hashlib.sha256(raw_public).hexdigest()
-    body["signature"] = {
-        "algorithm": "Ed25519",
-        "key_id": key_id,
-        "key_type": declarations.key_type,
-        "signed_at": _timestamp(declarations.signed_at),
-        "signed_fields": list(SIGNED_FIELDS),
-        "signature_value": base64.urlsafe_b64encode(signer.sign(signing_pre_image(body))).decode("ascii").rstrip("="),
-    }
-    Manifest.model_validate(body)
-    manifest_bytes = canonicalize_jcs(body)
+    key_digest = hashlib.sha256(raw_public).digest()
+    key_id = key_digest.hex()
+    # RFC 9052 Sign1 and the upstream v0.2 protected-header profile. Custody
+    # exposes only sign(bytes): it never supplies private key material to an SDK.
+    protected = cbor2.dumps(
+        {1: -19, 3: "application/agent-manifest+json", 4: key_digest, 16: "application/agent-manifest+cose"},
+        canonical=True,
+    )
+    signature = signer.sign(cbor2.dumps(["Signature1", protected, b"", unsigned], canonical=True))
+    manifest_bytes = cbor2.dumps(cbor2.CBORTag(18, [protected, {}, unsigned, signature]), canonical=True)
+    from cryptography.exceptions import InvalidSignature
+
+    try:
+        verify_cose_manifest(manifest_bytes, {key_id: jwk["x"]})
+    except (InvalidSignature, ValueError) as exc:
+        raise ValueError("custody signer did not produce a valid Agent Manifest COSE envelope") from exc
     companion: dict[str, Any] = {
         "schema": "bernstein.agent-manifest-availability.v1",
         "manifest_id": declarations.manifest_id,
         "manifest_digest": _digest(manifest_bytes),
         "binding_scope": "spawner-composed-prompt",
         "upstream": {"package": "agent-manifest", "version": SDK_VERSION, "source_sha": UPSTREAM_SHA},
+        "signing": {
+            "algorithm": "Ed25519",
+            "key_id": key_id,
+            "key_type": declarations.key_type,
+            "signed_at": _timestamp(declarations.signed_at),
+        },
         "availability_reasons": dict(declarations.availability_reasons),
     }
     companion["signature"] = sign_detached_jws_with_signer(
@@ -193,10 +206,10 @@ def verify_availability_companion(manifest_bytes: bytes, companion_bytes: bytes,
     signature and artifact appraisal remain a separate required operation.
     """
     try:
-        manifest = json.loads(manifest_bytes)
-        companion = json.loads(companion_bytes)
-        if not isinstance(manifest, dict) or not isinstance(companion, dict):
+        decoded_companion = json.loads(companion_bytes)
+        if not isinstance(decoded_companion, dict):
             return False
+        companion = cast("dict[str, Any]", decoded_companion)
         signature = companion.pop("signature")
         if not isinstance(signature, str):
             return False
@@ -207,6 +220,20 @@ def verify_availability_companion(manifest_bytes: bytes, companion_bytes: bytes,
             expected_typ=COMPANION_TYP,
         ):
             return False
+        if manifest_bytes.lstrip().startswith(b"{"):
+            # Retained v0.1 evidence remains readable without loading the SDK.
+            decoded_manifest = json.loads(manifest_bytes)
+            if not isinstance(decoded_manifest, dict):
+                return False
+            manifest = cast("dict[str, Any]", decoded_manifest)
+            if manifest.get("version") != "0.1":
+                return False
+        else:
+            from agent_manifest import decode_cose_manifest
+
+            # Structural parsing only: the companion attests these exact bytes.
+            # Upstream signature/runtime appraisal remains a separate operation.
+            manifest = decode_cose_manifest(manifest_bytes).manifest
         return (
             companion["schema"] == "bernstein.agent-manifest-availability.v1"
             and companion["binding_scope"] == "spawner-composed-prompt"
@@ -216,7 +243,7 @@ def verify_availability_companion(manifest_bytes: bytes, companion_bytes: bytes,
             and set(companion["availability_reasons"]) == set(manifest["unbound_artifacts"]) == set(UNBOUND_SLOTS)
             and all(isinstance(reason, str) and reason.strip() for reason in companion["availability_reasons"].values())
         )
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except (ValueError, TypeError, KeyError, AttributeError, ImportError):
         return False
 
 
@@ -246,7 +273,7 @@ class CompositionManifestExporter:
         directory.mkdir(parents=True, exist_ok=False, mode=0o700)
         references: list[dict[str, str]] = []
         for filename, content in [
-            ("manifest.json", export.manifest_bytes),
+            ("manifest.cose", export.manifest_bytes),
             ("availability.json", export.availability_bytes),
         ]:
             path = directory / filename

@@ -761,6 +761,31 @@ class TestWrapperScriptCompletionMarker:
         )
         assert not marker_path.exists()
 
+    @pytest.mark.parametrize(
+        "status",
+        [
+            {"is_error": True, "api_error_status": 529},
+            {"is_error": False, "terminal_reason": "aborted_streaming"},
+            {"is_error": False, "api_error_status": None, "terminal_reason": "completed"},
+        ],
+    )
+    def test_completion_marker_preserves_explicit_terminal_status(self, tmp_path: Path, status: dict) -> None:
+        marker = tmp_path / "completion"
+        script = ClaudeCodeAdapter._wrapper_script(completion_path=str(marker))
+        event = {"type": "result", "subtype": "success", "result": "partial answer", **status}
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            input=json.dumps(event) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert proc.returncode == 0
+        payload = json.loads(marker.read_text())
+        assert payload["subtype"] == "success"
+        for name, value in status.items():
+            assert payload[name] == value
+
 
 # ---------------------------------------------------------------------------
 # _wrapper_script() - tool_use input truncation (#6120)

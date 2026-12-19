@@ -20,8 +20,20 @@ If `bernstein --version` doesn't work yet, finish the [install page](install.md)
 This walkthrough uses a CLI coding agent; Bernstein also supports other adapter types. See the [adapter catalog](../adapters/index.md) for the other options.
 
 To try Bernstein without a provider account, [run the local demo](#try-the-demo-first-no-api-key-needed).
-For the project walkthrough, install and sign in to one worker. The example
-configuration in Step 3 uses Codex with an eligible account.
+For your first project run, we recommend Claude Code. You can also use another
+supported coding assistant. Install and sign in to the one you choose.
+
+```bash
+npm install -g @anthropic-ai/claude-code
+claude auth login
+```
+
+Check Claude Code's current sign-in with `claude auth status --json`.
+Bernstein uses this status during setup and before a run when
+`ANTHROPIC_API_KEY` is unset.
+
+For Codex, use the following commands. The example configuration in Step 3
+uses Codex with an eligible account.
 
 ```bash
 npm install -g @openai/codex
@@ -30,7 +42,6 @@ codex login
 
 If you prefer a different worker, change `cli` and `model` in Step 3 to match it.
 
-- For Claude Code, run `npm install -g @anthropic-ai/claude-code` and `claude auth login` with an eligible account.
 - For Gemini CLI, run `npm install -g @google/gemini-cli`.
 - For Aider, run `pip install aider-chat`.
 
@@ -57,6 +68,9 @@ Bernstein needs a git repo because each coding agent works in its own git worktr
 ```bash
 bernstein init
 ```
+
+Use `bernstein init --wizard` to choose the worker interactively. For Claude Code,
+set `cli: claude` and choose a `model` available in your Claude Code session.
 
 Expected output:
 
@@ -218,8 +232,31 @@ Use `bernstein demo --dry-run` to preview the plan without starting agents.
 Only use `bernstein demo --real` if you want to run an authenticated CLI
 agent and accept any provider charges.
 
-At the end of `bernstein demo`, copy the printed `cd <project-dir>`, `openssl`, `bernstein verify run`,
-and `bernstein verify receipt` commands to sign and verify your own demo run receipt offline.
+### Local run with a verified result
+
+This recipe was checked with Bernstein 4.1.0 on macOS ARM64 and Python 3.12.
+Use an environment with Git and an OpenSSL CLI that supports Ed25519. For an
+isolated install of the same version, use `uv tool install 'bernstein==4.1.0'`.
+Confirm the active version with `bernstein --version`.
+
+1. Run `bernstein demo` from a scratch directory. Wait for exit code 0 and
+   `Bugs fixed 4 / 4`. If any task is unresolved, use the failure summary below
+   before continuing.
+2. Copy the printed `cd` command to enter the generated project. Run the
+   printed `openssl` commands to make a demo signing key and its public key.
+   Keep the private key local.
+3. Run the printed `bernstein verify run` command to write
+   `.sdd/runs/<run-id>/run-receipt.json`. Run the printed
+   `bernstein verify receipt` command with the public key. The check passes
+   when it exits 0 with `OK (provenance: pinned key)`.
+4. To hand off the result, send the receipt and share the trusted public key
+   through an independently verified channel. The recipient can run the same
+   receipt verification offline. If verification fails, treat the handoff as
+   incomplete.
+
+The demo has everything this recipe needs. For a separate exercise, see the
+[Yople catalog ZIP](https://github.com/sipyourdrink-ltd/yople/releases/tag/v1.7.0)
+or the [Roplu CLI wheel and offline kit](https://github.com/sipyourdrink-ltd/roplu/releases/tag/v0.2.0).
 
 Summary and exit contract:
 
