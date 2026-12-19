@@ -171,12 +171,13 @@ fi
 # correctly built pre-release RPM and block the release. The comparison runs on
 # the packaged interpreter, which carries `packaging` as one of the
 # application's own dependencies, so nothing is needed on the host.
-echo "::group::[${IMAGE}] packaged version equals the claimed version (PEP 440)"
-set +e
-VERIFY_OUT="$(docker run --rm -i --network none \
-    -e "SMOKE_VERSION=${VERSION}" \
-    "${TAG}" \
-    bash -euo pipefail -s <<'VERIFY' 2>&1
+# Keep the heredoc outside $(...). Bash 3.2 on macOS can misread the case
+# pattern's closing parenthesis and expand the container's VENV_BIN on the host.
+verify_packaged_version() {
+    docker run --rm -i --network none \
+        -e "SMOKE_VERSION=${VERSION}" \
+        "${TAG}" \
+        bash -euo pipefail -s <<'VERIFY' 2>&1
 VENV_BIN="$(dirname "$(readlink -f /usr/bin/bernstein)")"
 # Validate what the symlink resolved to before running anything from it. An
 # absent or wrongly pointed /usr/bin/bernstein would otherwise leave a bare
@@ -206,7 +207,11 @@ if Version(got) != Version(want):
 print(got)
 PY
 VERIFY
-)"
+}
+
+echo "::group::[${IMAGE}] packaged version equals the claimed version (PEP 440)"
+set +e
+VERIFY_OUT="$(verify_packaged_version)"
 VERIFY_RC=$?
 set -e
 echo "exit=${VERIFY_RC} packaged=${VERIFY_OUT:-<empty>}"
