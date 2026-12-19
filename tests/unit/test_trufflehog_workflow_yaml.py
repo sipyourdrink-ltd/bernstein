@@ -277,7 +277,14 @@ def test_renovate_waits_for_both_scanner_updates_before_opening_a_branch() -> No
 def test_renovate_extracts_the_scanner_image_that_joins_the_action_group() -> None:
     """Read the real custom-manager regex, so an untracked version cannot pass."""
     config = json.loads((REPO_ROOT / "renovate.json").read_text(encoding="utf-8"))
-    managers = config["customManagers"]
+    assert ".github/workflows/trufflehog.yml" in config["regex"]["includePaths"]
+    managers = [
+        manager
+        for manager in config["customManagers"]
+        if any(
+            re.search(pattern[1:-1], ".github/workflows/trufflehog.yml") for pattern in manager["managerFilePatterns"]
+        )
+    ]
     assert len(managers) == 1
     manager = managers[0]
     assert manager["customType"] == "regex"
