@@ -10,7 +10,7 @@
 > *"To achieve great things, two things are needed: a plan and not quite enough time."* - [attributed to](https://quoteinvestigator.com/2020/08/19/plan-time/) Leonard Bernstein (listen to the maestro [here](https://patefona.com/), completely free)
 
 ### AI 에이전트를 위한 오픈소스 거버넌스 레이어
-<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:69231cdb4aee" -->
+<!-- l10n: en="an open-source governance layer for AI agents" hash="sha256:e4e35335c3e2" -->
 
 [![CI](https://img.shields.io/github/actions/workflow/status/sipyourdrink-ltd/bernstein/ci.yml?branch=main&label=CI)](https://github.com/sipyourdrink-ltd/bernstein/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/bernstein)](https://pypi.org/project/bernstein/)
@@ -27,20 +27,20 @@
 
 ---
 
-> **상태: 베타.** 단독 메인테이너가 활발히 개발 중이다. 버전 번호는 릴리스 횟수를 셀 뿐 성숙도를 세지 않는다. 마이너 버전에서도 인터페이스가 바뀔 수 있다. 의존한다면 버전을 고정하라. 회귀는 빠르게 고치니 [알려 달라](https://github.com/sipyourdrink-ltd/bernstein/issues).
+> **상태: 베타.** 한 사람이 Bernstein을 유지 관리합니다. 마이너 버전에서도 인터페이스가 바뀔 수 있으므로 사용하는 버전을 고정하세요. [회귀 문제 신고](https://github.com/sipyourdrink-ltd/bernstein/issues).
 
 Bernstein은 AI 에이전트를 위한 오픈소스 거버넌스 레이어입니다. policy as code로 동작합니다. 누가 무엇을 해도 되는지, 무엇에 승인이 필요한지, 무엇을 기록해야 하는지를 정책으로 작성하면 Bernstein이 이를 적용하고 검증 가능한 기록을 만듭니다. 결정론적 스케줄러 - 조정 루프에 모델이 없음 - 가 에이전트를 병렬로 돌리고, 산출물을 게이트로 검사하고, 모든 단계를 기록합니다. 그래서 실행은 사후에, 오프라인으로, 아티팩트만으로 검증할 수 있습니다. CLI 코딩 에이전트는 바로 동작하고(Claude Code, Codex, Gemini CLI), 같은 레이어가 모든 에이전트 워크로드를 거버닝합니다: 결과물은 diff일 수도, 리서치 보고서일 수도, 데이터셋일 수도, 감사 증적 패키지일 수도 있습니다. 에어갭 설치 프로파일 포함. Apache-2.0.
 
 ### 한눈에 보기
-<!-- l10n: en="at a glance" hash="sha256:3c95f239d9cf" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
-다섯 가지가 차별점이며, 나머지는 세부 사항입니다.
+스케줄러를 로컬에서 실행하고 기록도 로컬에 보관할 수 있습니다.
 
-- **협조 루프에 LLM이 없다.** 스케줄링은 순수 Python이라 실행이 처음부터 끝까지 재현된다. 어제의 플랜을 리플레이하면 어제의 태스크 그래프가 나온다.
+- **협조 루프에 LLM이 없다.** Python 스케줄러가 계획과 현재 작업 상태에 따라 시작할 수 있는 작업을 결정합니다.
 - **하드웨어 키 증거.** 오프라인 PIV 보관 및 FIDO2 승인 검증기는 신뢰 대상을 고정하고 시간을 명시하며 같은 영수증 프로토콜을 사용합니다. 토큰 보관은 TRACE 신뢰 수준을 높이지 않습니다. [하드웨어 키 증거](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
-- **사후에 검증할 수 있다.** 리플레이 저널이 모든 실행을 기록하고, 항상 켜져 있는 리니지 스파인이 리니지를 가진 각 단계를 기록한다. 선택적으로 켜는 HMAC 체인 감사 로그(`BERNSTEIN_AUDIT=1`)는 오프라인에서 검증되는 영수증을 더한다. 비결정성은 재실행 편차가 아니라 해당 단계에서의 해시 불일치로 드러난다. 코드가 아닌 산출물도 같은 대우를 받는다. 태스크는 아티팩트 계약(리포트, 데이터셋, 액션 로그, 운영 결과)을 선언할 수 있고, git 커밋이 아니라 서명된 리니지 영수증으로 완료된다.
-- **구조적으로 격리된다.** 코딩 태스크는 각각 머지 게이트 뒤에 자신의 git worktree를 갖는다. 아티팩트 모드 태스크는 `.sdd/workspaces/` 아래에 작업 디렉터리를 갖는다. 에이전트는 기본적으로 가변 워크스페이스를 공유하지 않는다. 공유되는 상태는 태스크 백로그뿐이며 원자적으로 점유된다. 더 엄격한 파일시스템 강제는 [샌드박스 백엔드](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md) 중에서 선택하는 옵션이다. worktree를 끄면 모든 태스크가 공유 체크아웃에서 실행된다.
-- **넓고, 그리고 로컬이다.** 선택 가능한 CLI 에이전트 어댑터 이름 55개이며, 범용 `--prompt` 래퍼를 포함합니다. 파일 기반 상태. SaaS를 거치지 않고 서드파티 데이터 플레인도 없다.
+- **사후에 검증할 수 있다.** 재생 검증은 저널에서 처음 발견한 불일치를 보고합니다. `BERNSTEIN_AUDIT=1` 를 설정하면 HMAC으로 연결된 감사 로그도 기록합니다.
+- **세션 작업 공간** 기본적으로 코딩 작업이 있는 묶음에는 Git 작업 트리를, 산출물만 있는 묶음에는 `.sdd/workspaces/` 아래의 디렉터리를 할당합니다. 작업 트리를 끄면 세션들이 같은 체크아웃을 공유합니다. [샌드박스 옵션](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)을 참조하세요. 체크아웃은 분리되지만 명령은 여전히 호스트 권한으로 실행됩니다.
+- **어댑터 선택** `bernstein adapters list` 는 `--prompt` 래퍼를 포함해 선택할 수 있는 이름 55개를 보여 줍니다.
 
 전체 목록은 [기능 페이지](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md)에, 전수 색인은 [기능 매트릭스](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md)에 있다.
 
@@ -49,9 +49,9 @@ Bernstein은 AI 에이전트를 위한 오픈소스 거버넌스 레이어입니
 역할별 어댑터 정책에서는 개별적으로 지정하지 않은 역할에 기본 허용 목록을 선택적으로 설정할 수 있습니다. [안내서](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/role-adapter-policy.md)를 참고하세요.
 
 ### 실행은 이렇게 생겼다
-<!-- l10n: en="what a run looks like" hash="sha256:8279488abf5a" -->
+<!-- l10n: en="what a run looks like" hash="sha256:09e9d6914342" -->
 
-YAML 파일 하나가 실행 전체를 선언합니다: 페이즈, 역할, 의존성, 그리고 노드가 실행되는 조건까지. 스케줄러는 이를 순수 Python으로 실행합니다 - 파일 안에 프롬프트는 하나도 없고, 다음에 무슨 일이 일어날지 모델이 결정하지도 않습니다. 이 그래프는 감사 증적 패키지를 만듭니다. 전체 파일은 [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml)에 있습니다.
+단계, 역할, 의존 관계는 [`.bernstein/workflows/audit-evidence-pack.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/workflows/audit-evidence-pack.yaml) 에 있습니다. 저장소 루트에서 `bernstein workflow run audit-evidence-pack --dry-run` 로 계획을 미리 보세요.
 
 ```yaml
 name: audit-evidence-pack
@@ -127,12 +127,12 @@ flowchart LR
     gate -->|done| sign[sign-and-deliver]
 ```
 
-각 노드는 페이즈가 허용하는 역할의 에이전트가 가져갑니다. 역할 울타리와 승인 게이트는 에이전트가 태스크 안에서 무엇을 하든 유지됩니다. 코드 노드는 자기만의 git worktree에서 머지 게이트 뒤로 완료됩니다. 위의 노드들은 다르게 끝납니다: [아티팩트 계약](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md)이 결과물(보고서, 데이터셋, 스캔, 액션 로그)을 지정하고, 노드는 커밋 대신 서명된 lineage 영수증으로 닫힙니다. 같은 스케줄러, 같은 저널, 같은 오프라인 검증 - 그래프가 코드를 나르든, 리서치든, ops 변경이든, 셋의 혼합이든. 소프트웨어, 리서치, 문서, 엔터프라이즈, 컨트리뷰터 워크플로용 기성 그래프는 [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios)에 있습니다.
+이 예시에서 `assemble-pack` 의 역할은 `docs` 입니다. `validate` 단계는 `qa` 와 `security` 만 허용하므로 역할 필터를 적용하면 이 작업이 제외됩니다. [산출물 계약](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/artifacts.md)은 결과물과 검사 항목을 지정합니다. 다른 예시는 [`.bernstein/scenarios/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/.bernstein/scenarios) 에 있습니다.
 
 재시도는 `dispatch_tier`를 유지하며, 작업을 다시 열 때 계층을 명시적으로 선택할 수 있습니다. [디스패치 계층 계약](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen)을 참조하세요.
 
-### 30초 설치
-<!-- l10n: en="install in 30 seconds" hash="sha256:5c07d56ff232" -->
+### 설치 및 실행
+<!-- l10n: en="install and run" hash="sha256:2606d7923489" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -145,22 +145,22 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json --public-key demo.p
 
 작업 브랜치에서 실행하세요. Bernstein은 검증을 마친 변경 사항을 현재 브랜치에 병합합니다. 기본 브랜치에서는 변경 사항을 병합하는 실행을 시작할 수 없습니다. 풀 리퀘스트를 열기 전에 작업 브랜치에서 변경 사항을 검토하세요.
 
-pipx, pip, brew, dnf, npm, Docker는 [설치 가이드](https://docs.bernstein.run/en/latest/getting-started/install/)를 보라. 에어갭 환경용 wheelhouse는 별도의 [에어갭 가이드](https://docs.bernstein.run/en/latest/installation/air-gap/)가 있다.
+pipx, pip, brew, dnf, npm, Docker는 [설치 가이드](https://docs.bernstein.run/en/latest/getting-started/install/)를 보라. 에어갭 환경용 wheelhouse는 별도의 [에어갭 가이드](https://docs.bernstein.run/en/latest/installation/air-gap/)가 있다. 운영 점검: `doctor --json`, `worktrees list --no-size`, `worktrees sweep`, [doctor](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/doctor.md), [worktrees](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/worktrees.md#task-terminal-lane-sweep), [quarantine](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/declaration-quarantine.md).
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
-<img alt="A real bernstein demo run: mock agents fix four seeded bugs, ending on the run's signed receipt verifying offline" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
+<img alt="모의 에이전트가 미리 심어 둔 오류 네 개를 수정하고 운영자가 데모 영수증을 오프라인으로 검증합니다" src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/demo-run/demo.gif" width="820">
 
-위 녹화는 실제 실행이며, 자기 증거와 함께 배포된다. 캐스트, 그 실행의 저널에서 유도한 서명된 실행 영수증, 그것을 고정하는 공개 키가 모두 [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run)에 있다. 방금 본 실행을 오프라인에서 검증할 수 있다:
+녹화 영상과 영수증, 공개 키는 [`docs/assets/demo-run/`](https://github.com/sipyourdrink-ltd/bernstein/tree/main/docs/assets/demo-run) 에 있습니다. 다음 명령은 데모 키로 녹화된 실행을 오프라인에서 검증합니다.
 
 ```bash
 bernstein verify receipt docs/assets/demo-run/run-receipt.json \
     --public-key docs/assets/demo-run/run-receipt.pub.pem
 ```
 
-저장된 영수증은 위 명령으로 언제든지 다시 검증할 수 있으며, 변조된 사본은 같은 검증을 통과하지 못합니다. `scripts/record_demo.sh`는 녹화와 영수증과 키를 새로운 실제 실행에서 다시 만든다. 터미널 안에 합성된 것은 없다.
+`scripts/record_demo.sh` 는 영수증에 서명하고 데모와 검증 영상을 이어 붙여 재생 속도를 조정합니다. 변경된 영수증을 검증할 때 `2` (`TAMPER DETECTED`) 가 반환될 수 있습니다.
 
-실행 중인 모습은 두 오퍼레이터 화면 어느 쪽에서든 볼 수 있다. 둘은 같은 태스크 API를 읽으므로 한쪽이 다른 쪽의 뒤늦은 사본이 되는 일은 없다.
+두 대시보드 모두 작업 API를 읽습니다. `bernstein live` 에서는 두 열을 따로 스크롤할 수 있습니다.
 
 | ![A two-column terminal dashboard - agents with their live logs on the left, the task board on the right - with a full-width activity feed and a cost line underneath](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/tui-agents.png) | ![A browser dashboard listing sixty-two tasks with eleven running, one of them opened to its working-tree diff](https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/docs/assets/webui-agents-diffs.png) |
 |:---:|:---:|
@@ -171,7 +171,7 @@ bernstein verify receipt docs/assets/demo-run/run-receipt.json \
 인증이 필요한 서버에서는 터미널용 `BERNSTEIN_AUTH_TOKEN`을 설정하고 브라우저 로그인 화면에 승인된 토큰을 입력한다. [GUI authentication](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md#quickstart).
 
 ### 실행을 증명하기
-<!-- l10n: en="prove a run" hash="sha256:fc3e3f3cbd99" -->
+<!-- l10n: en="prove a run" hash="sha256:19086befa83d" -->
 
 여기서 결정성은 믿는 것이 아니라 확인하는 것이다. 감사를 켜고 한 번 실행한 뒤, 기록된 내용을 검증하라:
 
@@ -182,20 +182,20 @@ bernstein replay latest --verify      # recompute the journal head, name the fir
 bernstein lineage verify <run_id>     # recompute the always-on lineage spine
 bernstein audit verify                # HMAC chain + Merkle seal (written because audit was enabled)
 bernstein audit diagnose <run_id> --signal gate --sign-key KEY
-                                      # name the exact step a failure entered the run, as a signed receipt
+                                      # sign the diagnosis with the supplied key
 bernstein verify run <run_id> --signing-key-path key.pem   # sign one portable run receipt
 bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offline: file only
 ```
 
 저널은 실행마다 기록된다. 리니지 스파인은 항상 켜져 있고 리니지를 가진 단계마다 항목이 늘어나므로, 짧은 실행은 유효하지만 비어 있는 스파인으로 끝날 수 있다. `bernstein audit verify`가 검사할 체인을 갖는 것은 실행이 `BERNSTEIN_AUDIT=1`, 컴플라이언스 프리셋, 또는 `bernstein run --audit`으로 시작된 경우뿐이다. `--audit` 플래그는 `bernstein run`의 것이므로, 위의 `bernstein -g` 형태에서는 환경 변수를 설정하라.
 
-하나의 실행 영수증은 저널 헤드, 실행이 스파인 항목을 기록했다면 리니지 스파인 헤드, 그리고 선택적으로 감사 체인 범위를 하나의 Ed25519 서명 대상 아래 묶고 공개 키를 담는다. 그 파일과 오퍼레이터의 공개 키를 가진 리뷰어는 담긴 동작과 체인이 바뀌지 않았음을 확인할 수 있다. HMAC 키도, 살아 있는 `.sdd/`도 필요 없다. 변조되었다면 종료 코드 `2`로 처음 어긋난 단계를 지목한다. 이 영수증이 가리키는 것은 그 안에 담긴 저널 상태다. 그 상태가 완결된 저널 전체임을 증명하려면 독립적인 헤드/개수 봉인이 따로 있어야 한다. 파일만 있고 `--public-key` 고정이 없으면 검사는 무결성만 본다. 영수증이 내부적으로 일관됨은 증명하지만 누가 서명했는지는 증명하지 않으며, 판정에도 그렇게 적힌다. 자세한 내용은 [결정론적 리플레이](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification)에 있다.
+서명 키가 있으면 Bernstein은 저널 헤드, 계보가 있을 때 그 헤드, 선택적 감사 범위를 담은 [실행 영수증](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/deterministic-replay.md#signed-run-receipt-one-file-offline-verification)에 서명합니다. `--public-key` 로 운영자의 Ed25519 공개 키를 지정해 서명을 오프라인에서 검증하세요. 키를 지정하지 않으면 무결성만 검사합니다. 변조를 감지하면 `2` 를 반환합니다. 기록에 누락이 없음을 증명하려면 저널 헤드와 이벤트 수에 대한 독립적인 봉인도 필요합니다.
 
 웹 UI에서 **Governance**를 열고 **Verify a receipt**를 사용해 서버에서 실행 영수증을 확인합니다. 브라우저에는 무결성만 확인한 결과와 키의 출처가 표시됩니다. [Governance operator guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#verifying-a-dropped-receipt)를 참고하세요.
 
 공개된 산출물의 경우 [제50조 증거 패키지](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/compliance.md#article-50-content-credential-evidence-pack)는 지정한 UTC 날짜 범위에 해당하는 기존 발급 콘텐츠 자격 증명을 모으고 증거가 빠진 부분을 알려준다. 감사자는 ZIP 파일과 그 서명을 오프라인으로 검증할 수 있다.
 
-같은 검증 가능성이 평가 수치에도 적용된다. `bernstein bench run <suite> --reliability k`(`bernstein eval --reliability k`로도 쓴다)는 각 태스크를 고정된 협조 아래 `k`번 실행하고, `pass^k` 하한(`k`번 모두 통과)을 `pass@1` 상한과 나란히 보고한다. 그 결과는 서명된 영수증에 봉인되며 `bernstein bench reliability-verify`가 오프라인에서 다시 계산하므로, 조작된 하한은 검증에서 떨어진다. 자세한 내용: [pass^k 신뢰도 하한](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md).
+`bernstein bench run golden-v1 --reliability 3 --stub-signer --out reliability.json` 로 [신뢰성 영수증](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/eval/reliability.md)을 만들어 보세요. 모의 어댑터는 모든 시도에서 성공합니다. `pass^3` 은 세 번 모두 성공한 작업의 비율을, `pass@1` 는 한 번 이상 성공한 작업의 비율을 표시합니다. `bernstein bench reliability-verify reliability.json` 로 오프라인 검증을 수행하세요. 별칭 `bernstein eval --reliability` 에도 `--stub-signer` 가 필요합니다.
 
 기계가 읽을 수 있는 검사 결과에는 `bernstein govern audit --format json` 또는 `--format sarif`를, CI 통과 여부 판단에는 `--strict --quiet`를 사용하세요. 자세한 내용: [govern audit](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/governance.md#govern-audit-machine-readable-output-and-ci-gates). `cosai` 증거 팩은 2026-01-08 문서의 고정된 버전에 따른 MCP 위협 분류를 포함하고, 아직 다루지 못하는 범위를 명시합니다.
 
@@ -204,14 +204,16 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1`은 서명된 대조 자료와 오프라인 재실행으로 벤치마크 결과 묶음의 변조 사례 다섯 가지를 측정합니다. [안내](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md)를 참고하세요.
 
 ### 동작 방식
-<!-- l10n: en="how it works" hash="sha256:ecdc072c30d2" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 목표는 네 단계를 거친다:
 
-1. **분해한다**. 매니저가 목표를 태스크로 쪼개고 역할, 소유 파일, 완료 신호를 부여한다. LLM 호출은 여기 한 번뿐이고 그 뒤는 순수 Python이다.
-2. **띄운다**. 에이전트는 격리된 [git worktree](https://git-scm.com/docs/git-worktree)에서 코딩 태스크 하나당 하나씩 실행된다. 아티팩트 모드 태스크는 대신 일반 작업 디렉터리를 받는다. main 브랜치는 깨끗하게 유지된다.
-3. **검증한다**. 재니터가 구체적인 신호를 확인한다. 테스트가 통과하는지, 파일이 존재하는지, lint가 깨끗한지, 타입이 맞는지.
-4. **머지한다**. 검증을 통과한 결과가 main으로 들어간다. 실패한 태스크는 재시도되거나 다른 모델로 넘어간다.
+1. **분해한다**. 관리자는 목표를 작업으로 나누고 역할, 파일, 완료 기준을 정합니다.
+2. **띄운다**. 코딩 세션에는 보통 [Git 작업 트리](https://git-scm.com/docs/git-worktree)를, 산출물 전용 세션에는 디렉터리를 할당합니다.
+3. **검증한다**. 검사기는 테스트 통과나 필수 파일 유무 등 설정된 조건을 확인합니다.
+4. **머지한다**. 병합 검사를 통과한 변경 사항은 대상 브랜치에 반영할 수 있습니다. 실패한 작업은 재시도 정책에 따라 처리합니다.
+
+REST로 하위 작업을 만들 때 [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split)를 보내고, 응답을 받지 못해 다시 시도할 때는 같은 값을 사용하세요.
 
 스케줄러가 순수 Python인 이유와 그 대가로 포기한 것은 [왜 결정론적인가](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)에 있다.
 
@@ -220,7 +222,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 같은 프로세스 안에서 실행되는 워커가 스스로 종료되면 모델 호출 원장은 워커의 성공 또는 실패 여부를 기록하고 확보할 수 있는 로그의 끝부분을 보관합니다. [모델 호출 기록 확인](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### 일상적인 명령
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
 
 ```bash
 cd your-project
@@ -233,7 +235,7 @@ bernstein stop                    # graceful shutdown with drain
 
 분리된 SSH 실행에서 작업이 0이 아닌 종료 코드로 끝나면 해당 작업과 실행이 모두 실패합니다. 작업 영수증에 종료 코드가 기록되고 후속 작업은 대기 상태로 남습니다.
 
-PR 자동화, 스케줄, 채팅 브리지, autofix 데몬을 포함한 오퍼레이터 기능 전체는 [오퍼레이터 명령](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md)에 있다.
+PR 자동화, 스케줄, 채팅 브리지, autofix 데몬을 포함한 오퍼레이터 기능 전체는 [오퍼레이터 명령](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md)에 있다. [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) 다른 관리 ID의 실행 설정과 버전이 같으면 경고합니다.
 
 `bernstein workflow`는 에이전트 / 커맨드 / 루프 노드로 이루어진 선언적 YAML DAG를 실행하며, 중단된 실행의 재개도 지원한다:
 
@@ -251,30 +253,36 @@ bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non
 리포지터리 위생 게이트: `bernstein readme-l10n verify`는 번역된 README가 영어 원문에서 벗어난 PR을 오래된 섹션 이름과 함께 실패시킨다. `bernstein readme-l10n sync`는 영어를 편집한 뒤 다시 묶는다. [readme-l10n](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/playbooks/readme-l10n.md)을 보라.
 
 ### 지원하는 에이전트
-<!-- l10n: en="supported agents" hash="sha256:d674cd57d15a" -->
+<!-- l10n: en="supported agents" hash="sha256:a485539ca836" -->
 
 Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Muse Code, OpenAI Agents SDK, Amp, Cody, Continue, Devin Terminal, Junie, Kilo, Kiro, AWS Q Developer, Ollama, OpenCode, OpenHands, Open Interpreter, gptme, Plandex, AIChat, Letta Code, Qwen 외 다수. [어댑터 색인](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/adapters/index.md)에는 그중 30개의 설치 명령이 있다. `bernstein integrations list`는 `src/bernstein/adapters/registry.py`에서 배선된 통합 57건 전부를 나열한다. 이 파일이 무엇이 해결되는지에 대한 유일한 출처다. 그중 55건은 선택 가능한 에이전트 어댑터이고, 나머지 두 줄은 `mock` 테스트 스텁과 `self-hosted-endpoints` 엔드포인트 프로파일이다. `--prompt` 플래그를 가진 그 밖의 것들은 범용 래퍼로 동작한다. `bernstein adapters list` → `Selectable CLI agent adapter names: 55` (`generic`; `agy` = `antigravity`).
 
-한 실행 안에서 에이전트를 섞을 수 있다. 정형 작업에는 값싼 로컬 모델을, 설계에는 무거운 클라우드 모델을. `bernstein integrations list --installed`는 자기 머신에서 쓸 수 있는 것을 보여준다.
+한 실행에서 로컬 모델과 클라우드 모델을 함께 쓰세요. `bernstein integrations list --installed` 는 `PATH` 에 실행 파일이 있는 어댑터를 나열합니다.
+
+Codex에서는 `--model`로 계정에서 사용할 수 있는 모델을 선택하세요. Codex 작업이 완료되면 Bernstein은 세션 로그에서 토큰 수를 가져올 수 있습니다.
 
 ### 표지 너머
-<!-- l10n: en="beyond the front page" hash="sha256:63d7eefff374" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 깊이 들어가는 내용은 모두 [문서 사이트](https://docs.bernstein.run/)에 있다:
 
 | 페이지 | 다루는 내용 |
 |---|---|
 | [기능](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | 전체 기능 목록: MCP 서버 모드, 서명된 에이전트 카드, 샌드박스 백엔드, 아티팩트 싱크, 규제 대응 매핑 |
-| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `agent-manifest==0.12.0` |
+| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [누구를 위한 것인가](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | 가치가 나오는 지점과 Bernstein이 맞지 않는 경우 |
 | [워크플로](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | 에이전트 / 커맨드 / 루프 노드로 이루어진 선언적 YAML DAG |
 | [웹 UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | TUI와 같은 API 위에서 도는 브라우저 대시보드 (작업 생성 및 검토) |
 | [클러스터 워커 상태](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | 디스크 여유 공간, 메모리 사용률 또는 네트워크 지연 시간이 설정 범위를 벗어나면 워커는 새 작업을 가져오지 않습니다. |
+| [Prometheus와 Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | `/metrics`에서 메트릭을 수집하고 분당 작업 처리량, 활성 에이전트, 대기열 길이 및 비용을 보여 주는 대시보드를 가져옵니다. |
 | [데이터 소스](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | 읽기 전용 쿼리 영수증, 그리고 각 결과를 유도된 스키마 스냅숏에 묶는 쿼리 드라이버 |
 | [에이전트 카탈로그](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | 내장 템플릿 밖의 에이전트 정의를 역할이 가리키게 한다. 범용 YAML/SKILL.md 디렉터리, 또는 Claude Code 플러그인 레이아웃 트리 |
 | [보안](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | 스코어카드, 퍼징, 하드닝 |
 | [아키텍처](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | 내부 동작 |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | 작업 서버가 새 설명을 확인한 뒤에만 선제적 압축의 절감량을 기록합니다 |
+| [프로젝트 언급 기록](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | 디렉터리, 뉴스레터, 인용 |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | 명시적으로 활성화하는 A2A 1.0 작업 인터페이스, 0.3 호환성 유지 |
 
 ### 이름의 유래
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

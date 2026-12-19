@@ -20,22 +20,30 @@ def test_doctor_accepts_a_typed_optional_environment_snapshot(tmp_path: Path) ->
     caller = tmp_path / "doctor_caller.py"
     caller.write_text(
         "from collections.abc import Mapping\n"
+        "from typing import assert_type\n"
         "from bernstein.cli.commands.status_cmd import _doctor_check_adapters\n"
         "from bernstein.core.checks.contract import Finding\n"
         "def inspect_environment(environment: Mapping[str, str] | None) -> Finding:\n"
-        "    return _doctor_check_adapters([], env=environment)\n",
+        "    finding = _doctor_check_adapters([], env=environment)\n"
+        "    assert_type(finding, Finding)\n"
+        "    return finding\n",
         encoding="utf-8",
     )
+    # Check the real callable, its ParamSpec-preserving decorator, and Finding.
+    # Following every transitive import turns this focused cold-cache contract
+    # into another whole-project check and times out on the Intel macOS runner.
     command = [
         sys.executable,
         "-m",
         "mypy",
         "--config-file",
         str(root / "pyproject.toml"),
-        "--follow-imports=silent",
+        "--follow-imports=skip",
         "--cache-dir",
         str(tmp_path / "mypy-cache"),
         str(root / "src/bernstein/cli/commands/status_cmd.py"),
+        str(root / "src/bernstein/core/checks/adapters.py"),
+        str(root / "src/bernstein/core/checks/contract.py"),
         str(caller),
     ]
     checked = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=120, check=False)

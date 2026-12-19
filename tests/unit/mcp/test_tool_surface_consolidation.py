@@ -241,6 +241,32 @@ async def test_run_with_parent_task_id_posts_to_self_create() -> None:
     assert body["parent_task_id"] == "t-parent"
     assert body["run_id"]
     assert body["poll_after_ms"] > 0
+    assert "parent_wait_status" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["bernstein_run", "bernstein_create_subtask"])
+async def test_subtask_handle_preserves_parent_wait_warning(tool: str) -> None:
+    created = {
+        "id": "sub-1",
+        "title": "sub",
+        "status": "open",
+        "parent_task_id": "t-parent",
+        "parent_wait_status": "unconfirmed",
+        "parent_wait_message": "Check the parent. Do not create another subtask.",
+    }
+    client = _mock_client(post_payload=created)
+    mcp = create_mcp_server(server_url="http://localhost:8052")
+    with patch("bernstein.mcp.server.httpx.AsyncClient", return_value=client):
+        args = {"goal": "split work", "parent_task_id": "t-parent", "role": "backend", "estimated_minutes": 15}
+        body = await _call_json(mcp, tool, args)
+    if tool == "bernstein_create_subtask":
+        body = body["result"]
+    assert body["task_id"] == "sub-1"
+    assert body["parent_task_id"] == "t-parent"
+    assert body["parent_wait_status"] == "unconfirmed"
+    assert body["parent_wait_message"] == created["parent_wait_message"]
+    assert body["poll_after_ms"] > 0
 
 
 @pytest.mark.asyncio

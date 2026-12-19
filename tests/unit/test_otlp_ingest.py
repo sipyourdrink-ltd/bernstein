@@ -395,6 +395,18 @@ def test_no_partial_state_on_span_in_list_error(adapter: OTLPIngestAdapter) -> N
         adapter.ingest_payload(payload)
 
 
+@pytest.mark.parametrize("value", [-1, True, None, 1.5, {}, [], "invalid", {"intValue": 2.5}, {"intValue": False}])
+def test_invalid_count_returns_parse_error(adapter: OTLPIngestAdapter, value: object) -> None:
+    key = "gen_ai.usage.completion_tokens"
+    span = _genai_span(completion_tokens=None, extra_attrs=[{"key": key, "value": value}])
+
+    result = adapter.ingest_span(span)
+    assert result.parse_error is not None and key in result.parse_error
+    assert result.typed is None and result.untyped is None
+    with pytest.raises(OTLPIngestError, match=r"span\[1\]"):
+        adapter.ingest_payload([_genai_span(), span])
+
+
 def test_bad_attributes_in_list_error(adapter: OTLPIngestAdapter) -> None:
     """A list where one span has bad attributes raises OTLPIngestError."""
     # _span_attributes would need to raise for this to trigger; the current

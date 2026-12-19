@@ -50,10 +50,14 @@ implied otherwise would be the overclaim this boundary exists to prevent.
 
 ## Rejection is whole-payload
 
-The payload is parsed before anything is appended. A span missing its
-`traceId` or `spanId`, a malformed attribute list, or JSON that does not parse
-fails the whole submission and leaves the chain untouched. There is no partial
-ingest to reason about afterwards.
+Bernstein parses the whole payload before appending any spans. Invalid JSON
+or a span missing its `traceId` or `spanId` rejects the entire submission and
+leaves the chain untouched.
+
+The optional `gen_ai.usage.prompt_tokens` and `gen_ai.usage.completion_tokens`
+attributes accept non-negative integers, including zero and decimal strings
+such as `{"intValue": "42"}`. A malformed count rejects the batch. The error
+names the field and the zero-based span index and omits the submitted value.
 
 ## Re-submitting is safe
 
