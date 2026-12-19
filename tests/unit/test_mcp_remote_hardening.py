@@ -19,6 +19,7 @@ as a one-release opt-out, since they refuse requests that succeed today.
 from __future__ import annotations
 
 import json
+from typing import Literal
 
 import pytest
 
@@ -176,7 +177,10 @@ async def test_http_protocol_admission_covers_both_implemented_eras() -> None:
     assert _supported_protocol_versions() == ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28")
 
 
-async def test_native_sdk_auto_http_client_negotiates_modern_and_lists_all_surfaces(_clean_env: None) -> None:
+@pytest.mark.parametrize(("mode", "version"), [("auto", "2026-07-28"), ("legacy", "2025-11-25")])
+async def test_native_sdk_http_client_negotiates_and_lists_all_surfaces(
+    _clean_env: None, mode: Literal["auto", "legacy"], version: str
+) -> None:
     import httpx2
     from mcp import Client
     from mcp.client.streamable_http import streamable_http_client
@@ -194,14 +198,17 @@ async def test_native_sdk_auto_http_client_negotiates_modern_and_lists_all_surfa
         transport=httpx2.ASGITransport(app=app), event_hooks={"request": [record_request]}, timeout=5
     ) as http:
         wire = streamable_http_client("http://testserver/mcp", http_client=http, terminate_on_close=False)
-        async with Client(wire, read_timeout_seconds=5) as client:
-            assert client.protocol_version == "2026-07-28"
+        async with Client(wire, mode=mode, read_timeout_seconds=5) as client:
+            assert client.protocol_version == version
             assert "bernstein_run" in {tool.name for tool in (await client.list_tools()).tools}
             assert (await client.list_prompts()).prompts
             await client.list_resources()
             await client.list_resource_templates()
-    assert requests[0] == ("server/discover", "2026-07-28")
-    assert not any(method == "initialize" for method, _ in requests)
+    if mode == "legacy":
+        assert requests[:2] == [("initialize", None), ("notifications/initialized", version)]
+    else:
+        assert requests[0] == ("server/discover", version)
+        assert not any(method == "initialize" for method, _ in requests)
 
 
 async def test_native_sdk_pinned_modern_http_client_receives_modern_results(_clean_env: None) -> None:

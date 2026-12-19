@@ -498,6 +498,19 @@ the task it watched corresponds to the audited run.
    the journal head, and the chain head, a forged progress claim fails
    verification: the handle *is* the proof, not a view onto it.
 
+### Subtask created with an unconfirmed parent update
+
+With `parent_task_id`, `bernstein_run` uses `POST /tasks/self-create`.
+HTTP 201 confirms creation of the child. If the server could not confirm
+the separate parent update, the response includes
+`parent_wait_status: "unconfirmed"` and `parent_wait_message`. The ordinary
+MCP handle preserves both fields. Native task handles include the warning
+in `task.statusMessage`.
+
+Keep the child ID. Check the parent with `GET /tasks/{parent_task_id}`
+and verify whether it is waiting for its subtasks. Do not repeat the
+creation request. Repeating it can create a duplicate child.
+
 ### Task-augmented calls (native task handles)
 
 On the SDK-based stdio and SSE transports, check the `initialize` result
