@@ -204,7 +204,7 @@ Verwenden Sie `bernstein govern audit --format json` oder `--format sarif` für 
 `self-conformance-bench-v1` misst fünf Manipulationsprüfungen für Benchmark-Pakete mit signierten Kontrollproben und Offline-Wiedergabe; siehe [Anleitung](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### wie es funktioniert
-<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
+<!-- l10n: en="how it works" hash="sha256:826a5064ea8c" -->
 
 Jedes Ziel durchläuft vier Phasen:
 
@@ -218,6 +218,8 @@ Sende beim Erstellen einer Teilaufgabe über REST den Parameter [`idempotency_ke
 Warum der Scheduler in reinem Python geschrieben ist und welche Vor- und Nachteile das bringt: [Warum deterministisch](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Die Prüfung `can_spawn()` der Kostenerfassung gibt `False` zurück, wenn die korrigierten Gesamtausgaben die konfigurierte Budget-Stoppgrenze erreichen oder überschreiten, auch wenn keine neuen Tokens gemeldet wurden. Nach einem Neustart lässt sich der zuvor gemeldete genaue Gesamtbetrag für eine bestimmte Kombination aus Agent, Aufgabe und Modell allein aus den gespeicherten Tokenzählern nicht rekonstruieren.
+
+Die laufende Budgetkontrolle und der `.tokens`-Leser verwenden beide den eigenen Tarif für `gpt-5.4-mini`.
 
 Wenn ein Worker im selben Prozess von selbst endet, hält das Modellaufrufprotokoll fest, ob er erfolgreich war oder fehlgeschlagen ist, und speichert den verfügbaren letzten Abschnitt seines Logs. [Einen Modellaufrufeintrag einsehen](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 

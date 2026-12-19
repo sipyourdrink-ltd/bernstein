@@ -204,7 +204,7 @@ Dùng `bernstein govern audit --format json` hoặc `--format sarif` để xuấ
 `self-conformance-bench-v1` đo năm phép thử can thiệp vào gói kết quả benchmark, dùng mẫu đối chứng có chữ ký và phát lại ngoại tuyến; xem [hướng dẫn](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### cơ chế hoạt động
-<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
+<!-- l10n: en="how it works" hash="sha256:826a5064ea8c" -->
 
 Mỗi mục tiêu trải qua bốn giai đoạn:
 
@@ -218,6 +218,8 @@ Khi tạo tác vụ con qua REST, hãy gửi [`idempotency_key`](https://github.
 Lý do bộ lập lịch được xây dựng bằng Python thuần túy và các đánh đổi đi kèm: [tại sao tất định](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Phép kiểm tra `can_spawn()` của bộ theo dõi chi phí trả về `False` khi tổng chi phí lũy kế sau điều chỉnh đạt hoặc vượt ngưỡng dừng đã đặt cho ngân sách, ngay cả khi không có token mới nào được báo cáo. Sau khi khởi động lại, chỉ dựa vào số token đã lưu thì không thể khôi phục chính xác chi phí lũy kế đã được báo cáo trước đó cho một tổ hợp tác nhân, tác vụ và mô hình cụ thể.
+
+Cả trình theo dõi ngân sách theo thời gian thực và trình đọc `.tokens` đều dùng mức giá riêng của `gpt-5.4-mini`.
 
 Khi một worker chạy trong cùng tiến trình tự kết thúc, sổ ghi các lần gọi mô hình ghi lại việc worker thành công hay thất bại và lưu phần cuối còn có thể đọc được của nhật ký. [Xem bản ghi của một lần gọi mô hình](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 

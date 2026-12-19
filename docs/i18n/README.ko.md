@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1`은 서명된 대조 자료와 오프라인 재실행으로 벤치마크 결과 묶음의 변조 사례 다섯 가지를 측정합니다. [안내](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md)를 참고하세요.
 
 ### 동작 방식
-<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
+<!-- l10n: en="how it works" hash="sha256:826a5064ea8c" -->
 
 목표는 네 단계를 거친다:
 
@@ -218,6 +218,8 @@ REST로 하위 작업을 만들 때 [`idempotency_key`](https://github.com/sipyo
 스케줄러가 순수 Python인 이유와 그 대가로 포기한 것은 [왜 결정론적인가](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)에 있다.
 
 정정된 누적 지출이 설정된 예산 중단 임계값에 도달하거나 이를 초과하면 새 토큰 사용량이 보고되지 않았더라도 비용 추적기의 `can_spawn()` 검사는 `False`를 반환합니다. 재시작 후에는 저장된 토큰 수만으로 특정 에이전트, 작업, 모델 조합에 대해 이전에 보고된 정확한 누적 비용을 복원할 수 없습니다.
+
+실시간 예산 추적기와 `.tokens` 파일 판독기는 모두 `gpt-5.4-mini` 전용 요금을 적용합니다.
 
 같은 프로세스 안에서 실행되는 워커가 스스로 종료되면 모델 호출 원장은 워커의 성공 또는 실패 여부를 기록하고 확보할 수 있는 로그의 끝부분을 보관합니다. [모델 호출 기록 확인](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 

@@ -204,7 +204,7 @@ Makine tarafından okunabilir denetim sonuçları için `bernstein govern audit 
 `self-conformance-bench-v1`, imzalı kontrol örnekleri ve çevrimdışı yeniden oynatma ile kıyaslama paketine müdahaleye yönelik beş testi ölçer; [kılavuza](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md) bakın.
 
 ### nasıl çalışır
-<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
+<!-- l10n: en="how it works" hash="sha256:826a5064ea8c" -->
 
 Her hedef dört aşamadan geçer:
 
@@ -218,6 +218,8 @@ REST üzerinden bir alt görev oluştururken [`idempotency_key`](https://github.
 Zamanlayıcının neden saf Python olduğu ve bunun getirdiği ödünleşimler: [neden deterministik](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Düzeltilmiş toplam harcama bütçe için belirlenen durdurma eşiğine ulaştığında veya bu eşiği aştığında, yeni token bildirilmemiş olsa bile maliyet izleyicisinin `can_spawn()` denetimi `False` döndürür. Yeniden başlatıldıktan sonra, belirli bir ajan, görev ve model birleşimi için daha önce bildirilen kesin toplam maliyet yalnızca kayıtlı token sayılarından çıkarılamaz.
+
+Hem anlık bütçe takibi hem de `.tokens` okuyucusu `gpt-5.4-mini` modeline özel tarifeyi kullanır.
 
 Aynı süreç içinde çalışan bir işçi kendiliğinden sonlandığında model çağrısı defteri, işçinin başarılı mı yoksa başarısız mı olduğunu kaydeder ve günlüğünün erişilebilir son bölümünü saklar. [Bir model çağrısı kaydını inceleyin](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 

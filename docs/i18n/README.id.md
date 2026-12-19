@@ -204,7 +204,7 @@ Gunakan `bernstein govern audit --format json` atau `--format sarif` untuk hasil
 `self-conformance-bench-v1` mengukur lima pengujian manipulasi bundel benchmark dengan sampel kontrol bertanda tangan dan pemutaran ulang offline; lihat [panduan](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### cara kerja
-<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
+<!-- l10n: en="how it works" hash="sha256:826a5064ea8c" -->
 
 Setiap target melalui empat tahapan:
 
@@ -218,6 +218,8 @@ Saat membuat subtugas melalui REST, kirimkan [`idempotency_key`](https://github.
 Mengapa penjadwal menggunakan Python murni dan konsekuensi rancangannya: [mengapa deterministik](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Pemeriksaan `can_spawn()` pada pelacak biaya mengembalikan `False` ketika pengeluaran kumulatif setelah koreksi mencapai atau melampaui ambang penghentian anggaran yang ditetapkan, meskipun tidak ada token baru yang dilaporkan. Setelah sistem dimulai ulang, jumlah token yang tersimpan saja tidak cukup untuk mengetahui kembali biaya kumulatif persis yang sebelumnya dilaporkan untuk kombinasi agen, tugas, dan model tertentu.
+
+Pemantau anggaran waktu nyata dan pembaca `.tokens` sama-sama menggunakan tarif khusus `gpt-5.4-mini`.
 
 Saat pekerja yang berjalan di dalam proses yang sama berhenti dengan sendirinya, buku besar panggilan model mencatat apakah pekerja itu berhasil atau gagal dan menyimpan bagian akhir log yang tersedia. [Periksa catatan panggilan model](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
