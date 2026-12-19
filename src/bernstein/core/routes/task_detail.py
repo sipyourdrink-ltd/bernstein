@@ -573,7 +573,10 @@ async def task_diff(request: Request, task_id: str) -> TaskDiffResponse:
     encoded = raw.encode("utf-8", errors="replace")
     if len(encoded) > _DIFF_MAX_BYTES:
         truncated = True
-        raw = encoded[:_DIFF_MAX_BYTES].decode("utf-8", errors="replace")
+        # The encoded string is valid UTF-8; only its final character can be
+        # incomplete after slicing. Drop that fragment to keep a true prefix
+        # within the byte cap, without inserting a replacement character.
+        raw = encoded[:_DIFF_MAX_BYTES].decode("utf-8", errors="ignore")
 
     files = _parse_unified_diff(raw)
     additions = sum(f.additions for f in files)
