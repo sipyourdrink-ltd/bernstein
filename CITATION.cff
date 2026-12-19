@@ -6,16 +6,16 @@ abstract: >-
   Bernstein is an open-source governance layer for AI agents. It runs on
   policy as code: operators write the policy (who may do what, what needs
   approval, what must be recorded), and Bernstein enforces it and produces
-  a verifiable record. A deterministic scheduler runs agents in parallel,
-  each task in its own git worktree, and gates what they produce. Each run
-  is recorded in a hash-chained journal; when a signing key is configured,
-  the run also ends with an Ed25519-signed run receipt that can be verified
-  offline from the run's artifacts and the public key. An opt-in
-  HMAC-SHA256 audit chain is also available; verifying it needs the
-  install's audit key. CLI coding agents work out of the box (Claude Code,
-  Codex, Gemini CLI and others), and the deliverable can be a diff, a
-  research report, a dataset or an audit evidence pack. An air-gap install
-  profile is included. Licensed under Apache-2.0.
+  a verifiable record. A deterministic scheduler runs agents in parallel
+  (by default, each coding session in its own git worktree) and gates what
+  they produce. Each run is recorded in a hash-chained journal; when a
+  signing key is configured, the run also ends with an Ed25519-signed run
+  receipt that can be verified offline from the run's artifacts and the
+  public key. An opt-in HMAC-SHA256 audit chain is also available;
+  verifying it needs the install's audit key. CLI coding agents work out of
+  the box (Claude Code, Codex, Gemini CLI and others), and the deliverable
+  can be a diff, a research report, a dataset or an audit evidence pack. An
+  air-gap install profile is included. Licensed under Apache-2.0.
 authors:
   - given-names: Alex
     family-names: Chernysh
