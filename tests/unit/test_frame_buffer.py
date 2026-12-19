@@ -205,3 +205,27 @@ def test_fps_limiter_does_not_sleep_after_long_gap() -> None:
         mock_time.monotonic.return_value = buf._last_frame_time + 2.0
         buf.render_frame("second")
         mock_time.sleep.assert_not_called()
+
+
+def _second_frame_write(first: str, second: str) -> str:
+    stream = FakeStream()
+    buffer = FrameBuffer(fps=10_000, stream=stream)
+    buffer.render_frame(first)
+    stream.writes.clear()
+    buffer.render_frame(second)
+    return stream.combined
+
+
+def test_frame_diff_repaints_rows_with_wide_or_styled_text() -> None:
+    for first, second in (
+        ("表a", "表b"),
+        ("表ab", "xab"),
+        ("a表b", "acb"),
+        ("xab", "表ab"),
+        ("\033[31mab\033[0m", "\033[31mac\033[0m"),
+    ):
+        assert _second_frame_write(first, second) == f"{SYNC_BEGIN}\033[1;1H\033[K{second}{SYNC_END}"
+
+
+def test_frame_diff_keeps_the_printable_ascii_suffix_update() -> None:
+    assert _second_frame_write("ab", "ac") == f"{SYNC_BEGIN}\033[1;2Hc{SYNC_END}"
