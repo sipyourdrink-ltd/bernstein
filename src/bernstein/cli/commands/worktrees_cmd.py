@@ -305,10 +305,11 @@ def worktrees_group() -> None:
     help="Project root containing .sdd/.",
 )
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit machine-readable JSON.")
-def list_cmd(workdir: Path, as_json: bool) -> None:
+@click.option("--no-size", is_flag=True, help="Skip recursive byte counts. JSON reports size_bytes as null.")
+def list_cmd(workdir: Path, as_json: bool, no_size: bool) -> None:
     """List every Bernstein worktree and its state."""
     repo_root = workdir.resolve()
-    rows = classify_worktrees(repo_root)
+    rows = classify_worktrees(repo_root, measure_size=not no_size)
     if as_json:
         click.echo(json.dumps(_rows_to_json(rows), indent=2, default=str))
         return
