@@ -119,6 +119,31 @@ def _split_frontmatter(text: str) -> tuple[str, str] | None:
     return rest[:end], rest[end + 4 :].lstrip("\n")
 
 
+def _split_tools(value: str) -> list[str] | None:
+    """Split a Claude tools string, preserving specifiers like ``Agent(a, b)``."""
+    if not value.strip():
+        return []
+
+    tools: list[str] = []
+    start = 0
+    depth = 0
+    for index, char in enumerate(value):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif char == "," and depth == 0:
+            tools.append(value[start:index].strip())
+            start = index + 1
+
+    tools.append(value[start:].strip())
+    if depth or not all(tools):
+        return None
+    return tools
+
+
 def parse_agent_file(path: Path) -> CatalogAgent | AgentDefinitionError:
     """Parse one agent-definition Markdown file into a ``CatalogAgent``.
 
@@ -166,10 +191,18 @@ def parse_agent_file(path: Path) -> CatalogAgent | AgentDefinitionError:
         return AgentDefinitionError(path=str(path), reason="'model' must be a string")
 
     raw_tools = fm.get("tools")
+    if isinstance(raw_tools, str):
+        raw_tools = _split_tools(raw_tools)
+        if raw_tools is None:
+            return AgentDefinitionError(path=str(path), reason="'tools' has an empty entry or unmatched parenthesis")
+
     tools: list[str] = []
     if raw_tools is not None:
         if not isinstance(raw_tools, list) or not all(isinstance(t, str) for t in raw_tools):
-            return AgentDefinitionError(path=str(path), reason="'tools' must be a list of strings")
+            return AgentDefinitionError(
+                path=str(path),
+                reason="'tools' must be a comma-separated string or a list of strings",
+            )
         tools = list(raw_tools)
 
     if not body.strip():
