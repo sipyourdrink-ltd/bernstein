@@ -28,6 +28,10 @@ npm install -g @anthropic-ai/claude-code
 claude auth login
 ```
 
+Check Claude Code's current sign-in with `claude auth status --json`.
+Bernstein uses this status during setup and before a run when
+`ANTHROPIC_API_KEY` is unset.
+
 For Codex, use the following commands. The example configuration in Step 3
 uses Codex with an eligible account.
 
