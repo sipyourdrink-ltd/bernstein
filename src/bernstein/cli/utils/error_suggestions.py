@@ -57,7 +57,7 @@ _SUGGESTIONS: list[ErrorSuggestion] = [
         title="Claude API key not configured",
         steps=[
             "export ANTHROPIC_API_KEY=sk-ant-...",
-            "Or authenticate via OAuth: claude login",
+            "Or authenticate via OAuth: claude auth login",
         ],
     ),
     ErrorSuggestion(

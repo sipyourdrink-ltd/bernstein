@@ -714,6 +714,7 @@ def _handle_push(event: Any, request: Request) -> tuple[list[dict[str, Any]], Di
                 status_code=503,
                 content={"detail": f"GitHub trigger policy unavailable ({pending.gate.reason})"},
             )
+        record_direct_trigger_fire(pending)
         return _suppressed_github_response(event, pending.gate)
     return task_payloads, pending
 

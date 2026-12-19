@@ -12,18 +12,17 @@ checks them against sources this producer does not control:
 - the reference executable conformance suite, ``agentrust-trace-tests``
   (``trace-tests verify``), when it can be resolved.
 
-``agentrust-trace-tests`` is deliberately NOT a project dependency (dev or
-otherwise): pinning it would mean every contributor's ``uv sync`` reaches out
-for a package whose only job is this one optional cross-check. Instead this
-module resolves it on demand via ``uv run --with``, which needs network
-access; the test that does so is skipped (not failed) when that resolution
-does not succeed, and the last known-good invocation and result are recorded
-in ``schemas/trace-spec/README.md`` so the check has a paper trail even when
-it cannot run in a given environment.
+This module resolves the exact published ``agentrust-trace-tests==0.6.2``
+suite on demand via ``uv run --with``. That may need network access; the test
+is skipped (not failed) when resolution does not succeed. The separate
+conformance workflow requires the CLI. The development extra also includes
+the 0.6.x suite, but an ordinary installation need not have it. The pinned
+invocation and result are recorded in ``schemas/trace-spec/README.md``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -45,6 +44,7 @@ _VECTOR_NAMES: tuple[str, ...] = (
     "single-execution-trust-record.json",
     "delegated-parent-trust-record.json",
     "delegated-child-trust-record.json",
+    "delegated-grandchild-trust-record.json",
     "aggregate-trust-record.json",
     "supplementary-plane-parent-trust-record.json",
     "supplementary-plane-child-trust-record.json",
@@ -72,6 +72,9 @@ def _schema() -> dict[str, Any]:
 
 
 def test_vendored_schema_file_is_present_and_is_the_pinned_trace_v0_2_schema() -> None:
+    assert hashlib.sha256(_SCHEMA_PATH.read_bytes()).hexdigest() == (
+        "83d1d2a8cb23357d1b036f3d40dda66771c0bc92c6867544341e0c34ab3df4e8"
+    )
     schema = _schema()
     assert schema["title"] == "TRACE Trust Record"
     assert schema["$id"] == "https://agentrust-io.com/schema/trace-v0.2.json"
@@ -286,15 +289,15 @@ def _resolve_trace_tests() -> str | None:
 
     Never raises: any failure to resolve the CLI (no ``uv`` on PATH, no
     network, PyPI unreachable) means "skip this check", not "fail the
-    suite" -- this dependency is deliberately not vendored (see the module
-    docstring), so its unavailability is an environment fact, not a defect.
+    suite" -- this check resolves its pinned executable separately, so its
+    unavailability is an environment fact, not a defect in an exported record.
     """
     if shutil.which("uv") is None:
         return None
     try:
         env = {**os.environ, "UV_NO_SYNC": "1"}
         probe = subprocess.run(
-            ["uv", "run", "--no-sync", "--with", "agentrust-trace-tests==0.5.1", "trace-tests", "--version"],
+            ["uv", "run", "--no-sync", "--with", "agentrust-trace-tests==0.6.2", "trace-tests", "--version"],
             capture_output=True,
             text=True,
             timeout=60,
@@ -321,12 +324,12 @@ class TestReferenceConformanceSuite:
     Recorded, passing invocation (schemas/trace-spec/README.md keeps the
     same line for humans who cannot run this test in their environment)::
 
-        uv run --with agentrust-trace-tests==0.5.1 trace-tests verify \\
+        uv run --with agentrust-trace-tests==0.6.2 trace-tests verify \\
             --record tests/fixtures/trust-record-vectors/<name>.json \\
             --level 0 --max-age 999999999999
 
-    Result at the time of writing: ``PASS (8 checks, 0 skipped)`` for all
-    four vectors.
+    Result at the 2026-12-17 refresh: ``PASS (15 checks, 3 skipped)`` for all
+    seven vectors; the skipped checks are optional or apply above Level 0.
     """
 
     @pytest.mark.parametrize("name", _VECTOR_NAMES)
@@ -338,7 +341,7 @@ class TestReferenceConformanceSuite:
                 "run",
                 "--no-sync",
                 "--with",
-                "agentrust-trace-tests==0.5.1",
+                "agentrust-trace-tests==0.6.2",
                 "trace-tests",
                 "verify",
                 "--record",

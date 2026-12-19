@@ -107,6 +107,48 @@ def test_malformed_payload_is_rejected_and_appends_nothing(project: Path) -> Non
     assert _span_events(project) == []
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("prompt_tokens", {"intValue": "unknown-count"}),
+        ("completion_tokens", {"doubleValue": 3.25}),
+        ("prompt_tokens", {"intValue": []}),
+    ],
+)
+def test_invalid_token_count_rejects_entire_batch(project: Path, field: str, value: object) -> None:
+    key = f"gen_ai.usage.{field}"
+    spans = _spans()
+    spans.append({**spans[0], "spanId": "c" * 16, "attributes": [{"key": key, "value": value}]})
+    payload = project / "spans.json"
+    payload.write_text(json.dumps(spans), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        governance_group,
+        ["ingest", "--spans", str(payload), "--source", "synthetic", "--workdir", str(project)],
+    )
+
+    assert result.exit_code == 1
+    assert "REJECTED" in result.output and "span[1]" in result.output
+    assert key in result.output and "unknown-count" not in result.output
+    assert _span_events(project) == []
+
+
+def test_integer_token_counts_are_accepted(project: Path) -> None:
+    spans = _spans()
+    spans[0]["attributes"].update(
+        {"gen_ai.usage.prompt_tokens": {"intValue": "42"}, "gen_ai.usage.completion_tokens": 0}
+    )
+    result = CliRunner().invoke(
+        governance_group,
+        ["ingest", "--spans", "-", "--source", "synthetic", "--workdir", str(project), "--json"],
+        input=json.dumps(spans),
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["span_count"] == 1
+    assert len(_span_events(project)) == 1
+
+
 def test_repeated_ingest_of_the_same_file_does_not_grow_the_chain(project: Path) -> None:
     """Running the command twice over one file anchors the spans once."""
     payload = project / "spans.json"

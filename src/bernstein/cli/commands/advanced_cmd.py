@@ -2357,6 +2357,7 @@ def _record_otel_projection_event(
 #: Canonical per-run event journal filename (issue #2293). The old
 #: ``replay.jsonl`` recorder was consolidated into ``journal.jsonl``.
 _REPLAY_JSONL = "journal.jsonl"
+_EXIT_REPLAY_JOURNAL_NOT_FOUND = 1
 
 
 def _replay_print_header(
@@ -2447,21 +2448,24 @@ def _replay_list_runs(runs_dir: Path) -> None:
     console.print(table)
 
 
+def _replay_journal_not_found(*, as_json: bool, path: Path | None = None) -> int:
+    """Report an absent run on the requested output channel."""
+    from bernstein.cli.commands.replay_cmd import _fail
+
+    return _fail(
+        as_json=as_json,
+        error="journal_not_found",
+        prose="[red]No replay logs found.[/red]" if path is None else f"[red]Journal not found:[/red] {path}",
+        detail="No replay logs found." if path is None else f"Journal not found: {path}",
+        code=_EXIT_REPLAY_JOURNAL_NOT_FOUND,
+    )
+
+
 def _replay_resolve_latest(runs_dir: Path, *, as_json: bool) -> str:
     """Prefer orchestration runs over task checkpoints, as the demo does."""
     run_dirs = _replay_find_run_dirs(runs_dir)
     if not run_dirs:
-        from bernstein.cli.commands.replay_cmd import _fail
-
-        raise SystemExit(
-            _fail(
-                as_json=as_json,
-                error="journal_not_found",
-                prose="[red]No replay logs found.[/red]",
-                detail="No replay logs found.",
-                code=1,
-            )
-        )
+        raise SystemExit(_replay_journal_not_found(as_json=as_json))
     latest = next((d.name for d in run_dirs if not d.name.startswith("task-")), run_dirs[0].name)
     if not as_json:
         console.print(f"[dim]Replaying latest run:[/dim] {latest}")
@@ -2564,15 +2568,17 @@ def _replay_run_impl(
         return
 
     run_id, replay_path = _resolve_run_journal(run_id, runs_dir, as_json=as_json)
-    if not replay_path.exists():
+    if not replay_path.is_file():
+        if as_json:
+            raise SystemExit(_replay_journal_not_found(as_json=True, path=replay_path))
         console.print(f"[red]Replay log not found:[/red] {replay_path}")
         console.print("[dim]Use 'bernstein replay list' to see available runs.[/dim]")
-        raise SystemExit(1)
+        raise SystemExit(_EXIT_REPLAY_JOURNAL_NOT_FOUND)
 
     from bernstein.core.recorder import compute_replay_fingerprint, load_replay_events
 
     events = load_replay_events(replay_path)
-    if not events:
+    if not events and not as_json:
         console.print("[yellow]Replay log is empty.[/yellow]")
         return
     metadata = read_session_replay_metadata(replay_path.parent)
@@ -2732,9 +2738,8 @@ def _replay_verify_journal(*, run_id: str, sdd_dir: str, as_json: bool) -> None:
 
     runs_dir = Path(sdd_dir) / "runs"
     run_id, journal_path = _resolve_run_journal(run_id, runs_dir, as_json=as_json)
-    if not journal_path.exists():
-        console.print(f"[red]Journal not found:[/red] {journal_path}")
-        raise SystemExit(1)
+    if not journal_path.is_file():
+        raise SystemExit(_replay_journal_not_found(as_json=as_json, path=journal_path))
 
     sealed_head = _replay_sealed_journal_head(run_id=run_id, sdd_dir=sdd_dir)
     seal = None
@@ -2969,15 +2974,14 @@ def _replay_from_step(*, run_id: str, sdd_dir: str, from_step: int, as_json: boo
 
     runs_dir = Path(sdd_dir) / "runs"
     run_id, journal_path = _resolve_run_journal(run_id, runs_dir, as_json=as_json)
-    if not journal_path.exists():
-        console.print(f"[red]Journal not found:[/red] {journal_path}")
-        raise SystemExit(1)
+    if not journal_path.is_file():
+        raise SystemExit(_replay_journal_not_found(as_json=as_json, path=journal_path))
 
     state = rebuild_state(journal_path, from_step=from_step)
     if as_json:
         # Sorted keys + no run-id envelope keeps the output byte-stable
         # across invocations so replay reconstruction is reproducible.
-        console.print(json.dumps(state, sort_keys=True))
+        click.echo(json.dumps(state, sort_keys=True))
         return
     console.print(f"[bold]Rebuilt state for {run_id} through step {state['step_count']}[/bold]")
     console.print(f"[dim]head:[/dim] {state['head_hash']}")
@@ -3092,8 +3096,9 @@ def replay_cmd(
     Rich table showing timing, event type, agent, task, and details.
 
     \b
-    If run_id is "latest", replays the most recent run. Use "list" to
-    show all available run IDs. Use ``diff`` to localise the first
+    "latest" prefers orchestration runs over task checkpoints and exits
+    with code 1 if no journal exists. Use "list" to show all available
+    run IDs. Use ``diff`` to localise the first
     divergence between two recorded runs (events.jsonl).
 
     \b

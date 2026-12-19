@@ -81,7 +81,26 @@ def test_latest_falls_back_to_task_journals_and_explicit_ids_still_work(tmp_path
     assert [event["task_id"] for event in payload["events"]] == [expected]
 
 
-def test_latest_from_step_emits_just_the_rebuilt_state(tmp_path: Path) -> None:
+def test_latest_empty_run_preserves_the_json_envelope(tmp_path: Path) -> None:
+    sdd_dir = tmp_path / ".sdd"
+    run_id = "20261214-103006"
+    path = sdd_dir / "runs" / run_id / JOURNAL_FILENAME
+    path.parent.mkdir(parents=True)
+    path.touch()
+    EventJournal("task-abc", sdd_dir).record("retry.checkpoint", task_id="abc")
+    args = ["latest", "--sdd-dir", str(sdd_dir)]
+
+    result = CliRunner().invoke(replay_cmd, [*args, "--as-json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"run_id": run_id, "events": []}
+    text = CliRunner().invoke(replay_cmd, args)
+    assert text.exit_code == 0, text.output
+    assert "Replay log is empty." in text.output
+
+
+def test_latest_from_step_emits_just_the_rebuilt_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Terminal wrapping must not split the head hash inside a JSON string.
+    monkeypatch.setenv("COLUMNS", "32")
     sdd_dir = tmp_path / ".sdd"
     _make_journal(sdd_dir, "20261214-103006")
     EventJournal("task-abc", sdd_dir).record("retry.checkpoint", task_id="abc")
@@ -90,8 +109,9 @@ def test_latest_from_step_emits_just_the_rebuilt_state(tmp_path: Path) -> None:
     assert json.loads(result.output)["step_count"] == 3
 
 
-def test_latest_without_a_journal_returns_a_json_error(tmp_path: Path) -> None:
-    result = CliRunner().invoke(replay_cmd, ["latest", "--sdd-dir", str(tmp_path), "--verify", "--as-json"])
+@pytest.mark.parametrize("args", [["latest", "--verify"], ["missing", "--verify"], ["missing", "--from-step", "3"]])
+def test_missing_journal_returns_a_json_error(tmp_path: Path, args: list[str]) -> None:
+    result = CliRunner().invoke(replay_cmd, [*args, "--sdd-dir", str(tmp_path), "--as-json"])
     assert result.exit_code == 1, result.output
     assert json.loads(result.output)["error"] == "journal_not_found"
 

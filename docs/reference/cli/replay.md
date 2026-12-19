@@ -107,7 +107,7 @@ The flag is `--as-json`, and every subcommand emits a payload on success:
 
 | Surface | Emits on success |
 |---|---|
-| `bernstein replay <RUN_ID> --as-json` | `{run_id, events[], metadata?}` for a non-empty recorded run; `--limit` bounds the events array. |
+| `bernstein replay <RUN_ID> --as-json` | `{run_id, events[], metadata?}` for a recorded run. An empty journal returns `events: []`. The `--limit` option bounds the events array. |
 | `bernstein replay <AGENT_ID>` | `{agent_id, head_hash, steps, entries[]}` |
 | `bernstein replay <RUN_ID> --verify` | resolved `run_id`, chain verdict, coverage, identity, event count and unauthenticated fields on an intact journal |
 | `bernstein replay diff-journal A B` | `{diverged, seq, fields_changed[], left_values, right_values, reason}` |

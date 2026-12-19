@@ -6,7 +6,9 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
+from bernstein.cli.commands.skills_cmd import skills_group
 from bernstein.core.skills.lifecycle import (
     InstallScope,
     SkillLifecycleError,
@@ -414,3 +416,53 @@ def test_install_overwrites_previous(
 
     install_local(single_file_skill, scope=InstallScope.PROJECT, workdir=workdir)
     assert not stale.exists()
+
+
+@pytest.mark.parametrize("restore_fails", [False, True])
+def test_cli_reinstall_retains_original_when_promotion_fails(
+    tmp_path: Path, directory_skill: Path, monkeypatch: pytest.MonkeyPatch, restore_fails: bool
+) -> None:
+    workdir = tmp_path / "project"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    runner = CliRunner()
+    args = ["install", str(directory_skill)]
+    assert runner.invoke(skills_group, args).exit_code == 0
+    root = workdir / ".bernstein" / "skills"
+    live = root / directory_skill.name
+    original = (live / "SKILL.md").read_bytes()
+    reference = Path("references/deep-dive.md")
+    original_reference = (live / reference).read_bytes()
+    (directory_skill / "SKILL.md").write_bytes(original + b"\nNew version\n")
+    (directory_skill / reference).write_bytes(b"Updated reference\n")
+
+    replace = Path.replace
+    interrupted = False
+
+    def interrupt_promotion(source: Path, target: Path) -> Path:
+        nonlocal interrupted
+        if target == live and (not interrupted or restore_fails):
+            interrupted = True
+            raise OSError("simulated directory rename failure")
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", interrupt_promotion)
+    failed = runner.invoke(skills_group, args)
+    assert failed.exit_code == 1
+    assert interrupted
+    if restore_fails:
+        (backup,) = root.iterdir()
+        assert backup.name in "".join(failed.output.split())
+        retained = backup / "previous"
+    else:
+        assert list(root.iterdir()) == [live]
+        retained = live
+    assert (retained / "SKILL.md").read_bytes() == original
+    assert (retained / reference).read_bytes() == original_reference
+    assert "install failed" in failed.output
+
+    if not restore_fails:
+        assert runner.invoke(skills_group, args).exit_code == 0
+        assert (live / "SKILL.md").read_bytes() == (directory_skill / "SKILL.md").read_bytes()
+        assert (live / reference).read_bytes() == (directory_skill / reference).read_bytes()
+        assert list(root.iterdir()) == [live]

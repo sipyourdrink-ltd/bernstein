@@ -10,11 +10,15 @@ import contextlib
 import heapq
 import json
 import logging
+import os
+import shutil
+import stat
+import tempfile
 import time
 import uuid
 from collections import deque
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast
 
@@ -24,6 +28,7 @@ from bernstein.core.defaults import TASK as _TASK_DEFAULTS
 from bernstein.core.hook_events import HookEvent
 from bernstein.core.log_safe import for_log
 from bernstein.core.persistence.anchored_write import anchored_append
+from bernstein.core.persistence.atomic_write import promote_atomic
 from bernstein.core.persistence.durable_write import fsynced_write
 from bernstein.core.persistence.runtime_state import rotate_log_file
 from bernstein.core.persistence.store import role_mismatch_error
@@ -66,6 +71,7 @@ from bernstein.core.tenanting import ensure_tenant_layout, normalize_tenant_id, 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
+    from typing import IO
 
     from bernstein.core.admission.models import PoolSpec
     from bernstein.core.security.audit_chain import AuditChainStore
@@ -176,6 +182,9 @@ class TaskRecord(TypedDict):
     claimed_by_session: str | None
     parent_session_id: str | None
     subtask_wait_started_at: float | None
+    # Server-only fields on the initial child record. These are not user metadata.
+    split_key_digest: NotRequired[str]
+    split_request_digest: NotRequired[str]
     parent_context: str | None
     # typed retry bookkeeping (optional for backward compat).
     retry_count: NotRequired[int]
@@ -524,6 +533,8 @@ class TaskStore:
         # ``_by_status`` and ``_by_role_status`` inside ``self._lock`` so route
         # callers can count subtasks without walking the full task list.
         self._by_parent: dict[str, set[str]] = {}
+        # (tenant, key digest) -> (validated request digest, child id)
+        self._subtask_requests: dict[tuple[str, str], tuple[str, str]] = {}
         # session_id -> set of task_ids (claimed_by_session / assigned_agent)
         # and synthetic session id -> set of task_ids for O(1) tenant-gate lookups.
         self._by_session: dict[str, set[str]] = {}
@@ -953,6 +964,7 @@ class TaskStore:
                     task.claimed_at = record.get("claimed_at", task.claimed_at)
                     task.claimed_by_session = record.get("claimed_by_session", task.claimed_by_session)
                     task.result_summary = record.get("result_summary", task.result_summary)
+                    task.subtask_wait_started_at = record.get("subtask_wait_started_at", task.subtask_wait_started_at)
                     if isinstance(version := record.get("version"), int):
                         task.version = version
                     task.terminal_reason = record.get("terminal_reason", task.terminal_reason)
@@ -993,6 +1005,10 @@ class TaskStore:
                     self._tasks[task_id] = task
                     self._index_add(task)
                     self._parent_index_add(task)
+                    key_digest = record.get("split_key_digest")
+                    request_digest = record.get("split_request_digest")
+                    if task.parent_task_id and key_digest and request_digest:
+                        self._subtask_requests[task.tenant_id, key_digest] = (request_digest, task.id)
         self.replay_progress()
 
     def recover_stale_claimed_tasks(self) -> int:
@@ -1701,6 +1717,20 @@ class TaskStore:
         Raises:
             HTTPException: 422 if depends_on references a non-existent task or creates a cycle.
         """
+        task = self._prepare_task(req)
+        async with self._lock:
+            self._validate_creation(task)
+            self._tasks[task.id] = task
+            self._index_add(task)
+            self._parent_index_add(task)
+            await self._append_jsonl(self._task_to_record(task))
+
+        self._announce_creation(task)
+        return task
+
+    @staticmethod
+    def _prepare_task(req: TaskCreateRequest) -> Task:
+        """Construct a task without publishing it to readers or to the journal."""
         from bernstein.core.tasks.models import Complexity, Scope
 
         # Determine batch eligibility: use caller's flag, then auto-detect for non-critical tasks
@@ -1743,7 +1773,7 @@ class TaskStore:
             sanitize_log(req.title),
         )
 
-        task = Task(
+        return Task(
             id=getattr(req, "id", None) or uuid.uuid4().hex[:12],
             title=req.title,
             description=req.description,
@@ -1788,44 +1818,41 @@ class TaskStore:
             meta_messages=list(meta_messages_raw) if meta_messages_raw is not None else [],
             max_turns=int(max_turns_raw) if max_turns_raw is not None else None,
         )
-        async with self._lock:
-            admin_run_id = task.metadata.get("administrative_run_id")
-            if admin_run_id and self.administrative_runs is not None:
-                self.administrative_runs.require_open(str(admin_run_id), task.tenant_id)
-            if task.depends_on:
-                missing = [dep for dep in task.depends_on if dep not in self._tasks]
-                if missing:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=f"depends_on references non-existent task(s): {', '.join(missing)}",
-                    )
-                cycle = self._detect_cycle(self._tasks, task)
-                if cycle is not None:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Circular dependency detected: " + " -> ".join(cycle),
-                    )
-            if task.depends_on_repo is not None:
-                if not task.depends_on:
-                    raise HTTPException(
-                        status_code=422,
-                        detail="depends_on_repo requires at least one depends_on task id",
-                    )
-                mismatched = [
-                    dep
-                    for dep in task.depends_on
-                    if dep in self._tasks and self._tasks[dep].repo != task.depends_on_repo
-                ]
-                if mismatched:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=("depends_on_repo does not match dependency repo for task(s): " + ", ".join(mismatched)),
-                    )
-            self._tasks[task.id] = task
-            self._index_add(task)
-            self._parent_index_add(task)
-            await self._append_jsonl(self._task_to_record(task))
 
+    def _validate_creation(self, task: Task) -> None:
+        """Validate dependencies and run membership while holding the store lock."""
+        admin_run_id = task.metadata.get("administrative_run_id")
+        if admin_run_id and self.administrative_runs is not None:
+            self.administrative_runs.require_open(str(admin_run_id), task.tenant_id)
+        if task.depends_on:
+            missing = [dep for dep in task.depends_on if dep not in self._tasks]
+            if missing:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"depends_on references non-existent task(s): {', '.join(missing)}",
+                )
+            cycle = self._detect_cycle(self._tasks, task)
+            if cycle is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Circular dependency detected: " + " -> ".join(cycle),
+                )
+        if task.depends_on_repo is not None:
+            if not task.depends_on:
+                raise HTTPException(
+                    status_code=422,
+                    detail="depends_on_repo requires at least one depends_on task id",
+                )
+            mismatched = [
+                dep for dep in task.depends_on if dep in self._tasks and self._tasks[dep].repo != task.depends_on_repo
+            ]
+            if mismatched:
+                raise HTTPException(
+                    status_code=422,
+                    detail=("depends_on_repo does not match dependency repo for task(s): " + ", ".join(mismatched)),
+                )
+
+    def _announce_creation(self, task: Task) -> None:
         self._notify_task_created(task)
 
         # SOC 2 audit: log task creation (not a status transition, so lifecycle doesn't cover it)
@@ -1850,7 +1877,132 @@ class TaskStore:
                 },
             )
 
-        return task
+    async def _publish_subtask_split(self, lines: str) -> None:
+        """Commit flat task records through a single same-directory rename.
+
+        Other task log readers also expect ordinary JSONL rows. Stream the
+        existing log in bounded memory. Only staging runs in a thread, so a
+        cancelled request cannot leave a background rename racing a later
+        writer after lock release.
+        """
+        path = self._jsonl_path
+        original = path.lstat()
+        if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
+            raise OSError("Keyed splits require a regular task journal with one link")
+
+        def stage(output: IO[bytes]) -> None:
+            with path.open("rb") as source:
+                length = original.st_size
+                if length:
+                    source.seek(-1, os.SEEK_END)
+                    if source.read(1) != b"\n":
+                        raise OSError("Incomplete task journal tail")
+                    source.seek(0)
+                shutil.copyfileobj(source, output)
+                payload = lines.encode("utf-8")
+                output.write(payload)
+                output.flush()
+                if output.tell() != length + len(payload):
+                    raise OSError("Short task journal write")
+                os.fsync(output.fileno())
+
+        with contextlib.ExitStack() as cleanup:
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".task-split-", delete=False) as staged:
+                staging_path = Path(staged.name)
+                cleanup.callback(staging_path.unlink, missing_ok=True)
+                await asyncio.to_thread(stage, staged.file)
+            # The store lock covers all supported writers. Also reject
+            # observable external changes during the copy instead of losing them.
+            current = path.lstat()
+            if (
+                not os.path.samestat(current, original)
+                or current.st_size != original.st_size
+                or current.st_mtime_ns != original.st_mtime_ns
+                or current.st_nlink != 1
+            ):
+                raise OSError("Task journal changed during staging")
+            promote_atomic(staging_path, path)
+            cleanup.pop_all()
+
+    async def create_subtask_once(
+        self, req: TaskCreateRequest, *, key_digest: str, request_digest: str
+    ) -> tuple[Task, Task | None, bool]:
+        """Return the child, any newly waiting parent and whether this call created the child."""
+        child = self._prepare_task(req)
+        key = (child.tenant_id, key_digest)
+        async with self._lock:
+            parent = self._tasks.get(child.parent_task_id or "")
+            if parent is None or parent.tenant_id != child.tenant_id:
+                raise HTTPException(status_code=404, detail="Parent task not found")
+            prior = self._subtask_requests.get(key)
+            if prior is not None:
+                digest, task_id = prior
+                existing = self._tasks.get(task_id)
+                if (
+                    digest != request_digest
+                    or existing is None
+                    or existing.parent_task_id != parent.id
+                    or existing.tenant_id != child.tenant_id
+                ):
+                    raise HTTPException(status_code=409, detail="Subtask key already used for another request")
+                return existing, None, False
+
+            if child.id in self._tasks:
+                raise HTTPException(status_code=503, detail="Retry the split with the same key and body")
+            self._validate_creation(child)
+            row = self._task_to_record(child)
+            row["split_key_digest"] = key_digest
+            row["split_request_digest"] = request_digest
+            records = [row]
+            waiting = None
+            count = self.count_subtasks(parent.id) + 1
+            if parent.status != TaskStatus.WAITING_FOR_SUBTASKS:
+                try:
+                    _validate_task_transition(parent, TaskStatus.WAITING_FOR_SUBTASKS)
+                except IllegalTransitionError as exc:
+                    raise HTTPException(status_code=409, detail="Parent cannot wait for subtasks") from exc
+                waiting = replace(
+                    parent,
+                    status=TaskStatus.WAITING_FOR_SUBTASKS,
+                    version=parent.version + 1,
+                    result_summary=f"Split into {count} subtasks",
+                    subtask_wait_started_at=time.time(),
+                )
+                records.append(self._task_to_record(waiting))
+
+            lines = "".join(json.dumps(record, default=str) + "\n" for record in records)
+            try:
+                await self._flush_buffer_unlocked()
+                await self._publish_subtask_split(lines)
+            except (OSError, TaskStoreUnavailable) as exc:
+                raise HTTPException(status_code=503, detail="Retry the split with the same key and body") from exc
+
+            # No await between publication and installing the complete state.
+            self._tasks[child.id] = child
+            self._index_add(child)
+            self._parent_index_add(child)
+            self._subtask_requests[key] = (request_digest, child.id)
+            if waiting is not None:
+                self._index_remove(parent)
+                parent.version = waiting.version
+                parent.result_summary = waiting.result_summary
+                parent.subtask_wait_started_at = waiting.subtask_wait_started_at
+                try:
+                    transition_task(
+                        parent,
+                        TaskStatus.WAITING_FOR_SUBTASKS,
+                        actor="task_store",
+                        reason=f"split into {count} subtasks",
+                    )
+                finally:
+                    self._index_add(parent)
+                self._record_administrative_update(records[-1])
+            self._announce_creation(child)
+            try:
+                await self._append_tenant_backlog_record(row, lines)
+            except (OSError, TaskStoreUnavailable):
+                logger.exception("Tenant mirror unavailable for committed subtask %s", child.id)
+            return child, parent if waiting is not None else None, True
 
     # -- clearance-gate wiring (#2556) --------------------------------------
     # A ``blocker`` bulletin signal materializes a clearance task with a

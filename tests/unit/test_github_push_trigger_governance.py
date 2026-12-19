@@ -111,10 +111,17 @@ async def test_cooldown_rule_suppresses_second_push_within_window(client: AsyncC
 
 
 @pytest.mark.anyio
-async def test_suppressed_fire_is_recorded_in_history(client: AsyncClient, sdd_dir: Path) -> None:
-    """The first push's fire lands in TriggerManager fire history - the
-    record the cooldown check on the second push depends on."""
+async def test_suppressed_fire_is_recorded_in_history(
+    client: AsyncClient, sdd_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A suppressed push is visible in history without restarting the cooldown."""
+    from types import SimpleNamespace
+
+    from bernstein.core.orchestration import trigger_manager
+
     _write_triggers_config(sdd_dir, cooldown_s=300)
+    now = 1_800_000_000.0
+    monkeypatch.setattr(trigger_manager, "time", SimpleNamespace(time=lambda: now))
 
     first = await _post_push(client, after="sha-one")
     assert first.json()["tasks_created"] == 1
@@ -126,9 +133,18 @@ async def test_suppressed_fire_is_recorded_in_history(client: AsyncClient, sdd_d
     assert history[0]["source"] == "github_push"
     assert history[0]["task_id"] == task_id
 
-    # The suppressed second push does not add a second fire record.
-    await _post_push(client, after="sha-two")
-    assert len(TriggerManager(sdd_dir).get_fire_history()) == 1
+    now += 200
+    second = await _post_push(client, after="sha-two")
+    assert second.json()["tasks_created"] == 0
+    history = TriggerManager(sdd_dir).get_fire_history()
+    assert [(row["task_id"], row["produced"]) for row in history] == [(task_id, True), ("", False)]
+    assert history[1]["trigger_name"] == "push-cooldown"
+    assert history[1]["source"] == "github_push"
+    assert "suppressed: cooldown" in history[1]["event_summary"]
+
+    now += 101
+    third = await _post_push(client, after="sha-three")
+    assert third.json()["tasks_created"] == 1
 
 
 @pytest.mark.anyio
@@ -144,6 +160,29 @@ async def test_dedup_rule_applies_to_github_push_route(client: AsyncClient, sdd_
     body = replay.json()
     assert body["tasks_created"] == 0
     assert body["skipped_reason"] == "trigger_suppressed (push-cooldown: deduplicated)"
+    first_fire, suppression = TriggerManager(sdd_dir).get_fire_history()
+    assert suppression["produced"] is False
+    assert suppression["dedup_key"] == first_fire["dedup_key"]
+    assert "suppressed: deduplicated" in suppression["event_summary"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("pattern", "matches"), [("src/**/*.py", True), ("docs/**", False)])
+async def test_push_path_glob_scopes_dedup(client: AsyncClient, sdd_dir: Path, pattern: str, matches: bool) -> None:
+    config = sdd_dir / "config" / "triggers.yaml"
+    config.parent.mkdir(parents=True)
+    rule = {"name": "push-files", "source": "github_push", "filters": {"paths": [pattern]}}
+    config.write_text(yaml.safe_dump({"triggers": [rule]}), encoding="utf-8")
+
+    first = await _post_push(client)
+    assert first.json()["tasks_created"] == 1
+    replay = await _post_push(client)
+    if matches:
+        assert replay.json()["tasks_created"] == 0
+        assert "deduplicated" in replay.json()["skipped_reason"]
+    else:
+        assert replay.json()["tasks_created"] == 1
+        assert TriggerManager(sdd_dir).get_fire_history() == []
 
 
 @pytest.mark.anyio

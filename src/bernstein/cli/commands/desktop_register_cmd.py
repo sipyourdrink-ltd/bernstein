@@ -65,12 +65,13 @@ def _render_list(*, as_json: bool) -> None:
         path = row["config_path"] or "[dim](n/a on this OS)[/dim]"
         table.add_row(str(row["host"]), status_cell, reg_cell, str(path))
 
+    console.print("We recommend Claude Code for setup. You can also choose another supported host.")
     console.print(table)
     console.print("\n[dim]Supported hosts can be registered with[/dim] bernstein desktop-register --host <name>")
 
 
 @click.command("desktop-register")
-@click.option("--host", "host_name", default=None, help="Host to register Bernstein into (e.g. claude-desktop).")
+@click.option("--host", "host_name", default=None, help="Host to register Bernstein into (e.g. claude-code).")
 @click.option(
     "--list",
     "do_list",
@@ -82,11 +83,13 @@ def _render_list(*, as_json: bool) -> None:
 def desktop_register_cmd(host_name: str | None, do_list: bool, as_json: bool) -> None:
     """Register Bernstein's MCP server into a host application.
 
+    We recommend Claude Code for setup. Use --list to find other supported hosts.
+
     \b
     Examples:
       bernstein desktop-register --list
-      bernstein desktop-register --host claude-desktop
       bernstein desktop-register --host claude-code
+      bernstein desktop-register --host claude-desktop
     """
     if do_list and host_name is not None:
         raise click.UsageError("Use either --list or --host <name>, not both.")

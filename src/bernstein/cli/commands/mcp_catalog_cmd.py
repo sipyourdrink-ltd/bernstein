@@ -24,7 +24,7 @@ import logging
 import os
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 
@@ -42,6 +42,9 @@ from bernstein.core.protocols.mcp_catalog import (
     default_user_config_path,
     load_local_manifests,
 )
+
+if TYPE_CHECKING:
+    from bernstein.core.protocols.mcp_catalog import CatalogEntry
 
 logger = logging.getLogger(__name__)
 
@@ -248,6 +251,29 @@ def info_cmd(entry_id: str, refresh: bool) -> None:
         console.print(f"Signature: {entry.signature}")
 
 
+def _warn_matching_launch(service: CatalogService, entry: CatalogEntry) -> None:
+    """Report one managed alias without printing its arguments or environment."""
+    if not entry.command:
+        return
+    for installed in service.list_installed():
+        if (
+            installed.id != entry.id
+            and installed.command == entry.command
+            and installed.args == entry.args
+            and installed.env == entry.env
+            and installed.version_pin == entry.version_pin
+        ):
+            # Local edits can add control characters or unusually long IDs.
+            label = ascii(installed.id[:80])
+            if len(label) > 80:
+                label = label[:76] + "..." + label[-1]
+            click.echo(
+                f"Warning: {label} is already installed with the same launch settings and version.",
+                err=True,
+            )
+            return
+
+
 @catalog_group.command("install")
 @click.argument("entry_id")
 @click.option("--yes", is_flag=True, help="Skip the confirmation prompt.")
@@ -271,6 +297,7 @@ def install_cmd(entry_id: str, yes: bool, refresh: bool) -> None:
         )
         console.print(f"  $ {' '.join(entry.install_command)}")
 
+    _warn_matching_launch(service, entry)
     outcome = service.install(entry_id, skip_confirmation=yes, force_refresh=False)
     _render_preview(outcome.preview)
 

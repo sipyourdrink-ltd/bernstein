@@ -31,10 +31,11 @@ tests/unit/test_adapter_contract_check.py # checker unit tests
 ```yaml
 adapter: claude              # registry key
 binary:  claude              # name of the executable on $PATH
+# CI installs npm and pipx packages. Other contracts also use curl, cargo,
+# pip, uv, brew, shell, manual and none.
 install:
-  method: npm                # npm | pipx | curl | cargo (CI auto-installs only npm and pipx;
-                             # contracts also use pip, uv, brew, shell, manual, none, ...)
-  spec:   "@anthropic-ai/claude-code@2.1.328"
+  method: npm
+  spec: "@anthropic-ai/claude-code@2.1.328"
 auth:
   # ``<binary> --help`` is expected to work without auth. Set
   # required_for_help: true only when the CLI prompts for credentials
@@ -91,6 +92,11 @@ expected_models:
      and refresh its lockfile with `npm install --package-lock-only --ignore-scripts
      --prefix .github/adapter-clis`. Commit all three files together. The daily
      check picks up a new npm release when its pin changes.
+     For Claude Code and Crush, copy the three-line `install` block above
+     and replace the quoted package and version. Keep the spacing and put
+     comments outside the block so Renovate can match the contract. Each
+     CLI update waits for both the contract and manifest pins.
+     Update the canary record only after the new version runs successfully.
    * `curl` and `cargo` adapters fall back to "help-only" coverage in
      CI (the workflow notes this; the local binary check still runs
      when an operator pre-installs the CLI).

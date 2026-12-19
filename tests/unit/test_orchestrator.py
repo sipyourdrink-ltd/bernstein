@@ -6936,7 +6936,9 @@ class TestSelfStopOrderingDrain:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, action: str | None, failure: str | None
     ) -> None:
         """A provisional pass must not survive an interrupted gate or a rejected merge."""
+        from bernstein.core.approval import ApprovalGate
         from bernstein.core.git.git_pr import MergeResult
+        from bernstein.core.quality.quality_gates import QualityGatesConfig
 
         monkeypatch.setenv("BERNSTEIN_QUIESCENCE_SETTLE_S", "0")
         monkeypatch.setenv("BERNSTEIN_JANITOR_REOPEN_MAX", "0" if case == "merge_exhausted" else "1")
@@ -6960,10 +6962,11 @@ class TestSelfStopOrderingDrain:
         orch._agents[session.id] = session
         orch._task_to_session["late"] = session.id
         if case == "gate_error":
-            orch._quality_gate_config = MagicMock()
-            monkeypatch.setattr(orch._gate_coalescer, "run", MagicMock(side_effect=OSError("unavailable input")))
+            orch._quality_gate_config = QualityGatesConfig(enabled=True)
+            gate = MagicMock(spec=orch._gate_coalescer.run, side_effect=OSError("unavailable input"))
+            monkeypatch.setattr(orch._gate_coalescer, "run", gate)
         if case == "review":
-            orch._approval_gate = MagicMock()
+            orch._approval_gate = MagicMock(spec=ApprovalGate)
             orch._approval_gate.evaluate.return_value = SimpleNamespace(approved=False, rejected=False)
         merge = MergeResult(success=case == "merge_success", conflicting_files=[])
         with (
@@ -6991,6 +6994,7 @@ class TestSelfStopOrderingDrain:
     ) -> None:
         """A marker arriving during verification cannot turn a failed check into a merge."""
         from bernstein.core.agents import agent_lifecycle
+        from bernstein.core.approval import ApprovalGate
         from bernstein.core.git.git_pr import MergeResult
         from bernstein.core.quality.quality_gates import QualityGatesConfig
         from bernstein.core.tasks import task_lifecycle
@@ -7035,11 +7039,11 @@ class TestSelfStopOrderingDrain:
 
         monkeypatch.setattr(orch._gate_coalescer, "run", gate_result)
         if case == "held":
-            orch._approval_gate = MagicMock()
+            orch._approval_gate = MagicMock(spec=ApprovalGate)
             orch._approval_gate.evaluate.return_value = SimpleNamespace(approved=False, rejected=False)
         worktree = tmp_path / "synthetic-worker"
         worktree.mkdir()
-        no_git = MagicMock()
+        no_git = MagicMock(spec=subprocess)
         no_git.run.return_value.returncode = 1
 
         def reap_result(_session: AgentSession, *, skip_merge: bool, defer_cleanup: bool) -> MergeResult | None:

@@ -435,7 +435,7 @@ class TestJWKSPublicationAndOfflineVerification:
         card = json.loads(card_resp.content)
         jwks = jwks_resp.json()
 
-        # Existing A2A v1.0 card conformance must stay green.
+        # The separately signed legacy service manifest stays verifiable.
         report = check_agent_card_v1_conformance(card, jwks=jwks)
         assert report.ok, [c.detail for c in report.checks if not c.passed]
 

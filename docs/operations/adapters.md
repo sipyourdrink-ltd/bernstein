@@ -16,6 +16,38 @@ unsupported multimodal attachments. MCP and scope-based budget flags need
 CLI-specific implementation. Its generated tests use mocked processes; the
 repository regression test also launches a local fake CLI with no network.
 
+## Selecting a Codex model
+
+Use `bernstein run --cli codex --model <model>` with an ID available to your
+account. In the interactive Codex CLI, use `/model` to check the choices.
+[Availability varies by sign-in method and workspace](https://learn.chatgpt.com/docs/models).
+
+For a Codex step in a Codex run, a concrete task model takes precedence
+over the role model. If neither is set, a run model replaces a Claude tier
+such as `sonnet` from a role template or a retry. This also applies on crash
+resume. Bernstein records the requested ID in the session and model-call
+ledger and passes it to `codex exec -m`. The provider decides which models
+and efforts it accepts.
+
+## Claude terminal results and the model-call ledger
+
+Claude can emit a terminal `result` whose `subtype` is `success` even when an
+API call failed or the turn was interrupted. The wrapper preserves `is_error`,
+`api_error_status` and `terminal_reason` in the completion marker. The ledger
+records a failed call for an explicit error flag, a numeric HTTP error status
+(400–599), or `aborted_streaming` / `aborted_tools`. Error labels are fixed
+application strings with the numeric status when present; provider error text
+is not used as a label.
+
+The reader keeps the original subtype and retains existing abort and process
+exit precedence. A SIGTERM sent only to clean up a completed process does not
+turn a valid success into a failure. Older markers without these optional
+fields keep their previous interpretation. An explicit error subtype,
+interrupted turn or valid HTTP error survives malformed optional fields.
+Otherwise invalid status types leave the marker inconclusive even on exit
+zero. A ledger write failure also leaves it available for retry. Model-call
+results remain separate from task acceptance and quality gates.
+
 ## Checking adapter conformance
 
 `bernstein adapters check` answers one question:

@@ -36,10 +36,12 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import subprocess
 import sys
 import time
+import tokenize
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -63,6 +65,7 @@ class Module:
     budget_seconds: int  # wall-clock budget for this module
     max_candidates: int = 80  # cap per-file candidates to bound wall-clock
     note: str = ""  # short rationale / scope marker
+    sample_across_file: bool = False  # opt in without changing other modules' historical samples
 
 
 # Fixed critical-path modules. Paths verified against the worktree layout
@@ -257,15 +260,20 @@ MODULES: tuple[Module, ...] = (
         key="journal_verify",
         source="src/bernstein/core/replay/journal.py",
         tests=(
+            "tests/unit/core/replay/test_journal_resume.py",
             "tests/unit/core/replay/test_journal_identity.py",
             "tests/unit/core/replay/test_journal_event_count_cache.py",
             "tests/unit/core/replay/test_journal_tail_repair.py",
             "tests/unit/core/replay/test_journal_undecodable.py",
             "tests/unit/core/replay/test_journal_verify_mutation_kill.py",
+            "tests/unit/test_event_journal.py",
+            "tests/unit/test_journal_spine_seal.py",
         ),
         threshold=0.70,
         budget_seconds=1800,
         max_candidates=120,
+        # The prefix now ends in descriptor handling, before either verifier.
+        sample_across_file=True,
         note="Replay journal verifier (issue #3654): verify_journal / verify_events.",
     ),
 )
@@ -415,8 +423,56 @@ def _mutant_timeout_seconds(mod: Module) -> int:
     return max(mod.budget_seconds // 4, _MUTANT_RUN_TIMEOUT)
 
 
-def _candidates(target: Path, limit: int) -> list[tuple[int, str, str, str]]:
-    out: list[tuple[int, str, str, str]] = []
+@dataclass(frozen=True)
+class Candidate:
+    line_no: int  # zero-based
+    line: str
+    search: str
+    replace: str
+    column: int
+
+    def mutated_line(self) -> str:
+        return self.line[: self.column] + self.replace + self.line[self.column + len(self.search) :]
+
+
+def _sample_code(target: Path, limit: int) -> list[Candidate]:
+    """Sample evenly across executable sites, including both ends of a long module.
+
+    Python tokenizes f-string expressions as code. Target those exact columns
+    so an earlier copy of the operator in prose on the same line is untouched.
+    """
+    source = target.read_text()
+    lines = source.splitlines(keepends=True)
+    pool: list[Candidate] = []
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type not in (tokenize.OP, tokenize.NAME, tokenize.NUMBER):
+            continue
+        row, column = token.start
+        line = lines[row - 1]
+        if line.lstrip().startswith("@") or (line.rstrip().endswith(",") and "=" in line and "(" not in line):
+            continue
+        # Match complete names. True/False already cover return literals.
+        # Keep decimal mutations without producing invalid 1o755 or 1x400.
+        key = token.string
+        if token.type == tokenize.NUMBER and key.isdecimal():
+            key = key[0]
+        elif key == "[":
+            key = "[]"
+        elif key == "len":
+            key = "len("
+        for search, replace in MUTATIONS:
+            start = column - (len(search) - len(search.lstrip()))
+            if key == search.strip() and start >= 0 and line.startswith(search, start):
+                pool.append(Candidate(row - 1, line, search, replace, start))
+    if limit <= 1 or len(pool) <= limit:
+        return pool[:limit]
+    return [pool[i * (len(pool) - 1) // (limit - 1)] for i in range(limit)]
+
+
+def _candidates(target: Path, limit: int, *, sample_across_file: bool = False) -> list[Candidate]:
+    if sample_across_file:
+        return _sample_code(target, limit)
+    out: list[Candidate] = []
     text = target.read_text().splitlines(keepends=True)
     in_docstring = False
     for i, line in enumerate(text):
@@ -434,7 +490,7 @@ def _candidates(target: Path, limit: int) -> list[tuple[int, str, str, str]]:
             if search in line and search != replace:
                 if is_fstring_line and (search, replace) in _PROSE_WORD_MUTATIONS:
                     continue
-                out.append((i, line, search, replace))
+                out.append(Candidate(i, line, search, replace, line.index(search)))
         if len(out) >= limit:
             break
     return out[:limit]
@@ -463,33 +519,35 @@ def _mutate_module(mod: Module, *, verbose: bool = True) -> ModuleResult:
         return res
 
     original = target.read_text()
-    candidates = _candidates(target, mod.max_candidates)
+    candidates = _candidates(target, mod.max_candidates, sample_across_file=mod.sample_across_file)
     if verbose:
         print(f"[{mod.key}] {len(candidates)} candidate(s); budget {mod.budget_seconds}s", flush=True)
 
     deadline = time.monotonic() + mod.budget_seconds
     try:
-        for idx, (line_no, line, search, replace) in enumerate(candidates):
+        for idx, candidate in enumerate(candidates):
             if time.monotonic() >= deadline:
                 res.timed_out = True
                 print(f"[{mod.key}] wall-clock budget exceeded after {idx} mutations", flush=True)
                 break
             res.total += 1
-            new_line = line.replace(search, replace, 1)
             lines = original.splitlines(keepends=True)
-            lines[line_no] = new_line
+            lines[candidate.line_no] = candidate.mutated_line()
             target.write_text("".join(lines))
             try:
                 survived = _run_tests(mod.tests, timeout=_mutant_timeout_seconds(mod))
             except subprocess.TimeoutExpired:
                 res.timeouts += 1
                 if verbose:
-                    print(f"  [{idx + 1}/{len(candidates)}] TIMEOUT line {line_no + 1}", flush=True)
+                    print(f"  [{idx + 1}/{len(candidates)}] TIMEOUT line {candidate.line_no + 1}", flush=True)
                 continue
             if survived:
-                res.survivors.append(f"{mod.source}:{line_no + 1} '{search}' -> '{replace}': {line.rstrip()}")
+                res.survivors.append(
+                    f"{mod.source}:{candidate.line_no + 1} '{candidate.search}' -> '{candidate.replace}': "
+                    f"{candidate.line.rstrip()}"
+                )
                 if verbose:
-                    print(f"  [{idx + 1}/{len(candidates)}] SURVIVED line {line_no + 1}", flush=True)
+                    print(f"  [{idx + 1}/{len(candidates)}] SURVIVED line {candidate.line_no + 1}", flush=True)
             else:
                 res.killed += 1
     finally:
