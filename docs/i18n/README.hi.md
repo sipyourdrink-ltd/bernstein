@@ -220,7 +220,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 उसी प्रोसेस में चल रहा कोई वर्कर जब अपने आप समाप्त होता है, तो मॉडल कॉल का रजिस्टर दर्ज करता है कि वह सफल हुआ या विफल, और उसके लॉग का उपलब्ध अंतिम हिस्सा सहेजता है। [मॉडल कॉल का रिकॉर्ड देखें](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring)।
 
 ### रोज़मर्रा के कमांड
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
 
 ```bash
 cd your-project
@@ -233,7 +233,7 @@ bernstein stop                    # graceful shutdown with drain
 
 अगर अलग से चल रहे SSH रन में कोई टास्क शून्य के अलावा किसी और एग्ज़िट कोड के साथ समाप्त होता है, तो टास्क और रन दोनों विफल हो जाते हैं। एग्ज़िट कोड टास्क की रसीद में दर्ज होता है और बाद के टास्क लंबित रहते हैं।
 
-पूरा ऑपरेटर सरफ़ेस (PR ऑटोमेशन, शेड्यूल, चैट ब्रिज, autofix डीमन) [ऑपरेटर कमांड](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md) में है।
+पूरा ऑपरेटर सरफ़ेस (PR ऑटोमेशन, शेड्यूल, चैट ब्रिज, autofix डीमन) [ऑपरेटर कमांड](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md) में है। [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) किसी दूसरे प्रबंधित ID की लॉन्च सेटिंग और संस्करण समान होने पर चेतावनी देता है.
 
 `bernstein workflow` एजेंट, कमांड और लूप नोड्स के घोषणात्मक YAML DAG चलाता है - अधूरे रह गए रन को दोबारा शुरू करने के समर्थन के साथ:
 

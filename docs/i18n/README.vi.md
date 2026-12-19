@@ -220,7 +220,7 @@ Phép kiểm tra `can_spawn()` của bộ theo dõi chi phí trả về `False` 
 Khi một worker chạy trong cùng tiến trình tự kết thúc, sổ ghi các lần gọi mô hình ghi lại việc worker thành công hay thất bại và lưu phần cuối còn có thể đọc được của nhật ký. [Xem bản ghi của một lần gọi mô hình](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### lệnh thông dụng
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
 
 ```bash
 cd your-project
@@ -233,7 +233,7 @@ bernstein stop                    # graceful shutdown with drain
 
 Nếu một tác vụ trong lượt chạy SSH tách khỏi thiết bị đầu cuối kết thúc với mã thoát khác 0, cả tác vụ và lượt chạy đều thất bại. Biên nhận của tác vụ ghi lại mã thoát và các tác vụ tiếp theo vẫn ở trạng thái chờ.
 
-Toàn bộ tập lệnh điều hành (tự động hóa PR, lịch trình, cầu nối trò chuyện, tiến trình nền autofix) có tại [lệnh điều hành](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md).
+Toàn bộ tập lệnh điều hành (tự động hóa PR, lịch trình, cầu nối trò chuyện, tiến trình nền autofix) có tại [lệnh điều hành](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md). [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) cảnh báo nếu một ID được quản lý khác có cùng cấu hình khởi chạy và phiên bản.
 
 `bernstein workflow` chạy các DAG YAML khai báo gồm các nút tác tử, lệnh và vòng lặp — với khả năng tiếp tục cho các phiên chạy bị gián đoạn:
 

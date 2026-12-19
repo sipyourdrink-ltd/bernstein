@@ -106,7 +106,8 @@ Install an MCP server into your user MCP config.
 
 Before the preview, the CLI warns if a different managed ID already has
 the same nonempty command, ordered arguments, environment and version pin.
-It names the first match without displaying arguments or environment
+It displays the first matching ID, escaping control characters and
+shortening long IDs with `...`. The warning omits arguments and environment
 values. A shared repository URL alone never triggers a warning. The check
 also runs with `--yes` and leaves the install decision to you.
 

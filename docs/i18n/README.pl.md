@@ -220,7 +220,7 @@ Funkcja `can_spawn()` w module śledzenia kosztów zwraca `False`, gdy łączne 
 Gdy wykonawca działający w tym samym procesie sam kończy pracę, rejestr wywołań modelu odnotowuje powodzenie lub niepowodzenie wykonania i zachowuje dostępny końcowy fragment dziennika. [Sprawdź wpis dotyczący wywołania modelu](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### codzienne polecenia
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
 
 ```bash
 cd your-project
@@ -233,7 +233,7 @@ bernstein stop                    # graceful shutdown with drain
 
 Jeśli zadanie w odłączonym uruchomieniu SSH kończy się kodem różnym od zera, zarówno zadanie, jak i całe uruchomienie kończą się niepowodzeniem. Potwierdzenie wykonania zadania zawiera kod wyjścia, a kolejne zadania pozostają w kolejce.
 
-Pełny zestaw funkcji operatora (automatyzacja PR, harmonogramy, integracje czatu, demon autofix) znajduje się w [poleceniach operatora](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md).
+Pełny zestaw funkcji operatora (automatyzacja PR, harmonogramy, integracje czatu, demon autofix) znajduje się w [poleceniach operatora](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md). [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) ostrzega, jeśli inny zarządzany ID ma te same ustawienia uruchamiania i wersję.
 
 `bernstein workflow` uruchamia deklaratywne grafy DAG w formacie YAML złożone z węzłów agent / command / loop — ze wsparciem dla wznawiania przerwanych przebiegów:
 

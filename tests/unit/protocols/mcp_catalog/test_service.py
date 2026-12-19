@@ -372,3 +372,41 @@ def test_cli_install_ignores_missing_launch_commands(tmp_path: Path, monkeypatch
         result = CliRunner().invoke(mcp_catalog_cmd.catalog_group, ["install", slug, "--yes"])
         assert result.exit_code == 0, result.output
         assert "same launch settings" not in result.output
+
+
+@pytest.mark.parametrize("prefix", ["sample-", "sample\n"])
+def test_cli_install_bounds_and_escapes_matching_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    from click.testing import CliRunner
+
+    from bernstein.cli.commands import mcp_catalog_cmd
+
+    _stub_preview(monkeypatch)
+    payload = _good_catalog()
+    original, alias = payload["entries"]
+    for entry in (original, alias):
+        entry.update(command="local-tool", args=["synthetic-argument"], env={"MODE": "synthetic-value"})
+    service, _ = _build_service(tmp_path, catalog_payload=payload)
+    monkeypatch.setattr(mcp_catalog_cmd, "_build_service", lambda: service)
+    runner = CliRunner()
+    first = runner.invoke(mcp_catalog_cmd.catalog_group, ["install", original["id"], "--yes"])
+    assert first.exit_code == 0, first.output
+
+    # A managed config can also contain locally edited IDs.
+    path = tmp_path / "mcp.json"
+    config = json.loads(path.read_text())
+    servers = config["bernstein-managed"]["mcpServers"]
+    long_id = prefix.ljust(2048, "x")
+    servers[long_id] = {**servers.pop(original["id"]), "id": long_id}
+    path.write_text(json.dumps(config))
+
+    second = runner.invoke(mcp_catalog_cmd.catalog_group, ["install", alias["id"], "--yes"])
+    assert second.exit_code == 0, second.output
+    [warning] = [line for line in second.output.splitlines() if "same launch settings" in line]
+    assert len(warning) <= 160
+    assert ascii(prefix)[1:-1] in warning
+    assert "..." in warning
+    assert "synthetic-value" not in warning
+    assert "synthetic-argument" not in warning
+    assert {item.id for item in service.list_installed()} == {long_id, alias["id"]}

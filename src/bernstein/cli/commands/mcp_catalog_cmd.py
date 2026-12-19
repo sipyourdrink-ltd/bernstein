@@ -263,8 +263,12 @@ def _warn_matching_launch(service: CatalogService, entry: CatalogEntry) -> None:
             and installed.env == entry.env
             and installed.version_pin == entry.version_pin
         ):
+            # Local edits can add control characters or unusually long IDs.
+            label = ascii(installed.id[:80])
+            if len(label) > 80:
+                label = label[:76] + "..." + label[-1]
             click.echo(
-                f"Warning: {installed.id!a} is already installed with the same launch settings and version.",
+                f"Warning: {label} is already installed with the same launch settings and version.",
                 err=True,
             )
             return
