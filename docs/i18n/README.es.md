@@ -260,7 +260,7 @@ Combina modelos locales y en la nube en una ejecución. `bernstein integrations 
 Con Codex, usa `--model` para elegir un modelo disponible en tu cuenta. Al finalizar una tarea de Codex, Bernstein puede recuperar el recuento de tokens del registro de la sesión.
 
 ### más allá de la portada
-<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:20166933b97f" -->
 
 Todo lo profundo vive en el [sitio de documentación](https://docs.bernstein.run/):
 
@@ -273,6 +273,7 @@ Todo lo profundo vive en el [sitio de documentación](https://docs.bernstein.run
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | DAGs declarativos en YAML de nodos de agente / comando / bucle |
 | [web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | panel de navegador sobre la misma API que utiliza la TUI (crear y revisar tareas) |
 | [estado de los nodos del clúster](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | Los nodos dejan de aceptar tareas nuevas mientras el espacio libre, el uso de memoria o la latencia de la red estén fuera de los límites configurados. |
+| [Prometheus y Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | Recopila las métricas de `/metrics` e importa un panel que muestre las tareas procesadas por minuto, los agentes activos, la longitud de la cola y el coste. |
 | [datasources](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | recibos de consulta de solo lectura, más un controlador de consultas que vincula cada resultado con la instantánea del esquema a partir de la cual se obtuvo |
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | apunta roles a definiciones de agentes fuera de las plantillas integradas: un directorio YAML/SKILL.md genérico o un árbol con estructura de plugin de Claude Code |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, fuzzing, securización |

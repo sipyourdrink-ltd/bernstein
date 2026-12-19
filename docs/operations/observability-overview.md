@@ -141,10 +141,11 @@ curl -H "Authorization: Bearer $BERNSTEIN_AUTH_TOKEN" \
 # Prometheus datasource that matches `?datasource=` above.
 ```
 
-The dashboard ships as `Content-Disposition: attachment` so the response
-is safe to save directly. The `?datasource=` query parameter rewrites the
-datasource references in the JSON
-(`grafana.py:18-30`); pass the exact name of your Grafana datasource.
+The dashboard uses the current `/metrics` scrape. It shows completed and
+failed tasks per minute, active agents, queue depth, and cumulative and
+past-hour cost. Pass the exact name of your Grafana datasource in
+`?datasource=` to set it on every panel. The HTTP response includes the
+dashboard under the `dashboard` key and ships as a JSON attachment.
 
 ## Datadog APM
 
