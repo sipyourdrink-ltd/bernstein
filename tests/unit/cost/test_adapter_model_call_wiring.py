@@ -519,6 +519,21 @@ def test_reap_requires_evidence_for_unknown_outcome(tmp_path: Path, make_task) -
     assert record is not None and record.status == "running" and record.finished_at == 0
 
 
+def test_reap_does_not_confirm_invalid_result_on_zero_exit(tmp_path: Path, make_task) -> None:
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(), tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fixture"
+    )
+    session = spawner.spawn_for_tasks([make_task(role="backend")])
+    session.exit_code = 0
+    marker = tmp_path / ".sdd" / "runtime" / "completed" / session.id
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({"subtype": "success", "result": "partial", "is_error": "true"}), encoding="utf-8")
+    spawner.reap_completed_agent(session, skip_merge=True)
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert marker.exists()
+    assert record is not None and record.status == "running"
+
+
 @pytest.mark.parametrize(
     ("marker_text", "prior_exit", "storage_failure", "status", "output", "error"),
     [
@@ -565,6 +580,76 @@ def test_reap_requires_evidence_for_unknown_outcome(tmp_path: Path, make_task) -
         ("hook:Stop", None, False, "failed", "", "local process kill requested by orchestrator"),
         pytest.param('{"result":', None, False, "running", "", "", id="incomplete-provider-marker"),
         pytest.param("oversized", None, False, "running", "", "", id="oversized-provider-marker"),
+        *[
+            pytest.param(
+                "sdk:" + json.dumps({"type": "result", "subtype": "success", "result": "partial answer", **fields}),
+                prior_exit,
+                storage_failure,
+                status,
+                "partial answer" if status != "running" else "",
+                error,
+                id=f"claude-status-{index}-retry-{storage_failure}",
+            )
+            for index, (fields, prior_exit, status, error) in enumerate(
+                [
+                    (
+                        {"is_error": False, "api_error_status": None, "terminal_reason": "completed"},
+                        None,
+                        "succeeded",
+                        "",
+                    ),
+                    (
+                        {"is_error": True, "api_error_status": 429},
+                        None,
+                        "failed",
+                        "claude_api_error (api_error_status=429)",
+                    ),
+                    (
+                        {"is_error": True, "api_error_status": 529},
+                        None,
+                        "failed",
+                        "claude_api_error (api_error_status=529)",
+                    ),
+                    ({"is_error": True}, 0, "failed", "claude_result_error"),
+                    (
+                        {"is_error": False, "terminal_reason": "aborted_streaming"},
+                        None,
+                        "failed",
+                        "claude_aborted_streaming",
+                    ),
+                    ({"is_error": False, "terminal_reason": "aborted_tools"}, 0, "failed", "claude_aborted_tools"),
+                    (
+                        {"is_error": True, "api_error_status": 529},
+                        9,
+                        "failed",
+                        "claude_api_error (api_error_status=529) (exit_code=9)",
+                    ),
+                    (
+                        {"is_error": False, "api_error_status": 529},
+                        None,
+                        "failed",
+                        "claude_api_error (api_error_status=529)",
+                    ),
+                    ({"is_error": "false"}, None, "running", ""),
+                    ({"is_error": True, "api_error_status": True}, None, "running", ""),
+                    (
+                        {"subtype": "error_max_turns", "is_error": True, "api_error_status": "429"},
+                        0,
+                        "failed",
+                        "error_max_turns",
+                    ),
+                    (
+                        {"terminal_reason": "aborted_tools", "api_error_status": "429"},
+                        0,
+                        "failed",
+                        "claude_aborted_tools",
+                    ),
+                    ({"is_error": True, "api_error_status": True}, 0, "running", ""),
+                    ({"is_error": "false"}, 0, "running", ""),
+                ]
+            )
+            for storage_failure in (False, True)
+        ],
     ],
 )
 def test_recycler_preserves_provider_result_without_worktree(
@@ -591,7 +676,20 @@ def test_recycler_preserves_provider_result_without_worktree(
         from bernstein.core.agents.spawner_core import _MAX_COMPLETION_MARKER_BYTES
 
         marker_text = json.dumps({"result": "x" * _MAX_COMPLETION_MARKER_BYTES, "subtype": "success"})
-    marker.write_text(marker_text, encoding="utf-8")
+    if marker_text.startswith("sdk:"):
+        from bernstein.adapters.claude_wrapper_script import build_wrapper_script
+
+        proc = subprocess.run(
+            [sys.executable, "-c", build_wrapper_script(completion_path=str(marker))],
+            input=marker_text[4:] + "\n",
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert proc.returncode == 0
+        marker_text = marker.read_text(encoding="utf-8")
+    else:
+        marker.write_text(marker_text, encoding="utf-8")
     orch = SimpleNamespace(
         _workdir=tmp_path,
         _agents={session.id: session},
@@ -625,6 +723,13 @@ def test_recycler_preserves_provider_result_without_worktree(
     if status == "running":
         assert marker.read_text(encoding="utf-8") == marker_text
         kill.assert_called_once()
+        if prior_exit == 0:
+            marker.write_text(json.dumps({"subtype": "error_max_turns", "result": "partial"}), encoding="utf-8")
+            spawner.kill(session)
+            recovered = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+            assert recovered is not None and (recovered.status, recovered.error) == ("failed", "error_max_turns")
+            assert not marker.exists()
+            kill.assert_called_once()
 
 
 @pytest.mark.parametrize("timed_out", [False, True])
