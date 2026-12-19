@@ -4109,11 +4109,9 @@ def _reap_and_cleanup_session(
     through the bounded reopen/permanent-fail budget instead of leaving the
     task on the open queue for uncapped retry.
 
-    ``preserve_worktree`` (issue #4463) is set by the caller when a bounded
-    gate-repair task was just scheduled on this session's branch: the
-    worktree and its ``agent/<id>`` branch must survive so the repair task's
-    resumed spawn (see ``_maybe_schedule_gate_repair``) has something to
-    resume.
+    ``preserve_worktree`` defers immediate cleanup when verification was
+    interrupted or a bounded gate-repair task needs this session's branch.
+    The existing orphan sweep may later retain the work on a salvage branch.
     """
     # issue #2365: capture the task diff as a content-addressed review artifact
     # (the bytes a reviewer inspects on the board), for merged and unmerged
@@ -4226,10 +4224,9 @@ def _reap_and_cleanup_session(
         )
     elif preserve_worktree:
         logger.info(
-            "gate_repair: preserving worktree and branch agent/%s for task %s so the "
-            "scheduled repair task can resume the same branch",
-            session.id,
+            "Deferring worktree cleanup for task %s (branch agent/%s)",
             task.id,
+            session.id,
         )
     else:
         orch._spawner.cleanup_worktree(session.id)
@@ -5438,9 +5435,8 @@ def _resolve_janitor_result(
     verify_futures: dict[str, Any],
     result: Any,
 ) -> bool:
-    """Resolve janitor verification for a single task."""
+    """Record a failed check immediately. Success still depends on the remaining gates and merge."""
     if task.id not in verify_futures:
-        result.verified.append(task.id)
         return True
 
     try:
@@ -5450,9 +5446,7 @@ def _resolve_janitor_result(
         passed = False
         failed_signals = ["janitor verification exception"]
 
-    if passed:
-        result.verified.append(task.id)
-    else:
+    if not passed:
         result.verification_failures.append((task.id, failed_signals))
     return passed
 
@@ -5516,7 +5510,17 @@ def _process_single_completed_task(
         if worktree is not None:
             cache_diff_lines = _get_git_diff_line_count_in_worktree(worktree)
 
-        janitor_passed, qg_result = _run_verification_gates(orch, task, session, result, janitor_passed)
+        gate_interrupted = False
+        try:
+            janitor_passed, qg_result = _run_verification_gates(orch, task, session, result, janitor_passed)
+        except Exception:
+            # Preserve the worktree and route the interruption through the
+            # same bounded failure action as a failed verification.
+            logger.exception("Verification gates interrupted for task %s", task.id)
+            gate_interrupted = True
+            janitor_passed = False
+            if not any(tid == task.id for tid, _ in result.verification_failures):
+                _fail_verification(result, task.id, ["verification_gate_exception"])
         orch._record_provider_health(session, success=janitor_passed)
         _record_bandit_outcome(orch, task, session, janitor_passed)
 
@@ -5532,18 +5536,34 @@ def _process_single_completed_task(
             else None
         )
 
-        skip_merge = _evaluate_approval_gate(orch, task, session, completion_data, janitor_passed)
-        cache_verified, cache_diff_lines, merge_failed = _reap_and_cleanup_session(
-            orch,
-            task,
-            session,
-            result,
-            janitor_passed,
-            skip_merge,
-            completion_data,
-            cache_diff_lines,
-            preserve_worktree=gate_repair_task_id is not None,
-        )
+        if gate_interrupted and session.status != "dead":
+            # Stop the live session without merging, while preserving its work.
+            # Otherwise an idle recycler can later consume its completion marker
+            # without knowing that this verification was interrupted.
+            cache_verified, cache_diff_lines, merge_failed = _reap_and_cleanup_session(
+                orch,
+                task,
+                session,
+                result,
+                janitor_passed=False,
+                skip_merge=True,
+                _completion_data=completion_data,
+                cache_diff_lines=cache_diff_lines,
+                preserve_worktree=True,
+            )
+        elif not gate_interrupted:
+            skip_merge = _evaluate_approval_gate(orch, task, session, completion_data, janitor_passed)
+            cache_verified, cache_diff_lines, merge_failed = _reap_and_cleanup_session(
+                orch,
+                task,
+                session,
+                result,
+                janitor_passed,
+                skip_merge,
+                completion_data,
+                cache_diff_lines,
+                preserve_worktree=gate_repair_task_id is not None,
+            )
 
     task_m, cost_usd = _record_completion_metrics(
         orch,
@@ -5555,7 +5575,10 @@ def _process_single_completed_task(
         agent_just_reaped,
     )
 
-    _post_completion_bulletin(orch, task, janitor_passed, cache_verified, cache_diff_lines)
+    # The merge handler already posted the alert. A failed merge must not
+    # publish a success or cache the rejected result.
+    if not merge_failed:
+        _post_completion_bulletin(orch, task, janitor_passed, cache_verified, cache_diff_lines)
 
     if task.result_summary:
         try:
@@ -5609,9 +5632,14 @@ def _process_single_completed_task(
     # takes precedence (it already reopens/fails) so the two paths never both
     # act on the same completion.
     elif janitor_passed and merge_failed:
+        _fail_verification(result, task.id, ["merge_back_failed"])
         _apply_merge_failure_action(orch, task)
     else:
         _apply_janitor_verdict_action(orch, task, janitor_passed)
+        # Commit one verdict at a time. A later interrupted completion must
+        # neither publish its provisional pass nor erase prior successes.
+        if janitor_passed:
+            result.verified.append(task.id)
 
 
 _JANITOR_REOPEN_MAX_DEFAULT = 2

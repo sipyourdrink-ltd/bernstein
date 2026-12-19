@@ -2474,7 +2474,7 @@ class Orchestrator:
 
             # Defect 29 (2026-07-02, work/bernstein/proofs/d2/minimax/attempt-83808a8a):
             # process_completed_tasks (the post-/complete chain) ran at step
-            # 1c above, BEFORE the refetch. Any task that became terminal
+            # 4 above, BEFORE the refetch. Any task that became terminal
             # during this same tick - e.g. via reap_dead_agents' orphan
             # auto-complete at step 5, or via a /complete POST that landed
             # between step 1 and step 8b - was NOT in process_completed_tasks'
@@ -2483,6 +2483,10 @@ class Orchestrator:
             # can fire on this tick instead of waiting one full poll cycle.
             _newly_terminal_for_chain: list[Task] = []
             for bucket in ("done", "failed"):
+                # On refetch failure every original done row already ran in step 4.
+                # A reopen clears its processed marker for the next attempt.
+                if bucket == "done" and refreshed_tasks_by_status is tasks_by_status:
+                    continue
                 for task in refreshed_tasks_by_status.get(bucket, []):
                     if task.id not in self._processed_done_tasks:
                         _newly_terminal_for_chain.append(task)
@@ -2495,17 +2499,13 @@ class Orchestrator:
                     ", ".join(t.id for t in _newly_terminal_for_chain),
                 )
                 try:
-                    _chain_result = TickResult()
+                    # The journal records this tick's verdicts once, after the refetch.
                     # Pass both done and failed - process_completed_tasks
                     # registers every task in ``_processed_done_tasks`` and
                     # runs the post-/complete chain for the done ones only.
                     # A pure done-only filter here would strand failed tasks
                     # in the drain tracker.
-                    process_completed_tasks(
-                        self,
-                        _newly_terminal_for_chain.copy(),
-                        _chain_result,
-                    )
+                    process_completed_tasks(self, _newly_terminal_for_chain.copy(), result)
                 except Exception as exc:
                     logger.exception(
                         "8b pre-summary process_completed_tasks raised (tick #%d): %s",
