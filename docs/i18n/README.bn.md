@@ -260,7 +260,7 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 Codex ব্যবহার করলে আপনার অ্যাকাউন্টে উপলভ্য মডেল বেছে নিতে `--model` ব্যবহার করুন। Codex-এর কাজ শেষ হলে Bernstein সেশন লগ থেকে টোকেনের সংখ্যা পুনরুদ্ধার করতে পারে।
 
 ### প্রথম পাতার বাইরে
-<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 গভীরের সবকিছু থাকে [ডকুমেন্টেশন সাইটে](https://docs.bernstein.run/):
 
@@ -273,10 +273,12 @@ Codex ব্যবহার করলে আপনার অ্যাকাউ�
 | [ওয়ার্কফ্লো](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | এজেন্ট / কমান্ড / লুপ নোডের ডিক্লারেটিভ YAML DAG |
 | [ওয়েব UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | TUI যে API ব্যবহার করে, সেই একই API-র উপর ব্রাউজার ড্যাশবোর্ড (কাজ তৈরি ও পর্যালোচনা) |
 | [কর্মী নোডের স্বাস্থ্য](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | ডিস্কের ফাঁকা স্থান, মেমরি ব্যবহার বা নেটওয়ার্কের বিলম্ব নির্ধারিত সীমার বাইরে গেলে কর্মী নতুন কাজ নেওয়া বন্ধ করে। |
+| [Prometheus ও Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | `/metrics` থেকে মেট্রিক সংগ্রহ করুন এবং প্রতি মিনিটে প্রক্রিয়াকৃত কাজের সংখ্যা, সক্রিয় এজেন্ট, সারিতে অপেক্ষমাণ কাজের সংখ্যা ও খরচ দেখতে একটি ড্যাশবোর্ড আমদানি করুন। |
 | [ডেটাসোর্স](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | শুধু-পড়ার কোয়েরি রসিদ, সঙ্গে এমন একটি কোয়েরি ড্রাইভার যা প্রতিটি ফলাফলকে যে স্কিমা স্ন্যাপশট থেকে সেটি এসেছে তার সঙ্গে বেঁধে দেয় |
 | [এজেন্ট ক্যাটালগ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | ভূমিকাগুলিকে বিল্ট-ইন টেমপ্লেটের বাইরের এজেন্ট সংজ্ঞার দিকে নির্দেশ করুন — একটি সাধারণ YAML/SKILL.md ডিরেক্টরি, বা Claude Code প্লাগইন-লেআউট ট্রি |
 | [নিরাপত্তা](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | স্কোরকার্ড, ফাজিং, হার্ডেনিং |
 | [আর্কিটেকচার](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | ভিতরে এটি কীভাবে কাজ করে |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | টাস্ক সার্ভার নতুন বিবরণ নিশ্চিত করার পরেই আগাম কম্প্যাকশনের সাশ্রয় নথিভুক্ত করে |
 | [সংগৃহীত উল্লেখ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | ডিরেক্টরি, নিউজলেটার ও উদ্ধৃতি |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | ঐচ্ছিক A2A 1.0 টাস্ক ইন্টারফেস, 0.3 সামঞ্জস্য বজায় থাকে |
 

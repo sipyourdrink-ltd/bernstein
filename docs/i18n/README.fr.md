@@ -260,7 +260,7 @@ Combinez des modèles locaux et distants dans une même exécution. `bernstein i
 Avec Codex, utilisez `--model` pour choisir un modèle disponible pour votre compte. Une fois la tâche Codex terminée, Bernstein peut récupérer le nombre de jetons dans le journal de session.
 
 ### au-delà de la page d'accueil
-<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 Toutes les ressources approfondies sont réunies sur le [site de documentation](https://docs.bernstein.run/) :
 
@@ -273,10 +273,12 @@ Toutes les ressources approfondies sont réunies sur le [site de documentation](
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | DAGs déclaratifs en YAML composés de nœuds agent / command / loop |
 | [web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | tableau de bord web reposant sur la même API que la TUI (créer et examiner des tâches) |
 | [état des nœuds de calcul](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | Les nœuds cessent de prendre de nouvelles tâches lorsque l’espace disque libre, la mémoire utilisée ou la latence réseau sort des limites configurées. |
+| [Prometheus et Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | Collectez les métriques sur `/metrics` et importez un tableau de bord qui affiche le nombre de tâches traitées par minute, les agents actifs, la longueur de la file d’attente et les coûts. |
 | [datasources](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | reçus de requêtes en lecture seule et pilote associant chaque résultat à l'empreinte du schéma sous-jacent |
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | liaison de rôles vers des définitions d'agents personnalisées — arborescence YAML/SKILL.md générique ou structure de plugin Claude Code |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, fuzzing, durcissement |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | fonctionnement interne du système |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | enregistre les économies de la compaction proactive uniquement après confirmation de la nouvelle description par le serveur de tâches |
 | [Mentions recensées](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Annuaires, lettres d’information et citations |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | interface de tâches A2A 1.0 à activation facultative, compatible avec 0.3 |
 

@@ -2,5 +2,6 @@
 
 A successful HTTP response alone no longer generates a proactive
 compaction receipt or savings metric. Bernstein checks the returned task
-ID and description. The pressure message now reports observed usage even
-when the server leaves the description unchanged.
+ID and description, and skips the update if the final validated text
+saves no estimated tokens. Logging a confirmed update no longer implies
+that the audit chain accepted a receipt.

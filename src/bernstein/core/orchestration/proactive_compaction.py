@@ -8,16 +8,16 @@ CompactionPipeline` into the per-tick token-pressure signal instead: when
 a worker's context utilization crosses the configured threshold (default
 80 percent of the window), the task description - the mutable part of the
 prompt - is compacted, mechanically validated and sent to the task
-server. Only an acknowledged update gets a compaction receipt.
+server. Only acknowledged token reductions qualify for a receipt.
 
 Invariants:
 
 * The summary never reaches the worker unless every zero-LLM validator
   passes (one fix-only retry allowed, then abort). A server can accept
   a pressure nudge without changing the description.
-* Every confirmed compaction is receipted: ``compaction.receipt`` in the
-  HMAC audit chain, a replay-journal step carrying the pre/post hashes,
-  a zero-cost spend-ledger row, and a compaction metric point.
+* Only token reductions in the final validated text reach PATCH.
+* The chain, journal, ledger and metric writes are independent and
+  best effort. A confirmed update can have no audit receipt.
 * The proactive meta-message deliberately avoids the exact marker the
   reactive lane counts (``CONTEXT COMPACTION``); a proactive compaction
   must not consume the reactive retry budget.
@@ -213,7 +213,7 @@ def maybe_compact_proactively(
     The full lane: threshold and budget guards, pipeline run (with the
     sensitive gate resolved against the run's audit chain), zero-LLM
     validation with one fix-only retry, the task-server patch and
-    receipt anchoring (chain + journal + ledger + metrics). Called once
+    best-effort recording (chain, journal, ledger and metrics). Called once
     per orchestrator tick from the token monitor. A failed acknowledgement
     leaves the attempt counted and the reactive overflow path available.
 
@@ -223,7 +223,7 @@ def maybe_compact_proactively(
         utilization_fraction: Context-window utilization in [0, 1].
 
     Returns:
-        True when a validated compaction was applied and receipted.
+        True when the server confirmed a validated reduction in estimated tokens.
     """
     settings = resolve_compaction_settings(getattr(orch._config, "compaction", None))
     if not settings.proactive or utilization_fraction < settings.threshold:
@@ -302,6 +302,11 @@ def maybe_compact_proactively(
 
     compacted_text = outcome.text
     tokens_after = max(1, len(compacted_text) // 4)
+    # The fix pass can restore the entire original, invalidating the
+    # pipeline's earlier savings estimate.
+    if tokens_after >= tokens_before:
+        logger.info("Validated summary saved no tokens for task %s", sanitize_log(task_id))
+        return False
 
     raw_meta = task.get("meta_messages") or []
     meta_messages = [str(m) for m in raw_meta]
@@ -344,7 +349,7 @@ def maybe_compact_proactively(
     # "token" here counts LLM context tokens, not credentials.
     # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
     logger.info(
-        "Proactively compacted task %s at %.0f%% pressure: %d -> %d tokens (correlation=%s, receipt chained)",
+        "Proactively compacted task %s at %.0f%% pressure: %d -> %d estimated tokens (correlation=%s)",
         sanitize_log(task_id),
         utilization_fraction * 100.0,
         tokens_before,

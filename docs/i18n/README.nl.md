@@ -260,7 +260,7 @@ Combineer lokale modellen en cloudmodellen in één uitvoering. `bernstein integ
 Kies bij Codex met `--model` een model dat voor je account beschikbaar is. Na afloop van een Codex-taak kan Bernstein de aantallen tokens uit het sessielogboek halen.
 
 ### voorbij de voorpagina
-<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 Alle diepgaande documentatie staat op de [documentatiesite](https://docs.bernstein.run/):
 
@@ -273,10 +273,12 @@ Alle diepgaande documentatie staat op de [documentatiesite](https://docs.bernste
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | declaratieve YAML-DAG's van agent- / commando- / lusknooppunten |
 | [web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | browserdashboard gebaseerd op dezelfde API als de TUI (taken aanmaken en bekijken) |
 | [status van clusterworkers](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | Workers nemen geen nieuwe taken aan zolang de vrije schijfruimte, het geheugengebruik of de netwerkvertraging buiten de ingestelde grenzen valt. |
+| [Prometheus en Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | Haal de meetgegevens op via `/metrics` en importeer een dashboard met het aantal verwerkte taken per minuut, de actieve agents, de lengte van de wachtrij en de kosten. |
 | [datasources](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | alleen-lezen query-ontvangstbewijzen, plus een querydriver die elk resultaat koppelt aan de gebruikte schemasnapshot |
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | verwijs rollen naar externe agentdefinities buiten de ingebouwde sjablonen — een generieke YAML/SKILL.md-map of een Claude Code-plugin-structuur |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, fuzzing, beveiliging |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | hoe het onder de motorkap werkt |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | registreert besparingen door proactieve compactie pas nadat de taakserver de nieuwe beschrijving heeft bevestigd |
 | [Geregistreerde vermeldingen](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Gidsen, nieuwsbrieven en citaten |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | optioneel te activeren A2A 1.0-taakinterface met behoud van compatibiliteit met 0.3 |
 

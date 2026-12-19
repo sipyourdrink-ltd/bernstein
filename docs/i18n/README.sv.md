@@ -260,7 +260,7 @@ Blanda lokala modeller och molnmodeller i en körning. `bernstein integrations l
 Välj en modell som är tillgänglig för ditt konto med `--model` när du använder Codex. När en Codex-uppgift är klar kan Bernstein läsa av antalet token i sessionsloggen.
 
 ### bortom förstasidan
-<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 All fördjupad information finns på [dokumentationswebbplatsen](https://docs.bernstein.run/):
 
@@ -273,10 +273,12 @@ All fördjupad information finns på [dokumentationswebbplatsen](https://docs.be
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | deklarativa YAML-DAG:ar av agent- / kommando- / loop-noder |
 | [web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | webbläsardashboard baserad på samma API som TUI använder (skapa och granska uppgifter) |
 | [klusterarbetarnas status](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | Arbetarna hämtar inga nya uppgifter så länge ledigt diskutrymme, minnesanvändning eller nätverksfördröjning ligger utanför de konfigurerade gränserna. |
+| [Prometheus och Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | Hämta mätvärden från `/metrics` och importera en instrumentpanel som visar antalet bearbetade uppgifter per minut, aktiva agenter, kölängd och kostnader. |
 | [datasources](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | skrivskyddade frågekvitton plus en frågedrivrutin som binder varje resultat till den schemaögonblicksbild det härleddes mot |
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | peka roller mot agentdefinitioner utanför de inbyggda mallarna — en generisk YAML/SKILL.md-katalog eller Claude Code-plugin-struktur |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, fuzzing, härdning |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | hur det fungerar under huven |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | registrerar besparingar från proaktiv komprimering först när uppgiftsservern har bekräftat den nya beskrivningen |
 | [Registrerade omnämnanden](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Kataloger, nyhetsbrev och citeringar |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | valfritt aktiverat A2A 1.0-gränssnitt för uppgifter med bibehållen 0.3-kompatibilitet |
 

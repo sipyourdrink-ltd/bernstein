@@ -455,3 +455,33 @@ def test_pressure_nudge_does_not_claim_the_server_changed_the_description(tmp_pa
     assert all("was compacted" not in line for line in stored["meta_messages"])
     assert not applied
     assert load_receipts(AuditChainStore(tmp_path / ".sdd" / "audit")) == []
+
+
+@pytest.mark.parametrize("suffix", ["", " More detail after repair."])
+def test_fix_without_savings_never_patches_or_records(tmp_path: Path, _quiet_metrics: MagicMock, suffix: str) -> None:
+    description = _UNSUMMARIZABLE_DESCRIPTION
+    fix = MagicMock(return_value=description + suffix)
+    orch = _make_orch(tmp_path, description=description, fix_call=fix)
+    orch._spend_ledger = MagicMock()
+
+    assert not maybe_compact_proactively(orch, _make_session(), utilization_fraction=0.85)
+    fix.assert_called_once()
+    orch._client.patch.assert_not_called()
+    _quiet_metrics.record_compaction.assert_not_called()
+    assert orch._spend_ledger.mock_calls == []
+    assert load_receipts(AuditChainStore(tmp_path / ".sdd" / "audit")) == []
+    assert not maybe_compact_proactively(orch, _make_session(), utilization_fraction=0.95)
+    fix.assert_called_once()
+
+
+def test_confirmed_update_without_audit_does_not_claim_a_chained_receipt(
+    tmp_path: Path, _quiet_metrics: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    orch = _make_orch(tmp_path)
+    orch._workdir = tmp_path / "without-audit"
+    with caplog.at_level("INFO", logger="bernstein.core.orchestration.proactive_compaction"):
+        assert maybe_compact_proactively(orch, _make_session(), utilization_fraction=0.85)
+    assert not (orch._workdir / ".sdd" / "audit").exists()
+    _quiet_metrics.record_compaction.assert_called_once()
+    assert "Proactively compacted task" in caplog.text
+    assert "receipt chained" not in caplog.text
