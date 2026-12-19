@@ -68,15 +68,11 @@ def checkout_handoff(root: Path) -> CheckoutHandoff:
     return CheckoutHandoff(branch, protected, action)
 
 
-def _cli_login(worker: str, binary: str, env: Mapping[str, str]) -> bool:
-    args = ["auth", "status", "--json"] if worker == "claude" else ["login", "status"]
+def _codex_logged_in(binary: str, env: Mapping[str, str]) -> bool:
     try:
-        result = subprocess.run([binary, *args], capture_output=True, text=True, timeout=5, env=dict(env))
+        result = subprocess.run([binary, "login", "status"], capture_output=True, text=True, timeout=5, env=dict(env))
         if result.returncode:
             return False
-        if worker == "claude":
-            status = json.loads(result.stdout)
-            return isinstance(status, dict) and status.get("loggedIn") is True
         lines = (result.stdout + "\n" + result.stderr).splitlines()
         return any(line.strip().lower().startswith("logged in") for line in lines)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -168,7 +164,7 @@ def _codex_handoff(binary: str, source: Mapping[str, str]) -> str:
             if isinstance(model, str) and model.strip():
                 return ""
             action = f"Set a top-level model in {standard} so Bernstein can start the configured Codex provider."
-    if env.get("OPENAI_API_KEY") or _cli_login("codex", binary, env):
+    if env.get("OPENAI_API_KEY") or _codex_logged_in(binary, env):
         return ""
     return action
 
@@ -198,7 +194,9 @@ def worker_handoff(worker: str, *, env: Mapping[str, str] | None = None) -> str:
     if worker == "codex":
         return _codex_handoff(binary, source)
     if worker == "claude":
-        if source.get("ANTHROPIC_API_KEY") or _cli_login(worker, binary, source):
+        from bernstein.core.orchestration.preflight import _claude_has_oauth_session
+
+        if source.get("ANTHROPIC_API_KEY") or _claude_has_oauth_session(env=source):
             return ""
         return "Could not confirm the Claude login. Run claude auth login or configure ANTHROPIC_API_KEY."
     if worker == "gemini":

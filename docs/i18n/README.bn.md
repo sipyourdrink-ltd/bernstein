@@ -32,14 +32,14 @@
 Bernstein হলো AI এজেন্টদের জন্য ওপেন-সোর্স গভর্নেন্স লেয়ার। এটি policy as code হিসেবে কাজ করে: আপনি নীতি লেখেন - কে কী করতে পারবে, কীসের জন্য অনুমোদন লাগবে, কী রেকর্ড করতে হবে - আর Bernstein তা প্রয়োগ করে যাচাইযোগ্য রেকর্ড তৈরি করে। একটি ডিটারমিনিস্টিক শিডিউলার - কো-অর্ডিনেশন লুপে কোনো মডেল নেই - এজেন্টদের সমান্তরালে চালায়, তাদের আউটপুট গেট দিয়ে যাচাই করে এবং প্রতিটি ধাপ রেকর্ড করে, তাই একটি রান পরে, অফলাইনে, শুধু আর্টিফ্যাক্ট থেকেই যাচাই করা যায়। CLI কোডিং এজেন্ট সরাসরি কাজ করে (Claude Code, Codex, Gemini CLI), আর একই লেয়ার যেকোনো এজেন্ট ওয়ার্কলোড গভর্ন করে: ডেলিভারেবল হতে পারে একটি diff, রিসার্চ রিপোর্ট, ডেটাসেট বা অডিট এভিডেন্স প্যাক। Air-gap ইনস্টল প্রোফাইল অন্তর্ভুক্ত। Apache-2.0.
 
 ### এক নজরে
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 আপনি স্থানীয়ভাবে শিডিউলার চালিয়ে রানের রেকর্ড নিজের কম্পিউটারে রাখতে পারেন।
 
 - **কোঅর্ডিনেশন লুপে কোনো LLM নেই।** Python শিডিউলার পরিকল্পনা ও কাজগুলোর বর্তমান অবস্থা দেখে কোন কাজ প্রস্তুত তা নির্ধারণ করে।
 - **হার্ডওয়্যার কী-এর প্রমাণ.** অফলাইন PIV হেফাজত ও FIDO2 অনুমোদন যাচাইকারী নির্দিষ্ট বিশ্বাস ও স্পষ্ট সময়সহ একই রসিদ প্রোটোকল ব্যবহার করে। টোকেনের হেফাজত TRACE-এর বিশ্বাসের স্তর বাড়ায় না। [হার্ডওয়্যার কী-এর প্রমাণ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **পরে যাচাই করা যায়।** রিপ্লে যাচাই জার্নালে পাওয়া প্রথম অমিলটি জানায়। HMAC শৃঙ্খলে যুক্ত অডিট লগও রাখতে `BERNSTEIN_AUDIT=1` সেট করুন।
-- **সেশনের কাজের জায়গা** সাধারণত কোডিংয়ের কাজ থাকা ব্যাচ একটি Git ওয়ার্কট্রি পায়। শুধু আর্টিফ্যাক্টের ব্যাচ `.sdd/workspaces/`-এর অধীনে একটি ডিরেক্টরি পায়। ওয়ার্কট্রি বন্ধ করলে সেশনগুলো একই চেকআউট ব্যবহার করে। [স্যান্ডবক্সের বিকল্পগুলো](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md) দেখুন।
+- **সেশনের কাজের জায়গা** সাধারণত কোডিংয়ের কাজ থাকা ব্যাচ একটি Git ওয়ার্কট্রি পায়। শুধু আর্টিফ্যাক্টের ব্যাচ `.sdd/workspaces/`-এর অধীনে একটি ডিরেক্টরি পায়। ওয়ার্কট্রি বন্ধ করলে সেশনগুলো একই চেকআউট ব্যবহার করে। [স্যান্ডবক্সের বিকল্পগুলো](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md) দেখুন। চেকআউট আলাদা, তবে কমান্ড এখনও হোস্টের অনুমতি নিয়ে চলে।
 - **অ্যাডাপ্টার বাছাই** `bernstein adapters list`-এ `--prompt` র‍্যাপারসহ 55টি বাছাইযোগ্য নাম দেখা যায়।
 
 পুরো তালিকা আছে [ক্যাপাবিলিটি পাতায়](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); [ফিচার ম্যাট্রিক্স](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) হলো সম্পূর্ণ সূচি।
@@ -132,7 +132,7 @@ flowchart LR
 পুনঃচেষ্টায় `dispatch_tier` অক্ষুণ্ণ থাকে; কাজটি আবার খোলার সময় স্পষ্টভাবে স্তর বেছে নেওয়া যায়। দেখুন [ডিসপ্যাচ স্তরের চুক্তি](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen)।
 
 ### ইনস্টল ও চালানো
-<!-- l10n: en="install and run" hash="sha256:d301ca4317a6" -->
+<!-- l10n: en="install and run" hash="sha256:2606d7923489" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -145,7 +145,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json --public-key demo.p
 
 কাজটি একটি আলাদা শাখা থেকে চালান। Bernstein যাচাই করা পরিবর্তন বর্তমান শাখায় মার্জ করে। ডিফল্ট শাখায় থাকলে মার্জ করতে পারে এমন রান শুরু হয় না। পুল রিকোয়েস্ট খোলার আগে কাজের শাখায় পরিবর্তনগুলি পর্যালোচনা করুন।
 
-pipx, pip, brew, dnf, npm এবং Docker আছে [ইনস্টল গাইডে](https://docs.bernstein.run/en/latest/getting-started/install/); এয়ার-গ্যাপড wheelhouse-এর জন্য আলাদা [এয়ার-গ্যাপ গাইড](https://docs.bernstein.run/en/latest/installation/air-gap/) আছে।
+pipx, pip, brew, dnf, npm এবং Docker আছে [ইনস্টল গাইডে](https://docs.bernstein.run/en/latest/getting-started/install/); এয়ার-গ্যাপড wheelhouse-এর জন্য আলাদা [এয়ার-গ্যাপ গাইড](https://docs.bernstein.run/en/latest/installation/air-gap/) আছে। পরিচালনাগত পরীক্ষা: `doctor --json`, `worktrees list --no-size`, `worktrees sweep`, [doctor](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/doctor.md), [worktrees](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/worktrees.md#task-terminal-lane-sweep), [quarantine](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/declaration-quarantine.md).
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` স্বাক্ষরিত নিয়ন্ত্রণ নমুনা ও অফলাইন রিপ্লে দিয়ে বেঞ্চমার্ক বান্ডলে পরিবর্তন শনাক্ত করার পাঁচটি পরীক্ষা পরিমাপ করে; [নির্দেশিকা](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md) দেখুন।
 
 ### এটি কীভাবে কাজ করে
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 প্রতিটি লক্ষ্য চারটি ধাপ পেরোয়:
 
@@ -213,6 +213,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 3. **যাচাই করা।** পরীক্ষক নির্ধারিত শর্ত যাচাই করে, যেমন পরীক্ষায় উত্তীর্ণ হওয়া বা প্রয়োজনীয় ফাইল থাকা।
 4. **মার্জ করা।** মার্জের যাচাই পেরোলে পরিবর্তনগুলো লক্ষ্য ব্রাঞ্চে যেতে পারে। ব্যর্থ কাজের ক্ষেত্রে পুনঃচেষ্টার নীতি প্রযোজ্য।
 
+REST দিয়ে উপকাজ তৈরি করার সময় [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split) পাঠান। উত্তর না পেলে আবার চেষ্টা করার সময় একই মান ব্যবহার করুন।
+
 শিডিউলার কেন সাদামাটা Python, আর তার বিনিময়ে কী ছাড়া হলো: [কেন ডিটারমিনিস্টিক](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)।
 
 সংশোধনের পর মোট ব্যয় বাজেটের নির্ধারিত বন্ধের সীমায় পৌঁছালে বা তা ছাড়িয়ে গেলে খরচের হিসাব রাখার মডিউলের `can_spawn()` পরীক্ষা `False` ফেরত দেয়, নতুন কোনো টোকেনের হিসাব না এলেও। পুনরায় চালু করার পর শুধু সংরক্ষিত টোকেন সংখ্যা থেকে কোনো নির্দিষ্ট এজেন্ট, কাজ ও মডেলের জন্য আগে জানানো সঠিক ক্রমপুঞ্জিত খরচ পুনর্গঠন করা যায় না।
@@ -220,7 +222,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 একই প্রক্রিয়ায় চলা কোনো ওয়ার্কার স্বাভাবিকভাবে শেষ হলে, মডেল কলের খতিয়ানে সেটি সফল না ব্যর্থ হয়েছে তা নথিভুক্ত হয় এবং লগের শেষের যতটুকু পাওয়া যায় তা সংরক্ষিত থাকে। [মডেল কলের একটি রেকর্ড দেখুন](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring)।
 
 ### রোজকার কমান্ড
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
 
 ```bash
 cd your-project
@@ -233,7 +235,7 @@ bernstein stop                    # graceful shutdown with drain
 
 বিচ্ছিন্ন SSH রানে কোনো টাস্কের এক্সিট কোড শূন্য না হলে টাস্ক ও রান দুটিই ব্যর্থ হয়। টাস্কের রসিদে এক্সিট কোডটি নথিভুক্ত হয় এবং পরবর্তী টাস্কগুলো অপেক্ষমাণ থাকে।
 
-পুরো অপারেটর সারফেস (PR অটোমেশন, শিডিউল, চ্যাট ব্রিজ, autofix ডিমন) আছে [অপারেটর কমান্ডে](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md)।
+পুরো অপারেটর সারফেস (PR অটোমেশন, শিডিউল, চ্যাট ব্রিজ, autofix ডিমন) আছে [অপারেটর কমান্ডে](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md)। [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) অন্য পরিচালিত ID-এর লঞ্চ সেটিং ও সংস্করণ একই হলে সতর্ক করে.
 
 `bernstein workflow` এজেন্ট, কমান্ড ও লুপ নোডের ডিক্লারেটিভ YAML DAG চালায় - অসম্পূর্ণ রান আবার শুরু করার সমর্থন সহ:
 
@@ -260,24 +262,27 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 Codex ব্যবহার করলে আপনার অ্যাকাউন্টে উপলভ্য মডেল বেছে নিতে `--model` ব্যবহার করুন। Codex-এর কাজ শেষ হলে Bernstein সেশন লগ থেকে টোকেনের সংখ্যা পুনরুদ্ধার করতে পারে।
 
 ### প্রথম পাতার বাইরে
-<!-- l10n: en="beyond the front page" hash="sha256:5d1033ee607b" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 গভীরের সবকিছু থাকে [ডকুমেন্টেশন সাইটে](https://docs.bernstein.run/):
 
 | পাতা | কী আছে |
 |---|---|
 | [ক্যাপাবিলিটি](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | পূর্ণ ক্যাপাবিলিটি তালিকা: MCP সার্ভার মোড, স্বাক্ষরিত এজেন্ট কার্ড, স্যান্ডবক্স ব্যাকএন্ড, আর্টিফ্যাক্ট সিংক, নিয়ন্ত্রক ম্যাপিং |
-| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `agent-manifest==0.12.0` |
+| [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [এটি কাদের জন্য](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | কোথায় এর মূল্য দাঁড়ায়, আর কোথায় Bernstein ভুল হাতিয়ার |
 | [ওয়ার্কফ্লো](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | এজেন্ট / কমান্ড / লুপ নোডের ডিক্লারেটিভ YAML DAG |
 | [ওয়েব UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | TUI যে API ব্যবহার করে, সেই একই API-র উপর ব্রাউজার ড্যাশবোর্ড (কাজ তৈরি ও পর্যালোচনা) |
 | [কর্মী নোডের স্বাস্থ্য](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | ডিস্কের ফাঁকা স্থান, মেমরি ব্যবহার বা নেটওয়ার্কের বিলম্ব নির্ধারিত সীমার বাইরে গেলে কর্মী নতুন কাজ নেওয়া বন্ধ করে। |
+| [Prometheus ও Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | `/metrics` থেকে মেট্রিক সংগ্রহ করুন এবং প্রতি মিনিটে প্রক্রিয়াকৃত কাজের সংখ্যা, সক্রিয় এজেন্ট, সারিতে অপেক্ষমাণ কাজের সংখ্যা ও খরচ দেখতে একটি ড্যাশবোর্ড আমদানি করুন। |
 | [ডেটাসোর্স](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | শুধু-পড়ার কোয়েরি রসিদ, সঙ্গে এমন একটি কোয়েরি ড্রাইভার যা প্রতিটি ফলাফলকে যে স্কিমা স্ন্যাপশট থেকে সেটি এসেছে তার সঙ্গে বেঁধে দেয় |
 | [এজেন্ট ক্যাটালগ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | ভূমিকাগুলিকে বিল্ট-ইন টেমপ্লেটের বাইরের এজেন্ট সংজ্ঞার দিকে নির্দেশ করুন — একটি সাধারণ YAML/SKILL.md ডিরেক্টরি, বা Claude Code প্লাগইন-লেআউট ট্রি |
 | [নিরাপত্তা](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | স্কোরকার্ড, ফাজিং, হার্ডেনিং |
 | [আর্কিটেকচার](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | ভিতরে এটি কীভাবে কাজ করে |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | টাস্ক সার্ভার নতুন বিবরণ নিশ্চিত করার পরেই আগাম কম্প্যাকশনের সাশ্রয় নথিভুক্ত করে |
 | [সংগৃহীত উল্লেখ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | ডিরেক্টরি, নিউজলেটার ও উদ্ধৃতি |
+| [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | ঐচ্ছিক A2A 1.0 টাস্ক ইন্টারফেস, 0.3 সামঞ্জস্য বজায় থাকে |
 
 ### নামটি কেন?
 <!-- l10n: en="why the name?" hash="sha256:e9839a1c718d" -->

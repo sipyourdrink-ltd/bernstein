@@ -1,10 +1,13 @@
 # Composition-only Agent Manifest export with operator declarations
 
-The optional `bernstein[manifest]` extra pins `agent-manifest[cli]==0.12.0`.
-The source reference is upstream `python-v0.12.0`, commit
-`9478b56cc349bef01441db4e17e61849c8d69d6f`. `uv.lock` records the package
-hashes. This exporter emits version `0.1` JSON using that SDK's signing
-preimage and schema. It does not emit the version `0.2` COSE envelope.
+The optional `bernstein[manifest]` extra pins `agent-manifest[cli]==0.15.0`.
+The source reference is upstream
+[`python-v0.15.0`](https://github.com/agentrust-io/agent-manifest/releases/tag/python-v0.15.0),
+commit `2f1b9f53551b15fdad21e25f3ee1e698d2920fd8`. `uv.lock` records the
+package hashes. New exports use version `0.2` in a COSE Sign1 envelope.
+The [upstream 0.2 transition policy](https://github.com/agentrust-io/agent-manifest/blob/2f1b9f53551b15fdad21e25f3ee1e698d2920fd8/spec/agent-manifest-spec-v0.2.md)
+ended new version `0.1` issuance on 2026-11-30; retained `0.1` JSON evidence
+remains readable. This migration does not activate the optional exporter.
 
 The export describes Bernstein's **composed prompt**, before an adapter adds
 its own system messages, CLI configuration, attachments or runtime context.
@@ -48,11 +51,11 @@ fall in the issuance window, and binding must not be later than signing.
   "manifest_id": "019c6e27-e55b-73d1-87d8-4e01f1f75043",
   "agent_id": "spiffe://example.test/worker/backend",
   "issuer": "spiffe://example.test/installation",
-  "version": "0.1",
-  "issued_at": "2026-11-15T08:00:00Z",
-  "expires_at": "2026-11-15T10:00:00Z",
-  "signed_at": "2026-11-15T08:00:00Z",
-  "prompt_bound_at": "2026-11-15T08:00:00Z",
+  "version": "0.2",
+  "issued_at": "2026-12-17T08:00:00Z",
+  "expires_at": "2026-12-17T10:00:00Z",
+  "signed_at": "2026-12-17T08:00:00Z",
+  "prompt_bound_at": "2026-12-17T08:00:00Z",
   "prompt_version": "operator-revision-7",
   "classification": "internal",
   "key_type": "software",
@@ -79,7 +82,7 @@ bernstein manifest export-agent --declarations declarations.json \
 This uses `AgentCardKeystore.signer()` for the installation key. Its existing
 first-use key generation behavior applies. Outputs go to a new
 `agent-manifests/worker-1/` directory beneath the supplied lineage root:
-`manifest.json` and `availability.json`. Existing hop directories are refused,
+`manifest.cose` and `availability.json`. Existing hop directories are refused,
 not overwritten. The operator owns and protects the lineage root. Resolver
 paths in returned references are relative to that root; retain that base with
 the run. Keep the original composed-prompt bytes separately if an independent
@@ -123,14 +126,24 @@ create a run journal by itself.
 
 ## Availability companion and independent verification
 
+The COSE envelope contains the complete upstream canonical JSON payload,
+with protected algorithm `Ed25519` (`-19`), a raw SHA-256 public-key identifier,
+and the required `typ` and content-type headers. The existing custody adapter
+signs the COSE signature structure through `sign(bytes)`. Bernstein verifies
+the exact resulting envelope with the pinned upstream verifier before writing
+it. No private key is passed into the SDK.
+
 Upstream composition-only has no per-slot reason field and forbids unknown
 fields. `availability.json` therefore carries the exact nine-slot reason map,
-the SHA-256 of the complete canonical signed `manifest.json`, the manifest
-ID, the composition boundary and upstream version reference. A detached
-Ed25519 JWS signs the whole companion body with a dedicated
-`bernstein-agent-manifest-availability+jws` type. It uses the same custody key.
-Changing a reason or substituting another manifest invalidates the binding.
-Both files are independently cited by their byte digests in the run record.
+the SHA-256 of the complete signed `manifest.cose`, the manifest ID, the
+composition boundary and upstream version reference. Its `signing` object
+retains the declared key type and signing time, alongside the actual algorithm
+and public-key identifier; these are companion assertions, not additional
+upstream payload fields. A detached Ed25519 JWS signs the whole companion body
+with a dedicated `bernstein-agent-manifest-availability+jws` type. It uses the
+same custody key. Changing a reason or substituting another manifest invalidates
+the binding. Both files are independently cited by their byte digests in the
+run record.
 
 `verify_availability_companion(manifest_bytes, companion_bytes,
 trusted_public_key_pem)` checks that companion signature, exact unbound set
@@ -138,10 +151,20 @@ and manifest digest. The public key must be independently pinned. This helper
 does **not** verify the manifest signature or running artifacts; use the
 upstream verifier separately, with trusted key material and runtime inputs.
 
+The helper also verifies retained `0.1` JSON companions, without importing the
+optional SDK. Retain both original files and their public trust key; do not
+rewrite or re-sign historical evidence during this migration. The archived
+0.12.0 fixture tests both its original manifest signature under the current
+SDK and its unchanged companion.
+[Upstream changed canonicalization in 0.13.0](https://github.com/agentrust-io/agent-manifest/blob/2f1b9f53551b15fdad21e25f3ee1e698d2920fd8/CHANGELOG.md),
+so that fixture does not promise that every payload affected by the earlier
+canonicalization rules will pass the newer upstream verifier. A companion signature alone
+does not repair a rejected manifest signature or override expiry.
+
 The pinned upstream CLI has no runtime artifact-hash argument:
 
 ```sh
-manifest verify manifest.json --public-key installation-public.hex
+manifest verify manifest.cose --public-key installation-public.hex
 ```
 
 It reports `INCOMPLETE` and exits 1 for composition-only, even with an authentic
@@ -149,7 +172,8 @@ signature. `--signature-only` also leaves composition-only `INCOMPLETE`; it
 cannot demonstrate that any running artifact matched. Do not reinterpret an
 exit code or a valid signature as runtime verification.
 
-For actual artifact appraisal, use upstream `verify_manifest` with a
+For actual artifact appraisal, pass the original COSE bytes to upstream
+`verify_manifest` with a
 `VerificationContext` carrying independently trusted keys and the observed
 `system_prompt_hash`, leaving `strict_artifact_verification=True`. With the
 correct prompt hash, `fields_verified.system_prompt` is `MATCH` and the
@@ -157,4 +181,6 @@ overall result remains `INCOMPLETE`. With a changed prompt byte it is
 `MISMATCH`; with no hash, the binding is unchecked and a warning states that.
 No branch converts `INCOMPLETE` to `VALID` or lowers strictness. The dedicated
 `agent-manifest-conformance` CI job exercises these cases against the locked
-0.12.0 package and invokes its CLI in subprocesses.
+0.15.0 package and invokes its CLI in subprocesses. It also compares a generated
+COSE envelope byte for byte with the upstream reference signer and verifies
+that invalid custody output produces no evidence files.

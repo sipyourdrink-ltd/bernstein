@@ -19,10 +19,10 @@ import os
 import signal
 from typing import TYPE_CHECKING
 
-from bernstein.core.process_utils import is_process_alive
+from bernstein.core.orchestration.process_utils import LIVENESS_GONE, classify_pidfile_liveness
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -30,7 +30,19 @@ logger = logging.getLogger(__name__)
 ENV_FLAG = "BERNSTEIN_SERVER_ORPHAN_WATCHDOG"
 STARTUP_GRACE_S = 120.0  # the orchestrator is started after the server
 CHECK_INTERVAL_S = 30.0
-MISSES_BEFORE_EXIT = 3  # ~90 s gone; tolerates an orchestrator restart
+MISSES_BEFORE_EXIT = 3  # Three polls span 60 s and tolerate a recovery restart.
+
+
+def cluster_enabled_in_env(env: Mapping[str, str]) -> bool:
+    return env.get("BERNSTEIN_CLUSTER_ENABLED", "").lower() in ("1", "true", "yes")
+
+
+def configure_orphan_watchdog(env: dict[str, str]) -> None:
+    """Cluster servers serve remote workers even when the local spawner exits."""
+    if cluster_enabled_in_env(env):
+        env.pop(ENV_FLAG, None)
+    else:
+        env[ENV_FLAG] = "1"
 
 
 def watchdog_enabled() -> bool:
@@ -38,17 +50,20 @@ def watchdog_enabled() -> bool:
     return os.environ.get(ENV_FLAG) == "1"
 
 
-def owner_alive(spawner_pid_path: Path) -> bool:
-    """Return True when the orchestrator named in *spawner_pid_path* is alive."""
+def owner_gone(spawner_pid_path: Path) -> bool:
+    """An absent or incomplete pidfile is normal during a long bootstrap."""
     try:
-        pid = int(spawner_pid_path.read_text().strip())
-    except (OSError, ValueError):
+        liveness, _ = classify_pidfile_liveness(spawner_pid_path)
+    except OverflowError:
+        # A damaged numeric pid may not fit the OS process API.
         return False
-    return pid > 0 and is_process_alive(pid)
+    return liveness == LIVENESS_GONE
 
 
 def _terminate_self() -> None:
-    os.kill(os.getpid(), signal.SIGTERM)
+    # Deliver to uvicorn's handler so lifespan shutdown flushes the task store.
+    # os.kill(..., SIGTERM) on Windows terminates the process immediately.
+    signal.raise_signal(signal.SIGTERM)
 
 
 async def orphan_watchdog_loop(
@@ -63,7 +78,8 @@ async def orphan_watchdog_loop(
     await asyncio.sleep(startup_grace_s)
     misses = 0
     while True:
-        misses = 0 if owner_alive(spawner_pid_path) else misses + 1
+        # The process probe can block on ps. Keep the ASGI event loop responsive.
+        misses = misses + 1 if await asyncio.to_thread(owner_gone, spawner_pid_path) else 0
         if misses >= misses_before_exit:
             logger.warning(
                 "orchestrator gone for %d checks (%s); shutting down orphaned server", misses, spawner_pid_path

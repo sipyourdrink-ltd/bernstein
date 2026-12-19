@@ -1,44 +1,9 @@
-"""Static service manifest routes - A2A v1.0 agent card, JWKS, llms.txt.
+"""Signed Bernstein service manifest and standards-shaped A2A discovery.
 
-External agents (Claude Code, Codex, third-party orchestrators) discover the
-Bernstein task API by fetching ``/.well-known/agent.json`` (A2A v1.0 card,
-JCS-canonical body + detached JWS), ``/.well-known/agent.json/keys`` (JWKS
-of the signing keys), or ``/llms.txt`` (markdown summary).
-
-The structured manifest and the markdown summary derive from the same
-in-module ``_ENDPOINTS`` table so the markdown summary cannot drift from
-the structured manifest - the regression test in
-``tests/unit/test_well_known.py`` enforces that every entry in the table is
-mentioned in the rendered llms.txt body.
-
-A2A v1.0 conformance
---------------------
-- ``protocolVersion: "1.0"`` (RFC 8785 + RFC 7515 baseline).
-- ``supportedInterfaces[]`` - the wire formats this server speaks.
-- ``securitySchemes[]`` - Bearer JWT today, with a stub for the upcoming
-  ``mtls`` scheme that ``auth_middleware.py`` will land in a follow-up.
-- ``signatures[]`` - list of detached JWS objects (RFC 7515 §A.5) over the
-  JCS-canonical body bytes (RFC 8785). Verifiers strip ``signatures`` from
-  the body, recompute the canonical bytes, and verify the JWS using the
-  matching ``kid`` from the JWKS endpoint.
-
-Both routes are unauthenticated; they live in ``AUTH_PUBLIC_PATHS`` so any
-network caller can read them without provisioning a token.
-
-Key lifecycle
--------------
-The signing keypair persists at ``.bernstein/keys/agent-card.ed25519`` (and
-its ``.pub`` companion). On first request the keystore atomically mints the
-key with ``O_EXCL`` and ``0o600`` permissions; subsequent requests (and
-restarts) reuse it. Operators rotate via
-:func:`bernstein.core.security.agent_card_keystore.AgentCardKeystore.rotate`,
-which archives the previous keypair under
-``.bernstein/keys/archive/<utc-isoformat>/`` and mints a new one.
-
-During a rotation grace window (24h by default) the JWKS endpoint publishes
-both the current and the archived public key so verifiers cached on the old
-``kid`` keep validating until their HTTP cache (``max-age=3600`` on this
-route) ages out.
+``/.well-known/agent.json`` preserves the historical Bernstein service manifest
+and detached signatures. ``/.well-known/agent-card.json`` exposes an A2A 1.0
+AgentCard only when the authenticated JSON-RPC binding is enabled. Both identities
+use the persistent per-tenant Ed25519 keystore and its rotation-aware JWKS.
 """
 
 from __future__ import annotations
@@ -88,14 +53,12 @@ _AGENT_NAME = "bernstein"
 # description automated clients read, and it named the default workload as the whole
 # subject (#5004).
 _AGENT_DESCRIPTION = SYSTEM_DESCRIPTION
-_PROTOCOL_VERSION = "1.0"
+_PROTOCOL_VERSION = "bernstein-service/1.0"
 _DEFAULT_BASE_URL = "http://127.0.0.1:8052"
 _DOCS_URL = "https://github.com/sipyourdrink-ltd/bernstein"
 
-#: A2A v1.0 wire formats this server speaks. Today only HTTP+JSON; gRPC and
-#: JSONRPC are tracked in follow-up tickets but listed here as the ticket
-#: enumerates the v1.0 surface.
-_SUPPORTED_INTERFACES: tuple[str, ...] = ("HTTP+JSON",)
+#: The generic service manifest is not a standard A2A transport binding.
+_SUPPORTED_INTERFACES: tuple[str, ...] = ()
 
 #: Stable kid used for the orchestrator's signing key. Format follows the
 #: convention in ``agent_card_signer.sign_agent_card``: ``agent-<id>``.
@@ -344,14 +307,7 @@ def rotate_agent_card_keys(tenant_id: str = DEFAULT_TENANT_ID) -> tuple[bytes, b
 
 
 def _security_schemes() -> list[dict[str, Any]]:
-    """Return the A2A v1.0 ``securitySchemes`` array.
-
-    Today only ``Bearer`` is fully wired. ``mtls`` is listed as a stub
-    (``"required": false``) because client-cert verification at the
-    middleware layer is the next ticket in the same family - declaring it
-    early lets external clients negotiate it as soon as it lands without a
-    discovery-cache miss.
-    """
+    """Describe the implemented auth on the historical service manifest."""
     return [
         {
             "id": "bearer-jwt",
@@ -359,19 +315,12 @@ def _security_schemes() -> list[dict[str, Any]]:
             "scheme": "Bearer",
             "description": "JWT bearer token in the Authorization header.",
             "required": True,
-        },
-        {
-            "id": "mtls",
-            "type": "mutualTLS",
-            "scheme": "mtls",
-            "description": "TLS client cert (deferred - declared for forward-compat).",
-            "required": False,
-        },
+        }
     ]
 
 
 def _agent_card_body(base_url: str = _DEFAULT_BASE_URL, *, tenant_id: str = DEFAULT_TENANT_ID) -> dict[str, Any]:
-    """Build the A2A v1.0 card body - the bytes the JWS attests to.
+    """Build the Bernstein service manifest body - the bytes the JWS attests to.
 
     The result excludes the ``signatures`` array; ``_agent_card_payload``
     appends the JWS list after JCS-canonicalising this body.
@@ -384,7 +333,7 @@ def _agent_card_body(base_url: str = _DEFAULT_BASE_URL, *, tenant_id: str = DEFA
             tenant that requested it.
 
     Returns:
-        JSON-serialisable dict with the v1.0-mandated fields.
+        JSON-serialisable historical Bernstein service manifest.
     """
     body: dict[str, Any] = {
         "name": _AGENT_NAME,
@@ -425,40 +374,11 @@ def _agent_card_body(base_url: str = _DEFAULT_BASE_URL, *, tenant_id: str = DEFA
 
 
 def _apply_a2a_server_surface(body: dict[str, Any], base_url: str) -> None:
-    """Declare the inbound A2A JSON-RPC binding + auth in the card, if enabled.
+    """Link the legacy service manifest to the separately typed A2A card."""
+    from bernstein.core.routes.a2a_jsonrpc import a2a_server_enabled
 
-    Off by default: when ``BERNSTEIN_A2A_SERVER_ENABLED`` is unset the card is
-    byte-identical to the historical one, so existing verifiers and cached
-    cards are undisturbed. When enabled, the card advertises
-
-    * the JSON-RPC 2.0 interface (transport + endpoint URL) as an additional
-      interface, and ``JSONRPC`` in ``supportedInterfaces``; and
-    * the two callable-node auth schemes - a static API key and an OAuth2
-      client-credentials grant with its token URL -
-
-    so a peer negotiates the binding and credentials before sending a task.
-    """
-    # Local import keeps the route module (which imports FastAPI + task server
-    # helpers) out of this module's import graph unless the surface is on.
-    from bernstein.core.protocols.a2a.server_auth import A2AServerAuth
-    from bernstein.core.routes.a2a_jsonrpc import (
-        A2A_JSONRPC_PATH,
-        A2A_TOKEN_PATH,
-        a2a_server_enabled,
-    )
-
-    if not a2a_server_enabled():
-        return
-
-    rpc_url = f"{base_url.rstrip('/')}{A2A_JSONRPC_PATH}"
-    token_url = f"{base_url.rstrip('/')}{A2A_TOKEN_PATH}"
-
-    interfaces = body["supportedInterfaces"]
-    if "JSONRPC" not in interfaces:
-        interfaces.append("JSONRPC")
-    body["additionalInterfaces"] = [{"url": rpc_url, "transport": "JSONRPC"}]
-
-    body["securitySchemes"] = body["securitySchemes"] + A2AServerAuth.from_env().security_schemes(token_url=token_url)
+    if a2a_server_enabled():
+        body["a2aDiscoveryUrl"] = f"{base_url.rstrip('/')}/.well-known/agent-card.json"
 
 
 def _sign_canonical_body(canonical_body: bytes, private_pem: bytes, *, kid: str) -> str:
@@ -562,7 +482,7 @@ def _resolve_base_url() -> str:
 
 
 def _agent_card_payload(base_url: str = _DEFAULT_BASE_URL, *, tenant_id: str = DEFAULT_TENANT_ID) -> dict[str, Any]:
-    """Build the full A2A v1.0 card payload - body plus signatures.
+    """Build the full Bernstein service manifest payload - body plus signatures.
 
     Verifiers strip ``signatures`` from this payload, JCS-canonicalise the
     rest, and compare against the ``signatures[].jws`` header+sig segments
@@ -575,17 +495,17 @@ def _agent_card_payload(base_url: str = _DEFAULT_BASE_URL, *, tenant_id: str = D
             only against that tenant's JWKS.
 
     Returns:
-        Full v1.0 payload dict ready to JSON-serialise.
+        Full signed service-manifest payload ready to JSON-serialise.
     """
     tenant_id = _normalize_tenant(tenant_id)
     body = _agent_card_body(base_url, tenant_id=tenant_id)
     # The capability card joins the body *before* canonicalisation, so the
-    # v1.0 JWS covers it too. The v1.0 verifier contract is "strip
+    # detached JWS covers it too. The existing verifier contract is "strip
     # ``signatures``, canonicalise the rest, verify" - appending an extension
     # field afterwards would break every verifier that follows it, including
     # third-party ones we do not control. Signing it inside the body keeps
     # that contract intact and gives the card two independent signatures:
-    # its own (``a2a-capability+jws``) and the enclosing v1.0 card's.
+    # its own (``a2a-capability+jws``) and the enclosing manifest's.
     body["capabilityCard"] = _capability_card(tenant_id).to_dict()
     canonical = canonicalize_jcs(body)
     private_pem, _public_pem = _get_signing_keypair(tenant_id)
@@ -627,7 +547,7 @@ def _render_llms_txt() -> str:
         f"> {_AGENT_DESCRIPTION}",
         "",
         f"- Version: {_BERNSTEIN_VERSION}",
-        f"- Protocol: A2A {_PROTOCOL_VERSION}",
+        f"- Service manifest: {_PROTOCOL_VERSION}",
         f"- Docs: {_DOCS_URL}",
         "",
         "## Endpoints",
@@ -652,10 +572,10 @@ def _render_llms_txt() -> str:
 
 
 def _serve_agent_card(request: Request) -> Response:
-    """Render the signed A2A v1.0 card as a JCS-canonical JSON response.
+    """Render the signed service manifest as a JCS-canonical JSON response.
 
-    Shared by ``/.well-known/agent.json`` and ``/.well-known/agent-card.json``
-    so both paths return byte-identical, identically-signed bytes.
+    The historical manifest has its original extension and signature shape.
+    The standard A2A card is rendered separately by ``agent_card_json``.
     """
     tenant_id = _resolve_tenant(request)
     payload = _agent_card_payload(_resolve_base_url(), tenant_id=tenant_id)
@@ -673,7 +593,7 @@ def _serve_agent_card(request: Request) -> Response:
 
 @router.get("/.well-known/agent.json", include_in_schema=False)
 def agent_json(request: Request) -> Response:
-    """Return the A2A v1.0 signed agent card for this task server.
+    """Return the signed Bernstein service manifest for this task server.
 
     Body bytes are JCS-canonical (RFC 8785) so verifiers can recompute the
     JWS signing input bit-perfect after stripping the ``signatures`` array.
@@ -685,16 +605,87 @@ def agent_json(request: Request) -> Response:
     return _serve_agent_card(request)
 
 
+def _a2a_v1_card_payload(base_url: str, *, tenant_id: str = DEFAULT_TENANT_ID) -> dict[str, Any]:
+    """Build the normative AgentCard/AgentCardSignature ProtoJSON objects."""
+    from bernstein.core.protocols.a2a.server_auth import A2AServerAuth
+    from bernstein.core.routes.a2a_jsonrpc import A2A_JSONRPC_PATH, A2A_TOKEN_PATH
+
+    auth = A2AServerAuth.from_env()
+    if not auth.is_configured:
+        raise HTTPException(status_code=503, detail="A2A credentials are not configured")
+    root = base_url.rstrip("/")
+    tenant_id = _normalize_tenant(tenant_id)
+    interface = {"url": root + A2A_JSONRPC_PATH, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
+    if tenant_id != DEFAULT_TENANT_ID:
+        interface["tenant"] = tenant_id
+    schemes: dict[str, Any] = {}
+    if auth.api_keys:
+        schemes["a2a-api-key"] = {
+            "apiKeySecurityScheme": {
+                "location": "header",
+                "name": "X-API-Key",
+                "description": "Per-caller API key.",
+            }
+        }
+    if auth.oauth_clients:
+        schemes["a2a-oauth2"] = {
+            "oauth2SecurityScheme": {
+                "flows": {"clientCredentials": {"tokenUrl": root + A2A_TOKEN_PATH, "scopes": {}}},
+            }
+        }
+    body: dict[str, Any] = {
+        "name": _AGENT_NAME,
+        "description": _AGENT_DESCRIPTION,
+        "version": _BERNSTEIN_VERSION,
+        "documentationUrl": _DOCS_URL,
+        "supportedInterfaces": [interface],
+        "capabilities": {
+            "streaming": False,
+            "pushNotifications": False,
+            "extendedAgentCard": False,
+            "extensions": [
+                {
+                    "uri": "urn:bernstein:capability-card:v1",
+                    "required": False,
+                    "description": "Signed delegation policies and capabilities; independently verifiable.",
+                    "params": {"capabilityCard": _capability_card(tenant_id).to_dict()},
+                }
+            ],
+        },
+        "securitySchemes": schemes,
+        "securityRequirements": [{"schemes": {name: {"list": []}}} for name in schemes],
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain", "application/json"],
+        "skills": [dict(_SKILLS[0])],
+    }
+    private_pem, _ = _get_signing_keypair(tenant_id)
+    detached = _sign_canonical_body(canonicalize_jcs(body), private_pem, kid=_tenant_kid(tenant_id))
+    protected, _, signature = detached.split(".")
+    body["signatures"] = [{"protected": protected, "signature": signature}]
+    return body
+
+
 @router.get("/.well-known/agent-card.json", include_in_schema=False)
 def agent_card_json(request: Request) -> Response:
-    """Serve the signed card at the A2A v1.0 canonical well-known path (#2609).
+    """Advertise only the enabled A2A JSON-RPC contract at the standard URI."""
+    import hashlib
 
-    A2A v1.0 canonicalised ``/.well-known/agent-card.json``, but at least one
-    major shipped client still fetches the legacy ``/.well-known/agent.json``.
-    Both paths return identical bytes with the same signature, so a peer
-    discovers and verifies the node whichever name it was built to fetch.
-    """
-    return _serve_agent_card(request)
+    from bernstein.core.routes.a2a_jsonrpc import a2a_server_enabled
+
+    if not a2a_server_enabled():
+        raise HTTPException(status_code=404, detail="A2A server surface is disabled")
+    tenant_id = _resolve_tenant(request)
+    payload = _a2a_v1_card_payload(_resolve_base_url(), tenant_id=tenant_id)
+    body = canonicalize_jcs(payload)
+    return Response(
+        content=body,
+        media_type="application/json",
+        headers={
+            "Cache-Control": "public, max-age=3600",
+            "Vary": "x-tenant-id",
+            "ETag": '"' + hashlib.sha256(body).hexdigest() + '"',
+        },
+    )
 
 
 def _resolve_agent_jwt_jwk(request: Request | None) -> dict[str, str] | None:
