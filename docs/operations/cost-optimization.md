@@ -11,6 +11,18 @@ included in those totals. This recovery runs at completion. Check your
 provider's bill for actual charges, including cache discounts and rates
 for your plan.
 
+## OpenAI Agents usage at completion
+
+For single-model `openai_agents` runs, the runner appends each completed
+turn's input and output counts to the session's `.tokens` file. The final
+result adds only counts that exceed the recorded totals. This preserves
+completed turns if a worker exits early. If the file is missing, completion
+can recover counts from the runner's `usage` events.
+
+Task metrics store prompt and completion totals. The runner can report
+cached input and reasoning output separately on stdout. Those counts are
+already included in the totals and do not change cache billing.
+
 ## Model selection
 
 Model cost is typically the dominant expense. Bernstein selects models per-task based on complexity.

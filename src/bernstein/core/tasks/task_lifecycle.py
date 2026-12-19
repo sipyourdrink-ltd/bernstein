@@ -4614,6 +4614,11 @@ def _recover_cost_session(orch: Any, task: Task, agent_id: str, collector: Any) 
         }
         if len(identities) == 1:
             model, call_id = identities.pop()
+    # The task may name a routing default. Prefer the dispatched model and live usage.
+    if not model or model == "unknown":
+        task_model = getattr(collector.task_metrics.get(task.id), "model", "")
+        if isinstance(task_model, str) and task_model.strip():
+            model = task_model
     return SimpleNamespace(
         id=agent_id, model_config=SimpleNamespace(model=model or "unknown"), model_call_id=call_id, task_ids=task_ids
     )
@@ -4768,6 +4773,8 @@ def _record_completion_metrics(
         janitor_passed=janitor_passed,
         cost_usd=cost_usd,
         tokens_used=tokens_prompt + tokens_completion,
+        tokens_prompt=tokens_prompt,
+        tokens_completion=tokens_completion,
     )
 
     if session is not None:

@@ -178,6 +178,21 @@ class TestParseStreamJsonUsage:
         assert parse_stream_json_usage("") == (0, 0, "")
         assert parse_stream_json_usage("not json at all\njust text\n") == (0, 0, "")
 
+    def test_parses_openai_agents_runner_usage_events(self) -> None:
+        start = '{"type":"start","session_id":"oa-1","model":"gpt-5-mini"}'
+        usage = '{"type":"usage","input_tokens":2400,"output_tokens":350,"model":"gpt-5-mini"}'
+        log = f"{start}\n{usage}"
+        assert parse_stream_json_usage(log) == (2400, 350, "gpt-5-mini")
+        assistant = '{"type":"assistant","model":"sonnet","usage":{"input_tokens":1200,"output_tokens":60}}'
+        turn = '{"type":"turn.completed","model":"codex","usage":{"input_tokens":42,"output_tokens":7}}'
+        assert parse_stream_json_usage(f"{log}\n{assistant}") == (1200, 60, "sonnet")
+        assert parse_stream_json_usage(f"{log}\n{assistant}\n{turn}") == (42, 7, "codex")
+
+    def test_ignores_usage_missing_marker_on_openai_agents_events(self) -> None:
+        start = '{"type":"start","session_id":"oa-2","model":"gpt-5-mini"}'
+        missing = '{"type":"usage","input_tokens":0,"output_tokens":0,"usage_missing":true}'
+        assert parse_stream_json_usage(f"{start}\n{missing}") == (0, 0, "gpt-5-mini")
+
 
 class TestCaptureCliAdapterUsage:
     """capture_cli_adapter_usage materialises the recovery sidecar."""
