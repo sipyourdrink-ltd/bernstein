@@ -2156,3 +2156,76 @@ def test_windows_drain_pipe_uses_pointer_handle_and_fails_closed_on_non_eof_erro
         wr._drain_pipe_windows(stream3, state3, threading.Event(), lambda st, data: st.chunks.append(data))
         assert stream3.closed is True
         assert state3.eof is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGKILL of the runner process")
+def test_mid_layer_kill_keeps_finished_sibling_checkpoint(tmp_path: Path) -> None:
+    """A SIGKILL after one node in a layer finished must not lose that node's checkpoint (#8201)."""
+    import os
+    import signal
+    import time
+
+    workdir = tmp_path / "run"
+    workdir.mkdir()
+    grant_workspace_trust(workdir)
+    manifest = tmp_path / "mid-layer.yaml"
+    manifest.write_text(
+        """
+name: mid-layer-kill
+description: "One fast node and one slow node share a ready layer"
+version: "1.0.0"
+nodes:
+  - id: fast
+    command: "echo fast >> effects.txt"
+  - id: slow
+    command: "while [ ! -e release.txt ]; do sleep 0.05; done"
+""",
+        encoding="utf-8",
+    )
+    launcher = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from bernstein.core.workflows import load_workflow_spec_from_text\n"
+        "from bernstein.core.workflows.workflow_runner import WorkflowRunner\n"
+        "spec = load_workflow_spec_from_text(Path(sys.argv[1]).read_text())\n"
+        "WorkflowRunner(workdir=Path.cwd()).run(spec, run_id=sys.argv[2])\n"
+    )
+
+    def wait_for(condition: Callable[[], bool], timeout_seconds: float) -> bool:
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            if condition():
+                return True
+            time.sleep(0.01)
+        return condition()
+
+    effects = workdir / "effects.txt"
+    release = workdir / "release.txt"
+    checkpoint = workdir / "runs" / "mid-layer" / "fast.node.json"
+    child = subprocess.Popen(
+        [sys.executable, "-c", launcher, str(manifest), "mid-layer"],
+        cwd=workdir,
+        start_new_session=True,
+    )
+    try:
+        assert wait_for(lambda: effects.exists() and "fast" in effects.read_text(encoding="utf-8"), 30)
+        # The finished node has a whole running sibling left, so a checkpoint written only
+        # after the layer joins never appears and this poll expires.
+        wait_for(checkpoint.exists, 2.0)
+    finally:
+        os.killpg(child.pid, signal.SIGKILL)
+        child.wait(timeout=30)
+        # The killed layer's slow command runs in its own session, so release it explicitly.
+        release.touch()
+
+    assert not (workdir / "runs" / "mid-layer" / "run_complete.json").exists()
+    assert effects.read_text(encoding="utf-8").split() == ["fast"]
+
+    spec = load_workflow_spec_from_text(manifest.read_text(encoding="utf-8"))
+    resumed = WorkflowRunner(workdir=workdir).resume(spec, run_id="mid-layer")
+
+    assert resumed.succeeded is True
+    assert effects.read_text(encoding="utf-8").split() == ["fast"]
+    by_id = {node.node_id: node for node in resumed.nodes}
+    assert by_id["fast"].status == NodeStatus.SUCCESS
+    assert by_id["slow"].status == NodeStatus.SUCCESS
