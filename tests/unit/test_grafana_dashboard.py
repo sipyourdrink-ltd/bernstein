@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import runpy
 from pathlib import Path
 
 from bernstein.core.grafana_dashboard import (
@@ -12,11 +13,7 @@ from bernstein.core.grafana_dashboard import (
 )
 from prometheus_client.parser import text_string_to_metric_families
 
-from bernstein.core.observability.prometheus import (
-    generate_latest,
-    registry,
-    update_metrics_from_status,
-)
+from bernstein.core.observability import prometheus
 
 
 class TestGrafanaDashboard:
@@ -50,8 +47,11 @@ class TestGrafanaDashboard:
             assert panel["datasource"] == "MyPrometheus"
 
     def test_dashboard_queries_match_prometheus_scrape(self) -> None:
-        """Use samples produced by the same status sync and registry as /metrics."""
-        update_metrics_from_status(
+        """Use the /metrics status sync with a fresh registry and counter history."""
+        before = prometheus.generate_latest(prometheus.registry)
+        # The status sync keeps both the registry and counter deltas at module scope.
+        metrics = runpy.run_path(prometheus.__file__)
+        metrics["update_metrics_from_status"](
             {
                 "open": 2,
                 "done": 3,
@@ -60,7 +60,8 @@ class TestGrafanaDashboard:
                 "per_role": [{"role": "backend", "claimed": 1, "done": 3, "failed": 1}],
             }
         )
-        scrape = generate_latest(registry).decode()
+        scrape = prometheus.generate_latest(metrics["registry"]).decode()
+        assert prometheus.generate_latest(prometheus.registry) == before
         sample_names = {sample.name for family in text_string_to_metric_families(scrape) for sample in family.samples}
         panels = generate_grafana_dashboard()["dashboard"]["panels"]
         queried_names = {
