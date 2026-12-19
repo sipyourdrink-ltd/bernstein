@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import json
 import re
+import runpy
 from pathlib import Path
 
 from prometheus_client.parser import text_string_to_metric_families
 
-from bernstein.core.observability.prometheus import (
-    generate_latest,
-    registry,
-    update_metrics_from_status,
-)
+from bernstein.core.observability import prometheus
 
 
 def test_compose_dashboard_queries_match_prometheus_scrape() -> None:
-    update_metrics_from_status(
+    before = prometheus.generate_latest(prometheus.registry)
+    # The status sync keeps both the registry and counter deltas at module scope.
+    metrics = runpy.run_path(prometheus.__file__)
+    metrics["update_metrics_from_status"](
         {
             "open": 2,
             "done": 3,
@@ -25,7 +25,8 @@ def test_compose_dashboard_queries_match_prometheus_scrape() -> None:
             "per_role": [{"role": "backend", "claimed": 1, "done": 3, "failed": 1}],
         }
     )
-    scrape = generate_latest(registry).decode()
+    scrape = prometheus.generate_latest(metrics["registry"]).decode()
+    assert prometheus.generate_latest(prometheus.registry) == before
     samples = [sample for family in text_string_to_metric_families(scrape) for sample in family.samples]
     dashboard_file = Path(__file__).resolve().parents[2] / "deploy/grafana/dashboard.json"
     dashboard = json.loads(dashboard_file.read_text(encoding="utf-8"))
