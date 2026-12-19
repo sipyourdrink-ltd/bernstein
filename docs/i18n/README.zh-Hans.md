@@ -32,7 +32,7 @@
 Bernstein 是面向 AI 智能体的开源治理层。它运行在 policy as code 之上:你编写策略——谁可以做什么、什么需要审批、什么必须被记录——Bernstein 据此执行并生成可验证的记录。确定性调度器 - 协调环路中没有模型 - 并行运行智能体,用门禁把关它们的产出,并记录每一步,因此一次运行可以在事后离线验证,仅凭工件本身。CLI 编码智能体开箱即用(Claude Code, Codex, Gemini CLI),同一治理层管辖任何智能体工作负载:交付物可以是 diff、研究报告、数据集,或一份审计证据包。附带 air-gap 安装配置。Apache-2.0。
 
 ### 一览
-<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
+<!-- l10n: en="at a glance" hash="sha256:35daa966da44" -->
 
 你可以在本地运行调度器并保存运行记录。
 
@@ -45,6 +45,8 @@ Bernstein 是面向 AI 智能体的开源治理层。它运行在 policy as code
 完整列表见[能力页面](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md)；[功能矩阵](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md)是详尽的索引。
 
 任务服务器支持由操作员控制的持久化新任务领取门禁；请参阅[指南](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/claim-admission.md).
+
+任务 API 客户端在报告任务完成或失败时，可以[附上最初领取任务时获得的令牌](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/orchestration/worker-coordination.md#claim-tokens-for-terminal-reports)，防止延迟到达的报告更改后续的领取状态。
 
 角色适配器策略支持为未列出的角色设置可选的默认允许列表；请参阅[指南](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/role-adapter-policy.md)。
 

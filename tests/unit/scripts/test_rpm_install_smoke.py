@@ -50,6 +50,10 @@ while args[i].startswith("-"):
             offline = value == "none"
 command = args[i + 1:]
 if offline:
+    if command[0] == "bash" and env["FAIL_VERIFY"] == "1":
+        # Return the script Docker actually received along with the diagnostic.
+        print(sys.stdin.read(), file=sys.stderr)
+        sys.exit("synthetic version mismatch")
     print("4.1.1")
     sys.exit(0)
 if command[0] == "chown":
@@ -82,7 +86,7 @@ rpm() { printf 'bernstein-4.1.1\n'; }
 """
 
 
-def _run(tmp_path: Path, *, old_python: bool, fail_dnf_call: int = 0):
+def _run(tmp_path: Path, *, old_python: bool, fail_dnf_call: int = 0, fail_verify: bool = False):
     docker = tmp_path / "docker"
     docker.write_text(f"#!{sys.executable}\n" + _DOCKER, encoding="utf-8")
     docker.chmod(0o755)
@@ -95,6 +99,7 @@ def _run(tmp_path: Path, *, old_python: bool, fail_dnf_call: int = 0):
         "DNF_LOG": str(tmp_path / "dnf.jsonl"),
         "DOCKER_LOG": str(tmp_path / "docker.jsonl"),
         "FAIL_DNF_CALL": str(fail_dnf_call),
+        "FAIL_VERIFY": str(int(fail_verify)),
         "OLD_PYTHON": str(int(old_python)),
     }
     result = subprocess.run(
@@ -125,6 +130,16 @@ def test_download_policy_reaches_every_dnf_process(tmp_path: Path, old_python: b
     offline = [call for call in docker_calls if "--network" in call]
     assert len(offline) == 3
     assert all(call[call.index("--network") + 1] == "none" for call in offline)
+
+
+def test_offline_verifier_receives_literal_script_and_propagates_failure(tmp_path: Path) -> None:
+    result, _, docker_calls = _run(tmp_path, old_python=False, fail_verify=True)
+    assert result.returncode != 0
+    assert "synthetic version mismatch" in result.stdout
+    assert 'case "${VENV_BIN}" in' in result.stdout
+    assert '"${VENV_BIN}/python" - "${SMOKE_VERSION}"' in result.stdout
+    assert not any("--help" in call for call in docker_calls)
+    assert "OK - installed RPM" not in result.stdout
 
 
 @pytest.mark.parametrize("fail_dnf_call", [1, 2, 3, 4], ids=["bootstrap", "python312", "builddep", "install"])

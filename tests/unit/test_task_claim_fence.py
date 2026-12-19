@@ -20,12 +20,16 @@ from bernstein.core.tasks.lifecycle import ClaimFenceError
 from bernstein.core.tasks.task_store_core import TaskStore
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from fastapi import FastAPI
+    from httpx import Response
 
     from bernstein.core.tasks.contracts import ContractViolation
     from bernstein.core.tasks.models import Task
+
+    type Grant = tuple[TestClient, str, str]
 
 
 _TASK = {
@@ -36,6 +40,14 @@ _TASK = {
     "scope": "small",
     "complexity": "low",
     "estimated_minutes": 5,
+}
+
+
+_REFUSAL = {
+    "contract": "worker-completion/v1",
+    "kind": "blocked_on_dependency",
+    "detail": "upstream service unreachable from the sandbox",
+    "blocking_dep": "svc-network",
 }
 
 
@@ -62,6 +74,24 @@ def _claim(client: TestClient, task_id: str, *, node: str = "node-a") -> str:
     token = resp.json().get("claim_token")
     assert isinstance(token, str) and token, f"claim grant carried no claim_token: {resp.json()}"
     return token
+
+
+@pytest.fixture
+def grant(tmp_path: Path) -> Iterator[Grant]:
+    """Create one fresh task and let node-a claim it for the test."""
+    with _client(tmp_path) as client:
+        task_id = _new_task(client)
+        yield client, task_id, _claim(client, task_id)
+
+
+def _complete(client: TestClient, task_id: str, token: str, summary: str) -> None:
+    resp = client.post(f"/tasks/{task_id}/complete", json={"result_summary": summary, "claim_token": token})
+    assert resp.status_code == 200, resp.text
+
+
+def _assert_superseded(resp: Response) -> None:
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["error"] == "claim_superseded"
 
 
 def _status(client: TestClient, task_id: str) -> str:
@@ -111,21 +141,19 @@ class TestClaimTokenIsIssued:
             await restored.fail(task.id, "late", claim_token=current)
         assert (await restored.fail(done.id, "correction", claim_token=token)).status.value == "failed"
 
-    def test_grant_carries_a_token_and_reopening_clears_it(self, tmp_path: Path) -> None:
+    def test_grant_carries_a_token_and_reopening_clears_it(self, grant: Grant) -> None:
         """The token identifies one execution claim, not the task forever."""
-        with _client(tmp_path) as client:
-            task_id = _new_task(client)
-            first = _claim(client, task_id)
+        client, task_id, first = grant
 
-            # A task response reflects its current claim, which may change
-            # after a worker records the token from its own grant.
-            assert client.get(f"/tasks/{task_id}").json()["claim_token"] == first
+        # A task response reflects its current claim, which may change
+        # after a worker records the token from its own grant.
+        assert client.get(f"/tasks/{task_id}").json()["claim_token"] == first
 
-            assert client.post(f"/tasks/{task_id}/release", json={"reason": "retry me"}).status_code == 200
-            assert client.get(f"/tasks/{task_id}").json()["claim_token"] is None
+        assert client.post(f"/tasks/{task_id}/release", json={"reason": "retry me"}).status_code == 200
+        assert client.get(f"/tasks/{task_id}").json()["claim_token"] is None
 
-            second = _claim(client, task_id, node="node-b")
-            assert second != first, "a re-claim must mint a fresh execution claim identity"
+        second = _claim(client, task_id, node="node-b")
+        assert second != first, "a re-claim must mint a fresh execution claim identity"
 
 
 class TestStaleClaimIsRefused:
@@ -152,226 +180,148 @@ class TestStaleClaimIsRefused:
         assert task.to_dict() == before
 
     def test_reclaim_during_contract_validation_leaves_the_new_claim_intact(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, grant: Grant, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        with _client(tmp_path) as client:
-            task_id = _new_task(client)
-            token = _claim(client, task_id)
-            store: TaskStore = cast("FastAPI", client.app).state.store
-            fail_invalid = store.fail_contract_violation
+        client, task_id, token = grant
+        store: TaskStore = cast("FastAPI", client.app).state.store
+        fail_invalid = store.fail_contract_violation
 
-            async def reclaim_then_fail(task_id: str, violation: ContractViolation, **kwargs: str | None) -> Task:
-                await store.release(task_id)
-                await store.claim_by_id(task_id, claimed_by_session="node-b")
-                return await fail_invalid(task_id, violation, **kwargs)
+        async def reclaim_then_fail(task_id: str, violation: ContractViolation, **kwargs: str | None) -> Task:
+            await store.release(task_id)
+            await store.claim_by_id(task_id, claimed_by_session="node-b")
+            return await fail_invalid(task_id, violation, **kwargs)
 
-            monkeypatch.setattr(store, "fail_contract_violation", reclaim_then_fail)
-            resp = client.post(f"/tasks/{task_id}/complete", json={"payload": {}, "claim_token": token})
-            assert resp.status_code == 409, resp.text
-            assert resp.json()["detail"]["error"] == "claim_superseded"
-            task = store.get_task(task_id)
-            assert task is not None and task.status.value == "claimed"
-            assert task.claimed_by_session == "node-b" and task.claim_token != token
-            assert "contract_validation" not in task.metadata
+        monkeypatch.setattr(store, "fail_contract_violation", reclaim_then_fail)
+        resp = client.post(f"/tasks/{task_id}/complete", json={"payload": {}, "claim_token": token})
+        _assert_superseded(resp)
+        task = store.get_task(task_id)
+        assert task is not None and task.status.value == "claimed"
+        assert task.claimed_by_session == "node-b" and task.claim_token != token
+        assert "contract_validation" not in task.metadata
 
-    def test_stale_completion_cannot_land_on_a_newer_claim(self, tmp_path: Path) -> None:
-        with _client(tmp_path) as client:
-            task_id = _new_task(client)
-            stale_token = _claim(client, task_id, node="node-a")
+    def test_stale_completion_cannot_land_on_a_newer_claim(self, grant: Grant) -> None:
+        client, task_id, stale_token = grant
 
-            # node-a's claim is released (unregister / reaper) and node-b takes over.
-            assert client.post(f"/tasks/{task_id}/release", json={"reason": "node-a left"}).status_code == 200
-            fresh_token = _claim(client, task_id, node="node-b")
-            assert fresh_token != stale_token
+        # node-a's claim is released (unregister / reaper) and node-b takes over.
+        assert client.post(f"/tasks/{task_id}/release", json={"reason": "node-a left"}).status_code == 200
+        fresh_token = _claim(client, task_id, node="node-b")
+        assert fresh_token != stale_token
 
-            resp = client.post(
-                f"/tasks/{task_id}/complete",
-                json={"result_summary": "replayed from a dead claim", "claim_token": stale_token},
-            )
-            assert resp.status_code == 409, resp.text
-            assert resp.json()["detail"]["error"] == "claim_superseded"
-            # The newer claim is untouched: still node-b's, still in flight.
-            assert _status(client, task_id) == "claimed"
-            assert client.get(f"/tasks/{task_id}").json()["claim_token"] == fresh_token
+        resp = client.post(
+            f"/tasks/{task_id}/complete",
+            json={"result_summary": "replayed from a dead claim", "claim_token": stale_token},
+        )
+        _assert_superseded(resp)
+        # The newer claim is untouched: still node-b's, still in flight.
+        assert _status(client, task_id) == "claimed"
+        assert client.get(f"/tasks/{task_id}").json()["claim_token"] == fresh_token
 
-    def test_stale_failure_cannot_flip_a_done_task_completed_by_a_newer_claim(self, tmp_path: Path) -> None:
-        """F2's dangerous half: a *stale* failure must not overwrite DONE."""
-        with _client(tmp_path) as client:
-            task_id = _new_task(client)
-            stale_token = _claim(client, task_id, node="node-a")
+    def test_stale_failure_cannot_flip_a_done_task_completed_by_a_newer_claim(self, grant: Grant) -> None:
+        """An earlier worker cannot overwrite a newer completion."""
+        client, task_id, stale_token = grant
 
-            assert client.post(f"/tasks/{task_id}/release", json={"reason": "node-a left"}).status_code == 200
-            fresh_token = _claim(client, task_id, node="node-b")
-            done = client.post(
-                f"/tasks/{task_id}/complete",
-                json={"result_summary": "node-b shipped it", "claim_token": fresh_token},
-            )
-            assert done.status_code == 200, done.text
-            assert _status(client, task_id) == "done"
+        assert client.post(f"/tasks/{task_id}/release", json={"reason": "node-a left"}).status_code == 200
+        fresh_token = _claim(client, task_id, node="node-b")
+        _complete(client, task_id, fresh_token, "node-b shipped it")
+        assert _status(client, task_id) == "done"
 
-            resp = client.post(f"/tasks/{task_id}/fail", json={"reason": "node-a died", "claim_token": stale_token})
-            assert resp.status_code == 409, resp.text
-            assert resp.json()["detail"]["error"] == "claim_superseded"
-            assert _status(client, task_id) == "done", "a stale report must not rewrite a newer outcome"
+        resp = client.post(f"/tasks/{task_id}/fail", json={"reason": "node-a died", "claim_token": stale_token})
+        _assert_superseded(resp)
+        assert _status(client, task_id) == "done", "a stale report must not rewrite a newer outcome"
 
-    def test_fenced_report_does_not_auto_claim_a_reopened_task(self, tmp_path: Path) -> None:
-        """The auto-claim-on-OPEN convenience must not adopt a dead claim.
+    def test_fenced_report_does_not_auto_claim_a_reopened_task(self, grant: Grant) -> None:
+        """A delayed report cannot use automatic claiming to complete a reopened task."""
+        client, task_id, stale_token = grant
+        assert client.post(f"/tasks/{task_id}/release", json={"reason": "node-a left"}).status_code == 200
+        assert _status(client, task_id) == "open"
 
-        Without this, a replayed report would claim the reopened task itself and
-        then complete it, which is the exact path F1 opens.
-        """
-        with _client(tmp_path) as client:
-            task_id = _new_task(client)
-            stale_token = _claim(client, task_id, node="node-a")
-            assert client.post(f"/tasks/{task_id}/release", json={"reason": "node-a left"}).status_code == 200
-            assert _status(client, task_id) == "open"
+        resp = client.post(
+            f"/tasks/{task_id}/complete",
+            json={"result_summary": "replay after reopen", "claim_token": stale_token},
+        )
+        _assert_superseded(resp)
+        assert _status(client, task_id) == "open", "a stale report must not claim work it no longer owns"
 
-            resp = client.post(
-                f"/tasks/{task_id}/complete",
-                json={"result_summary": "replay after reopen", "claim_token": stale_token},
-            )
-            assert resp.status_code == 409, resp.text
-            assert resp.json()["detail"]["error"] == "claim_superseded"
-            assert _status(client, task_id) == "open", "a stale report must not claim work it no longer owns"
-
-    def test_fence_is_enforced_even_after_the_task_is_reopened(self, tmp_path: Path) -> None:
+    def test_fence_is_enforced_even_after_the_task_is_reopened(self, grant: Grant) -> None:
         """A janitor reopen retires the fence: the old execution is over."""
-        with _client(tmp_path) as client:
-            task_id = _new_task(client)
-            token = _claim(client, task_id)
-            assert (
-                client.post(
-                    f"/tasks/{task_id}/complete", json={"result_summary": "done", "claim_token": token}
-                ).status_code
-                == 200
-            )
-            assert client.post(f"/tasks/{task_id}/reopen", json={"reason": "janitor: diff empty"}).status_code == 200
+        client, task_id, token = grant
+        _complete(client, task_id, token, "done")
+        assert client.post(f"/tasks/{task_id}/reopen", json={"reason": "janitor: diff empty"}).status_code == 200
 
-            resp = client.post(f"/tasks/{task_id}/fail", json={"reason": "late", "claim_token": token})
-            assert resp.status_code == 409, resp.text
-            assert resp.json()["detail"]["error"] == "claim_superseded"
-            assert _status(client, task_id) == "open"
+        resp = client.post(f"/tasks/{task_id}/fail", json={"reason": "late", "claim_token": token})
+        _assert_superseded(resp)
+        assert _status(client, task_id) == "open"
 
 
 class TestSameClaimCorrectionIsAccepted:
     """The half that must keep working: a late failure from the live claim."""
 
-    def test_invalid_completion_from_current_grant_still_fails_task(self, tmp_path: Path) -> None:
-        with _client(tmp_path) as client:
-            task_id = _new_task(client)
-            token = _claim(client, task_id)
-            resp = client.post(f"/tasks/{task_id}/complete", json={"payload": {}, "claim_token": token})
-            assert resp.status_code == 422, resp.text
-            assert resp.json()["detail"]["error"] == "contract_violation"
-            assert _status(client, task_id) == "failed"
+    def test_invalid_completion_from_current_grant_still_fails_task(self, grant: Grant) -> None:
+        client, task_id, token = grant
+        resp = client.post(f"/tasks/{task_id}/complete", json={"payload": {}, "claim_token": token})
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["detail"]["error"] == "contract_violation"
+        assert _status(client, task_id) == "failed"
 
-    def test_late_failure_from_the_same_claim_still_lands(self, tmp_path: Path) -> None:
-        """DONE -> FAILED is preserved where the reporter holds the live claim.
+    def test_late_failure_from_the_same_claim_still_lands(self, grant: Grant) -> None:
+        """The current worker can correct DONE to FAILED if its wrapper dies after reporting success."""
+        client, task_id, token = grant
+        _complete(client, task_id, token, "agent self-reported")
 
-        This is the case the design must not break: the agent completed its own
-        task over HTTP, then the wrapper process died. The node that still owns
-        the claim is authorized to correct DONE to FAILED.
+        resp = client.post(
+            f"/tasks/{task_id}/fail",
+            json={"reason": "agent wrapper exited 71 after self-completing", "claim_token": token},
+        )
+        assert resp.status_code == 200, resp.text
+        assert _status(client, task_id) == "failed"
+
+    def test_a_refusal_after_done_is_refused_by_the_table_not_the_fence(self, grant: Grant) -> None:
+        """Only CLAIMED and IN_PROGRESS allow a refusal.
+
+        The transition table rejects DONE to REFUSED. Returning claim_superseded
+        here would wrongly tell the current worker it had lost its claim.
         """
-        with _client(tmp_path) as client:
-            task_id = _new_task(client)
-            token = _claim(client, task_id)
-            done = client.post(
-                f"/tasks/{task_id}/complete", json={"result_summary": "agent self-reported", "claim_token": token}
-            )
-            assert done.status_code == 200, done.text
+        client, task_id, token = grant
+        _complete(client, task_id, token, "agent self-reported")
 
-            resp = client.post(
-                f"/tasks/{task_id}/fail",
-                json={"reason": "agent wrapper exited 71 after self-completing", "claim_token": token},
-            )
-            assert resp.status_code == 200, resp.text
-            assert _status(client, task_id) == "failed"
+        resp = client.post(f"/tasks/{task_id}/complete", json={"payload": _REFUSAL, "claim_token": token})
+        assert resp.status_code == 409, resp.text
+        detail = resp.json()["detail"]
+        assert not (isinstance(detail, dict) and detail.get("error") == "claim_superseded"), (
+            f"a legal-claim report must not be told its claim is dead: {detail}"
+        )
+        assert _status(client, task_id) == "done"
 
-    def test_a_refusal_after_done_is_refused_by_the_table_not_the_fence(self, tmp_path: Path) -> None:
-        """The fence must not be the thing that blocks a legal-looking correction.
-
-        DONE -> REFUSED is not in the transition table (only CLAIMED/IN_PROGRESS
-        may refuse), so a live claim cannot turn its own completion into a
-        refusal. What matters here is *which* refusal the caller gets: a
-        ``claim_superseded`` answer would tell the worker its claim is dead and
-        send it hunting for a cause that does not exist. The transition table
-        answers instead, and the distinction is asserted so the two mechanisms
-        cannot be quietly conflated later.
-        """
-        with _client(tmp_path) as client:
-            task_id = _new_task(client)
-            token = _claim(client, task_id)
-            assert (
-                client.post(
-                    f"/tasks/{task_id}/complete", json={"result_summary": "agent self-reported", "claim_token": token}
-                ).status_code
-                == 200
-            )
-
-            resp = client.post(
-                f"/tasks/{task_id}/complete",
-                json={
-                    "payload": {
-                        "contract": "worker-completion/v1",
-                        "kind": "blocked_on_dependency",
-                        "detail": "upstream service unreachable from the sandbox",
-                        "blocking_dep": "svc-network",
-                    },
-                    "claim_token": token,
-                },
-            )
-            assert resp.status_code == 409, resp.text
-            detail = resp.json()["detail"]
-            assert not (isinstance(detail, dict) and detail.get("error") == "claim_superseded"), (
-                f"a legal-claim report must not be told its claim is dead: {detail}"
-            )
-            assert _status(client, task_id) == "done"
-
-    def test_a_live_claim_can_still_refuse_before_completing(self, tmp_path: Path) -> None:
+    def test_a_live_claim_can_still_refuse_before_completing(self, grant: Grant) -> None:
         """Fencing must not disturb the refusal path for its current holder."""
-        with _client(tmp_path) as client:
-            task_id = _new_task(client)
-            token = _claim(client, task_id)
+        client, task_id, token = grant
 
-            resp = client.post(
-                f"/tasks/{task_id}/complete",
-                json={
-                    "payload": {
-                        "contract": "worker-completion/v1",
-                        "kind": "blocked_on_dependency",
-                        "detail": "upstream service unreachable from the sandbox",
-                        "blocking_dep": "svc-network",
-                    },
-                    "claim_token": token,
-                },
-            )
-            assert resp.status_code == 200, resp.text
-            assert _status(client, task_id) == "refused"
+        resp = client.post(f"/tasks/{task_id}/complete", json={"payload": _REFUSAL, "claim_token": token})
+        assert resp.status_code == 200, resp.text
+        assert _status(client, task_id) == "refused"
 
 
 class TestRequeueRetiresAClaim:
     """Batch retry and the dependency cascade bypass the normal release path."""
 
-    def test_a_replayed_failure_cannot_land_on_a_batch_retried_task(self, tmp_path: Path) -> None:
-        with _client(tmp_path) as client:
-            task_id = _new_task(client)
-            token = _claim(client, task_id)
+    def test_a_replayed_failure_cannot_land_on_a_batch_retried_task(self, grant: Grant) -> None:
+        client, task_id, token = grant
 
-            # A worker receiving no acknowledgement may retry this report.
-            failed = client.post(f"/tasks/{task_id}/fail", json={"reason": "agent exited 71", "claim_token": token})
-            assert failed.status_code == 200, failed.text
-            assert _status(client, task_id) == "failed"
+        # A worker receiving no acknowledgement may retry this report.
+        failed = client.post(f"/tasks/{task_id}/fail", json={"reason": "agent exited 71", "claim_token": token})
+        assert failed.status_code == 200, failed.text
+        assert _status(client, task_id) == "failed"
 
-            # An operator (or the janitor) retries it back into the pool.
-            resp = client.post("/tasks/batch-ops", json={"ids": [task_id], "action": "retry"})
-            assert resp.status_code == 200, resp.text
-            assert _status(client, task_id) == "open"
-            assert client.get(f"/tasks/{task_id}").json()["claim_token"] is None
+        # An operator (or the janitor) retries it back into the pool.
+        resp = client.post("/tasks/batch-ops", json={"ids": [task_id], "action": "retry"})
+        assert resp.status_code == 200, resp.text
+        assert _status(client, task_id) == "open"
+        assert client.get(f"/tasks/{task_id}").json()["claim_token"] is None
 
-            replay = client.post(f"/tasks/{task_id}/fail", json={"reason": "agent exited 71", "claim_token": token})
-            assert replay.status_code == 409, f"a spent claim must not re-fail a requeued task: {replay.text}"
-            assert replay.json()["detail"]["error"] == "claim_superseded"
-            assert _status(client, task_id) == "open", "the retried task must stay queued for whoever picks it up next"
+        replay = client.post(f"/tasks/{task_id}/fail", json={"reason": "agent exited 71", "claim_token": token})
+        assert replay.status_code == 409, f"a spent claim must not re-fail a requeued task: {replay.text}"
+        assert replay.json()["detail"]["error"] == "claim_superseded"
+        assert _status(client, task_id) == "open", "the retried task must stay queued for whoever picks it up next"
 
     def test_a_replayed_failure_cannot_land_on_a_task_unblocked_by_its_dependency(self, tmp_path: Path) -> None:
         """The unblock cascade is the same hole reached from the other direction."""
@@ -443,20 +393,13 @@ class TestUnfencedClientsStayAccepted:
             assert _status(client, task_id) == "done"
 
     @pytest.mark.parametrize("wrong_token", ["0" * 32, "ø", ""])
-    def test_a_supplied_but_bogus_token_is_refused_not_ignored(self, tmp_path: Path, wrong_token: str) -> None:
-        """Sending a wrong token is not the same as sending none.
+    def test_a_supplied_but_bogus_token_is_refused_not_ignored(self, grant: Grant, wrong_token: str) -> None:
+        """A malformed token must never downgrade a report to the legacy path."""
+        client, task_id, _ = grant
 
-        Otherwise a truncated or mixed-up token would silently downgrade to the
-        unfenced path, which is exactly the hole the fence exists to close.
-        """
-        with _client(tmp_path) as client:
-            task_id = _new_task(client)
-            _claim(client, task_id, node="node-a")
-
-            resp = client.post(
-                f"/tasks/{task_id}/complete",
-                json={"result_summary": "forged", "claim_token": wrong_token},
-            )
-            assert resp.status_code == 409, resp.text
-            assert resp.json()["detail"]["error"] == "claim_superseded"
-            assert _status(client, task_id) == "claimed"
+        resp = client.post(
+            f"/tasks/{task_id}/complete",
+            json={"result_summary": "forged", "claim_token": wrong_token},
+        )
+        _assert_superseded(resp)
+        assert _status(client, task_id) == "claimed"

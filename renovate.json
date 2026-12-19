@@ -4,7 +4,27 @@
     "config:recommended"
   ],
   "minimumReleaseAge": "7 days",
+  "regex": {
+    "includePaths": [
+      ".github/workflows/trufflehog.yml",
+      "tests/contract/contracts/claude.yaml",
+      "tests/contract/contracts/charm.yaml"
+    ],
+    "ignorePaths": []
+  },
   "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track the Claude and Crush npm install pins alongside the CLI manifest. The recommended preset ignores tests, so include only these two contract files here.",
+      "managerFilePatterns": [
+        "/^tests/contract/contracts/(?:claude|charm)\\.yaml$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\r?\\n)install:\\r?\\n  method: npm\\r?\\n  spec: \"(?<depName>@(?:anthropic-ai/claude-code|charmland/crush))@(?<currentValue>\\d+\\.\\d+\\.\\d+)\""
+      ],
+      "datasourceTemplate": "npm",
+      "versioningTemplate": "npm"
+    },
     {
       "customType": "regex",
       "description": "Track the trufflehog scanner image. The github-actions manager only reads 'uses:' lines, but that action is a wrapper that runs 'ghcr.io/trufflesecurity/trufflehog:${version}'; without this the pinned scanner would silently go stale.",
@@ -17,6 +37,17 @@
     }
   ],
   "packageRules": [
+    {
+      "description": "Wait for both the manifest and contract updates on each CLI's own npm branch.",
+      "matchDatasources": ["npm"],
+      "matchPackageNames": ["@anthropic-ai/claude-code", "@charmland/crush"],
+      "matchFileNames": [
+        ".github/adapter-clis/package.json",
+        "tests/contract/contracts/claude.yaml",
+        "tests/contract/contracts/charm.yaml"
+      ],
+      "minimumGroupSize": 2
+    },
     {
       "description": "trufflehog releases the action wrapper and the scanner image from one repository, and tests/unit/test_trufflehog_workflow_yaml.py requires the workflow to name the same release for both. Group them so a bump lands as one pull request rather than two that each fail that check.",
       "groupName": "trufflehog",
