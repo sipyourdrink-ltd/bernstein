@@ -222,11 +222,11 @@ REST로 하위 작업을 만들 때 [`idempotency_key`](https://github.com/sipyo
 같은 프로세스 안에서 실행되는 워커가 스스로 종료되면 모델 호출 원장은 워커의 성공 또는 실패 여부를 기록하고 확보할 수 있는 로그의 끝부분을 보관합니다. [모델 호출 기록 확인](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### 일상적인 명령
-<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
+<!-- l10n: en="everyday commands" hash="sha256:2186c7874f96" -->
 
 ```bash
 cd your-project
-bernstein init                    # creates .sdd/ workspace, bernstein.yaml + templates/
+bernstein init                    # set goal in bernstein.yaml unless using --from-plan
 bernstein -g "Add rate limiting"  # agents spawn, work in parallel, verify, exit
 bernstein live                    # watch progress in the TUI dashboard
 bernstein run plan.yaml           # multi-stage plan: skip LLM planning, execute directly

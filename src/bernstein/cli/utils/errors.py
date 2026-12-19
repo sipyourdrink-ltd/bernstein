@@ -149,8 +149,8 @@ def seed_parse_error(exc: Exception) -> BernsteinError:
     msg = str(exc)
     if "goal" in msg.lower():
         fix = (
-            'Set a non-empty `goal: "..."` in bernstein.yaml '
-            '(or pass `bernstein -g "..."`, or run `bernstein demo` with no API key)'
+            'Set a non-empty `goal: "..."` in the selected seed. Only `--from-plan` accepts an omitted goal. '
+            "Try `bernstein demo` with no API key."
         )
     else:
         fix = "Check bernstein.yaml syntax; see 'bernstein help-all' for format"

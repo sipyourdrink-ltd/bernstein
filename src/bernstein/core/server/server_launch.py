@@ -22,11 +22,12 @@ from bernstein.core.router import TierAwareRouter, load_providers_from_yaml
 from bernstein.core.runtime_state import rotate_log_file
 from bernstein.core.seed import SeedConfig, seed_to_initial_task
 from bernstein.core.server.orphan_watchdog import configure_orphan_watchdog
-from bernstein.core.server.seed_selection import _apply_selected_seed
+from bernstein.core.server.seed_selection import apply_selected_seed
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from bernstein.core.config.seed_config import SeedOverrides
     from bernstein.core.protocols.cluster.cluster_tls import TLSConfig
 
 logger = logging.getLogger(__name__)
@@ -343,7 +344,7 @@ def _start_server(
     from bernstein.core.server.dashboard_tokens import is_loopback_host
 
     env = os.environ.copy()
-    _apply_selected_seed(env, seed_path)
+    apply_selected_seed(env, seed_path)
     if cluster_enabled:
         env["BERNSTEIN_CLUSTER_ENABLED"] = "1"
     env["BERNSTEIN_BIND_HOST"] = bind_host
@@ -556,7 +557,7 @@ def _inject_worker_task(
 def _start_spawner(
     workdir: Path,
     port: int,
-    cells: int = 1,
+    cells: int | None = None,
     server_url: str | None = None,
     auth_token: str | None = None,
     cluster_enabled: bool = False,
@@ -564,6 +565,7 @@ def _start_spawner(
     adapter: str | None = None,
     model: str | None = None,
     seed_path: Path | None = None,
+    seed_overrides: SeedOverrides | None = None,
 ) -> int:
     """Launch the spawner process in the background.
 
@@ -608,8 +610,10 @@ def _start_spawner(
         env["BERNSTEIN_ADAPTER"] = adapter
     if model:
         env["BERNSTEIN_MODEL"] = model
+    seed = apply_selected_seed(env, seed_path, seed_overrides)
+    if cells is None:
+        cells = seed.cells if seed else 1
     if seed_path:
-        env["BERNSTEIN_SEED_PATH"] = str(seed_path)
         logger.info("_start_spawner: propagating seed_path=%s via BERNSTEIN_SEED_PATH + --seed-path", seed_path)
 
     argv = [

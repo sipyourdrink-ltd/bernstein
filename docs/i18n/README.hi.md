@@ -222,11 +222,11 @@ REST से उपकार्य बनाते समय [`idempotency_key`](
 उसी प्रोसेस में चल रहा कोई वर्कर जब अपने आप समाप्त होता है, तो मॉडल कॉल का रजिस्टर दर्ज करता है कि वह सफल हुआ या विफल, और उसके लॉग का उपलब्ध अंतिम हिस्सा सहेजता है। [मॉडल कॉल का रिकॉर्ड देखें](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring)।
 
 ### रोज़मर्रा के कमांड
-<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
+<!-- l10n: en="everyday commands" hash="sha256:2186c7874f96" -->
 
 ```bash
 cd your-project
-bernstein init                    # creates .sdd/ workspace, bernstein.yaml + templates/
+bernstein init                    # set goal in bernstein.yaml unless using --from-plan
 bernstein -g "Add rate limiting"  # agents spawn, work in parallel, verify, exit
 bernstein live                    # watch progress in the TUI dashboard
 bernstein run plan.yaml           # multi-stage plan: skip LLM planning, execute directly

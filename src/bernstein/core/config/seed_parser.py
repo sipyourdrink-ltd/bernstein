@@ -39,6 +39,7 @@ from bernstein.core.config.seed_config import (
     RateLimitConfig,
     SeedConfig,
     SeedError,
+    SeedOverrides,
     SessionConfig,
     StorageConfig,
     WebhookConfig,
@@ -47,7 +48,10 @@ from bernstein.core.config.visual_config import parse_visual_config
 from bernstein.core.formal_verification import FormalProperty, FormalVerificationConfig
 from bernstein.core.gate_runner import VALID_GATE_NAMES, GatePipelineStep, normalize_gate_condition
 from bernstein.core.key_rotation import KeyRotationConfig, _parse_interval
-from bernstein.core.models import (
+from bernstein.core.quality_gates import BenchmarkConfig, IntentVerificationConfig, QualityGatesConfig
+from bernstein.core.sandbox import parse_docker_sandbox
+from bernstein.core.secrets import SecretsConfig
+from bernstein.core.tasks.models import (
     BatchConfig,
     BridgeConfigSet,
     ClusterConfig,
@@ -57,9 +61,6 @@ from bernstein.core.models import (
     SmtpConfig,
     TestAgentConfig,
 )
-from bernstein.core.quality_gates import BenchmarkConfig, IntentVerificationConfig, QualityGatesConfig
-from bernstein.core.sandbox import parse_docker_sandbox
-from bernstein.core.secrets import SecretsConfig
 from bernstein.core.tenanting import TenantConfig
 from bernstein.core.workspace import Workspace
 from bernstein.core.worktree import WorktreeSetupConfig
@@ -2300,7 +2301,7 @@ def _parse_cli(data: dict[str, object]) -> str:
 
 def _parse_max_agents(data: dict[str, object]) -> int:
     max_agents_raw: object = data.get("max_agents", 6)
-    if not isinstance(max_agents_raw, int) or max_agents_raw < 1:
+    if type(max_agents_raw) is not int or max_agents_raw < 1:
         raise SeedError(f"max_agents must be a positive integer, got: {max_agents_raw!r}")
     return max_agents_raw
 
@@ -2554,7 +2555,43 @@ def parse_seed(path: Path) -> SeedConfig:
     Raises:
         SeedError: If the file is missing, unreadable, or has invalid content.
     """
+    overrides = SeedOverrides.for_child(path, os.environ)
+    if overrides is not None:
+        return overrides.apply(parse_launch_seed(path, from_plan=overrides.from_plan))
     return _parse_seed(path, apply_tuning=True)
+
+
+def parse_launch_seed(path: Path, *, from_plan: bool = False, apply_tuning: bool = True) -> SeedConfig:
+    """Validate the underlying policy before overrides, with value-free errors."""
+    try:
+        if not path.is_file():
+            raise OSError
+        return _parse_seed(path, apply_tuning=apply_tuning, from_plan=from_plan)
+    except (SeedError, OSError, UnicodeError) as exc:
+        # YAML errors include source lines. Never echo them, values from parser
+        # messages or arbitrary user-controlled keys in CLI or restart logs.
+        message = str(exc)
+        if isinstance(exc, OSError | UnicodeError) or message.startswith(("Cannot read", "Seed file not found")):
+            field = "read error"
+        elif isinstance(exc.__cause__, UnicodeError):
+            field = "UTF-8"
+        elif message.startswith(("Invalid YAML", "Seed file must be a YAML")):
+            field = "YAML"
+            # PyYAML may point to the end of a broken value. Only return
+            # a known key from that line, never a snippet or parser message.
+            mark = getattr(exc.__cause__, "context_mark", None) or getattr(exc.__cause__, "problem_mark", None)
+            if mark and mark.buffer:
+                lines = mark.buffer.splitlines()
+                if mark.line < len(lines):
+                    key = lines[mark.line].partition(":")[0].strip()
+                    if key in _known_top_level_keys():
+                        field = f"YAML, {key}"
+        else:
+            known = _known_top_level_keys()
+            field = next((key for key in re.findall(r"[a-z_]+", message) if key in known), "configuration")
+        error = f"Cannot load selected seed: {path} ({field})"
+        logger.warning("%s", error)
+        raise SeedError(error) from None
 
 
 def validate_seed_syntax(path: Path) -> bool:
@@ -2614,14 +2651,16 @@ def _load_seed_mapping(path: Path, *, validate_layers: bool = True) -> dict[str,
     return data
 
 
-def _parse_seed(path: Path, *, apply_tuning: bool, mapping: dict[str, object] | None = None) -> SeedConfig:
+def _parse_seed(
+    path: Path, *, apply_tuning: bool, mapping: dict[str, object] | None = None, from_plan: bool = False
+) -> SeedConfig:
     """Share parsing with launch validation without rebinding parent tuning."""
     data = _load_seed_mapping(path) if mapping is None else mapping
-    _warn_unknown_top_level_keys(data)
-
     # --- Required fields ---
     goal: object = data.get("goal")
-    if not goal or not isinstance(goal, str):
+    if from_plan and "goal" not in data:
+        goal = ""  # The plan provides work. An explicitly invalid goal still fails.
+    elif not isinstance(goal, str) or not goal.strip():
         raise SeedError("Seed file must contain a non-empty 'goal' string.")
 
     # --- Optional fields ---
@@ -2690,7 +2729,7 @@ def _parse_seed(path: Path, *, apply_tuning: bool, mapping: dict[str, object] | 
     storage = _parse_storage(data.get("storage"))
 
     cells_raw: object = data.get("cells", 1)
-    if not isinstance(cells_raw, int) or cells_raw < 1:
+    if type(cells_raw) is not int or cells_raw < 1:
         raise SeedError(f"cells must be a positive integer, got: {cells_raw!r}")
 
     cluster = _parse_cluster(data.get("cluster"))
@@ -2747,6 +2786,7 @@ def _parse_seed(path: Path, *, apply_tuning: bool, mapping: dict[str, object] | 
     hash_profile = data.get("hash_profile", "py-json-v1")
     if hash_profile not in ("py-json-v1", "jcs-v2"):
         raise SeedError(f"unknown hash_profile {hash_profile!r}; expected 'py-json-v1' or 'jcs-v2'")
+    _warn_unknown_top_level_keys(data)
     if apply_tuning:
         _parse_tuning(data)
 
