@@ -19,7 +19,14 @@ every cross-tracker action recorded in the audit log.
 
 ## Configuration
 
-Add a `federation` block to `bernstein.yaml`:
+!!! warning "Planned surface"
+    No code reads a `federation` block from `bernstein.yaml` today. The seed
+    parser skips the key with `Ignoring unknown top-level key 'federation'`.
+    `FederationConfig.from_dict` in `core/orchestration/federation.py`
+    accepts the block below, but nothing calls it with the seed file's
+    contents yet (#7067).
+
+The planned `federation` block of `bernstein.yaml`:
 
 ```yaml
 federation:
