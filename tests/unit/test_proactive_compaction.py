@@ -78,7 +78,7 @@ def _make_orch(
     orch._workdir = tmp_path
     orch._client = MagicMock()
     orch._client.get.return_value = _ok_response({"id": "T-9", "description": description, "meta_messages": []})
-    orch._client.patch.return_value = _ok_response()
+    orch._client.patch.side_effect = lambda _url, *, json: _ok_response({"id": "T-9", **json})
     orch._plugin_manager = None
     orch._spend_ledger = None
     if fix_call is not None:
@@ -411,3 +411,47 @@ def test_journal_row_is_json(tmp_path: Path) -> None:
     bucket = agent_journal_dir(tmp_path / ".sdd", "sess-9") / "000000.jsonl"
     for line in bucket.read_text(encoding="utf-8").splitlines():
         assert json.loads(line)
+
+
+@pytest.mark.parametrize("ack", ["timeout", "missing", "wrong-description", "wrong-task"])
+def test_unconfirmed_patch_never_reports_compaction(tmp_path: Path, _quiet_metrics: MagicMock, ack: str) -> None:
+    orch = _make_orch(tmp_path)
+
+    def patch(_url: str, *, json: dict[str, Any]) -> MagicMock:
+        if ack == "timeout":
+            raise TimeoutError("no response")
+        if ack == "missing":
+            return _ok_response({})
+        if ack == "wrong-task":
+            return _ok_response({"id": "another", "description": json["description"]})
+        return _ok_response({"id": "T-9", "description": _PLAIN_DESCRIPTION})
+
+    orch._client.patch.side_effect = patch
+    applied = maybe_compact_proactively(orch, _make_session(), utilization_fraction=0.85)
+    chain = AuditChainStore(tmp_path / ".sdd" / "audit")
+    assert load_receipts(chain) == []
+    _quiet_metrics.record_compaction.assert_not_called()
+    assert not applied
+    assert not maybe_compact_proactively(orch, _make_session(), utilization_fraction=0.95)
+    assert orch._client.patch.call_count == 1
+
+
+def test_pressure_nudge_does_not_claim_the_server_changed_the_description(tmp_path: Path) -> None:
+    """The built-in PATCH route accepts meta_messages and ignores description."""
+    from fastapi.testclient import TestClient
+
+    from bernstein.core.server import create_app
+
+    orch = _make_orch(tmp_path)
+    client = TestClient(create_app(jsonl_path=tmp_path / "tasks.jsonl"), base_url="http://server")
+    parent = client.post("/tasks", json={"title": "parent", "role": "backend", "description": _PLAIN_DESCRIPTION})
+    assert parent.status_code == 201
+    pid = parent.json()["id"]
+    orch._client = client
+    applied = maybe_compact_proactively(orch, _make_session(pid), utilization_fraction=0.85)
+    stored = client.get(f"/tasks/{pid}").json()
+    assert stored["description"] == _PLAIN_DESCRIPTION
+    assert any(PROACTIVE_META_MARKER in line for line in stored["meta_messages"])
+    assert all("was compacted" not in line for line in stored["meta_messages"])
+    assert not applied
+    assert load_receipts(AuditChainStore(tmp_path / ".sdd" / "audit")) == []

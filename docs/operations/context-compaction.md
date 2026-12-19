@@ -3,11 +3,10 @@
 Long-running workers eventually fill their context window. The **reactive**
 lane only compacts *after* a worker has already crashed on an overflow, so
 a worker always pays one failure before recovery. The **proactive** lane
-compacts the task description - the mutable part of the prompt - when
-context pressure crosses a configured threshold, before any overflow can
-occur.
+proposes a shorter task description when context pressure crosses
+a configured threshold.
 
-Every applied compaction is validated by zero-LLM invariant checks and
+Every confirmed compaction is validated by zero-LLM invariant checks and
 recorded as an HMAC-chained receipt. `bernstein compaction log` is the
 operator surface over those receipts.
 
@@ -38,19 +37,23 @@ compaction:
 | `max_per_task` | `1` | Maximum proactive compaction attempts per task. |
 
 When a worker's context utilization crosses `threshold`, the task
-description is compacted, validated, receipted, and patched onto the task
-server.
+description is compacted and validated. The orchestrator sends a proposed
+summary and a pressure message. Only a PATCH response with the same
+task ID and proposed description qualifies for a compaction receipt.
+The built-in task server currently accepts pressure messages and leaves
+the description unchanged. A timeout leaves the update unconfirmed.
+Both cases count against the attempt limit.
 
 ## Invariants
 
 - **Validators gate the summary.** The compacted summary never reaches the
   worker unless every zero-LLM validator passes - code blocks and error
   text must survive. One fix-only retry is allowed, then the compaction
-  aborts. An aborted proactive compaction changes nothing.
+  aborts. A validation failure prevents the PATCH request.
 - **The reactive lane is the untouched fallback.** The proactive
   meta-message deliberately avoids the marker the reactive lane counts, so
   a proactive compaction never consumes the reactive retry budget.
-- **Every applied compaction is receipted:** a `compaction.receipt` event
+- **Every confirmed compaction is receipted.** The record includes a `compaction.receipt` event
   in the HMAC audit chain, a replay-journal step carrying the pre/post
   hashes, a zero-cost spend-ledger row, and a metric point.
 
