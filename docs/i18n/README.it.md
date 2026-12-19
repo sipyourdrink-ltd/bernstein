@@ -32,14 +32,14 @@
 Bernstein è il layer di governance open source per agenti IA. Funziona a policy as code: tu scrivi la policy - chi può fare cosa, cosa richiede approvazione, cosa va registrato - e Bernstein la applica e produce il registro verificabile. Uno scheduler deterministico - nessun modello nel loop di coordinamento - esegue gli agenti in parallelo, filtra ciò che producono con dei gate e registra ogni passo, così un run si può verificare a posteriori, offline, dai soli artefatti. Gli agenti CLI di codice funzionano subito (Claude Code, Codex, Gemini CLI), e lo stesso layer governa qualsiasi carico agentico: il deliverable può essere un diff, un report di ricerca, un dataset o un pacchetto di evidenze di audit. Profilo di installazione air-gap incluso. Apache-2.0.
 
 ### in sintesi
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 Puoi eseguire lo scheduler e tenere il registro in locale.
 
 - **Nessun LLM nel ciclo di coordinamento.** Lo scheduler Python usa il piano e lo stato delle attività per decidere quali sono pronte.
 - **Prove delle chiavi hardware.** I verificatori offline di custodia PIV e approvazione FIDO2 condividono il protocollo delle ricevute, con fiducia fissata e tempo esplicito. La custodia del token non aumenta i livelli di fiducia TRACE. [Prove delle chiavi hardware](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Verificabile a posteriori.** La verifica del replay segnala la prima discrepanza trovata nel registro. Imposta `BERNSTEIN_AUDIT=1` per registrare anche un log di audit concatenato tramite HMAC.
-- **Spazi di lavoro** Di norma, un gruppo con attività di programmazione riceve un worktree Git. Uno di soli artefatti riceve una directory sotto `.sdd/workspaces/`. Senza worktree le sessioni condividono il checkout. Vedi le [opzioni di isolamento](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Spazi di lavoro** Di norma, un gruppo con attività di programmazione riceve un worktree Git. Uno di soli artefatti riceve una directory sotto `.sdd/workspaces/`. Senza worktree le sessioni condividono il checkout. Vedi le [opzioni di isolamento](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). La copia di lavoro è separata, ma i comandi continuano a usare i permessi dell’host.
 - **Scelta degli adattatori** `bernstein adapters list` elenca 55 nomi selezionabili, incluso il wrapper `--prompt`.
 
 L'elenco completo è disponibile nella [pagina delle funzionalità](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); la [matrice delle caratteristiche](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) costituisce l'indice esaustivo.
@@ -132,7 +132,7 @@ Nell’esempio `assemble-pack` ha il ruolo `docs`. La fase `validate` ammette so
 I nuovi tentativi mantengono `dispatch_tier`; alla riapertura di un’attività è possibile scegliere esplicitamente il livello. Vedi il [contratto dei livelli di esecuzione](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen).
 
 ### installazione ed esecuzione
-<!-- l10n: en="install and run" hash="sha256:d301ca4317a6" -->
+<!-- l10n: en="install and run" hash="sha256:2606d7923489" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -145,7 +145,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json --public-key demo.p
 
 Esegui il lavoro da un ramo di lavoro. Bernstein integra le modifiche verificate nel ramo corrente e blocca le esecuzioni che potrebbero integrare modifiche nel ramo predefinito. Controlla le modifiche sul ramo di lavoro prima di aprire una pull request.
 
-pipx, pip, brew, dnf, npm e Docker sono trattati nella [guida all'installazione](https://docs.bernstein.run/en/latest/getting-started/install/); la wheelhouse per ambienti isolati dispone della propria [guida air-gap](https://docs.bernstein.run/en/latest/installation/air-gap/).
+pipx, pip, brew, dnf, npm e Docker sono trattati nella [guida all'installazione](https://docs.bernstein.run/en/latest/getting-started/install/); la wheelhouse per ambienti isolati dispone della propria [guida air-gap](https://docs.bernstein.run/en/latest/installation/air-gap/). Controlli operativi: `doctor --json`, `worktrees list --no-size`, `worktrees sweep`, [doctor](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/doctor.md), [worktrees](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/worktrees.md#task-terminal-lane-sweep), [quarantine](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/declaration-quarantine.md).
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
@@ -204,7 +204,7 @@ Usa `bernstein govern audit --format json` o `--format sarif` per risultati legg
 `self-conformance-bench-v1` misura cinque prove di manomissione del pacchetto dei risultati, con controlli firmati e riproduzione offline; consulta la [guida](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### come funziona
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 Ogni obiettivo attraversa quattro fasi:
 
@@ -213,6 +213,8 @@ Ogni obiettivo attraversa quattro fasi:
 3. **Verifica (Verify)**. Il verificatore controlla le condizioni configurate, come test superati o file richiesti.
 4. **Unione (Merge)**. Le modifiche possono entrare nel ramo di destinazione dopo i controlli di merge. La politica dei tentativi gestisce gli errori.
 
+Quando crei una sottoattività tramite REST, invia [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split). Se la risposta va persa, riprova con lo stesso valore.
+
 Perché lo scheduler è in puro Python e quali sono i compromessi adottati: [perché deterministico](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
 Il controllo `can_spawn()` del modulo di monitoraggio dei costi restituisce `False` quando la spesa cumulativa dopo la rettifica raggiunge o supera la soglia di arresto configurata per il budget, anche se non sono stati segnalati nuovi token. Dopo un riavvio, i soli conteggi dei token salvati non consentono di ricostruire il costo cumulativo esatto comunicato in precedenza per una determinata combinazione di agente, attività e modello.
@@ -220,7 +222,7 @@ Il controllo `can_spawn()` del modulo di monitoraggio dei costi restituisce `Fal
 Quando un worker in esecuzione nello stesso processo termina da solo, il registro delle chiamate al modello ne annota il successo o il fallimento e conserva la parte finale disponibile del log. [Consultare la registrazione di una chiamata al modello](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### comandi quotidiani
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:fca193bdb072" -->
 
 ```bash
 cd your-project
@@ -233,7 +235,7 @@ bernstein stop                    # graceful shutdown with drain
 
 Se un’attività di un’esecuzione SSH scollegata termina con un codice di uscita diverso da zero, sia l’attività sia l’esecuzione falliscono. La ricevuta dell’attività registra il codice di uscita e le attività successive restano in attesa.
 
-L'intera interfaccia operatore (automazione PR, pianificazioni, bridge di chat, demone autofix) è descritta in [comandi operatore](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md).
+L'intera interfaccia operatore (automazione PR, pianificazioni, bridge di chat, demone autofix) è descritta in [comandi operatore](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md). [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) avvisa se un altro ID gestito ha le stesse impostazioni di avvio e la stessa versione.
 
 `bernstein workflow` esegue DAG dichiarativi in YAML composti da nodi agent, command e loop - con supporto alla ripresa per le esecuzioni interrotte:
 
@@ -260,7 +262,7 @@ Combina modelli locali e cloud nella stessa esecuzione. `bernstein integrations 
 Con Codex, usa `--model` per scegliere un modello disponibile per il tuo account. Al termine di un'attività di Codex, Bernstein può recuperare il conteggio dei token dal registro della sessione.
 
 ### oltre la pagina principale
-<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 Tutte le informazioni approfondite sono disponibili sul [sito della documentazione](https://docs.bernstein.run/):
 
@@ -273,10 +275,12 @@ Tutte le informazioni approfondite sono disponibili sul [sito della documentazio
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | DAG dichiarativi in YAML composti da nodi agent / command / loop |
 | [web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | dashboard web basata sulla stessa API impiegata dalla TUI (creare ed esaminare le attività) |
 | [stato dei nodi del cluster](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | I nodi sospendono l’acquisizione di nuovi compiti quando lo spazio libero su disco, l’uso della memoria o la latenza di rete escono dai limiti configurati. |
+| [Prometheus e Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | Raccogli le metriche da `/metrics` e importa una dashboard che mostri il numero di attività elaborate al minuto, gli agenti attivi, la lunghezza della coda e i costi. |
 | [datasources](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | ricevute di query in sola lettura e driver che collega ciascun risultato allo snapshot dello schema corrispondente |
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | indirizza i ruoli a definizioni di agenti esterne ai template inclusi: directory generiche YAML/SKILL.md o alberature di plugin Claude Code |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, fuzzing, irrobustimento |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | funzionamento interno del sistema |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | registra il risparmio della compattazione proattiva solo dopo che il server delle attività conferma la nuova descrizione |
 | [Menzioni raccolte](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Cataloghi, newsletter e citazioni |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | interfaccia per attività A2A 1.0 ad attivazione facoltativa, compatibile con 0.3 |
 

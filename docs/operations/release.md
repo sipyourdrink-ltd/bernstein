@@ -217,6 +217,16 @@ scripts/rpm_install_smoke.sh fedora:43 3.15.0
 scripts/rpm_install_smoke.sh quay.io/centos/centos:stream9 3.15.0
 ```
 
+Every DNF invocation in the smoke uses `minrate=32768` and `timeout=30`,
+including the EPEL 9 interpreter bootstrap and the final RPM install. DNF
+aborts a connection if its transfer rate stays at or below 32 KiB/s for
+30 seconds; the timeout also limits connection establishment. These options
+are supported by both [DNF 4](https://dnf.readthedocs.io/en/latest/conf_ref.html)
+and [DNF 5](https://dnf5.readthedocs.io/en/latest/dnf5.conf.5.html). They do not
+limit the entire transaction or guarantee that another mirror will succeed.
+The job deadline, repository signatures, build/install failures and offline
+CLI checks remain enforced.
+
 ### Chroots
 
 The intended chroot set for the Copr project. This list is the single source
@@ -249,9 +259,13 @@ replayed on its own without cutting a release:
 gh workflow run publish.yml --ref main -f tag=v3.13.0 -f copr_only=true
 ```
 
-`copr_only` skips the release gates and the rest of the publish graph and runs
-`publish-copr` alone. Submitting a version Copr already holds is rejected by
-the build service, so bump the release or delete the existing build first.
+`copr_only` leaves the other publishing channels untouched. It resolves the
+trusted RPM packaging source from the dispatch ref (`main` above), then runs
+all four RPM install smokes before `publish-copr` can submit a build. The
+application version comes from `tag`; the packaging source may therefore be
+a newer reviewed commit than the release tag. The protected Copr environment
+still requires its normal approval. Check the existing Copr builds before
+dispatching recovery so an in-flight or completed build is not submitted twice.
 
 ### What fails the job, and what does not
 

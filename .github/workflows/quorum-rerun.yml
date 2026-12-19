@@ -135,7 +135,7 @@ jobs:
           # every red run is re-run, which is what the governance pass wants.
           rerun_for () {  # rerun_for <pr-number> [older-than-iso-8601]
             local pr="$1" before="${2:-}" head run started_at found=0 current=0
-            local pending="" attempt state status observed result candidates
+            local pending="" attempt state status observed result candidates current_head
             # Checked before the lookups, not only before the POST: an exhausted
             # sweep otherwise spends two API calls per remaining pull request to
             # learn something it cannot act on.
@@ -169,7 +169,8 @@ jobs:
                   return 0
                 fi
                 pending=""
-                if [[ "$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid)" != "$head" ]] ||
+                if ! current_head=$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid) ||
+                   [[ "$current_head" != "$head" ]] ||
                    ! quorum_candidates "$head" >/dev/null; then
                   echo "#$pr: cannot confirm an idle, unchanged head; deferring the remaining runs"
                   return 0
@@ -186,12 +187,14 @@ jobs:
               fi
               [ "$result" = success ] && continue
               echo "re-running quorum for #$pr (run $run, head ${head:0:9})"
-              if gh api -X POST "repos/${REPO}/actions/runs/${run}/rerun" >/dev/null; then
-                started=$((started + 1))
-                pending="$run"
-              else
-                echo "  rerun refused; the next push will re-evaluate"
+              # GitHub may have queued the rerun even if the response was lost.
+              # Count the request and avoid a second POST on an uncertain result.
+              started=$((started + 1))
+              if ! gh api -X POST "repos/${REPO}/actions/runs/${run}/rerun" >/dev/null; then
+                echo "#$pr: cannot confirm rerun of $run; deferring the remaining runs"
+                return 0
               fi
+              pending="$run"
             done <<< "$candidates"
             if [ "$found" -eq 0 ] && [ "$current" -eq 1 ]; then
               echo "#$pr: quorum last ran after the newest review; its verdict is current"

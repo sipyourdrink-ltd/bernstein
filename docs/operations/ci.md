@@ -349,7 +349,7 @@ omission.
 |-------|-----------|----------------------|
 | `pull_request` | PR number | true |
 | ordinary push to `main` | branch | true |
-| release push to `main` | branch + `github.sha` | false |
+| release push to `main` or `release/**` | branch + `github.sha` | false |
 | `merge_group`, `workflow_dispatch` | branch + `github.sha` | false |
 
 Per-PR runs share a group keyed by PR number, stable across pushes
@@ -366,9 +366,13 @@ cancelled/skipped dispatches are retried on the next tick.
 
 `workflow_dispatch` stays per-SHA and non-cancelling, so once the expensive
 full suite starts it can reach a readable verdict even if more merges land.
-Release pushes (`chore(release)` / `release:`) retain the same per-SHA,
-non-cancelling treatment and run the full suite immediately. The 45-minute
-value is nominal scheduled-tick spacing, not a completed-verdict ceiling.
+Pushes to `main` or `release/**` with a commit message starting with
+`chore(release)` or `release:` run the full suite immediately and keep their
+own non-cancelling group. The `Coverage report` job combines all eight
+Ubuntu 3.13 shards on those pushes and on manual dispatches to `main`.
+Only `main` uploads the report to Codecov.
+
+The controller is scheduled to run every 45 minutes.
 GitHub can delay or drop scheduled events, leaving demand pending until a later
 controller run and making the observed dispatch/verdict interval longer. All
 CI-relevant pushes that land before a dispatch starts are covered by that one
@@ -586,11 +590,13 @@ Every workflow triggering on `pull_request` declares a `concurrency`
 group keyed on the PR, and every one of them cancels a superseded
 pull-request run. There are no exceptions.
 
-When multiple quorum checks need a rerun on one head, the rerun workflow
-waits for a newer attempt of the preceding run to finish before requesting
-the next one. This prevents the second request from cancelling the first.
-If the head moves or completion cannot be confirmed within nine polls,
-the remaining requests wait for a later eligible check.
+Within a single workflow run, the quorum dispatcher waits for a newer
+attempt of the preceding check to finish before requesting another rerun
+on the same pull request. It defers the remaining requests for that PR if
+the head changes, a lookup or request fails, or nine polls cannot confirm
+completion. A lost response still counts toward the sweep's 12-request
+limit because GitHub may already have queued the rerun. Separate review
+and sweep workflows can still overlap.
 
 `codeql.yml` limits cancellation to `pull_request`: its main-branch runs stay
 alive. `ci.yml` additionally cancels superseded ordinary pushes to `main` by

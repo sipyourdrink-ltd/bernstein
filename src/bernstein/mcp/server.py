@@ -379,6 +379,10 @@ def _project_task_helper(data: dict[str, Any]) -> Any:
         elif mcp_status == "cancelled":
             status_message = "Task was cancelled"
 
+    if data.get("parent_wait_status") == "unconfirmed":
+        message = data.get("parent_wait_message", "")
+        status_message = f"{status_message}. parent_wait_status=unconfirmed. {message}".strip()
+
     created_at_ts = data.get("created_at")
     created_at = datetime.fromtimestamp(created_at_ts, tz=UTC) if created_at_ts else datetime.now(UTC)
 
@@ -489,6 +493,9 @@ async def _run_impl(
         }
         if parent_task_id is not None:
             body["parent_task_id"] = data.get("parent_task_id", parent_task_id)
+            if data.get("parent_wait_status") == "unconfirmed":
+                body["parent_wait_status"] = "unconfirmed"
+                body["parent_wait_message"] = data.get("parent_wait_message", "")
         return json.dumps(body, indent=2)
     except Exception as exc:
         return _error_response(exc)

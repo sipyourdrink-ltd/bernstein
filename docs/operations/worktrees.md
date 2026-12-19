@@ -100,14 +100,17 @@ coordinates GC runs, not arbitrary editors writing during removal.
 ## CLI
 
 ```text
-bernstein worktrees list   [--workdir DIR] [--json]
+bernstein worktrees list   [--workdir DIR] [--json] [--no-size]
 bernstein worktrees gc     [--workdir DIR] [--apply] [--yes] [--dry] [--force-unsaved]
 bernstein worktrees unlock [--workdir DIR] [--force] [--json]
 ```
 
 - `list` - tabular dump with path, task id, state, age, size, PID. Use
   `--json` for scripting. The JSON `reapable` field already reflects the
-  unsaved-work veto.
+  unsaved-work veto. For large trees, `--no-size` skips the recursive byte
+  count. The table shows `?` and JSON reports `"size_bytes": null`. Git
+  checks for unsaved work still run. Garbage collection and its audit
+  records continue to use the usual byte count.
 - `gc` previews eligible worktrees by default. Use `--apply` to remove them
   after confirmation, or `--yes` to apply without prompting. `--dry`
   (alias `--dry-run`) forces a preview even with either apply flag.

@@ -207,6 +207,8 @@ def test_the_quiet_line_distinguishes_current_from_absent() -> None:
         ("busy", []),
         ("unavailable", []),
         ("new-run", ["41"]),
+        ("lost-response", ["41"]),
+        ("head-read-error", ["41"]),
     ],
 )
 def test_red_quorum_runs_on_one_head_do_not_cancel_each_other(tmp_path: Path, scenario: str, posted: list[str]) -> None:
@@ -219,11 +221,15 @@ def test_red_quorum_runs_on_one_head_do_not_cancel_each_other(tmp_path: Path, sc
     gh() {
       case "$*" in
         "pr view "*)
+          if [[ "$CASE" == head-read-error && -f posted ]]; then echo oldhead; return 1; fi
           if [[ "$CASE" == moved && -f posted ]]; then echo newhead; else echo oldhead; fi ;;
         *"/check-runs?check_name=quorum"*)
           if [[ "$CASE" == busy || ( "$CASE" == new-run && -f posted ) ]]; then echo active; fi
           printf '2026-12-10T01:00:00Z 41\n2026-12-10T02:00:00Z 42\n' ;;
-        *"/41/rerun") echo 41 >> posted ;;
+        *"/41/rerun")
+          echo 41 >> posted
+          # The server accepted the rerun but the response never reached the client.
+          if [[ "$CASE" == lost-response ]]; then return 1; fi ;;
         *"/42/rerun")
           if [[ ! -f done ]]; then touch overlap; fi
           echo 42 >> posted ;;

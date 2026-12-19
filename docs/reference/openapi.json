@@ -1006,7 +1006,7 @@
     "/tasks/self-create": {
       "post": {
         "summary": "Self Create Subtask",
-        "description": "Create a subtask linked to a parent task.\n\nAgents call this to decompose work during execution.  The parent\ntask is automatically transitioned to ``WAITING_FOR_SUBTASKS`` on\nthe first subtask creation (if it is not already in that state).",
+        "description": "Create a subtask linked to a parent task.\n\nWith ``idempotency_key``, publish the child and parent wait together.\nRepeating the same request returns the existing child, including after\nrestart. A different body with that key in the same tenant returns 409.\n\nWithout a key, the first subtask initiates a separate transition to\n``WAITING_FOR_SUBTASKS``. If ``parent_wait_status`` is ``unconfirmed``,\nthe child exists. Check the parent before taking further action.\nDo not repeat the creation request.",
         "operationId": "self_create_subtask_tasks_self_create_post",
         "requestBody": {
           "content": {
@@ -1024,13 +1024,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TaskResponse"
+                  "$ref": "#/components/schemas/TaskSelfCreateResponse"
                 }
               }
             }
           },
           "404": {
             "description": "Parent task not found"
+          },
+          "409": {
+            "description": "Key already used for another request or parent cannot wait"
+          },
+          "503": {
+            "description": "Could not publish the keyed split. Retry with the same key and body."
           },
           "422": {
             "description": "Validation Error",
@@ -10577,7 +10583,7 @@
     "/api/v1/tasks/self-create": {
       "post": {
         "summary": "Self Create Subtask",
-        "description": "Create a subtask linked to a parent task.\n\nAgents call this to decompose work during execution.  The parent\ntask is automatically transitioned to ``WAITING_FOR_SUBTASKS`` on\nthe first subtask creation (if it is not already in that state).",
+        "description": "Create a subtask linked to a parent task.\n\nWith ``idempotency_key``, publish the child and parent wait together.\nRepeating the same request returns the existing child, including after\nrestart. A different body with that key in the same tenant returns 409.\n\nWithout a key, the first subtask initiates a separate transition to\n``WAITING_FOR_SUBTASKS``. If ``parent_wait_status`` is ``unconfirmed``,\nthe child exists. Check the parent before taking further action.\nDo not repeat the creation request.",
         "operationId": "self_create_subtask_api_v1_tasks_self_create_post",
         "requestBody": {
           "content": {
@@ -10595,13 +10601,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TaskResponse"
+                  "$ref": "#/components/schemas/TaskSelfCreateResponse"
                 }
               }
             }
           },
           "404": {
             "description": "Parent task not found"
+          },
+          "409": {
+            "description": "Key already used for another request or parent cannot wait"
+          },
+          "503": {
+            "description": "Could not publish the keyed split. Retry with the same key and body."
           },
           "422": {
             "description": "Validation Error",
@@ -24156,6 +24168,21 @@
             "type": "string",
             "title": "Parent Task Id"
           },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key",
+            "description": "Per-tenant key for atomic subtask creation. Reuse only with the same request."
+          },
           "title": {
             "type": "string",
             "title": "Title"
@@ -24218,6 +24245,455 @@
         ],
         "title": "TaskSelfCreate",
         "description": "Body for POST /tasks/self-create - agent-initiated subtask creation.\n\nAgents use this to decompose work into subtasks during execution.\nThe parent_task_id is required and links the new subtask to the calling\nagent's current task."
+      },
+      "TaskSelfCreateResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description"
+          },
+          "role": {
+            "type": "string",
+            "title": "Role"
+          },
+          "tenant_id": {
+            "type": "string",
+            "title": "Tenant Id"
+          },
+          "priority": {
+            "type": "integer",
+            "title": "Priority"
+          },
+          "dispatch_tier": {
+            "$ref": "#/components/schemas/DispatchTier",
+            "default": "local"
+          },
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "complexity": {
+            "type": "string",
+            "title": "Complexity"
+          },
+          "eu_ai_act_risk": {
+            "type": "string",
+            "title": "Eu Ai Act Risk"
+          },
+          "approval_required": {
+            "type": "boolean",
+            "title": "Approval Required"
+          },
+          "risk_level": {
+            "type": "string",
+            "title": "Risk Level"
+          },
+          "estimated_minutes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Estimated Minutes"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "depends_on": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Depends On"
+          },
+          "parent_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Task Id"
+          },
+          "depends_on_repo": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Depends On Repo"
+          },
+          "owned_files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Owned Files"
+          },
+          "assigned_agent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assigned Agent"
+          },
+          "result_summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Summary"
+          },
+          "cell_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cell Id"
+          },
+          "repo": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo"
+          },
+          "task_type": {
+            "type": "string",
+            "title": "Task Type"
+          },
+          "upgrade_details": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upgrade Details"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "effort": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effort"
+          },
+          "cli": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cli"
+          },
+          "requires": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Requires"
+          },
+          "batch_eligible": {
+            "type": "boolean",
+            "title": "Batch Eligible",
+            "default": false
+          },
+          "completion_signals": {
+            "items": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Completion Signals"
+          },
+          "slack_context": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slack Context"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Metadata"
+          },
+          "created_at": {
+            "type": "number",
+            "title": "Created At"
+          },
+          "claimed_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed At"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "closed_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Closed At"
+          },
+          "deadline": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deadline"
+          },
+          "progress_log": {
+            "items": {
+              "$ref": "#/components/schemas/ProgressEntry"
+            },
+            "type": "array",
+            "title": "Progress Log"
+          },
+          "version": {
+            "type": "integer",
+            "title": "Version",
+            "default": 1
+          },
+          "parent_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Session Id"
+          },
+          "claimed_by_session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed By Session"
+          },
+          "repo_root_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo Root Commit"
+          },
+          "retry_count": {
+            "type": "integer",
+            "title": "Retry Count",
+            "default": 0
+          },
+          "max_retries": {
+            "type": "integer",
+            "title": "Max Retries",
+            "default": 3
+          },
+          "retry_delay_s": {
+            "type": "number",
+            "title": "Retry Delay S",
+            "default": 0.0
+          },
+          "terminal_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terminal Reason"
+          },
+          "max_output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Output Tokens"
+          },
+          "meta_messages": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Meta Messages"
+          },
+          "max_turns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Turns"
+          },
+          "artifact_spec": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Artifact Spec"
+          },
+          "parent_wait_status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "const": "unconfirmed"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Wait Status"
+          },
+          "parent_wait_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Wait Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "description",
+          "role",
+          "tenant_id",
+          "priority",
+          "scope",
+          "complexity",
+          "eu_ai_act_risk",
+          "approval_required",
+          "risk_level",
+          "estimated_minutes",
+          "status",
+          "depends_on",
+          "parent_task_id",
+          "depends_on_repo",
+          "owned_files",
+          "assigned_agent",
+          "result_summary",
+          "cell_id",
+          "repo",
+          "task_type",
+          "upgrade_details",
+          "model",
+          "effort",
+          "created_at"
+        ],
+        "title": "TaskSelfCreateResponse",
+        "description": "Created subtask, with a warning only if the parent wait could not be confirmed."
       },
       "TaskStealAction": {
         "properties": {

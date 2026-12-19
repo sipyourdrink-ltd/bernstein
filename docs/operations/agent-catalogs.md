@@ -43,10 +43,12 @@ do not change the raw loader's requirements.
 
 ## The `plugin` catalog type
 
-Reads three on-disk shapes under `path`, matching what Claude Code itself
-reads from a project or an installed plugin:
+Point `path` at a project, an installed plugin directory or a collection of
+local plugins.
 
 - Standalone `.claude/agents/*.md` files.
+- `agents/*.md` at the configured directory when it contains
+  `.claude-plugin/plugin.json`.
 - `plugins/<name>/agents/<agent>.md` files under each plugin directory.
 - An optional `.claude-plugin/marketplace.json` index. When present and
   valid, it scopes discovery to the plugins it lists (`{"plugins": [{"name":
@@ -74,7 +76,11 @@ auth bypass, and secret leakage before it merges.
 | `name` | yes | Display name; also the source of the catalog id (`plugin:<slug>`). |
 | `description` | yes | Used for fuzzy/affine role matching against a task description. |
 | `model` | no | Preserved on the loaded `CatalogAgent`, empty string when absent. |
-| `tools` | no | List of strings, preserved verbatim and appended to the spawned prompt as a "Preferred tools" hint when the agent matches. |
+| `tools` | no | YAML list of strings or a comma-separated Claude Code string. Entries become a "Preferred tools" hint when the agent matches. |
+
+A string such as `tools: Agent(worker, researcher), Read` has two entries.
+Bernstein preserves commas inside tool specifiers and uses the entries as
+prompt hints. Tool authorization follows the active adapter policy.
 
 There is no `role` field in this frontmatter (Claude Code's own subagent
 format has no such concept): the Bernstein role is inferred from `name` +
@@ -82,7 +88,7 @@ format has no such concept): the Bernstein role is inferred from `name` +
 `security`, and so on), falling back to `backend` when nothing matches.
 
 Malformed input - an unterminated frontmatter fence, invalid YAML, a
-missing `name`/`description`, a `tools` value that isn't a list of strings,
+missing `name`/`description`, an invalid `tools` value,
 an empty body, a `marketplace.json` that isn't valid JSON - is never a
 silent skip. Every failure is collected as a named error (file path +
 reason) and logged as a warning; agents that parsed cleanly still load.
@@ -99,10 +105,16 @@ catalogs:
   - name: local-specialists
     type: plugin
     path: ./agent-catalog
-    source_kind: directory   # or "file" for a single agent-definition file
+    source_kind: directory
+  - name: local-reviewer
+    type: plugin
+    path: ./reviewer.md
+    source_kind: file
 ```
 
 `source_kind: file`/`directory` resolve immediately against local disk.
+For a plugin entry, a file source loads the single Markdown agent definition
+at the configured path.
 `github`/`git`/`npm` are valid configuration - the schema accepts them -
 but resolution is not implemented yet: loading such an entry logs a
 warning containing the reason (`catalog source kind 'github' is not
