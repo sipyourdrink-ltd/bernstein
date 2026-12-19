@@ -519,6 +519,21 @@ def test_reap_requires_evidence_for_unknown_outcome(tmp_path: Path, make_task) -
     assert record is not None and record.status == "running" and record.finished_at == 0
 
 
+def test_reap_does_not_confirm_invalid_result_on_zero_exit(tmp_path: Path, make_task) -> None:
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(), tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fixture"
+    )
+    session = spawner.spawn_for_tasks([make_task(role="backend")])
+    session.exit_code = 0
+    marker = tmp_path / ".sdd" / "runtime" / "completed" / session.id
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({"subtype": "success", "result": "partial", "is_error": "true"}), encoding="utf-8")
+    spawner.reap_completed_agent(session, skip_merge=True)
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert marker.exists()
+    assert record is not None and record.status == "running"
+
+
 @pytest.mark.parametrize(
     ("marker_text", "prior_exit", "storage_failure", "status", "output", "error"),
     [
@@ -617,6 +632,20 @@ def test_reap_requires_evidence_for_unknown_outcome(tmp_path: Path, make_task) -
                     ),
                     ({"is_error": "false"}, None, "running", ""),
                     ({"is_error": True, "api_error_status": True}, None, "running", ""),
+                    (
+                        {"subtype": "error_max_turns", "is_error": True, "api_error_status": "429"},
+                        0,
+                        "failed",
+                        "error_max_turns",
+                    ),
+                    (
+                        {"terminal_reason": "aborted_tools", "api_error_status": "429"},
+                        0,
+                        "failed",
+                        "claude_aborted_tools",
+                    ),
+                    ({"is_error": True, "api_error_status": True}, 0, "running", ""),
+                    ({"is_error": "false"}, 0, "running", ""),
                 ]
             )
             for storage_failure in (False, True)
@@ -694,6 +723,13 @@ def test_recycler_preserves_provider_result_without_worktree(
     if status == "running":
         assert marker.read_text(encoding="utf-8") == marker_text
         kill.assert_called_once()
+        if prior_exit == 0:
+            marker.write_text(json.dumps({"subtype": "error_max_turns", "result": "partial"}), encoding="utf-8")
+            spawner.kill(session)
+            recovered = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+            assert recovered is not None and (recovered.status, recovered.error) == ("failed", "error_max_turns")
+            assert not marker.exists()
+            kill.assert_called_once()
 
 
 @pytest.mark.parametrize("timed_out", [False, True])

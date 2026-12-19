@@ -2600,12 +2600,12 @@ class AgentSpawner:
         is_error = payload.get("is_error", False)
         api_status = payload.get("api_error_status")
         terminal_reason = payload.get("terminal_reason")
-        if (
+        valid_api_error = type(api_status) is int and 400 <= api_status <= 599
+        invalid_status = (
             type(is_error) is not bool
-            or (api_status is not None and (type(api_status) is not int or not 400 <= api_status <= 599))
+            or (api_status is not None and not valid_api_error)
             or (terminal_reason is not None and (not isinstance(terminal_reason, str) or len(terminal_reason) > 64))
-        ):
-            return _UnreadCompletionMarker(exit_code)
+        )
         cleanup_requested = (
             session.abort_reason == AbortReason.SHUTDOWN_SIGNAL and session.finish_reason == "kill_requested"
         )
@@ -2617,11 +2617,13 @@ class AgentSpawner:
         if not error:
             if terminal_reason in ("aborted_streaming", "aborted_tools"):
                 error = f"claude_{terminal_reason}"
-            elif api_status is not None:
+            elif valid_api_error:
                 error = "claude_api_error"
+            elif invalid_status:
+                return _UnreadCompletionMarker(exit_code)
             elif is_error:
                 error = "claude_result_error"
-        if api_status is not None:
+        if valid_api_error:
             error += f" (api_error_status={api_status})"
         if exit_code not in (None, 0):
             error = f"{error} (exit_code={exit_code})" if error else f"exit_code={exit_code}"
@@ -2639,12 +2641,10 @@ class AgentSpawner:
         from bernstein.core.cost.model_call_ledger import ModelCallLedger, finalize_session_model_call_on_cleanup
 
         if isinstance(outcome, _UnreadCompletionMarker):
-            if outcome.observed_exit is not None:
+            # A clean process exit cannot confirm an inconclusive provider result.
+            if outcome.observed_exit not in (None, 0):
                 finalize_session_model_call_on_cleanup(
-                    self._workdir / ".sdd",
-                    session,
-                    error=f"exit_code={outcome.observed_exit}" if outcome.observed_exit else "",
-                    execution_succeeded=outcome.observed_exit == 0,
+                    self._workdir / ".sdd", session, error=f"exit_code={outcome.observed_exit}"
                 )
             logger.warning(
                 "Retaining unread completion marker for model call %s on %s", session.model_call_id, session.id

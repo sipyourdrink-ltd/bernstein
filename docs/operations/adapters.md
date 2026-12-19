@@ -42,10 +42,11 @@ is not used as a label.
 The reader keeps the original subtype and retains existing abort and process
 exit precedence. A SIGTERM sent only to clean up a completed process does not
 turn a valid success into a failure. Older markers without these optional
-fields keep their previous interpretation. Invalid status types retain the
-marker as inconclusive; a ledger write failure also leaves it available for
-retry. These are model-call results. Task acceptance and quality gates remain
-separate.
+fields keep their previous interpretation. An explicit error subtype,
+interrupted turn or valid HTTP error survives malformed optional fields.
+Otherwise invalid status types leave the marker inconclusive even on exit
+zero. A ledger write failure also leaves it available for retry. Model-call
+results remain separate from task acceptance and quality gates.
 
 ## Checking adapter conformance
 
