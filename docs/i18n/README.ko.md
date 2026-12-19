@@ -32,14 +32,14 @@
 Bernstein은 AI 에이전트를 위한 오픈소스 거버넌스 레이어입니다. policy as code로 동작합니다. 누가 무엇을 해도 되는지, 무엇에 승인이 필요한지, 무엇을 기록해야 하는지를 정책으로 작성하면 Bernstein이 이를 적용하고 검증 가능한 기록을 만듭니다. 결정론적 스케줄러 - 조정 루프에 모델이 없음 - 가 에이전트를 병렬로 돌리고, 산출물을 게이트로 검사하고, 모든 단계를 기록합니다. 그래서 실행은 사후에, 오프라인으로, 아티팩트만으로 검증할 수 있습니다. CLI 코딩 에이전트는 바로 동작하고(Claude Code, Codex, Gemini CLI), 같은 레이어가 모든 에이전트 워크로드를 거버닝합니다: 결과물은 diff일 수도, 리서치 보고서일 수도, 데이터셋일 수도, 감사 증적 패키지일 수도 있습니다. 에어갭 설치 프로파일 포함. Apache-2.0.
 
 ### 한눈에 보기
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 스케줄러를 로컬에서 실행하고 기록도 로컬에 보관할 수 있습니다.
 
 - **협조 루프에 LLM이 없다.** Python 스케줄러가 계획과 현재 작업 상태에 따라 시작할 수 있는 작업을 결정합니다.
 - **하드웨어 키 증거.** 오프라인 PIV 보관 및 FIDO2 승인 검증기는 신뢰 대상을 고정하고 시간을 명시하며 같은 영수증 프로토콜을 사용합니다. 토큰 보관은 TRACE 신뢰 수준을 높이지 않습니다. [하드웨어 키 증거](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **사후에 검증할 수 있다.** 재생 검증은 저널에서 처음 발견한 불일치를 보고합니다. `BERNSTEIN_AUDIT=1` 를 설정하면 HMAC으로 연결된 감사 로그도 기록합니다.
-- **세션 작업 공간** 기본적으로 코딩 작업이 있는 묶음에는 Git 작업 트리를, 산출물만 있는 묶음에는 `.sdd/workspaces/` 아래의 디렉터리를 할당합니다. 작업 트리를 끄면 세션들이 같은 체크아웃을 공유합니다. [샌드박스 옵션](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)을 참조하세요.
+- **세션 작업 공간** 기본적으로 코딩 작업이 있는 묶음에는 Git 작업 트리를, 산출물만 있는 묶음에는 `.sdd/workspaces/` 아래의 디렉터리를 할당합니다. 작업 트리를 끄면 세션들이 같은 체크아웃을 공유합니다. [샌드박스 옵션](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)을 참조하세요. 체크아웃은 분리되지만 명령은 여전히 호스트 권한으로 실행됩니다.
 - **어댑터 선택** `bernstein adapters list` 는 `--prompt` 래퍼를 포함해 선택할 수 있는 이름 55개를 보여 줍니다.
 
 전체 목록은 [기능 페이지](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md)에, 전수 색인은 [기능 매트릭스](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md)에 있다.

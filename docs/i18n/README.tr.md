@@ -32,14 +32,14 @@
 Bernstein, AI ajanları için açık kaynak governance katmanıdır. policy as code üzerinde çalışır: politikayı sen yazarsın - kim neyi yapabilir, ne onay ister, ne kayıt altına alınmalı - Bernstein da bunu uygular ve doğrulanabilir kaydı üretir. Deterministik bir zamanlayıcı - koordinasyon döngüsünde model yok - ajanları paralel çalıştırır, ürettiklerini kapılardan geçirir ve her adımı kaydeder; böylece bir çalıştırma sonradan, çevrimdışı, yalnızca artefaktlardan doğrulanabilir. CLI kod ajanları kutudan çıktığı gibi çalışır (Claude Code, Codex, Gemini CLI), ve aynı katman her ajan iş yükünü governe eder: çıktı bir diff, bir araştırma raporu, bir veri kümesi ya da bir denetim kanıt paketi olabilir. Air-gap kurulum profili dahildir. Apache-2.0.
 
 ### bir bakışta
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 Zamanlayıcıyı yerel olarak çalıştırabilir, çalıştırma kaydını bilgisayarınızda tutabilirsiniz.
 
 - **Koordinasyon döngüsünde LLM yok.** Python zamanlayıcısı, plan ve görevlerin güncel durumuna göre hazır görevleri belirler.
 - **Donanım anahtarı kanıtları.** Çevrimdışı PIV muhafaza ve FIDO2 onay doğrulayıcıları, sabitlenmiş güven ve açık zaman ile aynı makbuz protokolünü kullanır. Token muhafazası TRACE güven seviyelerini yükseltmez. [Donanım anahtarı kanıtları](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Sonradan doğrulanabilir.** Yeniden oynatma doğrulaması günlükteki ilk uyuşmazlığı bildirir. Ayrıca HMAC zincirli bir denetim günlüğü için `BERNSTEIN_AUDIT=1` ayarını kullanın.
-- **Oturum çalışma alanları** Varsayılan olarak kodlama görevleri içeren gruba Git çalışma ağacı, yalnızca çıktı üreten gruba `.sdd/workspaces/` altında bir dizin verilir. Çalışma ağaçları kapatıldığında oturumlar aynı çalışma kopyasını paylaşır. [Yalıtım seçenekleri](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Oturum çalışma alanları** Varsayılan olarak kodlama görevleri içeren gruba Git çalışma ağacı, yalnızca çıktı üreten gruba `.sdd/workspaces/` altında bir dizin verilir. Çalışma ağaçları kapatıldığında oturumlar aynı çalışma kopyasını paylaşır. [Yalıtım seçenekleri](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). Çalışma kopyası ayrıdır, ancak komutlar ana makinenin izinleriyle çalışmaya devam eder.
 - **Bağdaştırıcı seçimi** `bernstein adapters list`, `--prompt` sarmalayıcısı dahil seçilebilir 55 adı listeler.
 
 Tam liste [yetenekler sayfasında](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) yer alır; [özellik matrisi](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) kapsamlı dizindir.

@@ -75,7 +75,7 @@ You can run the scheduler and keep the run record locally.
 - **No LLM in the coordination loop.** The Python scheduler uses the plan and current task state to decide which tasks are ready.
 - **Hardware key evidence.** Offline PIV custody and FIDO2 approval verifiers share the receipt protocol, with pinned trust and explicit time. Token custody does not raise TRACE trust levels. See [hardware key evidence](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Checkable after the fact.** Replay verification reports the first journal mismatch it finds. Set `BERNSTEIN_AUDIT=1` to add an HMAC-chained audit log.
-- **Session workspaces.** By default, a batch with coding tasks gets a Git worktree. An artifact-only batch gets a directory under `.sdd/workspaces/`. Disabling worktrees shares the checkout. See [sandbox options](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Session workspaces.** By default, a batch with coding tasks gets a Git worktree. The checkout is separate, but commands still run with host permissions. An artifact-only batch gets a directory under `.sdd/workspaces/`. Disabling worktrees shares the checkout. See [sandbox options](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
 - **Adapter selection.** Run `bernstein adapters list` to see 55 selectable CLI agent adapter names, including the `--prompt` wrapper.
 
 The full list is on the [capabilities page](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); the [feature matrix](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) is the exhaustive index.

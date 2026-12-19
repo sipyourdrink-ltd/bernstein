@@ -32,14 +32,14 @@
 Bernstein è il layer di governance open source per agenti IA. Funziona a policy as code: tu scrivi la policy - chi può fare cosa, cosa richiede approvazione, cosa va registrato - e Bernstein la applica e produce il registro verificabile. Uno scheduler deterministico - nessun modello nel loop di coordinamento - esegue gli agenti in parallelo, filtra ciò che producono con dei gate e registra ogni passo, così un run si può verificare a posteriori, offline, dai soli artefatti. Gli agenti CLI di codice funzionano subito (Claude Code, Codex, Gemini CLI), e lo stesso layer governa qualsiasi carico agentico: il deliverable può essere un diff, un report di ricerca, un dataset o un pacchetto di evidenze di audit. Profilo di installazione air-gap incluso. Apache-2.0.
 
 ### in sintesi
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 Puoi eseguire lo scheduler e tenere il registro in locale.
 
 - **Nessun LLM nel ciclo di coordinamento.** Lo scheduler Python usa il piano e lo stato delle attività per decidere quali sono pronte.
 - **Prove delle chiavi hardware.** I verificatori offline di custodia PIV e approvazione FIDO2 condividono il protocollo delle ricevute, con fiducia fissata e tempo esplicito. La custodia del token non aumenta i livelli di fiducia TRACE. [Prove delle chiavi hardware](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Verificabile a posteriori.** La verifica del replay segnala la prima discrepanza trovata nel registro. Imposta `BERNSTEIN_AUDIT=1` per registrare anche un log di audit concatenato tramite HMAC.
-- **Spazi di lavoro** Di norma, un gruppo con attività di programmazione riceve un worktree Git. Uno di soli artefatti riceve una directory sotto `.sdd/workspaces/`. Senza worktree le sessioni condividono il checkout. Vedi le [opzioni di isolamento](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Spazi di lavoro** Di norma, un gruppo con attività di programmazione riceve un worktree Git. Uno di soli artefatti riceve una directory sotto `.sdd/workspaces/`. Senza worktree le sessioni condividono il checkout. Vedi le [opzioni di isolamento](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md). La copia di lavoro è separata, ma i comandi continuano a usare i permessi dell’host.
 - **Scelta degli adattatori** `bernstein adapters list` elenca 55 nomi selezionabili, incluso il wrapper `--prompt`.
 
 L'elenco completo è disponibile nella [pagina delle funzionalità](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); la [matrice delle caratteristiche](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) costituisce l'indice esaustivo.

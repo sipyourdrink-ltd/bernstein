@@ -32,14 +32,14 @@
 Bernstein 是面向 AI 代理的開源治理層。它運作在 policy as code 之上:你撰寫政策——誰可以做什麼、什麼需要核准、什麼必須被記錄——Bernstein 據此執行並產生可驗證的紀錄。確定性排程器 - 協調迴圈中沒有模型 - 平行執行代理,以閘門把關它們的產出,並記錄每一步,因此一次執行可以事後離線驗證,僅憑工件本身。CLI 編碼代理開箱即用(Claude Code, Codex, Gemini CLI),同一治理層治理任何代理工作負載:交付物可以是 diff、研究報告、資料集,或一份稽核證據包。附帶 air-gap 安裝設定。Apache-2.0。
 
 ### 一覽
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 你可以在本機執行排程器並保存執行紀錄。
 
 - **協調迴圈中沒有 LLM。** Python 排程器根據計畫和任務目前的狀態決定哪些任務可以開始。
 - **硬體金鑰證據.** 離線 PIV 保管證明與 FIDO2 核准驗證器共用收據協定，使用固定信任與明確時間。權杖保管不會提升 TRACE 信任等級。 [硬體金鑰證據](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **事後可核查。** 重播驗證會回報找到的第一處日誌差異。設定 `BERNSTEIN_AUDIT=1` 還會記錄由 HMAC 串接的稽核日誌。
-- **工作階段的工作區** 預設情況下，含程式設計任務的批次使用 Git 工作樹，只有成品的批次則使用 `.sdd/workspaces/` 下的目錄。停用工作樹後，各工作階段共用同一份工作副本。請參閱[沙箱選項](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)。
+- **工作階段的工作區** 預設情況下，含程式設計任務的批次使用 Git 工作樹，只有成品的批次則使用 `.sdd/workspaces/` 下的目錄。停用工作樹後，各工作階段共用同一份工作副本。請參閱[沙箱選項](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)。 工作副本彼此獨立，但命令仍使用主機權限執行。
 - **選擇介面卡** `bernstein adapters list` 列出 55 個可選名稱，包含 `--prompt` 包裝器。
 
 完整清單見[能力頁面](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md)；[功能矩陣](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md)是詳盡的索引。
