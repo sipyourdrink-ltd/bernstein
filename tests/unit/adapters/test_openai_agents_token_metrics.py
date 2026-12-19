@@ -257,11 +257,14 @@ class TestRunnerStubAndLifecycleReconciliation:
 class TestIncrementalHooksAndRecovery:
     """Per-turn RunHooks flush sidecar early without double-counting."""
 
+    @pytest.mark.parametrize("reported_input", [3_000, 1_200])
     def test_on_llm_end_and_final_emit_deduplicate_and_preserve_delta(
         self,
         tmp_path: Path,
         make_task: Any,
         isolated_collector: metric_collector_mod.MetricsCollector,
+        capsys: pytest.CaptureFixture[str],
+        reported_input: int,
     ) -> None:
         manifest = _manifest(tmp_path, "oa-hooks-exact")
         turn1 = SimpleNamespace(usage=_usage(input_tokens=1_200, output_tokens=200), output=[])
@@ -276,7 +279,7 @@ class TestIncrementalHooksAndRecovery:
                 asyncio.run(hooks.on_llm_end(None, agent, turn2))
                 return SimpleNamespace(
                     final_output="done",
-                    context_wrapper=SimpleNamespace(usage=_usage(input_tokens=3_000, output_tokens=600)),
+                    context_wrapper=SimpleNamespace(usage=_usage(input_tokens=reported_input, output_tokens=600)),
                     raw_responses=[turn1, turn2],
                 )
 
@@ -286,6 +289,10 @@ class TestIncrementalHooksAndRecovery:
         sidecar = tmp_path / ".sdd" / "runtime" / "oa-hooks-exact.tokens"
         assert read_tokens_sidecar_totals(sidecar) == (3_000, 600)
         assert len(sidecar.read_text(encoding="utf-8").strip().splitlines()) == 2
+        events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        [usage] = [event for event in events if event["type"] == "usage"]
+        assert (usage["input_tokens"], usage["output_tokens"]) == (3_000, 600)
+        assert usage["cost_usd"] == pytest.approx(price_model_usage(manifest.model, 3_000, 600).cost_usd)
 
         manifest_delta = _manifest(tmp_path, "oa-hooks-delta")
 
@@ -329,14 +336,16 @@ class TestIncrementalHooksAndRecovery:
         )
         assert (task_m.tokens_prompt, task_m.tokens_completion, task_m.tokens_used) == (3_000, 600, 3_600)
 
+    @pytest.mark.parametrize("agent_model", ["gpt-5-mini", None])
     def test_early_termination_after_on_llm_end_retains_turn_tokens(
         self,
         tmp_path: Path,
         make_task: Any,
         isolated_collector: metric_collector_mod.MetricsCollector,
+        agent_model: str | None,
     ) -> None:
         session_id = "oa-early-1"
-        manifest = _manifest(tmp_path, session_id)
+        manifest = _manifest(tmp_path, session_id, model=agent_model or "sonnet")
         turn1 = SimpleNamespace(usage=_usage(input_tokens=2_500, output_tokens=300), output=[])
 
         class _EarlyStopSignal(BaseException):
@@ -354,8 +363,9 @@ class TestIncrementalHooksAndRecovery:
 
         task = make_task(id="T-oa-early", title="oa early", description="d", status=TaskStatus.DONE)
         task.assigned_agent = session_id
-        isolated_collector.start_agent(session_id, role="backend", model="gpt-5-mini", provider="openai_agents")
-        isolated_collector.start_task(task.id, role="backend", model="gpt-5-mini", provider="openai_agents")
+        if agent_model:
+            isolated_collector.start_agent(session_id, role="backend", model=agent_model, provider="openai_agents")
+        isolated_collector.start_task(task.id, role="backend", model="sonnet", provider="openai_agents")
         task_m, cost_usd = _record_completion_metrics(
             _orch_for_session(tmp_path, AgentSession(id="other", role="backend", task_ids=["other"])),
             task,
@@ -365,6 +375,7 @@ class TestIncrementalHooksAndRecovery:
             completion_data=None,
             agent_just_reaped=False,
         )
+        assert cost_usd == pytest.approx(price_model_usage(agent_model or "sonnet", 2_500, 300).cost_usd)
         assert cost_usd > 0.0
         assert (task_m.tokens_prompt, task_m.tokens_completion, task_m.tokens_used) == (2_500, 300, 2_800)
 

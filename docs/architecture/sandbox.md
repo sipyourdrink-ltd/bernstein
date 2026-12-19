@@ -1,11 +1,10 @@
 # Sandbox backends
 
-Bernstein isolates every spawned agent in a sandbox so multiple agents
-running against the same repository cannot stomp on each other's
-files, processes, or secrets. Historically the only sandbox type was
-a local git worktree. The choice of sandbox is now pluggable - agents
-can run inside worktrees, Docker containers, E2B microVMs, Modal
-sandboxes, or any backend a plugin author registers.
+Bernstein gives coding agents separate workspaces by default. The
+selected backend determines which files, processes and network resources
+an agent can access. The default Git worktree shares the host. Use it
+for trusted code. Other options include Docker containers, E2B microVMs,
+Modal sandboxes and registered plugins.
 
 This document covers:
 
@@ -115,6 +114,23 @@ Object-store mount entries (`S3Mount`, `GCSMount`, `AzureBlobMount`,
   only `modal` exposes GPU today.
 - **Supported exec semantics.** Every first-party backend handles
   argv-based exec with exit-code, stdout, and stderr capture.
+
+### What a `worktree` session can see
+
+A local worktree separates checked-out files. The session's `read`,
+`write` and `ls` methods and the `cwd` argument to `exec` resolve paths
+under the worktree root. These checks apply to the arguments of those
+methods.
+
+`WorktreeSandboxSession.exec` starts a host subprocess with the caller's
+permissions. It inherits the process environment and applies manifest
+and call-specific overrides. The subprocess can use the host filesystem
+and network wherever the operating system permits. The worktree backend
+ignores cloud artifact mounts and does not advertise `SCOPED_MOUNT`.
+
+For jobs that require a read-only directory or isolation from host
+secrets, choose an execution environment that enforces those limits.
+Check its mounts, environment and network settings before starting work.
 
 ### What a `docker` session can see
 

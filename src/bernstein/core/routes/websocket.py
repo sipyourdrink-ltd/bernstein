@@ -53,10 +53,14 @@ async def websocket_live_dashboard(websocket: WebSocket) -> None:
     Each message is a JSON object with ``event`` (string) and ``data``
     (object) keys.  A periodic ``ping`` event is sent for keepalive.
     """
-    await websocket.accept()
     bus: SSEBus = websocket.app.state.sse_bus  # type: ignore[assignment]
-    queue = bus.subscribe()
     try:
+        queue = bus.subscribe_for_connection(websocket)
+    except (PermissionError, LookupError):
+        await websocket.close(code=1008)
+        return
+    try:
+        await websocket.accept()
         while True:
             try:
                 raw_msg = await asyncio.wait_for(queue.get(), timeout=_WS_PING_INTERVAL)

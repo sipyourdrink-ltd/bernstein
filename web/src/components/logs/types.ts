@@ -76,5 +76,5 @@ export const LOG_BUFFER_CAP = 10_000;
 /** Max number of lines to virtualise-render at a time (overscan). */
 export const LOG_VIRTUAL_OVERSCAN = 8;
 
-/** Approx pixel height of a single rendered log line at our font size. */
-export const LOG_LINE_HEIGHT = 18;
+// One terminal line plus the row and level badge's vertical padding.
+export const LOG_LINE_METRICS = 'h-[calc(1lh+7px)] font-mono text-[11.5px] leading-[1.55]';

@@ -34,9 +34,9 @@
       "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
       "id": 1,
       "options": { "colorMode": "value", "graphMode": "none", "justifyMode": "auto", "textMode": "auto", "reduceOptions": { "calcs": ["lastNotNull"] } },
-      "title": "Total Tasks",
+      "title": "Done + Failed",
       "type": "stat",
-      "targets": [{ "expr": "sum(bernstein_tasks_total)", "legendFormat": "total" }]
+      "targets": [{ "expr": "sum(bernstein_tasks_total{status=~\"done|failed\",role=\"all\"})", "legendFormat": "total" }]
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
@@ -49,7 +49,7 @@
       "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "textMode": "auto", "reduceOptions": { "calcs": ["lastNotNull"] } },
       "title": "Done",
       "type": "stat",
-      "targets": [{ "expr": "bernstein_tasks_total{status=\"done\"}", "legendFormat": "done" }]
+      "targets": [{ "expr": "bernstein_tasks_total{status=\"done\",role=\"all\"}", "legendFormat": "done" }]
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
@@ -62,7 +62,7 @@
       "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "textMode": "auto", "reduceOptions": { "calcs": ["lastNotNull"] } },
       "title": "In Progress",
       "type": "stat",
-      "targets": [{ "expr": "bernstein_tasks_total{status=\"claimed\"}", "legendFormat": "in_progress" }]
+      "targets": [{ "expr": "sum(bernstein_tasks_active)", "legendFormat": "in_progress" }]
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
@@ -75,7 +75,7 @@
       "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "textMode": "auto", "reduceOptions": { "calcs": ["lastNotNull"] } },
       "title": "Failed",
       "type": "stat",
-      "targets": [{ "expr": "bernstein_tasks_total{status=\"failed\"}", "legendFormat": "failed" }]
+      "targets": [{ "expr": "bernstein_tasks_total{status=\"failed\",role=\"all\"}", "legendFormat": "failed" }]
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
@@ -126,8 +126,8 @@
       "title": "Task Throughput (tasks/min)",
       "type": "timeseries",
       "targets": [
-        { "expr": "rate(bernstein_tasks_total{status=\"done\"}[5m]) * 60", "legendFormat": "completed/min" },
-        { "expr": "rate(bernstein_tasks_total{status=\"failed\"}[5m]) * 60", "legendFormat": "failed/min" }
+        { "expr": "rate(bernstein_tasks_total{status=\"done\",role=\"all\"}[5m]) * 60", "legendFormat": "completed/min" },
+        { "expr": "rate(bernstein_tasks_total{status=\"failed\",role=\"all\"}[5m]) * 60", "legendFormat": "failed/min" }
       ]
     },
     {
@@ -182,7 +182,7 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "rate(bernstein_tasks_total{status=\"done\"}[10m]) / (rate(bernstein_tasks_total{status=\"done\"}[10m]) + rate(bernstein_tasks_total{status=\"failed\"}[10m])) * 100",
+          "expr": "100 * (sum(rate(bernstein_tasks_total{status=\"done\",role=\"all\"}[10m])) or vector(0)) / (sum(rate(bernstein_tasks_total{status=~\"done|failed\",role=\"all\"}[10m])) > 0)",
           "legendFormat": "success %"
         }
       ]
@@ -203,7 +203,7 @@
       "title": "Error Rate (failures/min)",
       "type": "timeseries",
       "targets": [
-        { "expr": "rate(bernstein_tasks_total{status=\"failed\"}[5m]) * 60", "legendFormat": "failures/min" }
+        { "expr": "rate(bernstein_tasks_total{status=\"failed\",role=\"all\"}[5m]) * 60", "legendFormat": "failures/min" }
       ]
     },
     {
@@ -237,8 +237,8 @@
       "title": "Queue Depth",
       "type": "timeseries",
       "targets": [
-        { "expr": "bernstein_tasks_total{status=\"open\"}", "legendFormat": "open (queued)" },
-        { "expr": "bernstein_tasks_total{status=\"claimed\"}", "legendFormat": "claimed (active)" }
+        { "expr": "bernstein_task_queue_depth", "legendFormat": "open (queued)" },
+        { "expr": "sum(bernstein_tasks_active)", "legendFormat": "claimed (active)" }
       ]
     },
     {
@@ -273,17 +273,17 @@
       "title": "Task Status Over Time",
       "type": "timeseries",
       "targets": [
-        { "expr": "bernstein_tasks_total{status=\"done\"}", "legendFormat": "done" },
-        { "expr": "bernstein_tasks_total{status=\"claimed\"}", "legendFormat": "in_progress" },
-        { "expr": "bernstein_tasks_total{status=\"failed\"}", "legendFormat": "failed" },
-        { "expr": "bernstein_tasks_total{status=\"open\"}", "legendFormat": "open" }
+        { "expr": "bernstein_tasks_total{status=\"done\",role=\"all\"}", "legendFormat": "done" },
+        { "expr": "sum(bernstein_tasks_active)", "legendFormat": "in_progress" },
+        { "expr": "bernstein_tasks_total{status=\"failed\",role=\"all\"}", "legendFormat": "failed" },
+        { "expr": "bernstein_task_queue_depth", "legendFormat": "open" }
       ]
     },
     {
       "collapsed": false,
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 32 },
       "id": 104,
-      "title": "Cost & Duration",
+      "title": "Cost",
       "type": "row"
     },
     {
@@ -323,99 +323,6 @@
       "targets": [
         { "expr": "bernstein_cost_usd_total", "legendFormat": "total cost" }
       ]
-    },
-    {
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "description": "Task completion duration histogram - p50, p90, p99.",
-      "fieldConfig": {
-        "defaults": {
-          "color": { "mode": "palette-classic" },
-          "custom": { "axisBorderShow": false, "drawStyle": "line", "fillOpacity": 10, "lineWidth": 2, "showPoints": "never", "spanNulls": true },
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 33 },
-      "id": 16,
-      "title": "Task Duration Percentiles",
-      "type": "timeseries",
-      "targets": [
-        { "expr": "histogram_quantile(0.50, rate(bernstein_task_duration_seconds_bucket[10m]))", "legendFormat": "p50" },
-        { "expr": "histogram_quantile(0.90, rate(bernstein_task_duration_seconds_bucket[10m]))", "legendFormat": "p90" },
-        { "expr": "histogram_quantile(0.99, rate(bernstein_task_duration_seconds_bucket[10m]))", "legendFormat": "p99" }
-      ]
-    },
-    {
-      "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 41 },
-      "id": 105,
-      "title": "Evolution Proposals",
-      "type": "row"
-    },
-    {
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "description": "Self-evolution proposals by verdict over time.",
-      "fieldConfig": {
-        "defaults": {
-          "color": { "mode": "palette-classic" },
-          "custom": { "axisBorderShow": false, "drawStyle": "bars", "fillOpacity": 50, "lineWidth": 1, "showPoints": "never", "stacking": { "group": "A", "mode": "normal" } }
-        },
-        "overrides": [
-          {
-            "matcher": { "id": "byName", "options": "accepted" },
-            "properties": [{ "id": "color", "value": { "fixedColor": "green", "mode": "fixed" } }]
-          },
-          {
-            "matcher": { "id": "byName", "options": "rejected" },
-            "properties": [{ "id": "color", "value": { "fixedColor": "red", "mode": "fixed" } }]
-          },
-          {
-            "matcher": { "id": "byName", "options": "pending" },
-            "properties": [{ "id": "color", "value": { "fixedColor": "yellow", "mode": "fixed" } }]
-          }
-        ]
-      },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 42 },
-      "id": 17,
-      "title": "Evolution Proposals by Verdict",
-      "type": "timeseries",
-      "targets": [
-        { "expr": "rate(bernstein_evolve_proposals_total[10m]) * 60", "legendFormat": "{{ verdict }}" }
-      ]
-    },
-    {
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "description": "Cumulative count of evolution proposals by verdict.",
-      "fieldConfig": {
-        "defaults": { "color": { "mode": "palette-classic" } },
-        "overrides": [
-          {
-            "matcher": { "id": "byName", "options": "accepted" },
-            "properties": [{ "id": "color", "value": { "fixedColor": "green", "mode": "fixed" } }]
-          },
-          {
-            "matcher": { "id": "byName", "options": "rejected" },
-            "properties": [{ "id": "color", "value": { "fixedColor": "red", "mode": "fixed" } }]
-          },
-          {
-            "matcher": { "id": "byName", "options": "pending" },
-            "properties": [{ "id": "color", "value": { "fixedColor": "yellow", "mode": "fixed" } }]
-          }
-        ]
-      },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 42 },
-      "id": 18,
-      "options": {
-        "displayLabels": ["name", "value"],
-        "legend": { "displayMode": "list", "placement": "right" },
-        "pieType": "donut",
-        "reduceOptions": { "calcs": ["lastNotNull"] }
-      },
-      "title": "Proposal Verdicts",
-      "type": "piechart",
-      "targets": [
-        { "expr": "bernstein_evolve_proposals_total", "legendFormat": "{{ verdict }}" }
-      ]
     }
   ],
   "schemaVersion": 39,
@@ -440,5 +347,5 @@
   "timezone": "browser",
   "title": "Bernstein Orchestrator",
   "uid": "bernstein-main",
-  "version": 2
+  "version": 3
 }

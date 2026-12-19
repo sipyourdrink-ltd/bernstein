@@ -307,6 +307,38 @@ def _preserve_runner_logs(orch: Any, session: Any) -> Path | None:
         return None
 
 
+def _capture_salvage_diff(recorder: Any, session: Any, worktree: str) -> None:
+    """Capture the review-board diff for a salvage merge, before it lands.
+
+    Agents that exit without a completion signal are accepted and merged
+    here rather than through the task-lifecycle completion seam, so without
+    this their board cards would carry no diff. Must run before the merge:
+    afterwards the main checkout contains the work and the fork point no
+    longer separates it. Fail-open, like the lifecycle capture.
+    """
+    from bernstein.core.replay.review_board import record_task_diff_captured, store_task_diff
+
+    run_id = getattr(recorder, "run_id", "")
+    journal_path = getattr(recorder, "path", None)
+    task_ids = getattr(session, "task_ids", []) or []
+    if not run_id or journal_path is None or not task_ids:
+        return
+    try:
+        # Lazy: task_lifecycle imports this module.
+        from bernstein.core.tasks.task_lifecycle import _get_git_diff_text_in_worktree
+
+        diff_text = _get_git_diff_text_in_worktree(Path(worktree))
+        if not diff_text:
+            return
+        sdd_dir = Path(journal_path).parent.parent.parent
+        for tid in task_ids:
+            summary = store_task_diff(sdd_dir, run_id, tid, diff_text)
+            if summary is not None:
+                record_task_diff_captured(recorder, task_id=tid, summary=summary)
+    except Exception as exc:
+        logger.debug("salvage diff capture failed for session %s: %s", getattr(session, "id", "?"), exc)
+
+
 def _save_partial_work(
     spawner: Any,
     session: Any,
@@ -376,6 +408,8 @@ def _save_partial_work(
             session.role,
             wt,
         )
+
+    _capture_salvage_diff(recorder, session, wt)
 
     # Try to merge the branch before cleanup
     merge_result: Any = None
@@ -628,6 +662,11 @@ def _handle_dead_agent(orch: Any, session: AgentSession, tasks_snapshot: dict[st
     if _rl_tracker is not None and session.provider:
         _rl_tracker.decrement_active(session.provider)
     _preserve_runner_logs(orch, session)
+    workdir = getattr(orch, "_workdir", None)
+    if isinstance(workdir, Path):
+        from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
+
+        finalize_session_model_call_on_cleanup(workdir / ".sdd", session, execution_succeeded=session.exit_code == 0)
     # issue #5844: record the checkpointed-retry reference before any of this
     # session's tasks reach a retry decision below, and before _dispose_dead_worktree
     # touches the worktree.
@@ -1558,7 +1597,12 @@ def _read_runner_cost_usd(
         return 0.0, 0, 0
 
     model = session.model_config.model if session.model_config else ""
-    price_result = price_model_usage(model, total_in, total_out)
+    price_result = price_model_usage(
+        model,
+        total_in,
+        total_out,
+        model_call_id=getattr(session, "model_call_id", "") or "",
+    )
     logger.info(
         "orphan_cost_recovered: task_id=%s agent_id=%s source=%s "
         "input_tokens=%d output_tokens=%d cost_usd=%.6f priced=%s",

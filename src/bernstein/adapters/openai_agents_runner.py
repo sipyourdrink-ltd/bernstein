@@ -1763,20 +1763,12 @@ def _emit_session_usage(
     model_id = model if model is not None else manifest.model
     breakdown = _extract_usage_breakdown(usage_source)
     already_written = _consume_hook_sidecar_totals(manifest.session_id)
-    if (
-        breakdown.input_tokens <= 0
-        and breakdown.output_tokens <= 0
-        and (already_written.input_tokens > 0 or already_written.output_tokens > 0)
-    ):
-        breakdown = _UsageBreakdown(
-            input_tokens=already_written.input_tokens,
-            output_tokens=already_written.output_tokens,
-            cached_tokens=already_written.cached_tokens,
-            reasoning_tokens=already_written.reasoning_tokens,
-            tool_calls=breakdown.tool_calls,
-        )
-    input_tokens = breakdown.input_tokens
-    output_tokens = breakdown.output_tokens
+    # Partial results can lag completed turns. Price and report the same
+    # totals the append-only sidecar will contain after the final delta.
+    input_tokens = max(breakdown.input_tokens, already_written.input_tokens)
+    output_tokens = max(breakdown.output_tokens, already_written.output_tokens)
+    cached_tokens = breakdown.cached_tokens or already_written.cached_tokens
+    reasoning_tokens = breakdown.reasoning_tokens or already_written.reasoning_tokens
     tool_calls = breakdown.tool_calls
 
     if input_tokens <= 0 and output_tokens <= 0:
@@ -1848,10 +1840,10 @@ def _emit_session_usage(
         "running_total_usd": running_total_usd,
         "usage_source": source_desc,
     }
-    if breakdown.cached_tokens > 0:
-        usage_event["cached_tokens"] = breakdown.cached_tokens
-    if breakdown.reasoning_tokens > 0:
-        usage_event["reasoning_tokens"] = breakdown.reasoning_tokens
+    if cached_tokens > 0:
+        usage_event["cached_tokens"] = cached_tokens
+    if reasoning_tokens > 0:
+        usage_event["reasoning_tokens"] = reasoning_tokens
     emit_event(usage_event)
 
     delta_in = max(0, input_tokens - already_written.input_tokens)
