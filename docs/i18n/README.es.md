@@ -204,7 +204,7 @@ Usa `bernstein govern audit --format json` o `--format sarif` para obtener resul
 `self-conformance-bench-v1` mide cinco pruebas de manipulación del paquete de resultados con controles firmados y reproducción sin conexión; véase la [guía](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### cómo funciona
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 Cada objetivo avanza a través de cuatro etapas:
 
@@ -212,6 +212,8 @@ Cada objetivo avanza a través de cuatro etapas:
 2. **Generar (Spawn)**. Una sesión de programación suele recibir un [worktree de Git](https://git-scm.com/docs/git-worktree). Una sesión solo de artefactos recibe un directorio.
 3. **Verificar (Verify)**. El verificador comprueba las condiciones configuradas, como pruebas superadas o archivos necesarios.
 4. **Fusionar (Merge)**. Los cambios pueden llegar a la rama de destino tras superar las comprobaciones de fusión. La política de reintentos rige las tareas fallidas.
+
+Al crear una subtarea mediante REST, envía [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split) y reutiliza el mismo valor si se pierde la respuesta.
 
 Por qué el planificador es Python puro y a qué se renuncia con ello: [por qué determinista](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 

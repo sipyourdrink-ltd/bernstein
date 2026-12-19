@@ -204,7 +204,7 @@ Käytä `bernstein govern audit --format json`- tai `--format sarif`-valintaa ko
 `self-conformance-bench-v1` mittaa viisi vertailutulospaketin peukalointitestiä allekirjoitetuilla verrokeilla ja offline-toistolla; katso [opas](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### miten se toimii
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 Jokainen tavoite etenee neljän vaiheen läpi:
 
@@ -212,6 +212,8 @@ Jokainen tavoite etenee neljän vaiheen läpi:
 2. **Käynnistys (Spawn)**. Koodausistunto saa yleensä [Git-työpuun](https://git-scm.com/docs/git-worktree). Pelkkiä tuotoksia käsittelevä istunto saa hakemiston.
 3. **Vahvistus (Verify)**. Tarkistin tutkii määritetyt ehdot, kuten testien läpäisyn tai vaaditut tiedostot.
 4. **Yhdistäminen (Merge)**. Muutokset voi yhdistää kohdehaaraan yhdistämistarkistusten jälkeen. Uudelleenyrityskäytäntö ohjaa epäonnistuneiden tehtävien käsittelyä.
+
+Kun luot alitehtävän REST-rajapinnan kautta, lähetä mukana [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split). Jos vastaus katoaa, käytä uuteen yritykseen samaa arvoa.
 
 Miksi aikatauluttaja on toteutettu puhtaalla Pythonilla ja mitä kompromisseja siihen liittyy: [miksi deterministinen](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 

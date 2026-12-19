@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` вимірює п’ять перевірок підміни пакета результатів із підписаними контрольними зразками та офлайн-відтворенням; див. [посібник](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### як це працює
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 Кожна мета проходить чотири етапи:
 
@@ -212,6 +212,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 2. **Запуск (Spawn)**. Сеанс роботи з кодом зазвичай отримує [робоче дерево Git](https://git-scm.com/docs/git-worktree). Сеанс лише з артефактами отримує каталог.
 3. **Верифікація (Verify)**. Перевіряються налаштовані умови, зокрема проходження тестів або наявність потрібних файлів.
 4. **Злиття (Merge)**. Після перевірок злиття зміни можуть потрапити до цільової гілки. У разі збоїв діють правила повторних спроб.
+
+Створюючи підзавдання через REST, передайте [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split). Якщо відповідь загубиться, повторіть запит із тим самим ключем.
 
 Чому планувальник написаний чистою мовою Python і на які компроміси це спирається: [чому детермінізм](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 

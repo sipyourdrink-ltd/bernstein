@@ -204,7 +204,7 @@ Utilisez `bernstein govern audit --format json` ou `--format sarif` pour des ré
 `self-conformance-bench-v1` mesure cinq tests de falsification du paquet de résultats, avec des témoins signés et une vérification hors ligne ; voir le [guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### comment ça marche
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 Chaque objectif franchit quatre étapes :
 
@@ -212,6 +212,8 @@ Chaque objectif franchit quatre étapes :
 2. **Instancier (Spawn)**. Une session de programmation reçoit généralement un [worktree Git](https://git-scm.com/docs/git-worktree). Une session limitée aux artefacts reçoit un répertoire.
 3. **Vérifier (Verify)**. Le contrôleur vérifie les conditions configurées, par exemple les tests réussis ou la présence des fichiers requis.
 4. **Fusionner (Merge)**. Après les contrôles de fusion, les changements peuvent rejoindre la branche cible. La politique de relance régit les échecs.
+
+Lors de la création d’une sous-tâche via REST, envoyez [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split). Si la réponse se perd, réutilisez la même valeur lors de la nouvelle tentative.
 
 Pourquoi l'ordonnanceur est en pur Python et quels sont les compromis associés : [pourquoi déterministe](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 

@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` は、署名付きの対照データとオフライン再生を使い、ベンチマーク結果の形式に対する5種類の改ざん検査を測定します。[ガイド](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md)を参照してください。
 
 ### 仕組み
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 ゴールは 4 つの段階を通る:
 
@@ -212,6 +212,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 2. **起動する**。 コード作業のセッションには通常 [Git ワークツリー](https://git-scm.com/docs/git-worktree) が、成果物だけのセッションにはディレクトリが割り当てられます。
 3. **検証する**。 設定した条件に従い、テストが通ったか、必須ファイルがあるかなどを確認します。
 4. **マージする**。 マージの検査を通った変更は対象ブランチに取り込めます。失敗時の処理は再試行ポリシーに従います。
+
+REST でサブタスクを作成する際は [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split) を指定し、応答が届かず再試行する場合は同じ値を使ってください。
 
 スケジューラーが素の Python である理由と、それが何を諦めているかは[なぜ決定論的か](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)にある。
 

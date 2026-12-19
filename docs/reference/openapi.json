@@ -1006,7 +1006,7 @@
     "/tasks/self-create": {
       "post": {
         "summary": "Self Create Subtask",
-        "description": "Create a subtask linked to a parent task.\n\nThe first subtask initiates a separate transition of its parent to\n``WAITING_FOR_SUBTASKS``. If ``parent_wait_status`` is ``unconfirmed``,\nthe child exists. Check the parent before taking further action.\nDo not repeat the creation request.",
+        "description": "Create a subtask linked to a parent task.\n\nWith ``idempotency_key``, publish the child and parent wait together.\nRepeating the same request returns the existing child, including after\nrestart. A different body with that key in the same tenant returns 409.\n\nWithout a key, the first subtask initiates a separate transition to\n``WAITING_FOR_SUBTASKS``. If ``parent_wait_status`` is ``unconfirmed``,\nthe child exists. Check the parent before taking further action.\nDo not repeat the creation request.",
         "operationId": "self_create_subtask_tasks_self_create_post",
         "requestBody": {
           "content": {
@@ -1031,6 +1031,12 @@
           },
           "404": {
             "description": "Parent task not found"
+          },
+          "409": {
+            "description": "Key already used for another request or parent cannot wait"
+          },
+          "503": {
+            "description": "Could not publish the keyed split. Retry with the same key and body."
           },
           "422": {
             "description": "Validation Error",
@@ -10577,7 +10583,7 @@
     "/api/v1/tasks/self-create": {
       "post": {
         "summary": "Self Create Subtask",
-        "description": "Create a subtask linked to a parent task.\n\nThe first subtask initiates a separate transition of its parent to\n``WAITING_FOR_SUBTASKS``. If ``parent_wait_status`` is ``unconfirmed``,\nthe child exists. Check the parent before taking further action.\nDo not repeat the creation request.",
+        "description": "Create a subtask linked to a parent task.\n\nWith ``idempotency_key``, publish the child and parent wait together.\nRepeating the same request returns the existing child, including after\nrestart. A different body with that key in the same tenant returns 409.\n\nWithout a key, the first subtask initiates a separate transition to\n``WAITING_FOR_SUBTASKS``. If ``parent_wait_status`` is ``unconfirmed``,\nthe child exists. Check the parent before taking further action.\nDo not repeat the creation request.",
         "operationId": "self_create_subtask_api_v1_tasks_self_create_post",
         "requestBody": {
           "content": {
@@ -10602,6 +10608,12 @@
           },
           "404": {
             "description": "Parent task not found"
+          },
+          "409": {
+            "description": "Key already used for another request or parent cannot wait"
+          },
+          "503": {
+            "description": "Could not publish the keyed split. Retry with the same key and body."
           },
           "422": {
             "description": "Validation Error",
@@ -24155,6 +24167,21 @@
           "parent_task_id": {
             "type": "string",
             "title": "Parent Task Id"
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key",
+            "description": "Per-tenant key for atomic subtask creation. Reuse only with the same request."
           },
           "title": {
             "type": "string",

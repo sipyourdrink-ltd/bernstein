@@ -204,7 +204,7 @@ Makine tarafından okunabilir denetim sonuçları için `bernstein govern audit 
 `self-conformance-bench-v1`, imzalı kontrol örnekleri ve çevrimdışı yeniden oynatma ile kıyaslama paketine müdahaleye yönelik beş testi ölçer; [kılavuza](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md) bakın.
 
 ### nasıl çalışır
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 Her hedef dört aşamadan geçer:
 
@@ -212,6 +212,8 @@ Her hedef dört aşamadan geçer:
 2. **Başlatma (Spawn)**. Kodlama oturumu genellikle bir [Git çalışma ağacı](https://git-scm.com/docs/git-worktree) alır. Yalnızca çıktı üreten oturum bir dizin alır.
 3. **Doğrulama (Verify)**. Denetleyici testlerin geçmesi veya gerekli dosyaların bulunması gibi yapılandırılmış koşulları kontrol eder.
 4. **Birleştirme (Merge)**. Birleştirme kontrollerinden sonra değişiklikler hedef dala alınabilir. Başarısız görevler için yeniden deneme ilkesi uygulanır.
+
+REST üzerinden bir alt görev oluştururken [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split) gönderin. Yanıt kaybolursa aynı değerle yeniden deneyin.
 
 Zamanlayıcının neden saf Python olduğu ve bunun getirdiği ödünleşimler: [neden deterministik](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 

@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` हस्ताक्षरित नियंत्रण नमूनों और ऑफ़लाइन रीप्ले से बेंचमार्क बंडल में छेड़छाड़ की पाँच जाँचें मापता है; [मार्गदर्शिका](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md) देखें।
 
 ### यह काम कैसे करता है
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 हर लक्ष्य चार चरणों से गुज़रता है:
 
@@ -212,6 +212,8 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 2. **स्पॉन।** कोडिंग सत्र को आम तौर पर [Git वर्कट्री](https://git-scm.com/docs/git-worktree) मिलता है। केवल आर्टिफ़ैक्ट वाले सत्र को एक डायरेक्टरी मिलती है।
 3. **सत्यापन।** जाँचकर्ता तय शर्तों की पुष्टि करता है, जैसे टेस्ट पास होना या ज़रूरी फ़ाइलें मौजूद होना।
 4. **मर्ज।** मर्ज की जाँच पास होने पर बदलाव लक्ष्य ब्रांच में जा सकते हैं। दोबारा प्रयास करने की नीति तय करती है कि विफल कामों का क्या होगा।
+
+REST से उपकार्य बनाते समय [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split) भेजें। अगर जवाब न मिले, तो दोबारा कोशिश करते समय वही मान इस्तेमाल करें।
 
 शेड्यूलर सादा Python क्यों है, और इसके बदले क्या छोड़ा गया: [क्यों डिटर्मिनिस्टिक](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)।
 

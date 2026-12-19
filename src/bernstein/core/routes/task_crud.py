@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -1442,12 +1443,20 @@ def _publish_subtask_update(bus: SSEBus, task: Task) -> None:
 @router.post(
     "/tasks/self-create",
     status_code=201,
-    responses={404: {"description": "Parent task not found"}},
+    responses={
+        404: {"description": "Parent task not found"},
+        409: {"description": "Key already used for another request or parent cannot wait"},
+        503: {"description": "Could not publish the keyed split. Retry with the same key and body."},
+    },
 )
 async def self_create_subtask(body: TaskSelfCreate, request: Request) -> TaskSelfCreateResponse:
     """Create a subtask linked to a parent task.
 
-    The first subtask initiates a separate transition of its parent to
+    With ``idempotency_key``, publish the child and parent wait together.
+    Repeating the same request returns the existing child, including after
+    restart. A different body with that key in the same tenant returns 409.
+
+    Without a key, the first subtask initiates a separate transition to
     ``WAITING_FOR_SUBTASKS``. If ``parent_wait_status`` is ``unconfirmed``,
     the child exists. Check the parent before taking further action.
     Do not repeat the creation request.
@@ -1494,21 +1503,31 @@ async def self_create_subtask(body: TaskSelfCreate, request: Request) -> TaskSel
         full_body.estimated_minutes = minutes_for_level(score.level)
 
     with start_span("task.self_create", {"parent_task_id": body.parent_task_id}):
-        task = await store.create(full_body)
-        _publish_subtask_update(sse_bus, task)
-
-        # The child already exists. An error here does not establish whether
-        # the parent changed, and repeating the request would create another child.
         wait_unconfirmed = False
-        if parent.status.value not in ("waiting_for_subtasks", "done", "failed", "closed"):
-            try:
-                subtask_count = store.count_subtasks(body.parent_task_id)
-                waiting = await store.wait_for_subtasks(body.parent_task_id, subtask_count)
-            except Exception:  # intentional-broad-except: report an uncertain parent wait without losing the child ID
-                wait_unconfirmed = True
-            else:
-                _publish_subtask_update(sse_bus, waiting)
+        waiting = None
+        if body.idempotency_key is not None:
+            payload = body.model_dump_json(exclude={"idempotency_key"})
+            task, waiting, created = await store.create_subtask_once(
+                full_body,
+                key_digest=hashlib.sha256(body.idempotency_key.encode()).hexdigest(),
+                request_digest=hashlib.sha256(payload.encode()).hexdigest(),
+            )
+            if not created:
+                return TaskSelfCreateResponse.model_validate(task_to_response(task), from_attributes=True)
+            _publish_subtask_update(sse_bus, task)
+        else:
+            task = await store.create(full_body)
+            _publish_subtask_update(sse_bus, task)
+            # Legacy callers can already see the child even if the parent update fails.
+            if parent.status.value not in ("waiting_for_subtasks", "done", "failed", "closed"):
+                try:
+                    subtask_count = store.count_subtasks(body.parent_task_id)
+                    waiting = await store.wait_for_subtasks(body.parent_task_id, subtask_count)
+                except Exception:  # intentional-broad-except: report an uncertain parent wait with the child ID
+                    wait_unconfirmed = True
 
+        if waiting is not None:
+            _publish_subtask_update(sse_bus, waiting)
         with _task_plugin_notification():
             get_plugin_manager(_get_workdir(request), record_declaration_failures=True).fire_task_created(
                 task_id=task.id, role=task.role, title=task.title

@@ -204,7 +204,7 @@ Gunakan `bernstein govern audit --format json` atau `--format sarif` untuk hasil
 `self-conformance-bench-v1` mengukur lima pengujian manipulasi bundel benchmark dengan sampel kontrol bertanda tangan dan pemutaran ulang offline; lihat [panduan](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md).
 
 ### cara kerja
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:6c87e3033f2d" -->
 
 Setiap target melalui empat tahapan:
 
@@ -212,6 +212,8 @@ Setiap target melalui empat tahapan:
 2. **Inisialisasi (Spawn)**. Sesi pemrograman biasanya mendapat [worktree Git](https://git-scm.com/docs/git-worktree). Sesi khusus artefak mendapat direktori.
 3. **Verifikasi (Verify)**. Pemeriksa menilai syarat yang dikonfigurasi, misalnya tes lulus atau berkas wajib tersedia.
 4. **Penggabungan (Merge)**. Perubahan dapat masuk ke cabang tujuan setelah lolos pemeriksaan penggabungan. Kebijakan percobaan ulang mengatur tugas yang gagal.
+
+Saat membuat subtugas melalui REST, kirimkan [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split). Jika respons hilang, gunakan nilai yang sama saat mencoba lagi.
 
 Mengapa penjadwal menggunakan Python murni dan konsekuensi rancangannya: [mengapa deterministik](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md).
 
