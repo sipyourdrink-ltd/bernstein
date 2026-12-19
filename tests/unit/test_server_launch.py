@@ -113,3 +113,15 @@ def test_start_server_refuses_multi_worker_env(tmp_path: Path, monkeypatch: pyte
     # Popen must not have been invoked - we bailed out before spawning.
     mock_popen.assert_not_called()
     assert "workers=3" in str(exc.value)
+
+
+def test_start_server_opts_into_orphan_watchdog_unless_cluster(tmp_path: Path) -> None:
+    """The detached server exits when its orchestrator dies; cluster servers are exempt."""
+    (tmp_path / ".sdd" / "runtime").mkdir(parents=True)
+    for cluster, expected in ((False, "1"), (True, None)):
+        with patch("subprocess.Popen") as mock_popen:
+            mock_popen.return_value.pid = 4242
+            _start_server(tmp_path, 8052, cluster_enabled=cluster)
+        env = mock_popen.call_args.kwargs["env"]
+        assert env.get("BERNSTEIN_SERVER_ORPHAN_WATCHDOG") == expected
+        (tmp_path / ".sdd" / "runtime" / "server.pid").unlink(missing_ok=True)

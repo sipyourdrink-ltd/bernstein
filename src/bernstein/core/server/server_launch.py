@@ -346,6 +346,10 @@ def _start_server(
     if cluster_enabled:
         env["BERNSTEIN_CLUSTER_ENABLED"] = "1"
     env["BERNSTEIN_BIND_HOST"] = bind_host
+    # Detached by design (start_new_session): exit once the orchestrator dies.
+    # Cluster servers serve remote workers and are managed explicitly.
+    if not cluster_enabled:
+        env["BERNSTEIN_SERVER_ORPHAN_WATCHDOG"] = "1"
     env["BERNSTEIN_LOOPBACK_HOST_GUARD"] = "1" if is_loopback_host(bind_host) else "0"
     if auth_token:
         env["BERNSTEIN_AUTH_TOKEN"] = auth_token
