@@ -99,10 +99,16 @@ catalogs:
   - name: local-specialists
     type: plugin
     path: ./agent-catalog
-    source_kind: directory   # or "file" for a single agent-definition file
+    source_kind: directory
+  - name: local-reviewer
+    type: plugin
+    path: ./reviewer.md
+    source_kind: file
 ```
 
 `source_kind: file`/`directory` resolve immediately against local disk.
+For a plugin entry, a file source loads the single Markdown agent definition
+at the configured path.
 `github`/`git`/`npm` are valid configuration - the schema accepts them -
 but resolution is not implemented yet: loading such an entry logs a
 warning containing the reason (`catalog source kind 'github' is not

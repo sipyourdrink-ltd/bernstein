@@ -243,12 +243,12 @@ def _collect(md_file: Path, agents: list[CatalogAgent], errors: list[AgentDefini
 
 
 def load_plugin_catalog(root: Path) -> PluginCatalogResult:
-    """Read every agent definition under the plugin/subagent layout at *root*.
+    """Read a single agent definition or the plugin/subagent layout at *root*.
 
     Args:
-        root: Directory that may contain ``.claude/agents/``,
-            ``plugins/*/agents/``, and/or ``.claude-plugin/marketplace.json``.
-            Any subset may be absent; an empty result is not an error.
+        root: Agent definition file or directory that may contain
+            ``.claude/agents/``, ``plugins/*/agents/``, and/or
+            ``.claude-plugin/marketplace.json``.
 
     Returns:
         A :class:`PluginCatalogResult` with every successfully parsed agent
@@ -256,6 +256,10 @@ def load_plugin_catalog(root: Path) -> PluginCatalogResult:
     """
     agents: list[CatalogAgent] = []
     errors: list[AgentDefinitionError] = []
+
+    if root.is_file():
+        _collect(root, agents, errors)
+        return PluginCatalogResult(agents=agents, errors=errors)
 
     standalone_dir = root / _STANDALONE_AGENTS_RELATIVE_PATH
     if standalone_dir.is_dir():
