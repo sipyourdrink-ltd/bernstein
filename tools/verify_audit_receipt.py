@@ -20,6 +20,12 @@ What it checks (per format, plus the shared subject binding):
 * ``transparency`` - RFC 6962 style signed tree head signature, Merkle root
                      rebuilt from the embedded range, inclusion proof of the
                      chain-head leaf, and subject binding.
+* ``run_attestation`` - for run-attestation receipts only: the serialized
+                     ``whole_run_verdict`` / ``provisional`` /
+                     ``terminal_boundary`` are re-derived from the retained
+                     ``run.closure`` evidence, and the top-level
+                     ``run_attestation`` block (outside every signature) must
+                     equal the signed in-toto predicate copy.
 
 The subject binding is the substrate coupling: the chain ``head_sha256`` is
 recomputed from the receipt's embedded event range and every format is asserted
@@ -997,11 +1003,221 @@ def run_verify(
     for line in effect_lines:
         print(line, file=stream)
 
+    attestation_check = verify_run_attestation(receipt)
+    if attestation_check is not None:
+        result.checks.append(attestation_check)
+        _print_check(attestation_check, verbose=verbose, stream=stream, always_detail=True)
+
     overall = "PASS" if result.ok else "FAIL"
     if result.ok and unpinned:
         overall += " (unpinned key: integrity only)"
     print(f"OVERALL: {overall}", file=stream)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Run-attestation projection semantics
+# ---------------------------------------------------------------------------
+
+RUN_ATTESTATION_RECEIPT_TYPE = "https://bernstein.run/attestations/run-attestation-receipt/v1"
+RUN_CLOSURE_EVENT = "run.closure"
+IDENTITY_SPAWN_ATTESTATION_EVENT = "identity.spawn_attestation"
+RUN_CLOSURE_OUTCOMES = frozenset({"completed", "failed", "cancelled", "abandoned"})
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+def _ra_details(event: dict[str, Any]) -> dict[str, Any]:
+    details = event.get("details")
+    return details if isinstance(details, dict) else {}
+
+
+def _ra_event_run_id(event: dict[str, Any]) -> str:
+    return str(_ra_details(event).get("run_id", event.get("resource_id", ""))).strip()
+
+
+def _ra_source_hmac(event: dict[str, Any]) -> str:
+    """Witnessed source HMAC of a rebuilt receipt row (``details._original_hmac``)."""
+    details = _ra_details(event)
+    witnessed = details.get("_original_hmac")
+    return str(witnessed if witnessed is not None else event.get("hmac", "")).strip()
+
+
+def _ra_closure_anchor(details: dict[str, Any]) -> str | None:
+    """Return the anchor kind of a closure marker, or ``None`` when it is invalid."""
+    journal_head = str(details.get("run_journal_head", "")).strip()
+    ledger_head = str(details.get("work_ledger_head", "")).strip()
+    journal_count = details.get("run_journal_event_count", 0)
+    ledger_count = details.get("work_ledger_entry_count", 0)
+    has_journal = bool(journal_head)
+    has_ledger = bool(ledger_head)
+    if has_journal == has_ledger:
+        return None
+    head = journal_head if has_journal else ledger_head
+    count = journal_count if has_journal else ledger_count
+    if not _SHA256_HEX_RE.fullmatch(head) or not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+        return None
+    absent_count = ledger_count if has_journal else journal_count
+    if absent_count != 0:
+        return None
+    return "run_journal" if has_journal else "work_ledger"
+
+
+def _ra_derive_closure(events: list[dict[str, Any]], run_id: str) -> tuple[str, str | None, str | None]:
+    """Walk the retained range; return ``(status, anchor_kind, terminal_boundary)``.
+
+    Mirrors ``derive_run_closure(..., witnessed=True)``: absence is ``open``,
+    duplicate markers are ``conflicting``, a malformed marker is ``invalid``,
+    and a later same-run event leaves the marker ``invalidated``.
+    """
+    target = [(index, event) for index, event in enumerate(events) if _ra_event_run_id(event) == run_id]
+    markers = [(index, event) for index, event in target if str(event.get("event_type", "")) == RUN_CLOSURE_EVENT]
+    if not markers:
+        return "open", None, None
+    if len(markers) != 1:
+        return "conflicting", None, None
+    marker_index, marker = markers[0]
+    details = _ra_details(marker)
+    if str(details.get("outcome", "")) not in RUN_CLOSURE_OUTCOMES:
+        return "invalid", None, None
+    anchor_kind = _ra_closure_anchor(details)
+    if anchor_kind is None:
+        return "invalid", None, None
+    boundary = _ra_source_hmac(marker)
+    if not boundary:
+        return "invalid", anchor_kind, None
+    if any(index > marker_index for index, _event in target):
+        return "invalidated", anchor_kind, boundary
+    return "closed", anchor_kind, boundary
+
+
+def _ra_signed_statement(receipt: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the DSSE/in-toto statement, or ``None`` when the receipt has no readable one.
+
+    The caller only reaches this after the intoto check passed, so the
+    statement bytes are covered by a verified signature.
+    """
+    env = (receipt.get("formats") or {}).get("intoto")
+    if not isinstance(env, dict) or not isinstance(env.get("payload"), str):
+        return None
+    try:
+        statement = json.loads(base64.b64decode(env["payload"]).decode("utf-8"))
+    except Exception:
+        return None
+    return statement if isinstance(statement, dict) else None
+
+
+def _ra_is_projection(receipt: dict[str, Any], statement: dict[str, Any] | None) -> bool:
+    """Recognise a run-attestation receipt from signed fields first, then unsigned ones."""
+    if statement is not None:
+        predicate = statement.get("predicate")
+        if statement.get("predicateType") == RUN_ATTESTATION_RECEIPT_TYPE:
+            return True
+        if isinstance(predicate, dict) and (
+            predicate.get("kind") == "run-attestation-receipt" or "run_attestation" in predicate
+        ):
+            return True
+        for subject in statement.get("subject") or []:
+            if isinstance(subject, dict) and str(subject.get("name", "")).startswith("run-attestation:"):
+                return True
+    subject = receipt.get("subject")
+    if isinstance(subject, dict) and str(subject.get("name", "")).startswith("run-attestation:"):
+        return True
+    return receipt.get("receipt_type") == RUN_ATTESTATION_RECEIPT_TYPE or "run_attestation" in receipt
+
+
+def _ra_claim_errors(label: str, projection: Any, expected: dict[str, Any]) -> list[str]:
+    if not isinstance(projection, dict):
+        return [f"{label} run_attestation projection is missing or not an object"]
+    errors: list[str] = []
+    for key in ("run_id", "identity_anchor_hmac", "through_hmac"):
+        if projection.get(key) != expected[key]:
+            errors.append(f"{label} {key} does not match the retained range")
+    if (
+        projection.get("whole_run_verdict") != expected["whole_run_verdict"]
+        or projection.get("provisional") is not expected["provisional"]
+        or projection.get("terminal_boundary") != expected["terminal_boundary"]
+    ):
+        errors.append(
+            f"{label} whole-run verdict not derived from retained closure evidence "
+            f"(serialized {projection.get('whole_run_verdict')!r}/provisional={projection.get('provisional')!r}, "
+            f"re-derived {expected['whole_run_verdict']!r}/provisional={expected['provisional']!r}; "
+            f"closure {expected['closure_status']})"
+        )
+    return errors
+
+
+def verify_run_attestation(receipt: dict[str, Any]) -> CheckResult | None:
+    """Re-derive a run-attestation receipt's whole-run claim from its retained events.
+
+    Returns ``None`` for receipts that are not run-attestation projections.
+    The top-level ``run_attestation`` block is a copy outside every signature,
+    so it is also compared with the signed in-toto predicate copy.
+    """
+    statement = _ra_signed_statement(receipt)
+    if not _ra_is_projection(receipt, statement):
+        return None
+    name = "run_attestation"
+    raw_events = receipt.get("events")
+    if not isinstance(raw_events, list) or not raw_events:
+        return CheckResult(name, ok=False, detail="receipt carries no retained event range")
+    events = [event for event in raw_events if isinstance(event, dict)]
+    if len(events) != len(raw_events):
+        return CheckResult(name, ok=False, detail="retained event range contains a non-object entry")
+
+    errors: list[str] = []
+    first = events[0]
+    if str(first.get("event_type", "")) != IDENTITY_SPAWN_ATTESTATION_EVENT:
+        errors.append("retained range does not begin at an identity spawn anchor")
+    run_id = _ra_event_run_id(first)
+    if not run_id:
+        errors.append("identity spawn anchor does not name a run")
+    anchor_count = sum(
+        str(event.get("event_type", "")) == IDENTITY_SPAWN_ATTESTATION_EVENT and _ra_event_run_id(event) == run_id
+        for event in events
+    )
+    if anchor_count != 1:
+        errors.append(f"retained range contains {anchor_count} anchors for the projected run")
+
+    first_source = _ra_source_hmac(first)
+    last_source = _ra_source_hmac(events[-1])
+    range_block = receipt.get("range")
+    if not isinstance(range_block, dict) or range_block.get("selection") != "authenticated-chain-position":
+        errors.append("receipt range is not selected by authenticated chain position")
+    elif range_block.get("source_start_hmac") != first_source or range_block.get("source_end_hmac") != last_source:
+        errors.append("receipt range boundary does not match the retained source witnesses")
+
+    status, anchor_kind, boundary = _ra_derive_closure(events, run_id) if run_id else ("open", None, None)
+    completes = status == "closed" and anchor_kind == "run_journal"
+    expected = {
+        "run_id": run_id,
+        "identity_anchor_hmac": first_source,
+        "through_hmac": last_source,
+        "whole_run_verdict": "complete" if completes else "observed",
+        "provisional": not completes,
+        "terminal_boundary": boundary if completes else None,
+        "closure_status": status,
+    }
+
+    top = receipt.get("run_attestation")
+    errors.extend(_ra_claim_errors("receipt", top, expected))
+    predicate: Any = statement.get("predicate") if statement is not None else None
+    signed_present = isinstance(predicate, dict) and "run_attestation" in predicate
+    signed = predicate.get("run_attestation") if isinstance(predicate, dict) else None
+    if signed_present:
+        if signed != top:
+            errors.append("receipt run_attestation block differs from the signed in-toto predicate")
+        errors.extend(_ra_claim_errors("signed", signed, expected))
+
+    if errors:
+        return CheckResult(name, ok=False, detail="; ".join(dict.fromkeys(errors)))
+    return CheckResult(
+        name,
+        ok=True,
+        detail=(
+            f"whole_run_verdict={expected['whole_run_verdict']} re-derived from retained closure "
+            f"({status}); projection matches retained range" + (" and signed predicate" if signed_present else "")
+        ),
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
