@@ -93,7 +93,7 @@ The signed body is the JCS canonical JSON form of all fields except
 entirely when absent, never emitted as `null`. RFC 8785 canonicalisation
 treats "key present" and "key absent" as different bytes.
 
-### Software measurement {#software-measurement}
+### Software measurement
 
 Bernstein commits to the **exporter's reported build identifier** and the
 **policy hash on this record**. This is a Bernstein producer convention
@@ -112,7 +112,8 @@ the version string, or the all-zero identifier when the distribution is
 unavailable. A nonzero identifier alone cannot distinguish metadata from
 a version. A zero identifier records missing build information. The policy
 remains available even if a worker made no tool calls. Export refuses a
-missing gate configuration or an empty aggregate.
+missing gate configuration, an empty aggregate or a member policy digest
+that does not match the TRACE digest format.
 
 To check the binding offline, take the two strings **including** their
 `sha256:` prefixes, separated by one LF byte with no trailing newline.
@@ -156,7 +157,7 @@ from record member to the journal event and key it is sourced from:
 | `model.provider` | `agent_spawned` | `model_provider`, else the namespace prefix of `model_id` |
 | `model.model_id` | `agent_spawned` | `model_id` |
 | `model.version` | `agent_spawned` | `model_version` (optional) |
-| `policy.bundle_hash` | `run_started` | `gate_config` |
+| `policy.bundle_hash` | Last event carrying `gate_config` (usually `run_started`) | `gate_config` |
 | `data_class` | any event | `data_class` (optional) |
 | `tool_transcript` | `tool_call` | payload |
 | `iat` / `appraisal.timestamp` | last event | `ts` |
