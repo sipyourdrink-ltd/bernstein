@@ -21,7 +21,7 @@ agentrust-io/trace-spec#231, issue #4760/#4761/#4762)::
       "iat": <int, unix seconds>,
       "subject": "<spiffe:// URI, execution-scoped>",
       "model": {"provider": "<str>", "model_id": "<str>", "version": "<str>"?},
-      "runtime": {"platform": "software-only", "measurement": "<all-zero sha256>"},
+      "runtime": {"platform": "software-only", "measurement": "<software commitment>"},
       "policy": {"bundle_hash": "<sha256 of the resolved gate config>", "enforcement_mode": "enforce"},
       "data_class": "<str>",
       "tool_transcript": {"hash": "<sha256 over tool-call entries>", "call_count": <int>},
@@ -212,6 +212,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -234,18 +235,6 @@ _SPIFFE_TRUST_DOMAIN: str = "bernstein.run"
 #: would let a caller inject extra path components into the subject URI) and
 #: non-empty.
 _SPIFFE_SEGMENT_RE = re.compile(r"^[^/]+$")
-
-#: ``runtime.measurement`` as this producer emits it today: an explicit
-#: all-zero digest, never a real measurement. The schema requires the field,
-#: so it cannot be left absent, and a real journal hash would look like
-#: evidence of a measurement that was never taken. The TRACE trust-levels page
-#: (https://trace.agentrust-io.com/docs/trust-levels/) reserves the all-zero
-#: value for a producer with no commitment to offer at all and says it is not
-#: the default for software-only records, which it describes as carrying a
-#: software commitment defined by the producing profile and recomputable by a
-#: verifier. This emitter does not carry such a commitment, so every record it
-#: signs has the all-zero value.
-_ALL_ZERO_SHA256_MEASUREMENT: str = f"sha256:{'0' * 64}"
 
 #: Fixed enforcement mode this producer always asserts: capability-scope and
 #: circuit-breaker enforcement are not optional per-run toggles in this
@@ -303,9 +292,8 @@ class TrustRecord:
         subject: Execution-scoped SPIFFE URI
             (``spiffe://bernstein.run/run/<run>/exec/<exec>``).
         model: ``{"provider": ..., "model_id": ..., "version": ...?}``.
-        runtime: ``{"platform": "software-only", "measurement": <all-zero
-            sha256>}``. Software evidence only -- never a hardware
-            measurement.
+        runtime: Software-only commitment to the reported build identifier
+            and policy hash. See :func:`_software_runtime`.
         policy: ``{"bundle_hash": <sha256 of resolved gate config>,
             "enforcement_mode": "enforce"}``.
         data_class: Operator-declared data sensitivity, conservative default
@@ -499,6 +487,29 @@ def _require_spiffe_segment(value: str, name: str) -> None:
     if not value or not _SPIFFE_SEGMENT_RE.match(value):
         msg = f"{name}={value!r} is not a valid SPIFFE path segment (must be non-empty and contain no '/')"
         raise ValueError(msg)
+
+
+def _software_runtime(build_digest: str, bundle_hash: str) -> dict[str, str]:
+    """Bind the two identifiers carried by this record before signing it.
+
+    Bernstein uses the TRACE SDK's two-digest encoding. The first input
+    names the exporting installation, with the limitations documented by
+    _default_installed_digest(), and makes no claim about a sandbox image.
+    Even an unavailable build (zero identifier) leaves a real policy hash.
+    Aggregates bind the exporter's identifier and the ordered policy rollup.
+    """
+    try:
+        adapters = import_module("agentrust_trace.adapters")
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"agentrust_trace", "agentrust_trace.adapters"}:
+            raise
+        # Direct users of the core emitter can omit the optional trace
+        # extra. Keep the SDK's exact UTF-8 encoding, including both prefixes.
+        measurement = "sha256:" + hashlib.sha256(f"{build_digest}\n{bundle_hash}".encode()).hexdigest()
+    else:
+        measure: Callable[[str, str], str] = adapters.TraceSandboxAdapter.software_measurement
+        measurement = measure(build_digest, bundle_hash)
+    return {"platform": "software-only", "measurement": measurement}
 
 
 def _default_installed_digest() -> str:
@@ -768,11 +779,6 @@ class TrustRecordEmitter:
 
         subject = spiffe_subject_for_execution(run_id, exec_id)
 
-        runtime: dict[str, str] = {
-            "platform": "software-only",
-            "measurement": _ALL_ZERO_SHA256_MEASUREMENT,
-        }
-
         from bernstein.core.security.agent_card_signer import canonicalize_jcs
 
         bundle_hash = f"sha256:{hashlib.sha256(canonicalize_jcs(gate_config)).hexdigest()}"
@@ -831,7 +837,7 @@ class TrustRecordEmitter:
             iat=iat,
             subject=subject,
             model=model,
-            runtime=runtime,
+            runtime=_software_runtime(build_provenance["digest"], policy["bundle_hash"]),
             policy=policy,
             data_class=data_class,
             tool_transcript=tool_transcript,
@@ -1020,9 +1026,9 @@ class TrustRecordEmitter:
         """Emit a run-level aggregate Trust Record over already-minted member records.
 
         Unlike :meth:`emit_trust_record`, this reads no journal: an
-        aggregate did not itself execute anything, so every field it
-        carries is a rollup over *member_records* rather than a fresh
-        execution's own observations.
+        aggregate did not itself execute anything. Its software measurement
+        binds the exporting installation to the ordered member policy rollup.
+        It makes no assertion about the machines that ran the members.
 
         Args:
             run_id: The run identifier every member in *member_records*
@@ -1038,8 +1044,7 @@ class TrustRecordEmitter:
 
         Raises:
             ValueError: *member_records* is empty, a member is not valid
-                JSON, or the members' ``data_class`` values disagree (roll
-                up to the most restrictive).
+                JSON, or a member lacks a usable policy digest.
 
         Rollup rules (documented here since there is no journal to point
         to for them):
@@ -1095,14 +1100,15 @@ class TrustRecordEmitter:
         iat = max(int(member["iat"]) for member in members)
         model = dict(members[-1]["model"])
 
-        runtime: dict[str, str] = {
-            "platform": "software-only",
-            "measurement": _ALL_ZERO_SHA256_MEASUREMENT,
-        }
-
         from bernstein.core.security.agent_card_signer import canonicalize_jcs
 
-        member_bundle_hashes = [member["policy"]["bundle_hash"] for member in members]
+        member_bundle_hashes: list[str] = []
+        for member in members:
+            member_policy: dict[str, Any] | None = member.get("policy")
+            digest = member_policy.get("bundle_hash") if isinstance(member_policy, dict) else None
+            if not isinstance(digest, str) or not re.fullmatch(r"sha(256:[0-9a-f]{64}|384:[0-9a-f]{96})", digest):
+                raise ValueError("aggregate member requires a valid policy.bundle_hash")
+            member_bundle_hashes.append(digest)
         policy_digest = hashlib.sha256(canonicalize_jcs(member_bundle_hashes)).hexdigest()
         policy: dict[str, Any] = {"bundle_hash": f"sha256:{policy_digest}", "enforcement_mode": _ENFORCEMENT_MODE}
 
@@ -1173,7 +1179,7 @@ class TrustRecordEmitter:
             iat=iat,
             subject=subject,
             model=model,
-            runtime=runtime,
+            runtime=_software_runtime(build_provenance["digest"], policy["bundle_hash"]),
             policy=policy,
             data_class=data_class,
             tool_transcript=tool_transcript,

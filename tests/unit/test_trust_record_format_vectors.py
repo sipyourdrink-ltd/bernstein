@@ -274,11 +274,9 @@ def test_aggregate_vector_member_references_resolve_to_the_parent_and_child_vect
         assert entry["resolver"]
 
 
-def test_regenerating_the_vectors_is_byte_identical_to_the_committed_files() -> None:
-    """Running the generator twice (in-process) must reproduce the exact
-    committed bytes -- the acceptance criterion for issues #4760-#4762."""
+def test_current_vectors_are_reproducible_and_preserve_legacy_files(tmp_path: Path) -> None:
+    """Check new signed bytes twice and refuse to overwrite an existing directory."""
     import importlib.util
-    import tempfile
 
     spec = importlib.util.spec_from_file_location(
         "_build_trust_record_vectors_under_test",
@@ -288,35 +286,31 @@ def test_regenerating_the_vectors_is_byte_identical_to_the_committed_files() -> 
     build_module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(build_module)  # module-level constants only; main() is not auto-invoked
 
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_out = Path(tmp)
-        # A real module attribute, not a plain dict entry: main()'s global
-        # lookup of OUT_DIR resolves against this same module's __dict__,
-        # so overwriting the attribute redirects it away from the committed
-        # fixtures rather than overwriting them in place.
-        build_module.OUT_DIR = tmp_out
-        build_module.main()
-        first = {p.name: p.read_bytes() for p in tmp_out.iterdir()}
-        for p in tmp_out.iterdir():
-            p.unlink()
-        build_module.main()
-        second = {p.name: p.read_bytes() for p in tmp_out.iterdir()}
+    first, second = tmp_path / "first", tmp_path / "second"
+    build_module.main(first)
+    build_module.main(second)
+    with pytest.raises(FileExistsError):
+        build_module.main(first)
+    assert {p.name: p.read_bytes() for p in first.iterdir()} == {p.name: p.read_bytes() for p in second.iterdir()}
 
-        assert first == second
-        for name in (
-            "single-execution-trust-record.json",
-            "delegated-parent-trust-record.json",
-            "delegated-child-trust-record.json",
-            "delegated-grandchild-trust-record.json",
-            "aggregate-trust-record.json",
-            "supplementary-plane-parent-trust-record.json",
-            "supplementary-plane-child-trust-record.json",
-        ):
-            generated_doc = json.loads(first[name].decode("utf-8"))
-            assert _verify_offline(generated_doc, _public_key_pem_from_cnf_jwk(generated_doc)) is True
-            assert set(_REQUIRED_TOP_LEVEL_FIELDS).issubset(generated_doc.keys())
-            jwk = generated_doc["cnf"]["jwk"]
-            assert jwk["kty"] == "OKP" and jwk["crv"] == "Ed25519" and jwk["x"] and jwk["kid"]
+    for name in (
+        "single-execution-trust-record.json",
+        "delegated-parent-trust-record.json",
+        "delegated-child-trust-record.json",
+        "delegated-grandchild-trust-record.json",
+        "aggregate-trust-record.json",
+        "supplementary-plane-parent-trust-record.json",
+        "supplementary-plane-child-trust-record.json",
+    ):
+        generated_doc = _load(first / name)
+        build = generated_doc["build_provenance"]["digest"]
+        bundle = generated_doc["policy"]["bundle_hash"]
+        expected = "sha256:" + hashlib.sha256(f"{build}\n{bundle}".encode()).hexdigest()
+        assert generated_doc["runtime"]["measurement"] == expected
+        assert _verify_offline(generated_doc, _public_key_pem_from_cnf_jwk(generated_doc)) is True
+        assert set(_REQUIRED_TOP_LEVEL_FIELDS).issubset(generated_doc.keys())
+        jwk = generated_doc["cnf"]["jwk"]
+        assert jwk["kty"] == "OKP" and jwk["crv"] == "Ed25519" and jwk["x"] and jwk["kid"]
 
 
 def test_chain_depth_at_least_two_hops() -> None:

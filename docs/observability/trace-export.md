@@ -1,8 +1,8 @@
 # Trust records (trace export)
 
 `bernstein trace export` emits a **TRACE 0.2 Trust Record** — a JSON record
-with a bare Ed25519 signature that proves a run's journal chain is intact
-and binds the run to the install identity. It is generated entirely
+after checking the journal chain. The install key signs the exported fields
+with Ed25519. The signature does not cover the full journal. Export runs
 offline from local state; no OTLP endpoint or network is required.
 
 TRACE is an open specification hosted at the Linux Foundation. Bernstein
@@ -77,11 +77,10 @@ see its docstring for the canonical shape.
 | `iat` | Execution completion time, Unix epoch seconds, sourced from the journal. |
 | `subject` | SPIFFE URI scoped to the execution: `spiffe://bernstein.run/run/<run>/exec/<exec>`. |
 | `model` | `{"provider": ..., "model_id": ..., "version"?}`. |
-| `runtime` | `{"platform": "software-only", "measurement": "sha256:0000…"}` — software evidence only; never a real hardware measurement. Bernstein records carry an all-zero `measurement` today. The [TRACE trust-levels page](https://trace.agentrust-io.com/docs/trust-levels/) reserves the all-zero value for a producer that has no commitment to offer at all and says it is not the default for software-only records, which it describes as carrying a software commitment defined by the producing profile, with a documented preimage a verifier can recompute. Carrying such a commitment in this field is not implemented. |
+| `runtime` | `platform: "software-only"` and a [commitment to the build identifier and policy](#software-measurement). |
 | `policy` | `{"bundle_hash": <sha256>, "enforcement_mode": "enforce"}`. |
-| `data_class` | Operator-declared data sensitivity; defaults to `confidential` when undeclared. |
 | `data_class` | Operator-declared data sensitivity. Allowed values: `restricted`, `internal`, `confidential`, `public`. Defaults to `confidential` when undeclared. Set in `bernstein.yaml` via `data_class: <value>`. |
-| `tool_transcript` | `{"hash": <sha256>, "call_count": <int>}` — hash over tool-call entries in the journal. |
+| `tool_transcript` | Optional hash and count of tool calls. See [multi-worker runs](#multi-worker-runs) for coverage and aggregation. |
 | `build_provenance` | `{"slsa_level": 0, "digest": <sha256>, "provenance_uri": <release page URL>}`. |
 | `appraisal` | `{"status": "none", "verifier": "https://bernstein.run/trace/verifier", "timestamp": <int>}`. |
 | `cnf` | `{"jwk": {"kty": "OKP", "crv": "Ed25519", "x": <base64url>, "kid": <key-id>}}` — the public Ed25519 key for the install identity that produced `signature`. `kid` is the RFC 7638 JWK thumbprint computed from `crv`, `kty`, and `x`. |
@@ -90,9 +89,62 @@ see its docstring for the canonical shape.
 | `signature` | Base64url (no padding) Ed25519 signature over the JCS canonicalisation of every other field. |
 
 The signed body is the JCS canonical JSON form of all fields except
-`signature` — optional members (`delegation`, `references`) are omitted
+`signature` — optional members (`delegation`, `references`, `tool_transcript`) are omitted
 entirely when absent, never emitted as `null`. RFC 8785 canonicalisation
 treats "key present" and "key absent" as different bytes.
+
+### Software measurement {#software-measurement}
+
+Bernstein commits to the **exporter's reported build identifier** and the
+**policy hash on this record**. This is a Bernstein producer convention
+under the [TRACE software-only guidance](https://github.com/agentrust-io/trace-spec/blob/0e5473c9cdd67dc972e35da66d8733b37a65a4d1/docs/trust-levels.md#L38).
+It uses the [SDK's two-digest encoding](https://github.com/agentrust-io/trace-spec/blob/v0.11.0/docs/integration/sandbox-runtime.md#L112-L126)
+with Bernstein-specific inputs. Bernstein makes no sandbox image claim.
+
+| Record | `build_provenance.digest` | `policy.bundle_hash` |
+|---|---|---|
+| Execution or worker | Installation exporting the record | SHA-256 of the RFC 8785 bytes of the last `gate_config` in the run |
+| Aggregate | Installation assembling the aggregate | SHA-256 of the RFC 8785 array of member policy hash strings, in member order |
+
+The build identifier usually summarizes installed distribution metadata
+(sorted path and hash entries from `RECORD`). It can instead be a digest of
+the version string, or the all-zero identifier when the distribution is
+unavailable. A nonzero identifier alone cannot distinguish metadata from
+a version. A zero identifier records missing build information. The policy
+remains available even if a worker made no tool calls. Export refuses a
+missing gate configuration or an empty aggregate.
+
+To check the binding offline, take the two strings **including** their
+`sha256:` prefixes, separated by one LF byte with no trailing newline.
+For a current Bernstein record saved as `record.json`, run:
+
+```bash
+python - <<'PY'
+import hashlib
+import json
+from pathlib import Path
+
+record = json.loads(Path("record.json").read_bytes())
+build = record["build_provenance"]["digest"]
+policy = record["policy"]["bundle_hash"]
+expected = "sha256:" + hashlib.sha256((build + "\n" + policy).encode("utf-8")).hexdigest()
+if record["runtime"]["measurement"] != expected:
+    raise SystemExit("Record does not match the current Bernstein software measurement")
+print("Build identifier and policy hash match the software measurement")
+PY
+```
+
+This checks consistency between fields. Verify the signature separately
+against a trusted key. To check the inputs independently, use the exporting
+installation's metadata and the run's gate configuration, or the ordered
+member records for an aggregate. A match cannot prove which software ran,
+that policy was enforced, or that hardware was appraised. The record stays
+at Level 0 with `appraisal.status` set to `none`.
+
+Older records with an all-zero `runtime.measurement` can still validate
+and verify under their original signatures. They have no such binding.
+Keep their bytes intact. Re-exporting produces different signatures and
+can change delegation links and member reference digests.
 
 ### Where each field is read from
 
@@ -187,7 +239,7 @@ missing hardware evidence, revocation appraisal or external citation resolution.
 
 ### Vectors for testing
 
-Seven committed test vectors under
+Seven historical, zero-measurement test vectors under
 `tests/fixtures/trust-record-vectors/` cover the record shapes:
 
 - `single-execution-trust-record.json` — root, non-delegated execution
