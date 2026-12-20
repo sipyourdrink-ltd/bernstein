@@ -334,7 +334,7 @@ USE_CASES: dict[str, AdapterUseCase] = {
         binary="ralphex",
     ),
     "rovo": AdapterUseCase(
-        headline="Atlassian Rovo Dev CLI",
+        headline="Atlassian Rovo CLI (falls back to acli rovodev)",
         binary="rovo",
     ),
     "self-hosted-endpoints": AdapterUseCase(
