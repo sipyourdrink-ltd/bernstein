@@ -293,6 +293,28 @@ Claude Code وCodex CLI وGemini CLI وGitHub Copilot CLI وCursor وAider وGoo
 
 بدأ Bernstein كطبقة حتمية لمنع الدمج غير الحتمي والحالات غير الموثقة عند تشغيل وكلاء البرمجة بالتوازي. Apache-2.0. الإصدارات والوثائق: [bernstein.run](https://bernstein.run).
 
+### نوصي بـ
+<!-- l10n: en="we recommend" hash="sha256:f59b513159a8" -->
+
+<a href="https://trace.agentrust-io.com/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-dark.svg">
+    <img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-light.svg" width="228" height="20" alt="Bernstein recommends TRACE">
+  </picture>
+</a>
+<a href="https://agentrust-io.com/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-dark.svg">
+    <img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-light.svg" width="247" height="20" alt="Bernstein recommends AgenTrust">
+  </picture>
+</a>
+<a href="https://claude.com/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-dark.svg">
+    <img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-light.svg" width="228" height="20" alt="Bernstein recommends Claude">
+  </picture>
+</a>
+
 ### المساهمة، الدعم، الترخيص
 <!-- l10n: en="contributing, support, license" hash="sha256:cb937af4a6cc" -->
 
