@@ -29,8 +29,9 @@ AWS access keys, GitHub tokens, Anthropic (`sk-ant-`) and OpenAI project
 numbers.
 
 A PEM private key is removed from its header through its footer. When the
-output is cut off before the footer, the header and the base64 lines directly
-after it are removed.
+output is cut off before the footer, the header is removed together with the
+encryption fields and the base64 lines of 16 or more characters directly below
+it. A header that no key follows is replaced alone.
 
 **Blocking** (execution is refused): output that looks like credential
 exfiltration — `curl`/`wget`/`scp`/`rsync` aimed at a paste or tunnelling host.
