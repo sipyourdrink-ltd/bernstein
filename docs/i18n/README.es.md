@@ -293,6 +293,28 @@ Bernstein lleva el nombre de Leonard Bernstein, el director de orquesta y compos
 
 Bernstein nació como un arnés determinista para evitar fusiones no deterministas y estados sin verificar al ejecutar agentes de código en paralelo. Apache-2.0. Versiones y documentación: [bernstein.run](https://bernstein.run).
 
+### recomendamos
+<!-- l10n: en="we recommend" hash="sha256:f59b513159a8" -->
+
+<a href="https://trace.agentrust-io.com/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-dark.svg">
+    <img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-light.svg" width="228" height="20" alt="Bernstein recommends TRACE">
+  </picture>
+</a>
+<a href="https://agentrust-io.com/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-dark.svg">
+    <img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-light.svg" width="247" height="20" alt="Bernstein recommends AgenTrust">
+  </picture>
+</a>
+<a href="https://claude.com/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-dark.svg">
+    <img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-light.svg" width="228" height="20" alt="Bernstein recommends Claude">
+  </picture>
+</a>
+
 ### contribución, soporte, licencia
 <!-- l10n: en="contributing, support, license" hash="sha256:cb937af4a6cc" -->
 
