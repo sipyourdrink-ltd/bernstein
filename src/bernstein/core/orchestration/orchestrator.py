@@ -5105,7 +5105,9 @@ class Orchestrator:
         - Dead/gone agent: retry immediately via ``_retry_or_fail_task``.
           The agent is confirmed gone (not tracked, or marked dead), so
           waiting for a timeout is pointless.
-        - Live but slow agent: fail after ``stale_claim_timeout_s``.
+        - Live agent: keep the claim for the agent's own runtime budget,
+          which the reaper extends or ends. Fail only once
+          ``stale_claim_timeout_s`` has passed after that budget ran out.
 
         Args:
             claimed_tasks: Tasks with status "claimed" from the current tick.
@@ -5153,11 +5155,14 @@ class Orchestrator:
                     )
                 continue
 
-            # Agent is alive but the claim may be stale (slow agent).
-            if task.id in self._task_to_session:
+            # Agent is alive but the claim may be stale. The timeout counts from
+            # the end of the agent's budget: this check runs before the reaper in
+            # the tick, and the reaper may still extend that budget.
+            if agent is not None:
                 claim_epoch = task.claimed_at if task.claimed_at is not None else task.created_at
                 age_s = now - claim_epoch
-                if age_s < timeout:
+                budget_s = agent.timeout_s if agent.timeout_s is not None else self._config.max_agent_runtime_s
+                if min(age_s, now - agent.spawn_ts - budget_s) < timeout:
                     continue
 
                 try:
@@ -5165,7 +5170,10 @@ class Orchestrator:
                         self._client,
                         self._config.server_url,
                         task.id,
-                        reason=f"Stale claim: task stuck in claimed state for {age_s / 60:.0f}m with no live agent",
+                        reason=(
+                            f"Stale claim: task still claimed after {age_s / 60:.0f}m, "
+                            f"past the {budget_s / 60:.0f}m runtime budget of agent {agent_id}"
+                        ),
                     )
                     released += 1
                     logger.warning(
