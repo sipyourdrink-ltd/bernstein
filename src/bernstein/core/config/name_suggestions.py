@@ -16,7 +16,7 @@ from importlib.metadata import entry_points
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from bernstein import _BUNDLED_TEMPLATES_DIR  # type: ignore[reportPrivateUsage]
+from bernstein import get_templates_dir
 from bernstein.core.log_safe import for_log
 from bernstein.core.planning.plan_schema import KNOWN_ROLES
 
@@ -24,6 +24,9 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
 
     from bernstein.core.config.seed_config import SeedConfig
+
+    #: Where a name stands in the seed file, the name, and the one it resembles.
+    _Finding = tuple[str, str, str]
 
 logger = logging.getLogger(__name__)
 
@@ -45,50 +48,54 @@ def _shown(value: object) -> str:
     return for_log(value, limit=80, escape_nonprintable=True)
 
 
-def _warn(field: str, name: str, suggestion: str) -> None:
-    logger.warning(
-        "Unknown name '%s' in %s of the seed file; did you mean '%s'?", _shown(name), field, _shown(suggestion)
-    )
+def _may_exist(path: Path) -> bool:
+    """Return ``False`` when *path* is missing, but not when it cannot be read."""
+    try:
+        path.stat()
+    except OSError as exc:
+        return not isinstance(exc, (FileNotFoundError, NotADirectoryError))
+    return True
 
 
-def _subdirectories(directory: Path) -> set[str]:
-    """Return the names of the directories in *directory*, none if it is missing.
+def _subdirectories(directory: Path, holding: str = "") -> set[str]:
+    """Return the names of the directories in *directory* with the file *holding*.
 
-    One that cannot be read raises ``OSError``; ``Path.is_dir`` would report it
-    as missing on Python 3.14.
+    None if *directory* is missing. One that cannot be read raises ``OSError``;
+    ``Path.is_dir`` would report it as missing on Python 3.14.
     """
     try:
         with os.scandir(directory) as entries:
-            return {entry.name for entry in entries if entry.is_dir()}
+            names = [entry.name for entry in entries if entry.is_dir()]
     except (FileNotFoundError, NotADirectoryError):
         return set()
+    return {name for name in names if _may_exist(directory / name / holding)}
 
 
 def _known_roles(team: Iterable[str], seed_dir: Path) -> set[str]:
-    """Return the built-in roles and those the template directories provide.
+    """Return the built-in roles and those with a prompt in the templates.
 
-    A run offers every directory in ``roles/`` as a role and starts one from a
-    skill of the same name too. It reads the templates of its working directory,
-    which is not the seed's directory for a seed such as
-    ``configs/bernstein.yaml``; both count.
+    A run starts a role from the skill of that name, else from its prompt in
+    ``roles/``. It reads the templates of its working directory, which is not
+    the seed's directory for a seed such as ``configs/bernstein.yaml``; both
+    count.
 
-    A *team* entry also counts when the file system finds its directory under
+    A *team* entry also counts when the file system finds its prompt under
     another spelling, as macOS does for letter case and Unicode normalization.
     A policy entry gets no such allowance: it applies to the exact name only.
     """
     known = set(KNOWN_ROLES)
-    projects = (root / name for root in (seed_dir, Path.cwd()) for name in (".bernstein/templates", "templates"))
-    for templates in (_BUNDLED_TEMPLATES_DIR, *projects):
-        known |= _subdirectories(templates / "roles") | _subdirectories(templates / "skills")
-        known.update(name for name in team if os.path.isdir(templates / "roles" / name))
+    for templates in {get_templates_dir(seed_dir), get_templates_dir(Path.cwd())}:
+        known |= _subdirectories(templates / "skills", "SKILL.md")
+        known |= _subdirectories(templates / "roles", "system_prompt.md")
+        known.update(name for name in team if os.path.isfile(templates / "roles" / name / "system_prompt.md"))
     return known
 
 
 def _has_unlisted_roles(config: SeedConfig) -> bool:
-    """Return whether a run may know roles that no template directory shows.
+    """Return whether a run may know roles that only loading them would tell.
 
     An agent catalog with roles of its own and an installed skill plugin add
-    them, and only loading those tells which.
+    such roles.
     """
     from bernstein.core.skills.sources.plugin import PLUGIN_ENTRY_POINT_GROUP
 
@@ -100,42 +107,49 @@ def _has_unlisted_roles(config: SeedConfig) -> bool:
     )
 
 
-def _warn_roles(config: SeedConfig, seed_dir: Path) -> None:
+def _agency_roles() -> set[str]:
+    """Return the roles the downloaded Agency catalog can add: one per division."""
+    from bernstein.agents.agency_provider import (
+        AgencyProvider,
+        _division_to_role,  # type: ignore[reportPrivateUsage]
+    )
+
+    return {_division_to_role(division) for division in _subdirectories(AgencyProvider.default_cache_path())}
+
+
+def _misspelt_roles(config: SeedConfig, seed_dir: Path) -> list[_Finding]:
     team = config.team if isinstance(config.team, list) else []
     # "default" is the policy entry for roles that have none of their own.
     policy = [role for role in config.role_model_policy or {} if role != "default"]
     if not team and not policy:
-        return
-    try:
-        known = _known_roles(team, seed_dir)
-    except OSError as exc:
-        logger.debug("Role names not checked, templates are unreadable: %s", _shown(exc))
-        return
+        return []
+    known = _known_roles(team, seed_dir)
     found = [
         (field, name, suggestion)
         for field, names in (("team", team), ("role_model_policy", policy))
-        for name in names
+        for name in dict.fromkeys(names)
         if (suggestion := closest_name(name, known)) is not None
     ]
-    if found and not _has_unlisted_roles(config):
-        for field, name, suggestion in found:
-            _warn(field, name, suggestion)
+    if not found or _has_unlisted_roles(config):
+        return []
+    agency = _agency_roles()
+    return [finding for finding in found if finding[1] not in agency]
 
 
-def _adapter_suggestion(value: str, adapters: Collection[str]) -> str | None:
-    """Return the adapter a ``cli`` value misspells, if a spawn would refuse it."""
+def _misspelt_adapters(config: SeedConfig, adapters: Collection[str]) -> list[_Finding]:
     from bernstein.adapters.registry import provider_name_resolves, removed_adapter_message
 
-    name = value.strip()
-    matches = difflib.get_close_matches(name.lower(), sorted(adapters), n=1, cutoff=_CUTOFF)
-    if not matches or name == "auto" or removed_adapter_message(name) is not None:
-        return None
-    try:
-        return None if provider_name_resolves(name) else matches[0]
-    except Exception as exc:
-        # A third-party adapter with malformed aliases. The spawn reports that.
-        logger.debug("Adapter name not checked, the registry cannot be read: %s", _shown(exc))
-        return None
+    found: list[_Finding] = []
+    for role, settings in (config.role_model_policy or {}).items():
+        cli = settings.get("cli")
+        if not isinstance(cli, str) or cli.strip() == "auto":
+            continue
+        name = cli.strip()
+        matches = difflib.get_close_matches(name.lower(), sorted(adapters), n=1, cutoff=_CUTOFF)
+        # Only a value that a spawn would refuse without telling the reason.
+        if matches and removed_adapter_message(name) is None and not provider_name_resolves(name):
+            found.append((f"role_model_policy.{_shown(role)}.cli", cli, matches[0]))
+    return found
 
 
 def warn_misspelt_names(config: SeedConfig, *, adapters: Collection[str], seed_dir: Path) -> None:
@@ -146,10 +160,15 @@ def warn_misspelt_names(config: SeedConfig, *, adapters: Collection[str], seed_d
         adapters: Every name accepted as an adapter selection.
         seed_dir: Directory of the seed file.
     """
-    _warn_roles(config, seed_dir)
-    for role, settings in (config.role_model_policy or {}).items():
-        cli = settings.get("cli")
-        if isinstance(cli, str):
-            suggestion = _adapter_suggestion(cli, adapters)
-            if suggestion is not None:
-                _warn(f"role_model_policy.{_shown(role)}.cli", cli, suggestion)
+    for check in (lambda: _misspelt_roles(config, seed_dir), lambda: _misspelt_adapters(config, adapters)):
+        try:
+            found = check()
+        except Exception as exc:
+            # Unreadable templates, broken metadata of an installed package or an
+            # adapter with malformed aliases. Whatever needs those reports them.
+            logger.debug("Names in the seed file not checked: %s", _shown(exc))
+            continue
+        for field, name, suggestion in found:
+            logger.warning(
+                "Unknown name '%s' in %s of the seed file; did you mean '%s'?", _shown(name), field, _shown(suggestion)
+            )

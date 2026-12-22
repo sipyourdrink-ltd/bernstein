@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys
@@ -14,8 +15,9 @@ from click.testing import CliRunner
 
 from bernstein.adapters import registry
 from bernstein.adapters.claude import ClaudeCodeAdapter
+from bernstein.agents.agency_provider import AgencyProvider
 from bernstein.cli.commands.acp_cmd import acp_group
-from bernstein.cli.helpers import adapter_cli_choice
+from bernstein.cli.helpers import SuggestingChoice, adapter_cli_choice
 from bernstein.core.config import name_suggestions
 from bernstein.core.config.seed import SeedError
 from bernstein.core.config.seed_parser import parse_launch_seed, parse_seed
@@ -35,7 +37,7 @@ def _warnings(tmp_path: Path, caplog: pytest.LogCaptureFixture, body: str) -> li
     ("body", "field", "written", "meant"),
     [
         ("role_model_policy:\n  bakcend:\n    model: opus\n", "role_model_policy", "bakcend", "backend"),
-        ("team: [bakcend, qa]\n", "team", "bakcend", "backend"),
+        ("team: [bakcend, qa, bakcend]\n", "team", "bakcend", "backend"),
         (
             "role_model_policy:\n  backend:\n    cli: clude\n",
             "role_model_policy.backend.cli",
@@ -92,6 +94,29 @@ def test_project_role_counts_as_known(tmp_path: Path, caplog: pytest.LogCaptureF
     ]
 
 
+@pytest.mark.parametrize("kind", ["roles", "skills"])
+def test_directory_without_a_prompt_is_no_role(tmp_path: Path, caplog: pytest.LogCaptureFixture, kind: str) -> None:
+    """It neither hides a misspelling nor is suggested for one."""
+    for name in ("bakcend", "release-notes"):
+        (tmp_path / "templates" / kind / name).mkdir(parents=True)
+    assert _warnings(tmp_path, caplog, "team: [bakcend, release-note]\n") == [
+        "Unknown name 'bakcend' in team of the seed file; did you mean 'backend'?"
+    ]
+
+
+def test_role_of_the_downloaded_agency_catalog_is_silent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    division = tmp_path / "agency" / "backends_team"
+    division.mkdir(parents=True)
+    (division / "persona.md").write_text("---\nname: Persona\ndescription: A specialist.\n---\nDo it.\n", "utf-8")
+    monkeypatch.setattr(AgencyProvider, "default_cache_path", lambda: tmp_path / "agency")
+    assert [agent.role for agent in asyncio.run(AgencyProvider(tmp_path / "agency").fetch_agents())] == ["backends"]
+    body = "team: [{0}]\nrole_model_policy:\n  {0}:\n    model: opus\n"
+    assert _warnings(tmp_path, caplog, body.format("backends")) == []
+    assert len(_warnings(tmp_path, caplog, body.format("bakcend"))) == 2
+
+
 @pytest.mark.parametrize("written", ["backend-e\u0301quipe", "Backend-\u00e9quipe"])
 def test_role_the_file_system_finds_is_silent(tmp_path: Path, caplog: pytest.LogCaptureFixture, written: str) -> None:
     """macOS finds the directory under either spelling, Linux under neither."""
@@ -133,6 +158,21 @@ def test_roles_are_not_judged_when_a_run_may_load_more_of_them(
     assert [message.split("'")[1] for message in messages] == (["backends", "clude"] if checked else ["clude"])
 
 
+def test_broken_metadata_of_an_installed_package_never_rejects_a_seed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry.selectable_adapter_names()  # entry-point adapters are discovered once
+    metadata = tmp_path / "packages" / "example-1.0.dist-info"
+    metadata.mkdir(parents=True)
+    (metadata / "METADATA").write_text("Name: example\nVersion: 1.0\n", "utf-8")
+    (metadata / "entry_points.txt").write_bytes(b"\xff")
+    monkeypatch.syspath_prepend(tmp_path / "packages")
+    # Roles that a skill plugin adds are unknown then; adapter names are still checked.
+    assert _warnings(tmp_path, caplog, "team: [bakcend]\nrole_model_policy:\n  qa:\n    cli: clude\n") == [
+        "Unknown name 'clude' in role_model_policy.qa.cli of the seed file; did you mean 'claude'?"
+    ]
+
+
 @click.command()
 @click.option("--cli", type=adapter_cli_choice())
 def _probe(cli: str | None) -> None:
@@ -144,6 +184,14 @@ def test_unknown_cli_value_suggests_the_closest_adapter(command: click.Command, 
     result = CliRunner().invoke(command, args)
     assert result.exit_code == 2
     assert "Did you mean 'claude'?" in result.output
+
+
+@pytest.mark.parametrize("value", ["my-agent-3", "MY-AGENT-3"])
+def test_suggestion_ignores_letter_case_as_the_choice_does(value: str) -> None:
+    choice = SuggestingChoice(["My-Agent-2"], case_sensitive=False)
+    result = CliRunner().invoke(click.Command("probe", params=[click.Option(["--cli"], type=choice)]), ["--cli", value])
+    assert result.exit_code == 2
+    assert "Did you mean 'My-Agent-2'?" in result.output
 
 
 def test_unknown_cli_value_with_no_close_match_gets_no_suggestion() -> None:
@@ -254,6 +302,25 @@ def test_adapter_registered_after_the_seed_loads_keeps_its_aliases(
     assert _warnings(tmp_path, caplog, "role_model_policy:\n  qa:\n    cli: claude\n  backend:\n    cli: clude\n")
     registry.register_adapter("in-house", _InHouseAdapter)
     assert registry.adapter_name_for_provider("in-house-alias", "") == "in-house"
+
+
+@pytest.mark.usefixtures("fresh_registry")
+def test_effect_free_lookup_agrees_with_a_spawn_after_later_registrations() -> None:
+    """A spawn keeps the alias table that the first one built."""
+
+    class _InHouseAdapter(ClaudeCodeAdapter):
+        provides = ("in-house-alias",)
+
+    class _RenamedAdapter(ClaudeCodeAdapter):
+        provides = ("renamed-alias",)
+
+    registry.register_adapter("in-house", _InHouseAdapter)
+    assert registry.provider_name_resolves("in-house-alias")
+    assert registry.adapter_name_for_provider("in-house-alias", "") == "in-house"
+    registry.register_adapter("in-house", _RenamedAdapter)
+    names = ("in-house", "in-house-alias", "renamed-alias")
+    spawned = [registry.adapter_name_for_provider(name, "") is not None for name in names]
+    assert [registry.provider_name_resolves(name) for name in names] == spawned == [True, True, False]
 
 
 @pytest.mark.usefixtures("fresh_registry")

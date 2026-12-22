@@ -86,8 +86,10 @@ class SuggestingChoice(click.Choice[str]):
     def get_invalid_choice_message(self, value: object, ctx: click.Context | None) -> str:
         """Append the closest choice to Click's message, when there is one."""
         message = super().get_invalid_choice_message(value, ctx)
-        matches = difflib.get_close_matches(str(value).lower(), self.choices, n=1)
-        return f"{message} Did you mean {matches[0]!r}?" if matches else message
+        # Compared the way Click compares them, for example without letter case.
+        known = {self.normalize_choice(choice, ctx): choice for choice in self.choices}
+        matches = difflib.get_close_matches(self.normalize_choice(value, ctx), known, n=1)
+        return f"{message} Did you mean {known[matches[0]]!r}?" if matches else message
 
 
 def adapter_cli_choice() -> click.Choice[str]:

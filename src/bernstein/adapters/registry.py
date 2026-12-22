@@ -523,11 +523,14 @@ def provider_name_resolves(provider_name: str) -> bool:
     The same answer without the effects, for a check made before any spawn: the
     alias table is not built, so an adapter registered later still contributes
     its aliases, and the name is not logged. Two adapters that claim one alias
-    are not an error here; the first spawn reports them.
+    are not an error here; the first spawn reports them. Once a spawn has built
+    the table, it alone decides, whatever was registered since.
     """
     key = provider_name.strip().lower()
     if _registered_adapter_name(key) is not None:
         return True
+    if _provider_aliases_built:
+        return key in _PROVIDER_ALIAS_TABLE
     aliases = (alias for entry in _ADAPTERS.values() for alias in getattr(entry, "provides", ()) or ())
     return any(alias.strip().lower() == key for alias in aliases)
 
