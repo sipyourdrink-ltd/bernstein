@@ -27,9 +27,13 @@ import logging
 import re
 from dataclasses import dataclass
 from fnmatch import fnmatch
+from typing import TYPE_CHECKING
 
 from bernstein.core.security.credential_patterns import ANTHROPIC_KEY, OPENAI_PROJECT_KEY, PEM_HEADER
 from bernstein.core.security.luhn import luhn_check
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -335,14 +339,21 @@ def _passes_rule_filters(
     return True
 
 
-def _build_redacted_excerpt(line: str, m: re.Match[str]) -> str:
-    """Build a redacted excerpt around a regex match - never stores raw secrets."""
-    start = max(0, m.start() - 10)
-    end = min(len(line), m.end() + 10)
-    raw_excerpt = line[start:end]
-    rel_start = m.start() - start
-    rel_end = m.end() - start
-    redacted = raw_excerpt[:rel_start] + "***" + raw_excerpt[rel_end:]
+def _hide_matches(line: str, matches: Iterable[re.Match[str]]) -> str:
+    """Return *line* with every character of every match replaced by NUL."""
+    chars = list(line)
+    for m in matches:
+        chars[m.start() : m.end()] = "\0" * (m.end() - m.start())
+    return "".join(chars)
+
+
+def _build_redacted_excerpt(hidden: str, m: re.Match[str]) -> str:
+    """Build a redacted excerpt around a regex match - never stores raw secrets.
+
+    *hidden* is the line after :func:`_hide_matches`: the text next to one
+    secret can be part of another.
+    """
+    redacted = re.sub("\0+", "***", hidden[max(0, m.start() - 10) : m.end() + 10])
     if len(redacted) > 60:
         redacted = redacted[:57] + "..."
     return redacted
@@ -368,25 +379,30 @@ def _scan_line(
     skipped; every other match on the line is still reported.
     """
     benign = _benign_mask(line, allowlist_prefixes)
-    for rule_label, pattern, severity, description in _SECRET_RULES:
-        for m in pattern.finditer(line):
-            if _overlaps(m.span(), benign) or not _passes_rule_filters(rule_label, m):
-                continue
-            match_key = (rule_label, line_num, m.start(), m.end())
-            if match_key in seen_matches:
-                continue
-            redacted = _build_redacted_excerpt(line, m)
-            findings.append(
-                SecretFinding(
-                    rule=rule_label,
-                    severity=severity,
-                    line_number=line_num,
-                    redacted_match=redacted,
-                    description=description,
-                    block_merge=severity == "high" or rule_label in BLOCKING_PII_RULES,
-                )
+    hits = [
+        (rule_label, m, severity, description)
+        for rule_label, pattern, severity, description in _SECRET_RULES
+        for m in pattern.finditer(line)
+        if not _overlaps(m.span(), benign) and _passes_rule_filters(rule_label, m)
+    ]
+    if not hits:
+        return
+    hidden = _hide_matches(line, (m for _, m, _, _ in hits))
+    for rule_label, m, severity, description in hits:
+        match_key = (rule_label, line_num, m.start(), m.end())
+        if match_key in seen_matches:
+            continue
+        findings.append(
+            SecretFinding(
+                rule=rule_label,
+                severity=severity,
+                line_number=line_num,
+                redacted_match=_build_redacted_excerpt(hidden, m),
+                description=description,
+                block_merge=severity == "high" or rule_label in BLOCKING_PII_RULES,
             )
-            seen_matches.add(match_key)
+        )
+        seen_matches.add(match_key)
 
 
 def scan_text(

@@ -18,7 +18,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from bernstein.core.security.credential_patterns import ANTHROPIC_KEY, OPENAI_PROJECT_KEY, PEM_PRIVATE_KEY
+from bernstein.core.security.credential_patterns import (
+    ANTHROPIC_KEY,
+    OPENAI_PROJECT_KEY,
+    PEM_HEADER,
+    redact_private_keys,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -33,7 +38,7 @@ logger = logging.getLogger(__name__)
 _OUTPUT_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("aws_access_key", re.compile(r"AKIA[0-9A-Z]{16}")),
     ("github_token", re.compile(r"ghp_[A-Za-z\d]{36}")),
-    ("private_key", PEM_PRIVATE_KEY),
+    ("private_key", re.compile(PEM_HEADER)),
     ("anthropic_key", ANTHROPIC_KEY),
     ("openai_project_key", OPENAI_PROJECT_KEY),
     (
@@ -106,6 +111,18 @@ class EnforcementResult:
 # ---------------------------------------------------------------------------
 
 
+def _redact(text: str) -> tuple[str, list[str]]:
+    """Return *text* without its secrets, and the names of the patterns found."""
+    found: list[str] = []
+    for name, pattern in _OUTPUT_SECRET_PATTERNS:
+        if not pattern.search(text):
+            continue
+        found.append(name)
+        # The pattern of a private key is its header only; the key is below it.
+        text = redact_private_keys(text, _REDACTED) if name == "private_key" else pattern.sub(_REDACTED, text)
+    return text, found
+
+
 def run_post_tool_enforcement(
     session_id: str,
     tool: str,
@@ -128,13 +145,7 @@ def run_post_tool_enforcement(
         An :class:`EnforcementResult` with the redacted output, audit record,
         and a ``should_block`` flag.
     """
-    secrets_found: list[str] = []
-    redacted = raw_output
-
-    for name, pattern in _OUTPUT_SECRET_PATTERNS:
-        if pattern.search(redacted):
-            secrets_found.append(name)
-            redacted = pattern.sub(_REDACTED, redacted)
+    redacted, secrets_found = _redact(raw_output)
 
     dangerous = False
     for name, pattern in _DANGEROUS_OUTPUT_PATTERNS:
@@ -190,10 +201,7 @@ def redact_tool_output(output: str) -> str:
     Returns:
         Output with detected secret patterns replaced by ``[REDACTED]``.
     """
-    result = output
-    for _name, pattern in _OUTPUT_SECRET_PATTERNS:
-        result = pattern.sub(_REDACTED, result)
-    return result
+    return _redact(output)[0]
 
 
 # ---------------------------------------------------------------------------

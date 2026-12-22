@@ -7,6 +7,7 @@ key is assembled at run time, so no key-shaped string is stored in this file.
 
 from __future__ import annotations
 
+import functools
 import json
 import random
 import re
@@ -15,10 +16,15 @@ from typing import TYPE_CHECKING
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa, x25519
-from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+from cryptography.hazmat.primitives.serialization import (
+    BestAvailableEncryption,
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+)
 
 from bernstein.core.security import guardrails, pii_output_gate, post_tool_enforcement
-from bernstein.core.security.credential_patterns import UNLABELLED_KEY_BLOCK
+from bernstein.core.security.credential_patterns import UNLABELLED_KEY_BLOCK, redact_private_keys
 from bernstein.core.tokens import sensitive_gate
 from bernstein.eval import incident_synthesizer
 
@@ -109,10 +115,10 @@ def _detector(holds: Callable[[str], bool]) -> _Check:
 
 
 def _removed(secret: str, output: str) -> bool:
-    """True when no line of the key material is left in *output*."""
+    """True when no 12 characters in a row of the key material are left in *output*."""
     lines = secret.split("\n")
     material = lines[1:-1] if len(lines) > 1 else lines
-    return not any(line in output for line in material)
+    return not any(line[i : i + 12] in output for line in material for i in range(max(1, len(line) - 11)))
 
 
 def _compaction(text: str) -> sensitive_gate.GateDecision:
@@ -209,6 +215,112 @@ def test_hook_redactor_keeps_code_between_header_and_footer_constants(label: str
     code = '"\n\ndef load(path):\n    return path.read_text()\n\nEND = "' + _header(label, "END") + '"\n'
     out = post_tool_enforcement.redact_tool_output(f'BEGIN = "{_header(label)}{code}')
     assert out == f'BEGIN = "[REDACTED]{code}'
+
+
+@pytest.mark.parametrize("label", ["", "RSA ", "OPENSSH "])
+@pytest.mark.parametrize(
+    "below",
+    [
+        "DocumentationReference is above",
+        "MAINTAINERS\nCONTRIBUTORS\nDockerfile\nLICENSE\nREADME",
+        "/Users/runner/work/bernstein/bernstein/src/python3",
+        "9f1c2b7ae0d44c1f8e3a9f1c2b7ae0d44c1f8e3a",
+        "MIIEvQIBAD\nand the rest of the file follows",
+        "Proc-Type: 4,ENCRYPTED\nand the rest of the file follows",
+    ],
+)
+def test_hook_redactor_keeps_text_below_a_header_that_no_key_follows(label: str, below: str) -> None:
+    assert post_tool_enforcement.redact_tool_output(f"{_header(label)}\n{below}") == f"[REDACTED]\n{below}"
+
+
+#: Private keys in the encodings a PEM block can hold: key type, format, encrypted.
+_ENCODINGS = {
+    "p256-pkcs8": ("p256", PrivateFormat.PKCS8, False),
+    "p256-pkcs8-encrypted": ("p256", PrivateFormat.PKCS8, True),
+    "p256-sec1": ("p256", PrivateFormat.TraditionalOpenSSL, False),
+    "rsa-pkcs1": ("rsa", PrivateFormat.TraditionalOpenSSL, False),
+    "rsa-pkcs1-encrypted": ("rsa", PrivateFormat.TraditionalOpenSSL, True),
+    "ed25519-openssh": ("ed25519", PrivateFormat.OpenSSH, False),
+}
+
+
+@functools.cache
+def _generated(name: str) -> str:
+    kind, encoding, encrypted = _ENCODINGS[name]
+    encryption = BestAvailableEncryption(b"pass phrase") if encrypted else NoEncryption()
+    if kind == "rsa":
+        key = rsa.generate_private_key(65537, 2048)
+    elif kind == "p256":
+        key = ec.generate_private_key(ec.SECP256R1())
+    else:
+        key = ed25519.Ed25519PrivateKey.generate()
+    return key.private_bytes(Encoding.PEM, encoding, encryption).decode().strip()
+
+
+def _wrapped(pem: str, width: int) -> str:
+    """Return *pem* with base64 lines of *width* characters, its fields kept."""
+    lines = pem.split("\n")
+    start = lines.index("") + 1 if "" in lines else 1
+    data = "".join(lines[start:-1])
+    return "\n".join([*lines[:start], *(data[i : i + width] for i in range(0, len(data), width)), lines[-1]])
+
+
+@pytest.mark.parametrize("name", _ENCODINGS)
+@pytest.mark.parametrize("width", [12, 24, 48, 64, 100, 100_000])
+def test_hook_redactor_removes_exactly_the_key_at_any_line_width(name: str, width: int) -> None:
+    text, want = f"before\n{_wrapped(_generated(name), width)}\nafter", "before\n[REDACTED]\nafter"
+    for _ in range(3):
+        assert post_tool_enforcement.redact_tool_output(text) == want
+        text, want = json.dumps(text), json.dumps(want)
+
+
+@pytest.mark.parametrize("name", _ENCODINGS)
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param("{}\n", id="plain"),
+        pytest.param("+{}\n", id="diff"),
+        pytest.param("    {}\r\n", id="yaml-crlf"),
+        pytest.param("10:15:{n} INFO {}\n", id="log"),
+        pytest.param('{{"log":"{}\\n","time":"2026-12-22T10:15:{n}Z"}}\n', id="json-log"),
+    ],
+)
+def test_hook_redactor_removes_exactly_a_cut_off_key_with_line_prefixes(name: str, line: str) -> None:
+    lines = _generated(name).split("\n")
+    # One full line of base64 is enough: only the first of a short key is whole.
+    keep = (lines.index("") + 1 if "" in lines else 1) + (1 if name.startswith(("p256", "ed")) else 3)
+    shown = "".join(line.format(text, n=n) for n, text in enumerate(lines[:keep], 10))
+    head, _, tail = line.format("\0", n=9 + keep).partition("\0")
+    out = post_tool_enforcement.redact_tool_output(f"{shown}exit status 0")
+    assert out == f"{head.replace(str(9 + keep), '10')}[REDACTED]{tail}exit status 0"
+
+
+@pytest.mark.parametrize(
+    "follower",
+    ["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  key.pem", "DocumentationReference", "Done"],
+)
+def test_hook_redactor_keeps_the_text_below_a_cut_off_key(follower: str) -> None:
+    text = "\n".join([_header(), *_body(random.Random(_SEED)), follower])
+    assert post_tool_enforcement.redact_tool_output(text) == f"[REDACTED]\n{follower}"
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("fields", ["", "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0011\n"])
+def test_a_line_prefix_of_many_numbers_does_not_stall_the_redactor(fields: str) -> None:
+    """One long number below such a prefix must not be tried in every possible split."""
+    key = _body(random.Random(_SEED), lines=1)[0]
+    below = f"{'1' * 80} {key}"
+    out = redact_private_keys(f"{_header()}\n{'1 ' * 38}{fields}{below if fields else key}\n{below}", "[REDACTED]")
+    assert out.endswith(f"\n{below}")
+
+
+@pytest.mark.parametrize("separator", [" ", ",", "|", '", "', "\t", " or "])
+def test_merge_gate_report_shows_no_part_of_a_neighbouring_key(separator: str) -> None:
+    rng = random.Random(_SEED)
+    keys = [_FAMILIES[family](rng) for family in ("anthropic", "openai_project")]
+    report = pii_output_gate.format_findings(pii_output_gate.scan_text(separator.join(keys)))
+    # The prefix is the same in every key, so it is no part of the secret.
+    assert not any(key[i : i + 4] in report for key in keys for i in range(13, len(key) - 3))
 
 
 @pytest.mark.parametrize(

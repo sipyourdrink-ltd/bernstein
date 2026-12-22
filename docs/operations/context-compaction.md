@@ -77,7 +77,7 @@ gate scans compaction input **before** the summary stage.
   `*.pem`, `.ssh/`) signal that credential *file contents* may surround the
   token in ways the gate cannot delimit, so any such hit refuses the whole
   compaction. An unterminated PEM header also refuses; the unlabelled
-  `-----BEGIN PRIVATE KEY-----` header counts only when the start of a PKCS#8
+  `-----BEGIN PRIVATE KEY-----` header counts only when the start of a private
   key follows it, so text that only names the header is allowed.
 - **Hash only, never content.** Findings and audit events carry the
   SHA-256 of the offending span; the span text itself is never stored.
