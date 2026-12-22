@@ -45,17 +45,43 @@ _CLAIM_SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 #: How long to wait for the thread that reaped an agent to store its exit code.
 _EXIT_STATUS_GRACE_S = 5.0
 
-#: Files Bernstein or an adapter writes into an agent worktree.
-_AGENT_SETUP_FILES = frozenset(
-    {"CLAUDE.md", ".claude/settings.local.json", ".claude/scheduled_tasks.json", ".cursor/mcp.json"}
-)
+#: Agent control files that are never work, whatever they hold.
+_NEVER_WORK_FILES = frozenset({".claude/settings.local.json", ".claude/scheduled_tasks.json"})
+
+#: Files written into a worktree before the agent runs (the injected skills come
+#: on top). Projects track some of them, so they are not work only while their
+#: content is still what the spawn left.
+_AGENT_SETUP_FILES = _NEVER_WORK_FILES | {"CLAUDE.md", ".cursor/mcp.json"}
+
+#: What aider writes while it runs. Its other ``.aider*`` files are configuration.
+_AIDER_OUTPUT_RE = re.compile(r"\.aider\.(?:(?:chat\.history\.md|input\.history|llm\.history)$|tags\.cache\.v[^/]*/)")
 
 
 def _is_runtime_file(path: str) -> bool:
     """Whether a changed *path* is runtime state rather than agent work."""
     from bernstein.core.git.git_pr import _is_forbidden_for_merge  # pyright: ignore[reportPrivateUsage]
 
-    return path in _AGENT_SETUP_FILES or path.startswith(".aider") or _is_forbidden_for_merge(path)
+    return path in _NEVER_WORK_FILES or bool(_AIDER_OUTPUT_RE.match(path)) or _is_forbidden_for_merge(path)
+
+
+def _blob_ids(worktree: Path, paths: frozenset[str]) -> dict[str, str]:
+    """Git blob id of the file each of *paths* names in *worktree*.
+
+    A path that is, or lies under, a symlink is keyed by what it resolves to
+    inside the worktree, which is the path Git reports when it changes.
+    """
+    from bernstein.core.git.git_basic import run_git
+
+    root = worktree.resolve()
+    files: list[str] = []
+    for path in paths:
+        target = (root / path).resolve()
+        if target.is_file() and target.is_relative_to(root):
+            files.append(target.relative_to(root).as_posix())
+    if not files:
+        return {}
+    hashed = run_git(["hash-object", "--", *files], root, check=True)
+    return dict(zip(files, hashed.stdout.split(), strict=True))
 
 
 def _only_aider_ignores(old: str, new: str) -> bool:
@@ -176,9 +202,9 @@ class WorkerLoop:
         # task_id -> agent Popen. Holds the exit code when another thread reaps.
         self._task_procs: dict[str, subprocess.Popen[bytes]] = {}
         self._status_missing_since: dict[str, float] = {}
-        # task_id -> (spawn commit, injected skill files); only filled when the
+        # task_id -> (start commit, setup file blob ids); only filled when the
         # agent token is withheld.
-        self._spawn_records: dict[str, tuple[str, frozenset[str]]] = {}
+        self._spawn_records: dict[str, tuple[str, dict[str, str]]] = {}
         self._empty_branches: set[str] = set()
         # Terminal outcomes reaped from finished agents, drained to the server
         # by _report_finished. (task_id, ok, detail, delivery). Worker-side
@@ -596,6 +622,15 @@ class WorkerLoop:
             self._wake.signal_capacity()
         return bool(finished)
 
+    def _reap_before_exit(self) -> None:
+        """Reap once more, waiting only for exit statuses another thread is storing."""
+        self._reap_finished()
+        step = 0.05
+        deadline = time.monotonic() + _EXIT_STATUS_GRACE_S + step
+        while self._status_missing_since and time.monotonic() < deadline:
+            time.sleep(step)
+            self._reap_finished()
+
     def _push_agent_work(self, task_id: str) -> tuple[str, str] | None:
         """Push the agent's branch to the shared remote after a clean exit.
 
@@ -674,25 +709,65 @@ class WorkerLoop:
             return None
 
     def _holds_agent_work(self, task_id: str, sha: str) -> bool:
-        """Whether *sha* holds work of the agent's own since its spawn commit."""
+        """Whether *sha* holds work of the agent's own.
+
+        It is compared with the commit its branch started from, the workspace
+        HEAD and the remote default branch, and must differ from each: commits
+        merged from one of them, or a start commit that moved, are not its work.
+        """
         from bernstein.core.git.git_basic import run_git
 
-        base, injected = self._spawn_records.get(task_id, ("", frozenset[str]()))
-        if not base:
+        start, setup = self._spawn_records.get(task_id, ("", dict[str, str]()))
+        if not start:
             return False
+        bases = [start, "HEAD"]
+        if run_git(["rev-parse", "--verify", "--quiet", "origin/HEAD^{commit}"], self._workdir).ok:
+            bases.append("origin/HEAD")
+        return all(self._differs_from(base, sha, setup) for base in bases)
+
+    def _differs_from(self, base: str, sha: str, setup: dict[str, str]) -> bool:
+        """Whether *sha* changed something besides bookkeeping since it left *base*."""
+        from bernstein.core.git.git_basic import run_git
+
         workdir = self._workdir
-        diff = run_git(["diff", "--name-only", "--no-renames", "-z", f"{base}...{sha}"], workdir)
+        fork = run_git(["merge-base", base, sha], workdir)
+        if not fork.ok:
+            return False
+        old_sha = fork.stdout.strip()
+        diff = run_git(["diff", "--name-only", "--no-renames", "-z", old_sha, sha], workdir)
         if not diff.ok:
             return False
         for path in filter(None, diff.stdout.split("\0")):
-            if path in injected or _is_runtime_file(path):
+            if _is_runtime_file(path):
                 continue
-            if path == ".gitignore":
-                old = run_git(["show", f"{base}:{path}"], workdir).stdout
+            if path in setup and run_git(["rev-parse", f"{sha}:{path}"], workdir).stdout.strip() == setup[path]:
+                continue
+            if path == ".gitignore" and self._adapter_name == "aider":
+                old = run_git(["show", f"{old_sha}:{path}"], workdir).stdout
                 if _only_aider_ignores(old, run_git(["show", f"{sha}:{path}"], workdir).stdout):
                     continue
             return True
         return False
+
+    def _record_spawn(self, task_id: str, session_id: str, skills: list[dict[str, str]], head: str) -> None:
+        """Remember what the agent started from, to judge its work at exit.
+
+        The start commit is the first entry of the new branch's reflog: the
+        checkout may move between reading *head* and ``git worktree add``, and
+        the agent may already have committed. Never raises, because the agent
+        is running; with no record the task is not delivered.
+        """
+        from bernstein.core.git.git_basic import run_git
+
+        try:
+            reflog = run_git(["reflog", "show", "--format=%H", f"refs/heads/agent/{session_id}"], self._workdir)
+            entries = reflog.stdout.split() if reflog.ok else []
+            injected = {f".claude/skills/{s['template_name']}" for s in skills if s.get("status") == "injected"}
+            worktree = self._workdir / ".sdd" / "worktrees" / session_id
+            setup = _blob_ids(worktree, _AGENT_SETUP_FILES | injected)
+            self._spawn_records[task_id] = (entries[-1] if entries else head, setup)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            logger.warning("Cannot record the start state of task %s: %s", task_id, exc)
 
     def _capacity_payload(self) -> dict:
         from dataclasses import asdict
@@ -914,12 +989,11 @@ class WorkerLoop:
             # model / cli / effort / scope / metadata are honoured rather than
             # discarded (#2804). from_dict coerces enum fields and tolerates
             # missing optionals.
-            base = ""
+            head = ""
             if self._withhold_agent_token:
                 from bernstein.core.git.git_basic import run_git
 
-                # The worktree is branched from this commit.
-                base = run_git(["rev-parse", "HEAD"], self._workdir).stdout.strip()
+                head = run_git(["rev-parse", "HEAD"], self._workdir).stdout.strip()
             session = spawner.spawn_for_tasks([Task.from_dict(task)])
             if session and session.pid:
                 self._task_sessions[task_id] = session.id
@@ -927,12 +1001,7 @@ class WorkerLoop:
                 if isinstance(proc, subprocess.Popen):
                     self._task_procs[task_id] = proc
                 if self._withhold_agent_token:
-                    skills = frozenset(
-                        f".claude/skills/{skill['template_name']}"
-                        for skill in session.injected_skills
-                        if skill.get("status") == "injected"
-                    )
-                    self._spawn_records[task_id] = (base, skills)
+                    self._record_spawn(task_id, session.id, session.injected_skills, head)
                 return session.pid
         except Exception as exc:
             logger.warning("Failed to spawn agent for task %s: %s", task_id, exc)
@@ -1101,7 +1170,7 @@ class WorkerLoop:
                     break
 
             # Flush any outcomes reaped in the final cycle before leaving.
-            self._reap_finished()
+            self._reap_before_exit()
             self._report_finished(client)
             self._unregister(client, node_id)
 

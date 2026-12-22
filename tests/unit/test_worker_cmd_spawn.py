@@ -65,6 +65,10 @@ class TestSpawnAgent:
         seen: dict[str, str] = {}
 
         def spawn(_tasks: list[Task]) -> AgentSession:
+            assert "BERNSTEIN_AUTH_TOKEN" not in os.environ
+            # The filtered environment drops this one anyway; an adapter that
+            # inherits the worker's environment would not.
+            assert "BERNSTEIN_CLUSTER_AUTH_SECRET" not in os.environ
             seen.update(build_filtered_env())
             return session
 
