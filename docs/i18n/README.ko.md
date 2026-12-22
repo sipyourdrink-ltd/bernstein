@@ -294,26 +294,11 @@ Bernstein이라는 이름은 미국의 지휘자이자 작곡가인 레너드 �
 Bernstein은 병렬 코딩 에이전트에서 발생하는 비결정적 병합과 미검증 상태를 방지하기 위한 결정론적 하네스로 시작되었습니다. Apache-2.0. 릴리스 및 문서: [bernstein.run](https://bernstein.run).
 
 ### 추천
-<!-- l10n: en="we recommend" hash="sha256:e0bbd83f1b24" -->
+<!-- l10n: en="we recommend" hash="sha256:aa4e2ac5a21f" -->
 
-<a href="https://trace.agentrust-io.com/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-dark.svg?v=editorial-2">
-    <img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-light.svg?v=editorial-2" width="173" height="20" alt="Bernstein recommends TRACE">
-  </picture>
-</a>
-<a href="https://agentrust-io.com/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-dark.svg?v=editorial-2">
-    <img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-light.svg?v=editorial-2" width="191" height="20" alt="Bernstein recommends AgenTrust">
-  </picture>
-</a>
-<a href="https://claude.com/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-dark.svg?v=editorial-2">
-    <img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-light.svg?v=editorial-2" width="173" height="20" alt="Bernstein recommends Claude">
-  </picture>
-</a>
+<a href="https://trace.agentrust-io.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-dark.svg?v=editorial-2"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-light.svg?v=editorial-2" width="173" height="20" alt="Bernstein recommends TRACE"></picture></a>
+<a href="https://agentrust-io.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-dark.svg?v=editorial-2"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-light.svg?v=editorial-2" width="191" height="20" alt="Bernstein recommends AgenTrust"></picture></a>
+<a href="https://claude.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-dark.svg?v=editorial-2"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-light.svg?v=editorial-2" width="173" height="20" alt="Bernstein recommends Claude"></picture></a>
 
 ### 기여, 지원, 라이선스
 <!-- l10n: en="contributing, support, license" hash="sha256:cb937af4a6cc" -->

@@ -294,26 +294,11 @@ Bernstein названо на честь Леонарда Бернстайна, 
 Bernstein створювався як детермінований шар керування, щоб усунути недетерміновані злиття та неперевірюваний стан під час паралельної роботи кодових агентів. Apache-2.0. Релізи та документація: [bernstein.run](https://bernstein.run).
 
 ### рекомендуємо
-<!-- l10n: en="we recommend" hash="sha256:e0bbd83f1b24" -->
+<!-- l10n: en="we recommend" hash="sha256:aa4e2ac5a21f" -->
 
-<a href="https://trace.agentrust-io.com/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-dark.svg?v=editorial-2">
-    <img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-light.svg?v=editorial-2" width="173" height="20" alt="Bernstein recommends TRACE">
-  </picture>
-</a>
-<a href="https://agentrust-io.com/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-dark.svg?v=editorial-2">
-    <img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-light.svg?v=editorial-2" width="191" height="20" alt="Bernstein recommends AgenTrust">
-  </picture>
-</a>
-<a href="https://claude.com/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-dark.svg?v=editorial-2">
-    <img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-light.svg?v=editorial-2" width="173" height="20" alt="Bernstein recommends Claude">
-  </picture>
-</a>
+<a href="https://trace.agentrust-io.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-dark.svg?v=editorial-2"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-light.svg?v=editorial-2" width="173" height="20" alt="Bernstein recommends TRACE"></picture></a>
+<a href="https://agentrust-io.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-dark.svg?v=editorial-2"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-light.svg?v=editorial-2" width="191" height="20" alt="Bernstein recommends AgenTrust"></picture></a>
+<a href="https://claude.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-dark.svg?v=editorial-2"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-light.svg?v=editorial-2" width="173" height="20" alt="Bernstein recommends Claude"></picture></a>
 
 ### участь, підтримка, ліцензія
 <!-- l10n: en="contributing, support, license" hash="sha256:cb937af4a6cc" -->
