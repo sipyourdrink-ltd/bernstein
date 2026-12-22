@@ -242,12 +242,17 @@ jobs:
         # The maintainer disputes it because the key length is chosen by the
         # calling application, not the library. There is nothing to upgrade
         # to, so it is ignored with the rationale recorded here.
-        run: uv run pip-audit -r /tmp/req-prod.txt --strict --disable-pip --no-deps --ignore-vuln PYSEC-2025-183
+        #
+        # `--ignore-vuln CVE-2026-137940` (GHSA-rr9w-vmjp-9cg9): Pillow crashes
+        # when ImageMath divides INT32_MIN by -1. No fixed release exists, and
+        # neither this project nor reportlab calls ImageMath. Remove the ID when
+        # Pillow publishes a fix.
+        run: uv run pip-audit -r /tmp/req-prod.txt --strict --disable-pip --no-deps --ignore-vuln PYSEC-2025-183 --ignore-vuln CVE-2026-137940
       - name: Dev deps (strict)
         # Keep the dev-dependency audit on the same exported lockfile input as
         # production so the local editable project package is not treated as a
         # PyPI dependency.
-        run: uv run pip-audit -r /tmp/req-dev.txt --strict --disable-pip --no-deps --ignore-vuln PYSEC-2025-183
+        run: uv run pip-audit -r /tmp/req-dev.txt --strict --disable-pip --no-deps --ignore-vuln PYSEC-2025-183 --ignore-vuln CVE-2026-137940
 
   stress-leak-suite:
     # TC-C: resource-leak + memory-growth + lock-contention probes.
