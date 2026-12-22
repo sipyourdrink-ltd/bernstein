@@ -514,6 +514,7 @@ class TestDeclaredFiles:
         (workdir / "git_link").symlink_to(workdir / ".git" / "config")
         (workdir / "dangling.py").symlink_to(workdir / "gone.py")
         (workdir / "loop").symlink_to(workdir / "loop")
+        (workdir / "through_a_file.py").symlink_to("real.py/../real.py")
         os.mkfifo(workdir / "pipe")
         declared = [
             *existing[2:],
@@ -536,6 +537,7 @@ class TestDeclaredFiles:
             "git_link",
             "dangling.py",
             "loop",
+            "through_a_file.py",
             "pipe",
             "x" * 5000,
         ]

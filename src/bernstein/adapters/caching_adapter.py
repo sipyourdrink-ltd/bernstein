@@ -205,15 +205,15 @@ class CachingAdapter(CLIAdapter):
             title=prompt[:100].strip(),
             description=prompt,
         )
-        cached_entry, similarity = self._response_cache.lookup_entry(key)
-
         # The key does not cover declared files, so a call that hands some to
-        # the inner adapter is never answered from the cache.
+        # the inner adapter is never answered from the cache. It is not looked
+        # up either: a lookup that finds an entry counts as a saved call.
         declares_files = bool(owned_files) and accepts_keyword(
             inspect.signature(self._inner.spawn).parameters, "owned_files"
         )
+        cached_entry, similarity = (None, 0.0) if declares_files else self._response_cache.lookup_entry(key)
 
-        if multimodal_context is None and not declares_files and cached_entry and cached_entry.verified:
+        if multimodal_context is None and cached_entry and cached_entry.verified:
             logger.info(
                 "Response cache hit (similarity=%.3f) for session %s -- skipping spawn",
                 similarity,

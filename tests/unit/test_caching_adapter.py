@@ -492,21 +492,24 @@ def test_cache_answers_only_a_call_that_hands_the_inner_adapter_no_declared_file
             assert "owned_files" not in kwargs
             return SpawnResult(pid=2, log_path=tmp_path / "b.log")
 
-    def spawn(inner: CLIAdapter, owned_files: list[str] | None) -> int:
+    def spawn(inner: CLIAdapter, owned_files: list[str] | None) -> tuple[int, int]:
+        """The pid, and how many calls the cache says it has saved."""
         wrapper = CachingAdapter(inner, tmp_path)
         cache = _response_cache(wrapper)
         cache.store(cache.task_key(inner.name(), "task", "task"), "done", verified=True)
-        return wrapper.spawn(
+        saved = cache.get_stats()["total_saved_calls"]
+        pid = wrapper.spawn(
             prompt="task",
             workdir=tmp_path,
             model_config=_model_config("sonnet"),
             session_id="s1",
             owned_files=owned_files,
         ).pid
+        return pid, cache.get_stats()["total_saved_calls"] - saved
 
-    assert spawn(_Takes(), ["a.py"]) == 1
-    assert spawn(_Takes(), None) == 0
-    assert spawn(_PositionalOnly(), ["a.py"]) == 0
+    assert spawn(_Takes(), ["a.py"]) == (1, 0)
+    assert spawn(_Takes(), None) == (0, 1)
+    assert spawn(_PositionalOnly(), ["a.py"]) == (0, 1)
     # A cache miss must not pass the keyword to a positional-only parameter.
     result = CachingAdapter(_PositionalOnly(), tmp_path).spawn(
         prompt="another task",

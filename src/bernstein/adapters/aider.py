@@ -54,9 +54,9 @@ def _declared_files(workdir: Path, declared: list[str]) -> list[str]:
         ):
             continue
         try:
-            target = (root / name).resolve()
+            target = (root / name).resolve(strict=True)
             links = target.stat().st_nlink
-        except (OSError, RuntimeError):  # missing, too long or a symlink loop
+        except (OSError, RuntimeError):  # missing, too long, a symlink loop or a link that leads nowhere
             continue
         # Lower-cased: the filesystem may be case-insensitive.
         # A second hard link may sit outside the worktree or inside ``.git``.

@@ -199,6 +199,29 @@ def test_each_spawn_and_resume_receives_only_its_own_tasks_declared_files(repo: 
         assert spawn.call_args.kwargs["owned_files"] == ["a.py"]
 
 
+def test_a_task_that_declares_no_files_leaves_the_adapters_default(repo: Path) -> None:
+    spawner = AgentSpawner(
+        adapter=AiderAdapter(),
+        templates_dir=repo.parent / "templates",
+        workdir=repo,
+        default_model="m",
+        enable_caching=False,
+    )
+    task = _make_task()
+    task.owned_files = []
+    started = SpawnResult(pid=42, proc=None, log_path=None)
+    with patch.object(AiderAdapter, "spawn", autospec=True, return_value=started) as spawn:
+        spawner.spawn_for_tasks([task])
+        first = spawn.call_args.kwargs
+        assert spawner._worktree_mgr is not None
+        preserved = _agent_worktree(spawner._worktree_mgr, "backend-aaa")
+        spawner.spawn_for_resume([task], worktree_path=preserved, changed_files=[])
+        resumed = spawn.call_args.kwargs
+    assert resumed["session_id"] != first["session_id"]
+    assert "owned_files" not in first
+    assert "owned_files" not in resumed
+
+
 def test_a_positional_only_owned_files_parameter_is_not_passed_by_keyword(repo: Path) -> None:
     received: list[dict[str, object]] = []
 
