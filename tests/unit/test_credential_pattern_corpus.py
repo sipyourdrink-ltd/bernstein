@@ -10,7 +10,6 @@ from __future__ import annotations
 import functools
 import json
 import random
-import re
 import string
 from typing import TYPE_CHECKING
 
@@ -24,7 +23,7 @@ from cryptography.hazmat.primitives.serialization import (
 )
 
 from bernstein.core.security import guardrails, pii_output_gate, post_tool_enforcement
-from bernstein.core.security.credential_patterns import UNLABELLED_KEY_BLOCK, redact_private_keys
+from bernstein.core.security.credential_patterns import private_keys
 from bernstein.core.tokens import sensitive_gate
 from bernstein.eval import incident_synthesizer
 
@@ -157,7 +156,7 @@ _MAX_HOLDS_PER_10K: dict[str, float] = {
 def test_every_synthetic_key_is_caught(check: str, family: str) -> None:
     rng = random.Random(_SEED)
     _, caught = _CHECKS[check]
-    missed = []
+    missed: list[int] = []
     for index, wrap in enumerate(_CONTEXTS):
         for _ in range(_SAMPLES):
             secret = _FAMILIES[family](rng)
@@ -169,12 +168,38 @@ def test_every_synthetic_key_is_caught(check: str, family: str) -> None:
 
 
 @pytest.mark.parametrize("check", _CHECKS)
+def test_a_key_with_a_long_run_of_letters_is_caught(check: str) -> None:
+    rng = random.Random(_SEED)
+    key = "sk-" + "proj-" + _rand(rng, string.ascii_letters, 60) + _rand(rng, _URL, 60)
+    assert _CHECKS[check][1](f"export DEPLOY_TOKEN={key}", key)
+
+
+@pytest.mark.parametrize("check", _CHECKS)
 def test_wrong_holds_on_clean_messages_stay_within_limit(check: str) -> None:
     rng = random.Random(_SEED)
     holds, _ = _CHECKS[check]
     messages = [template(rng) for template in _CLEAN for _ in range(_CLEAN_PER_TEMPLATE)]
     rate = 10_000 * sum(holds(m) for m in messages) / len(messages)
     assert rate <= _MAX_HOLDS_PER_10K[check], f"{check}: {rate:.0f} wrong holds per 10k clean messages"
+
+
+@pytest.mark.parametrize(
+    "branch", ["feat/sk-proj-2026-RotateSigningKeyNow", "fix/sk-proj-2026-Q4-RotateSigningKeys-In-All-Workspaces-v2"]
+)
+@pytest.mark.parametrize("check", _CHECKS)
+def test_no_check_holds_a_branch_name_that_starts_like_a_key(check: str, branch: str) -> None:
+    assert not _CHECKS[check][0](f"git checkout -b {branch}")
+
+
+@pytest.mark.parametrize("family", ["anthropic", "openai_project"])
+@pytest.mark.parametrize("value", ["{key}.{rest}", "{rest}.{key}", "{rest}/{key}={rest}"])
+def test_a_key_inside_a_longer_secret_leaves_none_of_it(family: str, value: str) -> None:
+    """The generic assignment rules must still see the whole value."""
+    rng = random.Random(_SEED)
+    rest = _rand(rng, string.ascii_letters + string.digits, 25)
+    text = f'api_key = "{value.format(key=_FAMILIES[family](rng), rest=rest)}"'
+    assert post_tool_enforcement.redact_tool_output(text) == '[REDACTED]"'
+    assert incident_synthesizer._redact(text) is None
 
 
 @pytest.mark.parametrize("label", _BODY_START)
@@ -223,7 +248,7 @@ def test_hook_redactor_keeps_code_between_header_and_footer_constants(label: str
     [
         "DocumentationReference is above",
         "MAINTAINERS\nCONTRIBUTORS\nDockerfile\nLICENSE\nREADME",
-        "/Users/runner/work/bernstein/bernstein/src/python3",
+        "/opt/build/work/project/src/python3",
         "9f1c2b7ae0d44c1f8e3a9f1c2b7ae0d44c1f8e3a",
         "MIIEvQIBAD\nand the rest of the file follows",
         "Proc-Type: 4,ENCRYPTED\nand the rest of the file follows",
@@ -244,6 +269,16 @@ _ENCODINGS = {
 }
 
 
+#: What a diff, a log or a config file puts around each line. ``{n}`` is a counter.
+_LAYOUTS = [
+    pytest.param("{}\n", id="plain"),
+    pytest.param("+{}\n", id="diff"),
+    pytest.param("    {}\r\n", id="yaml-crlf"),
+    pytest.param("10:15:{n} INFO {}\n", id="log"),
+    pytest.param('{{"log":"{}\\n","time":"2026-12-22T10:15:{n}Z"}}\n', id="json-log"),
+]
+
+
 @functools.cache
 def _generated(name: str) -> str:
     kind, encoding, encrypted = _ENCODINGS[name]
@@ -257,51 +292,71 @@ def _generated(name: str) -> str:
     return key.private_bytes(Encoding.PEM, encoding, encryption).decode().strip()
 
 
-def _wrapped(pem: str, width: int) -> str:
-    """Return *pem* with base64 lines of *width* characters, its fields kept."""
+def _split(pem: str, width: int, *, wrapped: bool) -> tuple[list[str], list[str], str]:
+    """Return what is above the base64 of *pem*, its lines and the footer.
+
+    The lines are *width* characters long, or, when *wrapped*, those of *pem*
+    broken at that width, as a narrow terminal shows them.
+    """
     lines = pem.split("\n")
     start = lines.index("") + 1 if "" in lines else 1
-    data = "".join(lines[start:-1])
-    return "\n".join([*lines[:start], *(data[i : i + width] for i in range(0, len(data), width)), lines[-1]])
+    data = lines[start:-1] if wrapped else ["".join(lines[start:-1])]
+    return lines[:start], [part[i : i + width] for part in data for i in range(0, len(part), width)], lines[-1]
+
+
+def _shown(line: str, lines: list[str], rest: str) -> tuple[str, str]:
+    """Return *lines* as *line* lays them out with *rest* below, and the same with the key redacted."""
+    text = "".join(line.format(part, n=n) for n, part in enumerate(lines, 10))
+    head, _, tail = line.format("\0", n="\1").partition("\0")
+    first, last = head.replace("\1", "10"), tail.replace("\1", str(9 + len(lines)))
+    return text + rest, f"{first}[REDACTED]{last}{rest}"
 
 
 @pytest.mark.parametrize("name", _ENCODINGS)
-@pytest.mark.parametrize("width", [12, 24, 48, 64, 100, 100_000])
-def test_hook_redactor_removes_exactly_the_key_at_any_line_width(name: str, width: int) -> None:
-    text, want = f"before\n{_wrapped(_generated(name), width)}\nafter", "before\n[REDACTED]\nafter"
+@pytest.mark.parametrize("line", _LAYOUTS)
+@pytest.mark.parametrize(
+    ("width", "wrapped"), [(8, False), (12, False), (24, False), (64, False), (100_000, False), (12, True), (30, True)]
+)
+def test_hook_redactor_removes_exactly_a_whole_key(name: str, line: str, width: int, wrapped: bool) -> None:
+    above, data, footer = _split(_generated(name), width, wrapped=wrapped)
+    text, want = _shown(line, [*above, *data, footer], "exit status 0")
     for _ in range(3):
         assert post_tool_enforcement.redact_tool_output(text) == want
         text, want = json.dumps(text), json.dumps(want)
 
 
 @pytest.mark.parametrize("name", _ENCODINGS)
-@pytest.mark.parametrize(
-    "line",
-    [
-        pytest.param("{}\n", id="plain"),
-        pytest.param("+{}\n", id="diff"),
-        pytest.param("    {}\r\n", id="yaml-crlf"),
-        pytest.param("10:15:{n} INFO {}\n", id="log"),
-        pytest.param('{{"log":"{}\\n","time":"2026-12-22T10:15:{n}Z"}}\n', id="json-log"),
-    ],
-)
-def test_hook_redactor_removes_exactly_a_cut_off_key_with_line_prefixes(name: str, line: str) -> None:
-    lines = _generated(name).split("\n")
-    # One full line of base64 is enough: only the first of a short key is whole.
-    keep = (lines.index("") + 1 if "" in lines else 1) + (1 if name.startswith(("p256", "ed")) else 3)
-    shown = "".join(line.format(text, n=n) for n, text in enumerate(lines[:keep], 10))
-    head, _, tail = line.format("\0", n=9 + keep).partition("\0")
-    out = post_tool_enforcement.redact_tool_output(f"{shown}exit status 0")
-    assert out == f"{head.replace(str(9 + keep), '10')}[REDACTED]{tail}exit status 0"
+@pytest.mark.parametrize("line", _LAYOUTS)
+@pytest.mark.parametrize("width", [24, 48, 64])
+def test_hook_redactor_removes_exactly_the_whole_lines_of_a_cut_off_key(name: str, line: str, width: int) -> None:
+    above, data, _ = _split(_generated(name), width, wrapped=False)
+    # Two whole lines, or the only one that a short key has.
+    text, want = _shown(line, [*above, *[part for part in data if len(part) == width][:2]], "exit status 0")
+    assert post_tool_enforcement.redact_tool_output(text) == want
 
 
 @pytest.mark.parametrize(
     "follower",
-    ["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  key.pem", "DocumentationReference", "Done"],
+    [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  key.pem",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "DocumentationReference",
+        "DocumentationReference2026",
+        "DocumentationReference2026.py",
+        "DocumentationReference" + "A" * 42 + ".py",
+        "Done",
+        "",
+    ],
 )
 def test_hook_redactor_keeps_the_text_below_a_cut_off_key(follower: str) -> None:
     text = "\n".join([_header(), *_body(random.Random(_SEED)), follower])
     assert post_tool_enforcement.redact_tool_output(text) == f"[REDACTED]\n{follower}"
+
+
+@pytest.mark.parametrize("cut", [16, 40, 63])
+def test_hook_redactor_removes_the_last_line_that_is_cut_off_too(cut: int) -> None:
+    text = "\n".join([_header(), *_body(random.Random(_SEED))])[: cut - 64]
+    assert post_tool_enforcement.redact_tool_output(f"{text}... [truncated]") == "[REDACTED]... [truncated]"
 
 
 @pytest.mark.timeout(20)
@@ -310,8 +365,8 @@ def test_a_line_prefix_of_many_numbers_does_not_stall_the_redactor(fields: str) 
     """One long number below such a prefix must not be tried in every possible split."""
     key = _body(random.Random(_SEED), lines=1)[0]
     below = f"{'1' * 80} {key}"
-    out = redact_private_keys(f"{_header()}\n{'1 ' * 38}{fields}{below if fields else key}\n{below}", "[REDACTED]")
-    assert out.endswith(f"\n{below}")
+    text = f"{_header()}\n{'1 ' * 38}{fields}{below if fields else key}\n{below}"
+    assert post_tool_enforcement.redact_tool_output(text).endswith(f"\n{below}")
 
 
 @pytest.mark.parametrize("separator", [" ", ",", "|", '", "', "\t", " or "])
@@ -366,11 +421,12 @@ def test_compaction_gate_recognises_generated_pkcs8_keys(generate: Callable[[], 
     assert _compaction("\n".join(pem.split("\n")[:2])).action == "refused"
 
 
-def test_plain_header_block_stops_at_the_next_header() -> None:
+def test_a_key_without_a_footer_stops_before_the_next_header() -> None:
     """Without that stop, many headers and no footer would take quadratic time."""
     pem = _pem(random.Random(_SEED))
     cut_off = "\n".join(pem.split("\n")[:2])
-    assert re.findall(UNLABELLED_KEY_BLOCK, f"{cut_off}\n{pem}") == [pem]
+    text = f"{cut_off}\n{pem}"
+    assert [(text[k.start : k.end], k.whole) for k in private_keys(text)] == [(cut_off, False), (pem, True)]
 
 
 def test_compaction_gate_keeps_its_wider_anthropic_rule_and_span() -> None:
@@ -381,7 +437,7 @@ def test_compaction_gate_keeps_its_wider_anthropic_rule_and_span() -> None:
 
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_incident_redaction_masks_what_the_merge_gate_holds(family: str) -> None:
-    """The synthesizer drops a case the gate still flags, so it must mask each format."""
+    """The synthesizer drops a case the gate still flags, so each format is masked first."""
     secret = _FAMILIES[family](random.Random(_SEED))
     redacted = incident_synthesizer._redact(f"the worker printed {secret} before it failed")
     assert redacted == "the worker printed *** before it failed"

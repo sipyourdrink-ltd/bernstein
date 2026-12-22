@@ -45,7 +45,7 @@ For the surrounding gate framework (pipeline ordering, `required` vs
 |---|---|---|
 | AWS access/secret key, GCP service-account JSON | high | `AKIA...`, `aws_secret_access_key = "..."` |
 | Platform tokens | high | GitHub (`ghp_`/`gho_`/...), Slack (`xox...`), Stripe (`sk_live_`/`sk_test_`) |
-| Anthropic and OpenAI project keys | high | `sk-ant-...`, `sk-proj-...` (prefix plus 20 or more characters, with a digit and a capital letter among them) |
+| Anthropic and OpenAI project keys | high | `sk-ant-...`, `sk-proj-...` (prefix plus 40 or more characters, with a capital letter and at least four places where a letter meets a digit) |
 | Private key (PEM) | high | `-----BEGIN PRIVATE KEY-----`, with or without a label such as `RSA` |
 | Generic API key / secret / high-entropy assignment | high | `api_key = "..."`, `token: "<24+ mixed-case+digit chars>"` |
 | Hardcoded password, DB/service connection string, bearer token, JWT | high | `password = "..."`, a `postgres://` / `mysql://` / `mongodb://` URL with credentials |

@@ -57,8 +57,8 @@ from typing import TYPE_CHECKING, Literal
 from bernstein.core.security.credential_patterns import (
     ANTHROPIC_KEY,
     OPENAI_PROJECT_KEY,
-    UNLABELLED_KEY,
-    UNLABELLED_KEY_BLOCK,
+    PLAIN_PEM_HEADER,
+    private_keys,
 )
 from bernstein.core.security.sanitize import sanitize_log
 
@@ -112,7 +112,7 @@ class _Rule:
 _CONTENT_RULES: tuple[_Rule, ...] = (
     _Rule(
         rule_id="content.pem-private-key",
-        pattern=re.compile(rf"{_PEM_HEADER}.*?{_PEM_FOOTER}|{UNLABELLED_KEY_BLOCK}", re.DOTALL),
+        pattern=re.compile(_PEM_HEADER + r".*?" + _PEM_FOOTER, re.DOTALL),
         delimitable=True,
     ),
     _Rule(
@@ -143,7 +143,7 @@ _CONTENT_RULES: tuple[_Rule, ...] = (
 #: anything the gate can delimit -> refuse.
 _PEM_UNTERMINATED_RULE = _Rule(
     rule_id="content.pem-unterminated",
-    pattern=re.compile(rf"{_PEM_HEADER}|{UNLABELLED_KEY}"),
+    pattern=re.compile(_PEM_HEADER),
     delimitable=False,
 )
 
@@ -329,9 +329,26 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
             if rule.rule_id == "content.pem-private-key":
                 complete_pem_spans.append((start, end))
 
+    headers = [match.span() for match in _PEM_UNTERMINATED_RULE.pattern.finditer(text)]
+    # A header without a label counts only when a key follows it: without a footer
+    # it refuses the whole input, and text often just names the header.
+    for key in private_keys(text, PLAIN_PEM_HEADER):
+        if key.whole:
+            complete_pem_spans.append((key.start, key.end))
+            findings.append(
+                GateFinding(
+                    rule_id="content.pem-private-key",
+                    span_hash=_span_hash(text, key.start, key.end),
+                    start=key.start,
+                    end=key.end,
+                    delimitable=True,
+                )
+            )
+        elif key.end > key.header_end:
+            headers.append((key.start, key.header_end))
+
     # PEM headers not inside a complete block are unterminated -> refuse.
-    for match in _PEM_UNTERMINATED_RULE.pattern.finditer(text):
-        start, end = match.span()
+    for start, end in headers:
         inside_complete = any(s <= start and end <= e for s, e in complete_pem_spans)
         if not inside_complete:
             findings.append(

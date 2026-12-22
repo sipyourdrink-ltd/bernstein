@@ -18,12 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from bernstein.core.security.credential_patterns import (
-    ANTHROPIC_KEY,
-    OPENAI_PROJECT_KEY,
-    PEM_HEADER,
-    redact_private_keys,
-)
+from bernstein.core.security.credential_patterns import ANTHROPIC_KEY, OPENAI_PROJECT_KEY, private_keys
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -38,9 +33,10 @@ logger = logging.getLogger(__name__)
 _OUTPUT_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("aws_access_key", re.compile(r"AKIA[0-9A-Z]{16}")),
     ("github_token", re.compile(r"ghp_[A-Za-z\d]{36}")),
-    ("private_key", re.compile(PEM_HEADER)),
-    ("anthropic_key", ANTHROPIC_KEY),
-    ("openai_project_key", OPENAI_PROJECT_KEY),
+    (
+        "private_key",
+        re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"),
+    ),
     (
         "generic_secret",
         re.compile(
@@ -49,6 +45,9 @@ _OUTPUT_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
     ("credit_card", re.compile(r"\b(?:4\d{12}(?:\d{3})?|5[1-5]\d{14}|3[47]\d{13})\b")),
+    # Last: a key can be a part of a value that an earlier pattern removes whole.
+    ("anthropic_key", ANTHROPIC_KEY),
+    ("openai_project_key", OPENAI_PROJECT_KEY),
 ]
 
 _REDACTED = "[REDACTED]"
@@ -113,14 +112,31 @@ class EnforcementResult:
 
 def _redact(text: str) -> tuple[str, list[str]]:
     """Return *text* without its secrets, and the names of the patterns found."""
+    spans: list[tuple[int, int]] = []
+
+    def hide(match: re.Match[str]) -> str:
+        spans.append(match.span())
+        # No pattern matches NUL, and what is behind it stays in its place.
+        return "\0" * len(match[0])
+
     found: list[str] = []
+    rest = text
     for name, pattern in _OUTPUT_SECRET_PATTERNS:
-        if not pattern.search(text):
-            continue
-        found.append(name)
-        # The pattern of a private key is its header only; the key is below it.
-        text = redact_private_keys(text, _REDACTED) if name == "private_key" else pattern.sub(_REDACTED, text)
-    return text, found
+        rest, count = pattern.subn(hide, rest)
+        if count:
+            found.append(name)
+    # The pattern of a private key is its header only; the key is below it.
+    keys = [(key.start, key.end) for key in private_keys(text)]
+    if keys and "private_key" not in found:
+        found.append("private_key")
+
+    parts: list[str] = []
+    pos = 0
+    for start, end in sorted(spans + keys):
+        if start >= pos:
+            parts += [text[pos:start], _REDACTED]
+        pos = max(pos, end)
+    return "".join(parts) + text[pos:], found
 
 
 def run_post_tool_enforcement(

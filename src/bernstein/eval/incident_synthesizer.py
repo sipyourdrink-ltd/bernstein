@@ -737,6 +737,10 @@ def _redact(text: str) -> str | None:
     if findings:
         for match in _SECRET_REDACTION_RES:
             redacted = match.sub("***", redacted)
+        # Masked on their own only: with a part of a longer secret masked, the
+        # scanner would no longer see the rest of it.
+        if {finding.rule for finding in scan_text(redacted)} <= {"anthropic_key", "openai_project_key"}:
+            redacted = OPENAI_PROJECT_KEY.sub("***", ANTHROPIC_KEY.sub("***", redacted))
         if scan_text(redacted):
             return None
     return redacted
@@ -761,8 +765,6 @@ def _scrub_path_prefix(text: str) -> str:
 # pii_output_gate.SECRET_RULES. Regex-only is sufficient because the
 # scanner is also regex-only - anything it flags one of these will mask.
 _SECRET_REDACTION_RES: tuple[re.Pattern[str], ...] = (
-    ANTHROPIC_KEY,
-    OPENAI_PROJECT_KEY,
     re.compile(r"\bAKIA[\dA-Z]{16}\b", re.ASCII),
     re.compile(r"\bghp_[^\W_]{36,}\b", re.ASCII),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),

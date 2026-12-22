@@ -28,12 +28,13 @@ AWS access keys, GitHub tokens, Anthropic (`sk-ant-`) and OpenAI project
 `password`/`secret`/`api_key`/`access_token` assignments, SSNs, credit-card
 numbers.
 
-A PEM private key is removed from its header through its footer, at any line
-width and with the line prefixes of a diff or a log. When the output is cut off
-before the footer, the lines that have the length and the prefix of the key's
-first line are removed and the text below them is kept. A shorter last line is
-removed when it has 16 or more characters with a capital letter, a small letter
-and a digit among them. A header that no key follows is replaced alone.
+A PEM private key is removed from its header through its footer, also when a
+diff, a log or a narrow terminal adds a prefix to its lines or breaks them. When
+the output is cut off before the footer, the lines that have the length and the
+prefix of the key's first line are removed and the text below them is kept. A
+shorter last line is removed when it has 16 or more characters and looks random;
+a short last line that reads like a name can stay. A header that no key follows
+is replaced alone.
 
 **Blocking** (execution is refused): output that looks like credential
 exfiltration — `curl`/`wget`/`scp`/`rsync` aimed at a paste or tunnelling host.
