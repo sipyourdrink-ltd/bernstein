@@ -185,6 +185,7 @@ from bernstein.core.task_lifecycle import (
     retry_or_fail_task,
     should_auto_decompose,
 )
+from bernstein.core.tasks.lifecycle import LANE_FINISHED_STATUSES
 from bernstein.core.token_monitor import check_token_growth
 from bernstein.core.wal import WALEntry, WALReader, WALRecovery, WALWriter
 from bernstein.core.wal_replay import WALReplayEngine
@@ -2192,15 +2193,13 @@ class Orchestrator:
             with contextlib.suppress(Exception):
                 from bernstein.core.git_hygiene import run_hygiene
 
-                active_ids = {s.id for s in self._agents.values() if s.status != "dead"}
-                run_hygiene(self._workdir, active_session_ids=active_ids)
+                run_hygiene(self._workdir, active_session_ids=self._worktree_holders(tasks_by_status))
 
         # 4x-ii. Periodic worktree garbage collection
         # Gated behind _run_slow - worktree GC is IO-heavy.
         if _run_slow:
             try:
-                active_ids = {s.id for s in self._agents.values() if s.status != "dead"}
-                cleaned = self._spawner.prune_orphan_worktrees(active_ids)
+                cleaned = self._spawner.prune_orphan_worktrees(self._worktree_holders(tasks_by_status))
                 if cleaned:
                     logger.info("Periodic worktree GC: cleaned %d orphan worktree(s)", cleaned)
             except Exception as exc:
@@ -4410,6 +4409,20 @@ class Orchestrator:
     def _process_completed_tasks(self, done_tasks: list[Task], result: TickResult) -> None:
         """Delegate to task_lifecycle.process_completed_tasks."""
         process_completed_tasks(self, done_tasks, result)
+
+    def _worktree_holders(self, tasks_by_status: Mapping[str, list[Task]]) -> set[str]:
+        """Session ids whose worktree and branch the periodic cleanup must keep.
+
+        Live agents, plus finished ones whose preserved worktree is waiting
+        for the agent that resumes it (crash recovery, gate repair). Once the
+        task it is kept for has finished, no agent will: a crashed task is
+        failed and retried under a new id.
+        """
+        live = {s.id for s in self._agents.values() if s.status != "dead"}
+        finished = {t.id for status in LANE_FINISHED_STATUSES for t in tasks_by_status.get(status.value, [])}
+        return live | {
+            worktree.name for task_id, worktree in self._preserved_worktrees.items() if task_id not in finished
+        }
 
     def _maybe_retry_task(self, task: Task) -> bool:
         """Delegate to task_lifecycle.maybe_retry_task."""

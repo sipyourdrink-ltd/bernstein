@@ -17,6 +17,11 @@ leaving a human to re-read logs. These tests pin four behaviours:
 Plus a check that ``_reap_and_cleanup_session`` skips ``cleanup_worktree``
 when a repair was scheduled, mirroring the existing merge-failure-preserves-
 worktree behaviour from issue #2792.
+
+The repair is also the only thing that continues the failed task: it is linked
+to it like a retry, so the retry pass does not start a second agent on the same
+work, its success releases the tasks waiting for the original, and periodic
+cleanup leaves its worktree alone until an agent takes it over.
 """
 
 from __future__ import annotations
@@ -24,16 +29,25 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
+import httpx
 import pytest
+from starlette.testclient import TestClient
 
+from bernstein.core.defaults import ORCHESTRATOR
+from bernstein.core.orchestration.orchestrator import TickResult
 from bernstein.core.quality.quality_gates import QualityGateCheckResult, QualityGatesResult
-from bernstein.core.tasks.models import AgentSession, Task, TaskStatus
+from bernstein.core.server.server_app import create_app
+from bernstein.core.tasks import task_lifecycle
+from bernstein.core.tasks.models import AgentSession, CompletionSignal, Task, TaskStatus
 from bernstein.core.tasks.task_lifecycle import (
     _build_gate_repair_goal,
     _gate_repair_enabled,
     _maybe_schedule_gate_repair,
     _reap_and_cleanup_session,
+    maybe_retry_task,
+    note_queued_retries,
 )
 
 
@@ -323,3 +337,177 @@ def test_reap_cleans_worktree_when_no_repair_scheduled(tmp_path: Path) -> None:
     )
 
     assert spawner.cleanup_called is True
+
+
+# ---------------------------------------------------------------------------
+# The repair continues the failed task; nothing else runs beside it
+# ---------------------------------------------------------------------------
+
+
+def test_repair_carries_what_a_retry_of_the_task_carries() -> None:
+    client = _FakeClient()
+    task = _make_task()
+    task.retry_count = 1
+    task.max_retries = 2
+    task.depends_on = ["plan-1"]
+    task.completion_signals = [CompletionSignal(type="path_exists", value="cli.py")]
+    task.metadata.update({"original_task_id": "root-1", "retry_of": "root-1", "swarm_plan_id": "swarm-9"})
+
+    _maybe_schedule_gate_repair(_make_orch(client), task, _failing_qg_result(), Path("/tmp/wt"))
+
+    body = client.posts[0][1]
+    assert body["title"] == task.title, "quarantine and duplicate checks compare titles"
+    assert body["description"].startswith(task.description)
+    assert body["retry_count"] == 2
+    assert body["max_retries"] == 2
+    assert body["depends_on"] == ["plan-1"]
+    assert body["completion_signals"] == [{"type": "path_exists", "value": "cli.py"}]
+    assert body["metadata"]["retry_of"] == "task123"
+    assert body["metadata"]["original_task_id"] == "root-1"
+    assert body["metadata"]["swarm_plan_id"] == "swarm-9"
+
+
+class _Board:
+    """A real task server holding one task whose merge gate has just failed."""
+
+    url = "http://127.0.0.1:8052"
+
+    def __init__(self, tmp_path: Path) -> None:
+        app = create_app(jsonl_path=tmp_path / ".sdd" / "runtime" / "tasks.jsonl", auth_token="test-token")
+        self.client = TestClient(
+            app,
+            base_url=self.url,
+            client=("127.0.0.1", 5000),
+            headers={"Authorization": "Bearer test-token"},
+        )
+        self.quarantine = MagicMock()
+        self.quarantine.is_quarantined.return_value = False
+
+        self.original = self._post("/tasks", title="Implement X", description="Add X to the CLI", role="backend")["id"]
+        self.dependent = self._post(
+            "/tasks", title="Document X", description="d", role="docs", depends_on=[self.original]
+        )["id"]
+        self.finish(self.original)
+        orch = SimpleNamespace(
+            _config=SimpleNamespace(server_url=self.url, gate_repair_enabled=True),
+            _client=self.client,
+            _preserved_worktrees={},
+        )
+        repair = _maybe_schedule_gate_repair(orch, self.task(self.original), _failing_qg_result(), tmp_path)
+        assert repair is not None
+        self.repair = repair
+        self.fail(self.original)
+
+    def _post(self, path: str, **body: Any) -> dict[str, Any]:
+        response = self.client.post(path, json=body)
+        response.raise_for_status()
+        return response.json()
+
+    def tasks(self) -> list[Task]:
+        return [Task.from_dict(raw) for raw in self.client.get("/tasks").json()]
+
+    def task(self, task_id: str) -> Task:
+        return next(task for task in self.tasks() if task.id == task_id)
+
+    def finish(self, task_id: str) -> None:
+        self._post(f"/tasks/{task_id}/claim")
+        self._post(f"/tasks/{task_id}/complete", result_summary="done")
+
+    def fail(self, task_id: str) -> None:
+        self._post(f"/tasks/{task_id}/fail", reason="gate failed")
+
+    def retry_pass(self) -> list[str]:
+        """One retry pass of an orchestrator that has just started; returns the retried ids."""
+        retried: set[str] = set()
+        note_queued_retries(self.tasks(), retried)
+        return [
+            task.id
+            for task in self.tasks()
+            if task.status is TaskStatus.FAILED
+            and maybe_retry_task(
+                task,
+                retried_task_ids=retried,
+                max_task_retries=3,
+                client=self.client,
+                server_url=self.url,
+                quarantine=self.quarantine,
+            )
+        ]
+
+
+def test_failed_task_is_not_retried_beside_its_repair(tmp_path: Path) -> None:
+    board = _Board(tmp_path)
+
+    assert board.retry_pass() == []
+    assert [t.id for t in board.tasks() if t.role == "backend" and t.status is TaskStatus.OPEN] == [board.repair]
+
+
+def test_repair_success_releases_the_tasks_waiting_for_the_original(tmp_path: Path) -> None:
+    board = _Board(tmp_path)
+    board.finish(board.repair)
+
+    assert board.client.post(f"/tasks/{board.dependent}/claim", json={}).status_code == 200
+
+
+def test_failed_repair_spends_the_original_retry_budget(tmp_path: Path) -> None:
+    """A later attempt starts on a fresh branch, so it needs the whole task, not only the gate output."""
+    board = _Board(tmp_path)
+    board.fail(board.repair)
+
+    assert board.retry_pass() == [board.repair]
+    last = next(t for t in board.tasks() if t.metadata.get("retry_of") == board.repair)
+    assert last.retry_count == 2
+    assert last.description.startswith("Add X to the CLI")
+    assert last.metadata["original_task_id"] == board.original, "tasks waiting for the original follow this link"
+
+    board.fail(last.id)
+
+    assert board.retry_pass() == []
+    assert board.quarantine.record_failure.call_args.args[0] == "Implement X"
+
+
+def test_periodic_cleanup_keeps_the_worktree_a_repair_is_waiting_for(tmp_path: Path) -> None:
+    from tests.unit.test_orchestrator import _build_orchestrator, _mock_transport
+
+    orch = _build_orchestrator(tmp_path, _mock_transport({"GET /tasks": httpx.Response(200, json=[])}))
+    orch._preserved_worktrees["repair-1"] = tmp_path / ".sdd" / "worktrees" / "backend-dead"
+    prune = MagicMock(return_value=0)
+    orch._spawner.prune_orphan_worktrees = prune  # type: ignore[method-assign]
+    orch._check_server_health = lambda: True  # type: ignore[method-assign]
+    orch._tick_count = ORCHESTRATOR.slow_tick_phase - 1
+
+    orch.tick()
+
+    assert "backend-dead" in prune.call_args.args[0]
+
+
+def test_periodic_cleanup_takes_the_worktree_of_a_crashed_task_that_was_retried(tmp_path: Path) -> None:
+    """The retry has a new id, so no agent will resume the worktree kept for the crashed task."""
+    from tests.unit.test_orchestrator import _build_orchestrator, _mock_transport
+
+    crashed = Task(id="T-1", title="Implement X", description="d", role="backend", status=TaskStatus.FAILED)
+    repair = Task(id="repair-1", title="Implement Y", description="d", role="backend", status=TaskStatus.OPEN)
+    orch = _build_orchestrator(tmp_path, _mock_transport({}))
+    orch._preserved_worktrees = {crashed.id: tmp_path / "backend-crashed", repair.id: tmp_path / "backend-gate"}
+
+    assert orch._worktree_holders({"failed": [crashed], "open": [repair]}) == {"backend-gate"}
+
+
+def test_task_resuming_a_worktree_is_not_split_into_subtasks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second retry is normally split; a repair already has the work on its branch."""
+    from tests.unit.test_orchestrator import _build_orchestrator, _mock_transport, _task_as_dict
+
+    repair = Task(id="repair-1", title="Implement X", description="d", role="backend", retry_count=2)
+    transport = _mock_transport({"POST /tasks/repair-1/claim": httpx.Response(200, json=_task_as_dict(repair))})
+    orch = _build_orchestrator(tmp_path, transport)
+    orch._config.auto_decompose = orch._config.force_parallel = True
+    orch._preserved_worktrees[repair.id] = tmp_path
+    resume = MagicMock(return_value=AgentSession(id="backend-resume-1", role="backend", task_ids=[repair.id]))
+    orch._spawner.spawn_for_resume = resume  # type: ignore[method-assign]
+    split = MagicMock()
+    monkeypatch.setattr(task_lifecycle, "auto_decompose_task", split)
+
+    task_lifecycle.claim_and_spawn_batches(orch, [[repair]], 0, set(), set(), TickResult())
+
+    split.assert_not_called()
+    resume.assert_called_once()
