@@ -618,6 +618,7 @@ def _run_handle_dead_agent(monkeypatch: pytest.MonkeyPatch, *, exit_code: int | 
         _crash_counts={},
         _rate_limit_tracker=None,
         _spawner=SimpleNamespace(
+            revoke_agent_token=lambda _sid: None,
             get_worktree_path=lambda sid: None,
             cleanup_worktree=lambda sid: None,
         ),

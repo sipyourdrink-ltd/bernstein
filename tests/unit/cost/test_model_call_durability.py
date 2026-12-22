@@ -130,7 +130,12 @@ def test_dead_agent_ledger_error_keeps_orphan_recovery_and_checkpoint(
         model_call_id=call.id,
     )
     orch = SimpleNamespace(
-        _workdir=tmp_path, _agent_failure_timestamps={}, _crash_counts={}, _signal_mgr=Mock(), _rate_limit_tracker=None
+        _workdir=tmp_path,
+        _spawner=Mock(),
+        _agent_failure_timestamps={},
+        _crash_counts={},
+        _signal_mgr=Mock(),
+        _rate_limit_tracker=None,
     )
     for name in (
         "_capture_agent_crash",

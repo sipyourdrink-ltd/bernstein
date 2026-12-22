@@ -99,14 +99,15 @@ class TestBuildFilteredEnv:
         assert "PATH" in result
         assert "HOME" in result
 
-    def test_bernstein_auth_env_passes_through(self) -> None:
-        """BERNSTEIN_AUTH_TOKEN / BERNSTEIN_HOOK_SECRET must reach the agent.
+    def test_hook_env_passes_through_and_operator_token_does_not(self) -> None:
+        """BERNSTEIN_HOOK_SECRET must reach the agent, BERNSTEIN_AUTH_TOKEN must not.
 
         The agent's Claude-Code hook runner signs ``/hooks/{session_id}``
-        POSTs with ``SECRET="${BERNSTEIN_HOOK_SECRET:-$BERNSTEIN_AUTH_TOKEN}"``.
-        If the allowlist strips these vars, openssl HMACs over the empty
-        string and every hook event returns 401 - which silently kills
-        token-tracking, context-util %, and completion markers.
+        POSTs with ``BERNSTEIN_HOOK_SECRET``. If the allowlist strips it,
+        openssl HMACs over the empty string and every hook event returns
+        401 - which silently kills token-tracking, context-util %, and
+        completion markers. The operator token opens every route, so it
+        stays with the operator's own processes.
         """
         env = {
             "PATH": "/bin",
@@ -117,9 +118,17 @@ class TestBuildFilteredEnv:
         }
         with patch("bernstein.adapters.env_isolation.os.environ", env):
             result = build_filtered_env()
-        assert result["BERNSTEIN_AUTH_TOKEN"] == "ephemeral-token"
+        assert "BERNSTEIN_AUTH_TOKEN" not in result
         assert result["BERNSTEIN_HOOK_SECRET"] == "shared-secret"
         assert result["BERNSTEIN_AUTH_DISABLED"] == "0"
+
+    def test_operator_token_is_withheld_even_when_asked_for(self) -> None:
+        """``extra_keys`` cannot bring the operator token back."""
+        env = {"PATH": "/bin", "BERNSTEIN_AUTH_TOKEN": "operator-token"}
+        with patch("bernstein.adapters.env_isolation.os.environ", env):
+            result = build_filtered_env(["BERNSTEIN_AUTH_TOKEN"])
+        assert "BERNSTEIN_AUTH_TOKEN" not in result
+        assert "operator-token" not in result.values()
 
     def test_bernstein_server_url_passes_through(self) -> None:
         """BERNSTEIN_SERVER_URL must reach the agent.
