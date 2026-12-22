@@ -2856,7 +2856,5 @@ def _parse_seed(
         data_class=data_class,
     )
     # Last, so that no seed value is logged for a seed that is then rejected.
-    warn_misspelt_names(
-        team=team, role_model_policy=role_model_policy, adapters=valid_cli_selections(), workdir=path.parent
-    )
+    warn_misspelt_names(config, adapters=valid_cli_selections(), seed_dir=path.parent)
     return config

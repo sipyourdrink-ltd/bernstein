@@ -517,6 +517,21 @@ def _registered_adapter_name(name: str) -> str | None:
     return None
 
 
+def provider_name_resolves(provider_name: str) -> bool:
+    """Return whether :func:`adapter_name_for_provider` knows *provider_name*.
+
+    The same answer without the effects, for a check made before any spawn: the
+    alias table is not built, so an adapter registered later still contributes
+    its aliases, and the name is not logged. Two adapters that claim one alias
+    are not an error here; the first spawn reports them.
+    """
+    key = provider_name.strip().lower()
+    if _registered_adapter_name(key) is not None:
+        return True
+    aliases = (alias for entry in _ADAPTERS.values() for alias in getattr(entry, "provides", ()) or ())
+    return any(alias.strip().lower() == key for alias in aliases)
+
+
 def adapter_name_for_provider(provider_name: str | None, model: str) -> str | None:
     """Resolve an adapter registry name from a provider name and/or model string.
 
