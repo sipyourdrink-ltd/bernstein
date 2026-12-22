@@ -255,13 +255,15 @@ Une boucle de commandes reprend à son dernier point de contrôle en conservant 
 Contrôles d'hygiène du dépôt : `bernstein readme-l10n verify` invalide une PR dont les READMEs traduits divergent de la source anglaise (en pointant la section obsolète), `bernstein readme-l10n sync` réaligne les liaisons après modification anglaise. Consultez [readme-l10n](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/playbooks/readme-l10n.md).
 
 ### agents pris en charge
-<!-- l10n: en="supported agents" hash="sha256:a485539ca836" -->
+<!-- l10n: en="supported agents" hash="sha256:a8145514c9c1" -->
 
 Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Muse Code, OpenAI Agents SDK, Amp, Cody, Continue, Devin Terminal, Junie, Kilo, Kiro, AWS Q Developer, Ollama, OpenCode, OpenHands, Open Interpreter, gptme, Plandex, AIChat, Letta Code, Qwen et bien d'autres. L'[index des adaptateurs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/adapters/index.md) fournit les commandes d'installation pour 30 d'entre eux. `bernstein integrations list` recense les 57 intégrations actives de `src/bernstein/adapters/registry.py`, référence unique de résolution. 55 constituent des adaptateurs sélectionnables ; les deux autres lignes correspondent au bouchon de test `mock` et au profil `self-hosted-endpoints`. Tout autre outil doté d'une option `--prompt` fonctionne via le wrapper générique. `bernstein adapters list` → `Selectable CLI agent adapter names: 55` (`generic`; `agy` = `antigravity`).
 
 Combinez des modèles locaux et distants dans une même exécution. `bernstein integrations list --installed` liste les adaptateurs dont les exécutables figurent dans `PATH`.
 
 Avec Codex, utilisez `--model` pour choisir un modèle disponible pour votre compte. Une fois la tâche Codex terminée, Bernstein peut récupérer le nombre de jetons dans le journal de session.
+
+Avec Aider, les fichiers existants qu'une tâche déclare dans `owned_files` sont ouverts en modification sans demande de confirmation.
 
 ### au-delà de la page d'accueil
 <!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
