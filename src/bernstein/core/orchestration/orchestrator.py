@@ -63,7 +63,7 @@ from bernstein.core.context_degradation_detector import (
     ContextDegradationDetector,
 )
 from bernstein.core.context_recommendations import RecommendationEngine
-from bernstein.core.cost.budget_actions import BudgetAction, BudgetPolicy, apply_policy
+from bernstein.core.cost.budget_actions import BudgetAction, BudgetActionResult, BudgetPolicy, apply_policy
 from bernstein.core.cost_tracker import CostTracker
 from bernstein.core.defaults import ORCHESTRATOR
 from bernstein.core.dep_validator import DependencyValidator
@@ -1403,24 +1403,34 @@ class Orchestrator:
     def _evaluate_budget_policy(self, tasks: list[Task]) -> Any | None:
         """Evaluate the budget policy for this tick and apply model downgrades.
 
-        When ``budget_usd`` is 0 (unlimited) the policy is not evaluated and
-        ``None`` is returned. Otherwise the policy is evaluated against the
-        current spend ratio; on ``DOWNGRADE_MODEL`` the task model fields are
-        rewritten in place so downstream spawn code picks up the cheaper
-        tier. Transitions between actions emit a single notification so the
-        operator is warned on escalation without log spam.
+        A reached hard cap (``--hard-budget``) is an ``ABORT`` on its own:
+        neither the soft budget nor the policy rules can lift it. Below the
+        hard cap, a ``budget_usd`` of 0 (unlimited) means the policy is not
+        evaluated and ``None`` is returned. Otherwise the policy is evaluated
+        against the current spend ratio; on ``DOWNGRADE_MODEL`` the task model
+        fields are rewritten in place so downstream spawn code picks up the
+        cheaper tier. Transitions between actions emit a single notification
+        so the operator is warned on escalation without log spam.
 
         Args:
             tasks: Ready tasks eligible for spawn this tick.
 
         Returns:
-            The :class:`BudgetActionResult` produced by
-            :func:`apply_policy`, or ``None`` when no budget is configured.
+            The :class:`BudgetActionResult` to act on, or ``None`` when no
+            soft budget is configured and no hard cap is reached.
         """
-        if self._cost_tracker.budget_usd <= 0:
+        tracker = self._cost_tracker
+        if tracker.hard_cap_reached:
+            result = BudgetActionResult(
+                action=BudgetAction.ABORT,
+                threshold_pct=1.0,
+                percentage_used=tracker.spent_usd / tracker.hard_budget_usd,
+                message=f"Hard budget of ${tracker.hard_budget_usd:.2f} reached; aborting run.",
+            )
+        elif tracker.budget_usd <= 0:
             return None
-        status = self._cost_tracker.status()
-        result = apply_policy(self._budget_policy, status.percentage_used, tasks=tasks)
+        else:
+            result = apply_policy(self._budget_policy, tracker.status().percentage_used, tasks=tasks)
         if result.action != self._last_budget_action:
             logger.info(
                 "Budget policy transition: %s -> %s at %.1f%% spend (threshold %.0f%%) - %s",
@@ -2144,22 +2154,24 @@ class Orchestrator:
             )
             result.cost_dispatch_halt = cost_dispatch_halt.decision_hash
         elif budget_decision is not None and budget_decision.action == BudgetAction.ABORT:
-            _bs = self._cost_tracker.status()
+            _spent_usd = self._cost_tracker.spent_usd
+            _cap_usd = self._cost_tracker.stop_cap_usd
             logger.warning(
                 "Budget exhausted - $%.2f spent of $%.2f budget. "
-                "Fix: increase budget with --budget N or wait for running tasks to complete",
-                _bs.spent_usd,
-                _bs.budget_usd,
+                "Fix: increase budget with %s N or wait for running tasks to complete",
+                _spent_usd,
+                _cap_usd,
+                "--hard-budget" if self._cost_tracker.hard_cap_reached else "--budget",
             )
             self._notify(
                 "budget.exhausted",
                 "Budget cap reached",
-                f"Spending cap of ${_bs.budget_usd:.2f} reached. "
-                f"${_bs.spent_usd:.2f} spent ({_bs.percentage_used * 100:.0f}%). "
+                f"Spending cap of ${_cap_usd:.2f} reached. "
+                f"${_spent_usd:.2f} spent ({budget_decision.percentage_used * 100:.0f}%). "
                 "Agent spawning paused.",
-                budget_usd=round(_bs.budget_usd, 2),
-                spent_usd=round(_bs.spent_usd, 4),
-                percent_used=round(_bs.percentage_used * 100, 1),
+                budget_usd=round(_cap_usd, 2),
+                spent_usd=round(_spent_usd, 4),
+                percent_used=round(budget_decision.percentage_used * 100, 1),
             )
             # ABORT used to only skip spawn, so in-flight agents
             # kept draining budget until they completed on their own.  Now
@@ -4803,10 +4815,10 @@ class Orchestrator:
         # First transition: SHUTDOWN everyone and emit the exhaust event.
         if self._budget_stop_fired_at is None:
             self._budget_stop_fired_at = time.time()
-            reason = (
-                f"budget exhausted: ${status.spent_usd:.4f} of ${status.budget_usd:.2f} "
-                f"({status.percentage_used * 100:.1f}%)"
-            )
+            # should_stop is only True with a positive cap, so this cannot divide by zero.
+            cap_usd = self._cost_tracker.stop_cap_usd
+            percent_used = status.spent_usd / cap_usd * 100
+            reason = f"budget exhausted: ${status.spent_usd:.4f} of ${cap_usd:.2f} ({percent_used:.1f}%)"
             logger.warning(
                 "Budget kill-switch fired - sending SHUTDOWN to %d live agent(s); SIGKILL after %ds grace period",
                 len(live_sessions),
@@ -4817,22 +4829,21 @@ class Orchestrator:
                     self._send_shutdown_signals(reason)
             self._post_bulletin(
                 "alert",
-                f"budget.exhaust: ${status.spent_usd:.4f}/${status.budget_usd:.2f} "
-                f"({status.percentage_used * 100:.1f}%); "
+                f"budget.exhaust: ${status.spent_usd:.4f}/${cap_usd:.2f} ({percent_used:.1f}%); "
                 f"SHUTDOWN sent to {len(live_sessions)} agent(s)",
             )
             self._notify(
                 "budget.exhaust",
                 "Budget exhausted - terminating agents",
                 (
-                    f"Spent ${status.spent_usd:.4f} of ${status.budget_usd:.2f} "
-                    f"({status.percentage_used * 100:.1f}%). SHUTDOWN sent to "
+                    f"Spent ${status.spent_usd:.4f} of ${cap_usd:.2f} "
+                    f"({percent_used:.1f}%). SHUTDOWN sent to "
                     f"{len(live_sessions)} in-flight agent(s); SIGKILL after "
                     f"{self._cost_tracker.kill_grace_period_s}s grace."
                 ),
-                budget_usd=round(status.budget_usd, 4),
+                budget_usd=round(cap_usd, 4),
                 spent_usd=round(status.spent_usd, 6),
-                percent_used=round(status.percentage_used * 100, 2),
+                percent_used=round(percent_used, 2),
                 live_agents=len(live_sessions),
                 grace_period_s=int(self._cost_tracker.kill_grace_period_s),
             )
