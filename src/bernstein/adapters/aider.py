@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import stat
 import subprocess
 from typing import TYPE_CHECKING, Any
 
@@ -32,33 +30,33 @@ _MODEL_MAP: dict[str, str] = {
 
 
 def _declared_files(workdir: Path, declared: list[str]) -> list[str]:
-    """Entries of *declared* that name one file inside *workdir*, outside ``.git``.
+    """Entries of *declared* that name an existing file inside *workdir*, outside ``.git``.
 
-    A file that does not exist yet qualifies. Globs, directories, absolute
-    paths, option-like names and unprintable characters are left out.
+    Globs, absolute paths, option-like names and unprintable characters are
+    left out. So is a missing file: aider would create it empty even when the
+    model writes nothing.
     """
     root = workdir.resolve()
     files: list[str] = []
     for name in dict.fromkeys(declared):
-        if not name.isprintable() or name.startswith(("-", "/")) or any(c in name for c in "*?["):
-            continue
-        if os.path.basename(name) in ("", ".", ".."):
+        if (
+            not name.isprintable()
+            or name.startswith(("-", "/"))
+            or name.endswith(("/", "/."))
+            or any(c in name for c in "*?[")
+        ):
             continue
         try:
-            target = (root / name).resolve()
-            # Lower-cased: the filesystem may be case-insensitive.
-            if not target.is_relative_to(root) or ".git" in (p.lower() for p in target.relative_to(root).parts):
-                continue
-            # aider finds the repository through these paths: with no existing
-            # parent directory it runs without git and commits nothing.
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not stat.S_ISREG(target.lstat().st_mode):  # a directory or a symlink loop
-                continue
-        except FileNotFoundError:
-            pass  # aider creates it
-        except (OSError, RuntimeError):
+            target = (root / name).resolve(strict=True)
+        except (OSError, RuntimeError):  # missing, too long or a symlink loop
             continue
-        files.append(name)
+        # Lower-cased: the filesystem may be case-insensitive.
+        if (
+            target.is_file()
+            and target.is_relative_to(root)
+            and ".git" not in (part.lower() for part in target.relative_to(root).parts)
+        ):
+            files.append(name)
     return files
 
 

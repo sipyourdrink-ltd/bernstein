@@ -468,19 +468,23 @@ class TestDeclaredFiles:
             )
         return _inner_cmd(popen.call_args.args[0])
 
-    def test_existing_and_new_files_are_passed_once_each(self, tmp_path: Path) -> None:
+    def test_existing_files_are_passed_once_each(self, tmp_path: Path) -> None:
         (tmp_path / "a.py").write_text("")
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "b.py").write_text("")
         plain = self._argv(tmp_path)
-        argv = self._argv(tmp_path, owned_files=["a.py", "new/b.py", "a.py"])
-        assert argv == [*plain, "--file", "a.py", "--file", "new/b.py"]
-        # aider needs an existing parent directory to find the git repository.
-        assert (tmp_path / "new").is_dir()
+        argv = self._argv(tmp_path, owned_files=["a.py", "new/c.py", "src/b.py", "a.py"])
+        assert argv == [*plain, "--file", "a.py", "--file", "src/b.py"]
+        # A missing file is aider's to create, if the model writes it.
+        assert not (tmp_path / "new").exists()
 
     def test_everything_else_leaves_the_command_line_unchanged(self, tmp_path: Path) -> None:
         workdir = tmp_path / "wt"
         (workdir / ".git").mkdir(parents=True)
         (workdir / ".git" / "config").write_text("")
         (workdir / "src").mkdir()
+        (workdir / "real.py").write_text("")
+        (workdir / "dangling.py").symlink_to(workdir / "gone.py")
         (tmp_path / "outside.py").write_text("")
         (workdir / "out.py").symlink_to(tmp_path / "outside.py")
         (workdir / "out_dir").symlink_to(tmp_path)
@@ -492,6 +496,11 @@ class TestDeclaredFiles:
             "src",
             "src/",
             "src/.",
+            "real.py/",
+            "real.py/.",
+            "missing.py",
+            "missing/../real.py",
+            "dangling.py",
             ".git/config/x",
             "out.py/x",
             "new_dir/",
