@@ -23,9 +23,14 @@ Source: `src/bernstein/core/security/post_tool_enforcement.py`, wired from
 Two independent pattern sets, both in `post_tool_enforcement.py`:
 
 **Redacted** (replaced with the literal `[REDACTED]`, execution continues):
-AWS access keys, GitHub tokens, PEM private-key headers, generic
+AWS access keys, GitHub tokens, Anthropic (`sk-ant-`) and OpenAI project
+(`sk-proj-`) keys, PEM private keys, generic
 `password`/`secret`/`api_key`/`access_token` assignments, SSNs, credit-card
 numbers.
+
+A PEM private key is removed from its header through its footer. When the
+output is cut off before the footer, the header and the base64 lines directly
+after it are removed.
 
 **Blocking** (execution is refused): output that looks like credential
 exfiltration — `curl`/`wget`/`scp`/`rsync` aimed at a paste or tunnelling host.

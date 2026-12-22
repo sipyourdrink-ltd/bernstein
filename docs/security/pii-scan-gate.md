@@ -45,7 +45,8 @@ For the surrounding gate framework (pipeline ordering, `required` vs
 |---|---|---|
 | AWS access/secret key, GCP service-account JSON | high | `AKIA...`, `aws_secret_access_key = "..."` |
 | Platform tokens | high | GitHub (`ghp_`/`gho_`/...), Slack (`xox...`), Stripe (`sk_live_`/`sk_test_`) |
-| Private key (PEM) | high | `-----BEGIN ... PRIVATE KEY-----` |
+| Anthropic and OpenAI project keys | high | `sk-ant-...`, `sk-proj-...` (prefix plus 20 or more characters) |
+| Private key (PEM) | high | `-----BEGIN PRIVATE KEY-----`, with or without a label such as `RSA` |
 | Generic API key / secret / high-entropy assignment | high | `api_key = "..."`, `token: "<24+ mixed-case+digit chars>"` |
 | Hardcoded password, DB/service connection string, bearer token, JWT | high | `password = "..."`, a `postgres://` / `mysql://` / `mongodb://` URL with credentials |
 | Email address, phone number, SSN, credit-card number | medium | free-text PII in code or comments |
@@ -62,6 +63,9 @@ Two post-filters reduce false positives before a match is reported:
 - **Credit-card numbers** must pass a Luhn checksum (`_looks_like_credit_card`).
 - **High-entropy assignments** must contain a mix of uppercase, lowercase, and
   digit characters (`_has_mixed_case_and_digits`).
+
+A random string with no known prefix, field name or surrounding syntax is
+not detected.
 
 ## What is skipped
 

@@ -23,6 +23,7 @@ from bernstein.core.security.always_allow import (
     AlwaysAllowMatch,
     check_always_allow,
 )
+from bernstein.core.security.credential_patterns import ANTHROPIC_KEY, OPENAI_PROJECT_KEY, PEM_HEADER
 from bernstein.core.security.license_scanner import check_license_obligations
 from bernstein.core.security.permissions import AgentPermissions, check_file_permissions
 from bernstein.core.security.policy_engine import DecisionType, PermissionDecision
@@ -240,6 +241,8 @@ class GuardrailsConfig:
 # ---------------------------------------------------------------------------
 
 _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("anthropic_key", ANTHROPIC_KEY),
+    ("openai_project_key", OPENAI_PROJECT_KEY),
     # AWS
     ("aws_access_key", re.compile(r"AKIA[0-9A-Z]{16}")),
     ("aws_secret_key", re.compile(r"(?i)aws[\s_]*secret[\s_]*access[\s_]*key\s*[=:]\s*['\"]?[a-z\d/+=]{40}")),
@@ -273,7 +276,7 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     # Private keys and certificates
     (
         "private_key",
-        re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"),
+        re.compile(PEM_HEADER),
     ),
     ("pgp_private", re.compile(r"-----BEGIN PGP PRIVATE KEY BLOCK-----")),
     # JWT tokens (embedded)

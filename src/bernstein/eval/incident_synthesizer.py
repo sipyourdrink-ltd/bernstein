@@ -50,6 +50,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from bernstein.core.security.credential_patterns import ANTHROPIC_KEY, OPENAI_PROJECT_KEY
 from bernstein.core.security.pii_output_gate import scan_text
 from bernstein.core.tasks.dead_letter_queue import DeadLetterQueue, DLQEntry
 
@@ -760,6 +761,8 @@ def _scrub_path_prefix(text: str) -> str:
 # pii_output_gate.SECRET_RULES. Regex-only is sufficient because the
 # scanner is also regex-only - anything it flags one of these will mask.
 _SECRET_REDACTION_RES: tuple[re.Pattern[str], ...] = (
+    ANTHROPIC_KEY,
+    OPENAI_PROJECT_KEY,
     re.compile(r"\bAKIA[\dA-Z]{16}\b", re.ASCII),
     re.compile(r"\bghp_[^\W_]{36,}\b", re.ASCII),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),

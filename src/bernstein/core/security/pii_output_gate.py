@@ -28,6 +28,7 @@ import re
 from dataclasses import dataclass
 from fnmatch import fnmatch
 
+from bernstein.core.security.credential_patterns import ANTHROPIC_KEY, OPENAI_PROJECT_KEY, PEM_HEADER
 from bernstein.core.security.luhn import luhn_check
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,8 @@ _SECRET_RULES: list[tuple[str, re.Pattern[str], str, str]] = [
         "GCP service account JSON key",
     ),
     # --- Platform tokens ---
+    ("anthropic_key", ANTHROPIC_KEY, "high", "Anthropic API key"),
+    ("openai_project_key", OPENAI_PROJECT_KEY, "high", "OpenAI project API key"),
     (
         "github_token",
         re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_\w{36,255}\b"),
@@ -118,7 +121,7 @@ _SECRET_RULES: list[tuple[str, re.Pattern[str], str, str]] = [
     # --- Generic secrets ---
     (
         "private_key",
-        re.compile(r"-----BEGIN\s+(?:RSA\s+|EC\s+|DSA\s+|OPENSSH\s+)?PRIVATE\s+KEY-----"),
+        re.compile(PEM_HEADER),
         "high",
         "Private key (PEM format)",
     ),

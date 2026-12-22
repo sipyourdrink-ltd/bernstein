@@ -71,11 +71,14 @@ gate scans compaction input **before** the summary stage.
 
 - **Redact when the span is delimitable, refuse otherwise.** Content with
   a well-defined span (a complete PEM block, an AWS access key id, a
-  `ghp_` token) is replaced with a typed placeholder
+  `ghp_` token, an `sk-ant-` or `sk-proj-` key) is replaced with a typed
+  placeholder
   `[REDACTED:<rule-id>:<hash>]`. Path-shaped tokens (`.env`, `id_rsa`,
   `*.pem`, `.ssh/`) signal that credential *file contents* may surround the
   token in ways the gate cannot delimit, so any such hit refuses the whole
-  compaction. An unterminated PEM header also refuses.
+  compaction. An unterminated PEM header also refuses; the unlabelled
+  `-----BEGIN PRIVATE KEY-----` header counts only when key material follows
+  it, so text that only names the header is allowed.
 - **Hash only, never content.** Findings and audit events carry the
   SHA-256 of the offending span; the span text itself is never stored.
 - **Reactive-path refusals fail fast** with a typed reason instead of

@@ -54,6 +54,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from bernstein.core.security.credential_patterns import (
+    ANTHROPIC_KEY,
+    OPENAI_PROJECT_KEY,
+    PEM_FOOTER,
+    PEM_HEADER_WITH_KEY,
+)
 from bernstein.core.security.sanitize import sanitize_log
 
 if TYPE_CHECKING:
@@ -87,9 +93,6 @@ _SENSITIVE_NAME_KEYWORDS: tuple[str, ...] = (
 # Rule table
 # ---------------------------------------------------------------------------
 
-_PEM_HEADER = r"-----BEGIN [A-Z][A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
-_PEM_FOOTER = r"-----END [A-Z][A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
-
 
 @dataclass(frozen=True)
 class _Rule:
@@ -106,7 +109,7 @@ class _Rule:
 _CONTENT_RULES: tuple[_Rule, ...] = (
     _Rule(
         rule_id="content.pem-private-key",
-        pattern=re.compile(_PEM_HEADER + r".*?" + _PEM_FOOTER, re.DOTALL),
+        pattern=re.compile(PEM_HEADER_WITH_KEY + r".*?" + PEM_FOOTER, re.DOTALL),
         delimitable=True,
     ),
     _Rule(
@@ -121,7 +124,12 @@ _CONTENT_RULES: tuple[_Rule, ...] = (
     ),
     _Rule(
         rule_id="content.anthropic-key",
-        pattern=re.compile(r"\bsk-ant-[A-Za-z0-9_-]{24,}\b"),
+        pattern=ANTHROPIC_KEY,
+        delimitable=True,
+    ),
+    _Rule(
+        rule_id="content.openai-project-key",
+        pattern=OPENAI_PROJECT_KEY,
         delimitable=True,
     ),
 )
@@ -130,7 +138,7 @@ _CONTENT_RULES: tuple[_Rule, ...] = (
 #: anything the gate can delimit -> refuse.
 _PEM_UNTERMINATED_RULE = _Rule(
     rule_id="content.pem-unterminated",
-    pattern=re.compile(_PEM_HEADER),
+    pattern=re.compile(PEM_HEADER_WITH_KEY),
     delimitable=False,
 )
 

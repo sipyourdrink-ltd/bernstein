@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Protocol, runtime_checkable
 
+from bernstein.core.security.credential_patterns import ANTHROPIC_KEY, OPENAI_PROJECT_KEY, PEM_HEADER
 from bernstein.core.security.path_containment import (
     PathContainmentError,
     validate_relative_path,
@@ -196,11 +197,10 @@ class SecretLeakGuardrail:
     #: legacy forms stay alongside the current ones. Order is cosmetic:
     #: every pattern is searched and each hit is reported separately.
     PATTERNS: ClassVar[list[str]] = [
-        # OpenAI project keys. The legacy ``sk-``/``sk_`` body below stops
-        # at the first hyphen, so it never covers this one.
-        r"sk-proj-[A-Za-z0-9_-]{20,}",
-        # Anthropic API and admin keys: sk-ant-api03-xxx, sk-ant-admin01-xxx.
-        r"sk-ant-[a-z]+[0-9]*-[A-Za-z0-9_-]{20,}",
+        # OpenAI project and Anthropic keys. The legacy ``sk-``/``sk_`` body
+        # below stops at the first hyphen, so it never covers these.
+        OPENAI_PROJECT_KEY.pattern,
+        ANTHROPIC_KEY.pattern,
         r"(?:sk-|sk_)[a-zA-Z0-9]{20,}",
         # GitHub fine-grained personal access token.
         r"github_pat_[A-Za-z0-9_]{22,}",
@@ -211,7 +211,7 @@ class SecretLeakGuardrail:
         # Any PEM private key, not only RSA. This project mints Ed25519
         # signing keys of its own, and an OPENSSH, EC, DSA or ENCRYPTED
         # body is the same disclosure as an RSA one.
-        r"-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----",
+        PEM_HEADER,
         r"AKIA[0-9A-Z]{16}",
     ]
 
