@@ -16,10 +16,12 @@ import subprocess
 from typing import TYPE_CHECKING
 from unittest import mock
 
+import httpx
 import pytest
 
 from bernstein.cli.commands import worker_cmd
 from bernstein.cli.commands.worker_cmd import WorkerLoop
+from bernstein.core.git.worktree import WorktreeManager, WorktreeSetupConfig
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -181,6 +183,19 @@ class TestPushAgentWork:
         assert loop._push_agent_work("task-8") == ("agent/sess-8", sha)
         assert _git(repo, "ls-remote", "origin", "refs/heads/agent/sess-8").startswith(sha)
 
+    def test_a_shared_directory_link_is_not_work(self, loop: WorkerLoop) -> None:
+        """The auto-commit must not turn the worktree's own `.venv` link into a delivery."""
+        repo = loop._workdir
+        (repo / ".gitignore").write_text(".sdd/\n.venv/\n", encoding="utf-8")
+        _git(repo, "add", ".gitignore")
+        _git(repo, "commit", "-q", "-m", "ignore")
+        (repo / ".venv").mkdir()
+        WorktreeManager(repo, setup_config=WorktreeSetupConfig(symlink_dirs=(".venv",))).create("sess-idle")
+        loop._task_sessions["task-idle"] = "sess-idle"
+
+        assert loop._push_agent_work("task-idle") is None
+        assert loop._nothing_to_deliver == {"task-idle"}
+
 
 class TestReportFinished:
     def test_drains_queue_to_complete_and_fail(self, tmp_path: Path) -> None:
@@ -238,6 +253,54 @@ class TestReportFinished:
 
         (call,) = client.post.call_args_list
         assert call.args[0] == "http://central:8052/tasks/t-idle/fail"
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            httpx.ConnectError("down"),
+            httpx.Response(503),
+            httpx.Response(200, text="<html>"),
+            httpx.Response(200, json=[]),
+        ],
+        ids=["unreachable", "5xx", "not-json", "no-status"],
+    )
+    def test_an_unknown_task_state_is_asked_again_not_failed(
+        self, tmp_path: Path, answer: httpx.Response | Exception
+    ) -> None:
+        """The agent may have completed the task; a /fail would overwrite its result."""
+        loop = _make_loop(tmp_path)
+        report = ("t-review", False, "no new commits", None)
+        loop._nothing_to_deliver = {"t-review"}
+        loop._pending_reports = [report]
+        posted: list[str] = []
+        state: list[httpx.Response | Exception] = [answer]
+
+        def central(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                posted.append(request.url.path)
+                return httpx.Response(200)
+            if isinstance(state[0], Exception):
+                raise state[0]
+            return state[0]
+
+        with httpx.Client(transport=httpx.MockTransport(central)) as client:
+            loop._report_finished(client)
+            assert (posted, loop._pending_reports) == ([], [report])
+
+            state[0] = httpx.Response(200, json={"status": "done"})
+            loop._report_finished(client)
+
+        assert (posted, loop._pending_reports, loop._nothing_to_deliver) == ([], [], set())
+
+    def test_a_deleted_task_is_not_asked_about_forever(self, tmp_path: Path) -> None:
+        loop = _make_loop(tmp_path)
+        loop._nothing_to_deliver = {"t-gone"}
+        loop._pending_reports = [("t-gone", False, "no new commits", None)]
+
+        with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(404))) as client:
+            loop._report_finished(client)
+
+        assert loop._pending_reports == []
 
     def test_unpushed_commits_fail_the_task_without_asking_the_server(self, tmp_path: Path) -> None:
         """Commits that never left the node are lost work, whoever reported the task done."""

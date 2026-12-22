@@ -338,6 +338,30 @@ def _copy_files_exclude_entries(repo_root: Path, files: Sequence[str]) -> tuple[
     return tuple(entries)
 
 
+def _symlink_dirs_exclude_entries(repo_root: Path, worktree_path: Path, dirs: Sequence[str]) -> tuple[str, ...]:
+    """Build worktree-local exclude entries for the links ``symlink_dirs`` creates.
+
+    Projects ignore a shared directory as ``.venv/``. A pattern with a trailing
+    slash matches directories only, so the symlink was stageable: an agent's
+    ``git add -A`` committed it, and a cluster worker then delivered that commit
+    as the work of an agent that had done nothing. These entries carry no
+    trailing slash, so they match the link.
+
+    Call this before :func:`_symlink_dirs`. Only names it is about to link are
+    included: one already present in the checkout is the project's own
+    directory, and an entry would hide every new file the agent writes there.
+    """
+    entries: list[str] = []
+    for dir_name in dirs:
+        rel = os.path.normpath(dir_name)
+        if os.path.isabs(rel) or rel.split(os.sep)[0] in (os.curdir, os.pardir):
+            continue
+        target = worktree_path / rel
+        if (repo_root / rel).exists() and not (target.exists() or target.is_symlink()):
+            entries.append("/" + _escape_gitignore_path(Path(rel).as_posix()))
+    return tuple(entries)
+
+
 def setup_worktree_env(
     repo_root: Path,
     worktree_path: Path,
@@ -346,7 +370,8 @@ def setup_worktree_env(
     """Set up the environment inside a newly-created worktree.
 
     1. Symlinks large shared directories so the agent doesn't need to
-       reinstall dependencies.
+       reinstall dependencies. ``WorktreeManager.create`` excludes the links
+       the same way (see :func:`_symlink_dirs_exclude_entries`).
     2. Copies per-worktree files (e.g. ``.env``) so each agent has its
        own editable copy. ``WorktreeManager.create`` excludes them, scoped to
        the worktree, before this runs (see :func:`_copy_files_exclude_entries`).
@@ -635,8 +660,8 @@ def _ensure_worktree_local_excludes(worktree_path: Path, extra_entries: Sequence
 
     Args:
         worktree_path: Root of the newly-created worktree.
-        extra_entries: Further exclude lines for this worktree only, such as
-            the ``copy_files`` names from :func:`_copy_files_exclude_entries`.
+        extra_entries: Further exclude lines for this worktree only: the
+            ``copy_files`` names and the ``symlink_dirs`` links.
     """
     git_dir = _resolve_git_dir(worktree_path)
     if git_dir is None:
@@ -1188,10 +1213,13 @@ class WorktreeManager:
             # change what the operator's own main checkout (or any other
             # worktree of the same clone) picks up. Must happen before any
             # setup step that might itself write into the worktree.
-            copy_entries: tuple[str, ...] = ()
+            setup_entries: tuple[str, ...] = ()
             if self._setup_config is not None:
-                copy_entries = _copy_files_exclude_entries(self.repo_root, self._setup_config.copy_files)
-            _ensure_worktree_local_excludes(worktree_path, copy_entries)
+                setup_entries = (
+                    *_copy_files_exclude_entries(self.repo_root, self._setup_config.copy_files),
+                    *_symlink_dirs_exclude_entries(self.repo_root, worktree_path, self._setup_config.symlink_dirs),
+                )
+            _ensure_worktree_local_excludes(worktree_path, setup_entries)
 
             # Write lock file for stale detection (T487)
             worker_pid = os.getpid()

@@ -31,6 +31,7 @@ from bernstein.core.git.worktree import (
     WorktreeManager,
     WorktreeSetupConfig,
     _copy_files_exclude_entries,
+    _symlink_dirs_exclude_entries,
 )
 
 
@@ -137,6 +138,33 @@ def test_every_configured_name_is_excluded_not_only_fresh_copies(repo: Path) -> 
     (wt / "later.env").write_text("x\n", encoding="utf-8")
 
     assert "later.env" not in _staged(wt)
+
+
+def test_shared_directory_links_are_not_staged(repo: Path) -> None:
+    """A `.venv/` ignore rule matches directories only, so it misses the link."""
+    (repo / ".gitignore").write_text(".venv/\nnode_modules/\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "ignore shared directories")
+    (repo / ".venv").mkdir()
+    (repo / "config" / "node_modules").mkdir()
+    links = (".venv", "config/node_modules/")
+
+    wt = WorktreeManager(repo_root=repo, setup_config=WorktreeSetupConfig(symlink_dirs=links)).create("linked")
+
+    assert (wt / ".venv").is_symlink(), "the link itself is still made"
+    assert (wt / "config" / "node_modules").is_symlink()
+    assert _staged(wt) == []
+
+
+def test_only_new_links_are_excluded(repo: Path) -> None:
+    """`config` is tracked, so it is not linked and new files in it are deliverables."""
+    wt = repo.parent / "wt"
+    (wt / "config").mkdir(parents=True)
+    (repo / "a[1]").mkdir()
+
+    entries = _symlink_dirs_exclude_entries(repo, wt, ["config", "./a[1]/", "missing", "../outside", "", "."])
+
+    assert entries == ("/a\\[1]",)
 
 
 class TestEntryBuilder:

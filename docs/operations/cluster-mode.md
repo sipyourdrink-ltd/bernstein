@@ -89,7 +89,7 @@ Common flags (`worker_cmd.py:371-430`):
 | -------------------------- | ------------------ | --------------------------------------------------------------------- |
 | `--server URL`             | required           | Central server URL. Also reads `BERNSTEIN_SERVER_URL`.                 |
 | `--token TOKEN`            | from env           | Bearer token for cluster auth. Also reads `BERNSTEIN_AUTH_TOKEN`.      |
-| `--withhold-agent-token`   | off                | Keep the worker's bearer token out of the environment of the agents it spawns, so only the worker reports a task finished, after its branch is pushed. Also reads `BERNSTEIN_WORKER_WITHHOLD_AGENT_TOKEN`. Agents that sign hooks (Claude Code) then need `BERNSTEIN_HOOK_SECRET` on both sides. |
+| `--withhold-agent-token`   | off                | Keep the worker's bearer token out of the environment of the agents it spawns, so an agent cannot complete its own task: the worker does, after the branch is pushed. Use it for tasks that end in a commit; a review or analysis task without one fails. This is not isolation: an agent under the same user can still read the worker's process environment, and `--token` shows in the process list. Also reads `BERNSTEIN_WORKER_WITHHOLD_AGENT_TOKEN`. Agents that sign hooks (Claude Code) then need `BERNSTEIN_HOOK_SECRET` on both sides. |
 | `--name NAME`              | hostname           | Worker name shown in `/cluster/nodes`.                                 |
 | `--slots N`                | 6                  | Maximum concurrent agents on this worker (= node capacity).            |
 | `--roles a,b,c`            | backend,qa,security,frontend | Roles this worker accepts.                                |

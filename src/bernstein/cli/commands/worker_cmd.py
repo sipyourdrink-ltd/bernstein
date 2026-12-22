@@ -806,12 +806,16 @@ class WorkerLoop:
         except httpx.HTTPError as exc:
             logger.warning("Failed to report failure for %s: %s", task_id, exc)
 
-    def _completed_by_agent(self, client: httpx.Client, task_id: str) -> bool:
+    def _completed_by_agent(self, client: httpx.Client, task_id: str) -> bool | None:
         """Whether the server already holds a completion for *task_id*.
 
         A review or analysis task can finish without a commit: its agent posts
         ``/complete`` itself. The server accepts DONE -> FAILED, so reporting the
         missing delivery would overwrite that result and fail its dependents.
+
+        Returns:
+            ``None`` when the server gave no readable answer. The caller must
+            ask again then, because a guess can overwrite a finished task.
         """
         try:
             resp = client.get(
@@ -819,11 +823,13 @@ class WorkerLoop:
                 headers=self._headers(),
                 timeout=10.0,
             )
+            if resp.status_code == 404:
+                return False  # no such task any more: nothing to protect, nothing to wait for
             resp.raise_for_status()
-            return resp.json().get("status") in ("done", "closed", "pending_approval")
-        except (httpx.HTTPError, ValueError) as exc:
-            logger.warning("Cannot read the state of task %s: %s", task_id, exc)
-            return False
+            return resp.json()["status"] in ("done", "closed", "pending_approval")
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("Cannot read the state of task %s, asking again later: %r", task_id, exc)
+            return None
 
     def _release_task(self, client: httpx.Client, task_id: str, reason: str) -> None:
         """Release a claimed task back to the open pool after a failed spawn.
@@ -855,9 +861,15 @@ class WorkerLoop:
             return
         pending, self._pending_reports = self._pending_reports, []
         for task_id, ok, detail, delivery in pending:
+            completed = False
+            if not ok and task_id in self._nothing_to_deliver:
+                completed = self._completed_by_agent(client, task_id)
+                if completed is None:
+                    self._pending_reports.append((task_id, ok, detail, delivery))
+                    continue
             if ok:
                 self._complete_task(client, task_id, detail, delivery)
-            elif task_id in self._nothing_to_deliver and self._completed_by_agent(client, task_id):
+            elif completed:
                 logger.info("Task %s was completed by its agent without commits; keeping that result", task_id)
             else:
                 self._fail_task(client, task_id, detail)
@@ -1143,8 +1155,9 @@ class WorkerLoop:
     default=False,
     envvar="BERNSTEIN_WORKER_WITHHOLD_AGENT_TOKEN",
     help=(
-        "Do not export the worker's bearer token to spawned agents, so only the worker "
-        "reports a task finished. Agents that sign hooks then need BERNSTEIN_HOOK_SECRET."
+        "Do not export the worker's bearer token to spawned agents, so an agent cannot complete "
+        "its own task. A task that ends without a commit then fails. Agents that sign hooks need "
+        "BERNSTEIN_HOOK_SECRET."
     ),
 )
 @click.option(
