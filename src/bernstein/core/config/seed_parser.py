@@ -2694,9 +2694,6 @@ def _parse_seed(
     # reference can be validated and resolved against them (issue #2356).
     local_endpoints = _parse_local_endpoints(data.get("local_endpoints"))
     role_model_policy = _parse_role_model_policy(role_policy_raw, local_endpoints=local_endpoints)
-    warn_misspelt_names(
-        team=team, role_model_policy=role_model_policy, adapters=valid_cli_selections(), workdir=path.parent
-    )
 
     # AC4: every declared response_style
     # must be renderable from the mode-profile templates visible from the
@@ -2794,7 +2791,7 @@ def _parse_seed(
     if apply_tuning:
         _parse_tuning(data)
 
-    return SeedConfig(
+    config = SeedConfig(
         goal=goal,
         budget_usd=budget_usd,
         team=team,
@@ -2858,3 +2855,8 @@ def _parse_seed(
         mcp_signing_mode=mcp_signing_mode,
         data_class=data_class,
     )
+    # Last, so that no seed value is logged for a seed that is then rejected.
+    warn_misspelt_names(
+        team=team, role_model_policy=role_model_policy, adapters=valid_cli_selections(), workdir=path.parent
+    )
+    return config

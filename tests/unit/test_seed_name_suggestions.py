@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import logging
+import os
+import sys
 from typing import TYPE_CHECKING
 
 import click
 import pytest
 from click.testing import CliRunner
 
+from bernstein.adapters import registry
 from bernstein.cli.commands.acp_cmd import acp_group
 from bernstein.cli.helpers import adapter_cli_choice
-from bernstein.core.config.seed_parser import parse_seed
+from bernstein.core.config.seed import SeedError
+from bernstein.core.config.seed_parser import parse_launch_seed, parse_seed
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -70,8 +74,14 @@ def test_known_and_unrelated_names_are_silent(tmp_path: Path, caplog: pytest.Log
     assert _warnings(tmp_path, caplog, body) == []
 
 
+def _role_template(root: Path, role: str) -> None:
+    directory = root / "templates" / "roles" / role
+    directory.mkdir(parents=True)
+    (directory / "system_prompt.md").write_text("You are a specialist.\n", "utf-8")
+
+
 def test_project_role_template_counts_as_known(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    (tmp_path / "templates" / "roles" / "backends").mkdir(parents=True)
+    _role_template(tmp_path, "backends")
     assert _warnings(tmp_path, caplog, "team: [backends]\n") == []
     assert _warnings(tmp_path, caplog, "team: [bakcends]\n") == [
         "Unknown name 'bakcends' in team of the seed file; did you mean 'backends'?"
@@ -95,3 +105,68 @@ def test_unknown_cli_value_with_no_close_match_gets_no_suggestion() -> None:
     result = CliRunner().invoke(_probe, ["--cli", "zzzzzzzz"])
     assert result.exit_code == 2
     assert "Did you mean" not in result.output
+
+
+def test_seed_in_a_subdirectory_sees_the_project_role_templates(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _role_template(tmp_path, "backends")
+    (tmp_path / "configs").mkdir()
+    monkeypatch.chdir(tmp_path)
+    assert _warnings(tmp_path / "configs", caplog, "team: [backends]\n") == []
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions that bind the test user"
+)
+@pytest.mark.parametrize(
+    ("locked", "mode"), [("templates/roles", 0o111), ("templates/roles", 0o444), ("templates", 0o000)]
+)
+def test_unreadable_templates_never_reject_a_seed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, locked: str, mode: int
+) -> None:
+    _role_template(tmp_path, "backends")
+    (tmp_path / locked).chmod(mode)
+    try:
+        messages = _warnings(tmp_path, caplog, "team: [bakcend]\nrole_model_policy:\n  qa:\n    cli: clude\n")
+    finally:
+        (tmp_path / locked).chmod(0o755)
+    # Roles cannot be judged without the templates; adapter names still are.
+    assert messages == ["Unknown name 'clude' in role_model_policy.qa.cli of the seed file; did you mean 'claude'?"]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "evolution_enabled: invalid",
+        "data_class: invalid",
+        "smtp: invalid",
+        "cells: 0",
+        "hash_profile: invalid",
+    ],
+)
+def test_rejected_seed_logs_none_of_its_values(tmp_path: Path, caplog: pytest.LogCaptureFixture, invalid: str) -> None:
+    seed = tmp_path / "bernstein.yaml"
+    seed.write_text(
+        "goal: ok\nteam: [bakcend]\nrole_model_policy:\n  private-marker:\n    cli: clude\n"
+        f"  bakcend:\n    model: opus\n{invalid}\n",
+        "utf-8",
+    )
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(SeedError):
+        parse_launch_seed(seed)
+    for value in ("private-marker", "bakcend", "clude"):
+        assert value not in caplog.text
+
+
+def _accepted_spellings() -> list[str]:
+    registry.adapter_name_for_provider("claude", "")  # builds the alias table
+    names = {*registry._PROVIDER_ALIAS_TABLE, *registry.selectable_adapter_names(), "auto"}
+    return sorted(names | {"openai-agents", "Claude", "' claude '"})
+
+
+def test_every_value_the_spawner_accepts_is_silent(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    body = "role_model_policy:\n" + "".join(
+        f"  role-{index:03d}-x:\n    cli: {value}\n" for index, value in enumerate(_accepted_spellings())
+    )
+    assert [m for m in _warnings(tmp_path, caplog, body) if ".cli of the seed file" in m] == []
