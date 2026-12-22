@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 import click
 
-from bernstein.cli.helpers import SERVER_URL, console
+from bernstein.cli.helpers import SERVER_URL, SuggestingChoice, console
 from bernstein.core.protocols.acp.runner import (
     adapter_binary_name,
     find_installed_cli_adapters,
@@ -40,7 +40,7 @@ def _acp_cli_choice() -> click.Choice[str]:
     """Return ``click.Choice`` of selectable adapters plus ``auto`` and ``mock``."""
     from bernstein.adapters.registry import selectable_adapter_names
 
-    return click.Choice(sorted({*selectable_adapter_names(), "auto", "mock"}), case_sensitive=False)
+    return SuggestingChoice(sorted({*selectable_adapter_names(), "auto", "mock"}), case_sensitive=False)
 
 
 def run_terminal_setup(

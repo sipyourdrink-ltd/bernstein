@@ -151,6 +151,13 @@ When `cli: auto` is set at the top level, the orchestrator picks the best availa
 
 A per-role `cli:` accepts any adapter registry name that `bernstein adapters list` reports - `ollama`, `aider`, `opencode` and the rest, not only the handful that also answer to a provider alias. The value is resolved by name; a `cli:` that names no registered adapter refuses the spawn and lists the adapters that would have worked, instead of quietly running the role on the run-level adapter.
 
+Loading the seed file logs a warning when a role name in `team` or
+`role_model_policy`, or a `role_model_policy.<role>.cli` value, looks like a
+misspelling of a known one, and names the likely intended value. Role names are
+compared with the built-in roles and the templates under `templates/roles`. The
+warning changes nothing: a custom role name is kept, and a name that resembles no
+known one is not reported. Model names are not checked.
+
 Within a role, file-affinity batching respects conflicting per-task `cli`,
 `model`, and preferred-agent hints. A task with no routing hint that touches
 files from two groups cannot combine those groups when their explicit hints

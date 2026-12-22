@@ -22,6 +22,7 @@ import yaml
 from bernstein.agents.catalog import CatalogRegistry
 from bernstein.core.compliance import ComplianceConfig, CompliancePreset
 from bernstein.core.config.config_schema import LayerValidationError
+from bernstein.core.config.name_suggestions import warn_misspelt_names
 from bernstein.core.config.run_overlay import (
     RunOverlayError,
     resolve_effective_mapping,
@@ -2693,6 +2694,9 @@ def _parse_seed(
     # reference can be validated and resolved against them (issue #2356).
     local_endpoints = _parse_local_endpoints(data.get("local_endpoints"))
     role_model_policy = _parse_role_model_policy(role_policy_raw, local_endpoints=local_endpoints)
+    warn_misspelt_names(
+        team=team, role_model_policy=role_model_policy, adapters=valid_cli_selections(), workdir=path.parent
+    )
 
     # AC4: every declared response_style
     # must be renderable from the mode-profile templates visible from the

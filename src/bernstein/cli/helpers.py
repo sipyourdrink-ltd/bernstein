@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import signal
 import sys
@@ -79,6 +80,16 @@ console = make_console()
 # ---------------------------------------------------------------------------
 
 
+class SuggestingChoice(click.Choice[str]):
+    """``click.Choice`` whose error also names the closest known value."""
+
+    def get_invalid_choice_message(self, value: object, ctx: click.Context | None) -> str:
+        """Append the closest choice to Click's message, when there is one."""
+        message = super().get_invalid_choice_message(value, ctx)
+        matches = difflib.get_close_matches(str(value).lower(), self.choices, n=1)
+        return f"{message} Did you mean {matches[0]!r}?" if matches else message
+
+
 def adapter_cli_choice() -> click.Choice[str]:
     """Build the ``--cli`` option type from the live adapter registry.
 
@@ -95,7 +106,7 @@ def adapter_cli_choice() -> click.Choice[str]:
     """
     from bernstein.adapters.registry import selectable_adapter_names
 
-    return click.Choice(sorted({*selectable_adapter_names(), "auto"}), case_sensitive=False)
+    return SuggestingChoice(sorted({*selectable_adapter_names(), "auto"}), case_sensitive=False)
 
 
 def print_banner() -> None:
