@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import re
 import subprocess
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from bernstein.core.models import ModelConfig
 
 from bernstein.adapters.base import DEFAULT_TIMEOUT_SECONDS, CLIAdapter, SpawnResult, build_worker_cmd
 from bernstein.adapters.env_isolation import build_filtered_env
+
+logger = logging.getLogger(__name__)
 
 # Map Bernstein short model names to aider model identifiers.
 # Aider accepts provider-prefixed names (e.g. "openai/gpt-5.5", "anthropic/claude-opus-4-7").
@@ -30,10 +33,37 @@ _MODEL_MAP: dict[str, str] = {
 }
 
 
-def _whitelist_ignore(paths: list[str]) -> str:
-    """Gitignore-syntax body that ignores every path except *paths*."""
-    escaped = (re.sub(r"([\[\]*?!#\\])", r"\\\1", p.lstrip("/")) for p in paths)
-    return "*\n" + "".join(f"!/{p}\n" for p in escaped)
+def _declared_scope(workdir: Path, declared: list[str]) -> dict[str, str | None]:
+    """Map each declared path to its ignore-file pattern and the file it names.
+
+    The key is a gitignore pattern for the whole declaration. The value is the
+    worktree-relative file to open, or ``None`` for a directory or a glob: aider
+    exits when one of several ``--file`` values is a directory, and creates a
+    file literally named ``**``.
+
+    Symlinks are followed, as aider does before it consults the ignore file. A
+    path that resolves outside the worktree is dropped, so aider never reads a
+    file that the run record lists as refused.
+    """
+    root = os.path.realpath(workdir)
+    scope: dict[str, str | None] = {}
+    for path in declared:
+        try:
+            resolved = os.path.realpath(os.path.join(root, path))
+        except ValueError:  # embedded NUL byte
+            resolved = ""
+        inside = resolved == root or resolved.startswith(os.path.join(root, ""))
+        if not inside or len(path.splitlines()) != 1:
+            logger.warning("Not passing %r to aider: not a path inside the worktree", path)
+            continue
+        rel = Path(resolved).relative_to(root).as_posix()
+        is_dir = path.endswith("/") or os.path.isdir(resolved)
+        is_glob = not is_dir and not os.path.isfile(resolved) and re.search(r"[*?]", rel) is not None
+        pattern = "/" + re.sub(r"([\[\]!#\\])" if is_glob else r"([\[\]!#\\*?])", r"\\\1", rel)
+        if is_dir:
+            pattern = "/**" if rel == "." else f"{pattern}/"
+        scope[pattern] = None if is_dir or is_glob else rel
+    return scope
 
 
 class AiderAdapter(CLIAdapter):
@@ -103,18 +133,22 @@ class AiderAdapter(CLIAdapter):
 
         # Explicit files keep aider from repo-mapping the whole tree: owned files
         # go in editable (aider creates missing ones), context files read-only.
-        owned = list(dict.fromkeys(owned_files or []))
-        context = [p for p in dict.fromkeys(context_files or []) if p not in owned and (workdir / p).is_file()]
-        for path in owned:
+        owned = _declared_scope(workdir, owned_files or [])
+        context = {
+            pattern: path
+            for pattern, path in _declared_scope(workdir, context_files or []).items()
+            if path and pattern not in owned and (workdir / path).is_file()
+        }
+        for path in filter(None, owned.values()):
             cmd.extend(["--file", str(workdir / path)])
-        for path in context:
+        for path in context.values():
             cmd.extend(["--read", str(workdir / path)])
-        if owned:
+        if owned_files:
             # --yes-always also approves aider's "add mentioned file?" prompt, and the
             # task prompt names many paths; a whitelist ignore file keeps every path
             # outside the declared set out of the chat and the repo map.
             ignore_path = log_path.parent / f"{session_id}.aiderignore"
-            ignore_path.write_text(_whitelist_ignore(owned + context))
+            ignore_path.write_text("*\n" + "".join(f"!{p}\n" for p in (*owned, *context)), encoding="utf-8")
             cmd.extend(["--aiderignore", str(ignore_path)])
 
         # Wrap with bernstein-worker for process visibility

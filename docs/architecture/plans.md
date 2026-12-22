@@ -404,8 +404,10 @@ Plan-level `context_files` reach the workers, verifiably:
    `outside_root`, `invalid`) and logged - never silently skipped. It
    does not abort the spawn.
 5. An adapter whose `spawn()` accepts `context_files` or `owned_files`
-   also receives the declared lists. The `aider` adapter passes them as
-   `--read` and `--file`.
+   also receives them: the context files that resolved, and the owned
+   files as declared. The `aider` adapter passes them as `--read` and
+   `--file`. Container, sandbox, runtime-bridge and in-process spawns do
+   not forward these lists.
 
 Backlog tickets declare the same field in Ticket Format v1 frontmatter;
 see [operations/task_format.md](../operations/task_format.md). Source:

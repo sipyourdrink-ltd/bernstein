@@ -210,7 +210,7 @@ pipx install aider-chat
 - Larger repo map (`--map-tokens 2048`) for better codebase navigation
 - No auto-lint (orchestrator handles linting)
 - Multi-provider: works with Anthropic, OpenAI, and Azure models
-- A task's `owned_files` are passed as `--file` and its `context_files` as `--read`. When `owned_files` is set, an ignore file limits the chat and the repo map to that set
+- A task's `owned_files` are passed as `--file` and its `context_files` as `--read`. When `owned_files` is set, an ignore file limits the chat and the repo map to the declared files. Directories and globs in `owned_files` are allowed there but not opened up front. A path outside the worktree is not passed
 - URLs in the task prompt are not fetched (`--no-detect-urls`)
 
 **Model mapping:**

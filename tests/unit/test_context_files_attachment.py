@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from bernstein.core.backlog_parser import parse_backlog_text
 from bernstein.core.models import AgentSession, Task
 from bernstein.core.plan_loader import load_plan
@@ -367,6 +368,51 @@ def test_resumed_tasks_keep_their_declared_context_files(tmp_path: Path) -> None
     events = _record_spawned(session)
     names = [name for name, _data in events]
     assert names.index(CONTEXT_FILES_ATTACHED_EVENT) == names.index("agent_spawned") + 1
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_adapter_gets_only_the_context_files_the_run_record_pins(tmp_path: Path, resume: bool) -> None:
+    """A path recorded as outside_root must not reach the model through the adapter."""
+    from bernstein.core.spawner import AgentSpawner
+
+    from bernstein.adapters.base import CLIAdapter, SpawnResult
+
+    received: dict[str, Any] = {}
+
+    class _FileAdapter(CLIAdapter):
+        def name(self) -> str:
+            return "context-files-fixture"
+
+        def spawn(  # type: ignore[override]
+            self, *, context_files: list[str] | None = None, owned_files: list[str] | None = None, **_: Any
+        ) -> SpawnResult:
+            received.update(context_files=context_files, owned_files=owned_files)
+            return SpawnResult(pid=42, log_path=tmp_path / "agent.log")
+
+    (tmp_path / "secret.txt").write_text("secret", encoding="utf-8")
+    workdir = tmp_path / "repo"
+    (workdir / "docs").mkdir(parents=True)
+    (workdir / "docs" / "adr.md").write_text("decision", encoding="utf-8")
+    task = Task(
+        id="T-1",
+        title="Use the declared files",
+        description="Do it.",
+        role="backend",
+        owned_files=["src/a.py"],
+        metadata={"context_files": ["docs/adr.md", "../secret.txt", str(tmp_path / "secret.txt"), "docs/gone.md"]},
+    )
+    spawner = AgentSpawner(
+        adapter=_FileAdapter(), templates_dir=tmp_path / "templates", workdir=workdir, default_model="mock-model"
+    )
+
+    if resume:
+        session = spawner.spawn_for_resume([task], worktree_path=workdir, changed_files=[])
+    else:
+        session = spawner.spawn_for_tasks([task])
+
+    assert received == {"context_files": ["docs/adr.md"], "owned_files": ["src/a.py"]}
+    reasons = [entry["reason_code"] for entry in session.context_attachments]
+    assert reasons == ["", REASON_OUTSIDE_ROOT, REASON_OUTSIDE_ROOT, REASON_MISSING]
 
 
 # ---------------------------------------------------------------------------

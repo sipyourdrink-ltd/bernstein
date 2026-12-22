@@ -202,6 +202,42 @@ class TestAiderAdapterSpawn:
         ignore = Path(inner[inner.index("--aiderignore") + 1]).read_text()
         assert ignore.splitlines() == ["*", "!/src/new \\[1\\].py", "!/docs/spec.md"]
 
+    def test_declared_paths_are_normalised_and_stay_in_the_worktree(self, tmp_path: Path) -> None:
+        """aider resolves a path before it checks the ignore file, so both must agree."""
+        secret = tmp_path / "secret.txt"
+        secret.write_text("secret")
+        worktree = tmp_path / "wt"
+        (worktree / "docs").mkdir(parents=True)
+        (worktree / "docs" / "spec.md").write_text("spec")
+        (worktree / "link.md").symlink_to(worktree / "docs" / "spec.md")
+        (worktree / "leak.txt").symlink_to(secret)
+        escapes = ["../secret.txt", str(secret), "leak.txt", "a\n!/**", "nul\0"]
+
+        inner, _ = self._spawn(
+            worktree,
+            owned_files=["./src/../src/a.py", str(worktree / "src/b.py"), *escapes],
+            context_files=["link.md", *escapes],
+        )
+
+        pairs = list(itertools.pairwise(inner))
+        assert [v for k, v in pairs if k == "--file"] == [str(worktree / "src/a.py"), str(worktree / "src/b.py")]
+        assert [v for k, v in pairs if k == "--read"] == [str(worktree / "docs/spec.md")]
+        ignore = Path(inner[inner.index("--aiderignore") + 1]).read_text()
+        assert ignore.splitlines() == ["*", "!/src/a.py", "!/src/b.py", "!/docs/spec.md"]
+
+    def test_directories_and_globs_are_allowed_but_not_opened(self, tmp_path: Path) -> None:
+        """aider exits on a directory among several files and creates a file named like a glob."""
+        (tmp_path / "src").mkdir()
+        inner, _ = self._spawn(tmp_path, owned_files=["src", "new/", "tests/**", "app/[id]/page.tsx"])
+        assert [v for k, v in itertools.pairwise(inner) if k == "--file"] == [str(tmp_path / "app/[id]/page.tsx")]
+        ignore = Path(inner[inner.index("--aiderignore") + 1]).read_text()
+        assert ignore.splitlines() == ["*", "!/src/", "!/new/", "!/tests/**", "!/app/\\[id\\]/page.tsx"]
+
+    def test_refused_owned_files_do_not_widen_the_scope(self, tmp_path: Path) -> None:
+        inner, _ = self._spawn(tmp_path, owned_files=["../../etc/"])
+        assert "--file" not in inner
+        assert Path(inner[inner.index("--aiderignore") + 1]).read_text() == "*\n"
+
     def test_no_whitelist_without_owned_files(self, tmp_path: Path) -> None:
         inner, _ = self._spawn(tmp_path)
         assert "--aiderignore" not in inner
