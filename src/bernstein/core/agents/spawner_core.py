@@ -122,6 +122,8 @@ from bernstein.core.context import TaskContextBuilder
 from bernstein.core.context_recommendations import RecommendationEngine
 from bernstein.core.defaults import SDD_SERVER_PORT, SPAWN
 from bernstein.core.evidence.run_artifacts import record_persistent_agent_step
+from bernstein.core.git.protected_changes import ProtectedChangeGate, commit_of
+from bernstein.core.git_ops import MergeResult
 from bernstein.core.lessons import gather_lessons_for_context
 from bernstein.core.lifecycle import transition_agent
 from bernstein.core.models import (
@@ -170,7 +172,7 @@ if TYPE_CHECKING:
     from bernstein.core.bulletin import BulletinBoard
     from bernstein.core.config.platform_compat import ProcessReapReceipt
     from bernstein.core.cost.model_call_ledger import ModelCallRecord
-    from bernstein.core.git_ops import MergeResult
+    from bernstein.core.git.protected_changes import ProtectedChange
     from bernstein.core.knowledge.task_graph import TaskGraph
     from bernstein.core.mcp_manager import MCPManager
     from bernstein.core.mcp_registry import MCPRegistry
@@ -1986,6 +1988,8 @@ class AgentSpawner:
         self._agent_failure_timestamps: dict[str, float] = {}  # adapter_name -> last failure ts
         self._adapter_health = AdapterHealthMonitor()
         self._use_worktrees = use_worktrees
+        #: Holds agent work that changes protected files until a person approves it.
+        self._protected_changes = ProtectedChangeGate()
         self._worktree_setup_config = worktree_setup_config
         self._worktree_mgr: WorktreeManager | None = None
         self._worktree_managers: dict[Path, WorktreeManager] = {}
@@ -2677,6 +2681,8 @@ class AgentSpawner:
         defer_cleanup: bool = False,
     ) -> MergeResult | None:
         """Terminate and wait on the subprocess for a completed agent."""
+        # Recycled and dead agents are merged from here without an approval step.
+        refused = not skip_merge and self.review_protected_change(session) is False
         retain_output = isinstance(session.model_call_id, str) and bool(session.model_call_id)
         prior_exit, was_live = self._model_call_exit_before_cleanup(session) if retain_output else (None, False)
         marker = self._workdir / ".sdd" / "runtime" / "completed" / session.id if retain_output else None
@@ -2684,7 +2690,7 @@ class AgentSpawner:
         outcome = self.completion_marker_outcome(session, marker) if marker is not None and marker_present else None
         result = _reap_completed_agent(
             session,
-            skip_merge=skip_merge,
+            skip_merge=skip_merge or refused,
             defer_cleanup=defer_cleanup or retain_output,
             runtime_bridge=self._runtime_bridge,
             run_bridge_call_fn=self._run_bridge_call,
@@ -2741,7 +2747,41 @@ class AgentSpawner:
                 cleanup_artifact_workspace(session.id, artifact_workdirs=self._artifact_workdirs)
             with suppress(Exception):
                 self._sweep_manager_write_boundary(session)
+        if refused:
+            # A failed merge, so that nobody takes the task for a landed one.
+            return MergeResult(
+                success=False, conflicting_files=[], error="a change to protected files was not approved"
+            )
         return result
+
+    def set_protected_change_reviewer(self, ask: Callable[[ProtectedChange], bool]) -> None:
+        """Install the function that puts a change to protected files to a person."""
+        self._protected_changes.set_reviewer(ask)
+
+    def review_protected_change(self, session: AgentSession, *, for_push: bool = False) -> bool | None:
+        """Ask a person about the agent's change to protected files, if it makes one.
+
+        A merge takes the agent's branch and a pull request publishes the HEAD
+        of its worktree, so each is asked about its own commit.
+
+        Args:
+            session: The agent session whose work is about to land.
+            for_push: The work goes to a pull request, not into a local merge.
+
+        Returns:
+            The answer, or None when there is nothing to ask.
+        """
+        worktree = self._worktree_paths.get(session.id)
+        if worktree is None:
+            return self._protected_changes.earlier_answer(session.id)
+        # A provider batch job records no root. The merge takes the same default.
+        root = self._worktree_roots.get(session.id, self._workdir)
+        commit = commit_of(worktree, "HEAD") if for_push else commit_of(root, f"agent/{session.id}")
+        return self._protected_changes.review(session, root, commit, for_push=for_push)
+
+    def commit_to_push(self, session_id: str) -> str:
+        """Return the commit a pull request for this session may publish, or an empty string."""
+        return self._protected_changes.commit_to_push(session_id)
 
     def update_trace_outcome(self, session_id: str, outcome: str) -> None:
         """Update the stored trace outcome for a session."""
@@ -2749,7 +2789,12 @@ class AgentSpawner:
 
     def _merge_worktree_branch(self, session_id: str, repo_root: Path | None = None) -> MergeResult:
         """Merge the agent's worktree branch with conflict detection."""
-        return merge_worktree_branch(session_id, self._workdir, repo_root=repo_root)
+        return merge_worktree_branch(
+            session_id,
+            self._workdir,
+            repo_root=repo_root,
+            approved_commit=self._protected_changes.approved_commit(session_id),
+        )
 
     def _enforce_lethal_trifecta(
         self,

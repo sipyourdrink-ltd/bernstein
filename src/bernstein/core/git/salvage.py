@@ -214,6 +214,17 @@ def _write_patch_fallback(
     return out_dir, errors
 
 
+def _changes_protected_files(repo_root: Path, branch: str) -> bool:
+    """Return whether *branch* changes a protected file, or Git cannot tell."""
+    from bernstein.core.git.protected_changes import ChangeUnreadableError, changed_files
+    from bernstein.core.security.protected_paths import protected_paths
+
+    try:
+        return bool(protected_paths(changed_files(repo_root, branch)))
+    except ChangeUnreadableError:
+        return True
+
+
 def _try_salvage_branch(
     worktree_path: Path,
     repo_root: Path,
@@ -233,13 +244,13 @@ def _try_salvage_branch(
     3. Rename the current branch ref to ``salvage/<id>`` via
        ``git branch -M`` so the worktree's agent branch becomes the
        salvage branch (the worktree is about to be removed anyway).
-    4. If enabled, push ``salvage/<id>`` to the remote (best-effort).
+    4. If enabled, push ``salvage/<id>`` to the remote (best-effort),
+       unless the branch changes protected files.
 
     Args:
         worktree_path: Path to the dirty worktree.
-        repo_root: Repository root (used to resolve the main repo for
-            remote queries if needed - currently unused but kept for
-            future extensions).
+        repo_root: Repository root. What the branch changes is measured
+            against its ``HEAD``.
         session_id: Agent session identifier.
         push: Whether to push the local salvage branch to ``origin``.
 
@@ -247,7 +258,6 @@ def _try_salvage_branch(
         Tuple of (branch name, pushed, errors).  ``branch`` is ``None``
         if the branch could not be created for any reason.
     """
-    del repo_root  # reserved for future use
     errors: list[str] = []
     branch = f"{_SALVAGE_BRANCH_PREFIX}{session_id}"
 
@@ -331,6 +341,15 @@ def _try_salvage_branch(
 
     if not push:
         logger.info("salvage step 4/4 skipped (push disabled): session=%s", session_id)
+        return branch, False, errors
+
+    # A pushed workflow can run at once, and nobody approved this branch.
+    if _changes_protected_files(repo_root, branch):
+        logger.warning(
+            "salvage step 4/4 skipped (%s changes protected files, so it stays on this machine): session=%s",
+            branch,
+            session_id,
+        )
         return branch, False, errors
 
     # 4. Push best-effort.

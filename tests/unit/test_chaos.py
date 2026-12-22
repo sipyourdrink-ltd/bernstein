@@ -552,12 +552,15 @@ def test_merge_worktree_branch_returns_failed_result_on_exception(tmp_path: Path
     """
     from bernstein.core.spawner import AgentSpawner
 
+    from bernstein.core.git.protected_changes import ProtectedChangeGate
+
     spawner = AgentSpawner.__new__(AgentSpawner)
     spawner._workdir = tmp_path
     spawner._worktree_paths = {}
     spawner._worktree_roots = {}
     spawner._worktree_managers = {}
     spawner._worktree_mgr = None
+    spawner._protected_changes = ProtectedChangeGate()
 
     enospc = OSError(errno.ENOSPC, "No space left on device")
 
@@ -577,12 +580,15 @@ def test_merge_worktree_branch_no_corruption_after_disk_full(tmp_path: Path) -> 
     """
     from bernstein.core.spawner import AgentSpawner
 
+    from bernstein.core.git.protected_changes import ProtectedChangeGate
+
     spawner = AgentSpawner.__new__(AgentSpawner)
     spawner._workdir = tmp_path
     spawner._worktree_paths = {}
     spawner._worktree_roots = {}
     spawner._worktree_managers = {}
     spawner._worktree_mgr = None
+    spawner._protected_changes = ProtectedChangeGate()
     spawner._artifact_workdirs = {}
 
     session_id = "disk-sess-5"
