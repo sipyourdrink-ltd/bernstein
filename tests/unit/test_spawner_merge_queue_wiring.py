@@ -26,6 +26,11 @@ from bernstein.core.agents.spawner_merge import _do_merge
 # the merge function, and a busy machine can take many seconds over them.
 _WAIT_S = 60.0
 
+# How long a queued merge is watched while it has to stay out, in seconds.
+# Being held back leaves no sign, so a passing run spends all of it. A queue
+# that let the merge through would have it running within a small part of it.
+_HELD_S = 1.0
+
 
 def _wait_for_depth(q: MergeQueue, depth: int) -> None:
     """Return once ``depth`` jobs are queued, or when ``_WAIT_S`` is over."""
@@ -152,8 +157,11 @@ def test_concurrent_do_merges_serialize_via_queue_fifo() -> None:
 
     # First-started fn holds the lock until we release it; second fn is fast.
     blocking_fn = _RecordingMergeFn()
+    b_entered = threading.Event()
 
     def fast_fn(session_id: str, repo_root: Path) -> Any:
+        b_entered.set()
+
         class _Result:
             success = False
             conflicting_files: list[str] = []
@@ -200,6 +208,8 @@ def test_concurrent_do_merges_serialize_via_queue_fifo() -> None:
             assert snap["depth"] == 2
             assert snap["jobs"][0]["session_id"] == "agent-A"
             assert snap["jobs"][1]["session_id"] == "agent-B"
+            # B must not start its merge while A is still inside its own.
+            assert not b_entered.wait(timeout=_HELD_S)
         finally:
             # Release A, also after a failed assertion; B should run only
             # after A exits the submit block.
