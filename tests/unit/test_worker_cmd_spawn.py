@@ -12,6 +12,7 @@ from bernstein.core.models import AgentSession, Task
 from click.testing import CliRunner
 
 from bernstein.cli.commands.worker_cmd import WorkerLoop, worker
+from bernstein.core.persistence.workspace import grant_workspace_trust
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -153,6 +154,41 @@ class TestSpawnAgent:
 
         assert tuple(spawner_cls.call_args.kwargs["worktree_setup_config"].symlink_dirs) == (".venv",)
         assert loop._task_procs == {"task-42": proc}
+
+    @pytest.mark.parametrize(
+        ("trust", "runs"),
+        [("none", False), ("granted", True), ("committed", False)],
+    )
+    def test_setup_command_runs_only_in_a_trusted_workspace(
+        self, tmp_path: Path, caplog, trust: str, runs: bool
+    ) -> None:
+        """bernstein.yaml arrives with the repository; links and copies still apply."""
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        (tmp_path / "bernstein.yaml").write_text(
+            "worktree_setup:\n  symlink_dirs: [.venv]\n  copy_files: [local.env]\n  setup_command: make setup\n",
+            encoding="utf-8",
+        )
+        if trust != "none":
+            grant_workspace_trust(tmp_path)
+        if trust == "committed":
+            record = ".sdd/runtime/workspace_trust.json"
+            subprocess.run(["git", "-C", str(tmp_path), "add", "-f", record], check=True)
+        loop = _make_loop(tmp_path)
+
+        with (
+            mock.patch("bernstein.adapters.registry.get_adapter", return_value=mock.MagicMock()),
+            mock.patch("bernstein.core.agents.spawner.AgentSpawner", autospec=True) as spawner_cls,
+            caplog.at_level("WARNING", logger="bernstein.cli.commands.worker_cmd"),
+        ):
+            spawner_cls.return_value.spawn_for_tasks.return_value = AgentSession(id="s", role="backend", pid=4242)
+            assert loop._spawn_agent(TASK_DICT) == 4242
+
+        config = spawner_cls.call_args.kwargs["worktree_setup_config"]
+        assert config.setup_command == ("make setup" if runs else None)
+        assert tuple(config.symlink_dirs) == (".venv",)
+        assert tuple(config.copy_files) == ("local.env",)
+        warned = [r.getMessage() for r in caplog.records if "bernstein trust" in r.getMessage()]
+        assert len(warned) == (0 if runs else 1)
 
     def test_spawn_failure_returns_none_and_warns(self, tmp_path: Path, caplog) -> None:
         """A spawn error is logged as a warning and returns None instead of raising."""

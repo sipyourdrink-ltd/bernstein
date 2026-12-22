@@ -1850,6 +1850,7 @@ class AgentSpawner:
         catalog: CatalogRegistry | None = None,
         use_worktrees: bool = True,
         worktree_setup_config: WorktreeSetupConfig | None = None,
+        before_launch: Callable[[str, Path], None] | None = None,
         workspace: Workspace | None = None,
         bulletin: BulletinBoard | None = None,
         enable_caching: bool = False,
@@ -1986,6 +1987,9 @@ class AgentSpawner:
         self._adapter_health = AdapterHealthMonitor()
         self._use_worktrees = use_worktrees
         self._worktree_setup_config = worktree_setup_config
+        # Called with (session_id, spawn_cwd) once the directory is ready
+        # and before the agent process starts.
+        self._before_launch = before_launch
         self._worktree_mgr: WorktreeManager | None = None
         self._worktree_managers: dict[Path, WorktreeManager] = {}
         if use_worktrees:
@@ -5724,6 +5728,9 @@ class AgentSpawner:
                     # Claimed slots do not expire through the pool's TTL.
                     self._release_warm_pool_slot(session_id)
                     raise
+
+            if self._before_launch is not None:
+                self._before_launch(session_id, spawn_cwd)
 
             remote_spawned = False
             if self._runtime_bridge is not None:

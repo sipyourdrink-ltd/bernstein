@@ -37,7 +37,7 @@ from bernstein.core.platform_compat import IS_WINDOWS, process_alive, robust_rmt
 
 if TYPE_CHECKING:
     import threading
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -232,14 +232,18 @@ def _apply_sparse_checkout(worktree_path: Path, sparse_paths: Sequence[str]) -> 
         return False
 
 
-def _symlink_dirs(repo_root: Path, worktree_path: Path, dirs: Sequence[str]) -> None:
+def _symlink_dirs(repo_root: Path, worktree_path: Path, dirs: Sequence[str]) -> tuple[str, ...]:
     """Symlink shared directories from repo root into the worktree.
 
     Args:
         repo_root: Repository root.
         worktree_path: Worktree directory.
         dirs: Directory names to symlink.
+
+    Returns:
+        The names that were linked by this call.
     """
+    linked: list[str] = []
     for dir_name in dirs:
         source = repo_root / dir_name
         target = worktree_path / dir_name
@@ -253,8 +257,10 @@ def _symlink_dirs(repo_root: Path, worktree_path: Path, dirs: Sequence[str]) -> 
             target.parent.mkdir(parents=True, exist_ok=True)
             target.symlink_to(source)
             logger.info("Symlinked worktree/%s -> %s", dir_name, source)
+            linked.append(dir_name)
         except OSError as exc:
             logger.warning("Failed to symlink %r into worktree: %s", dir_name, exc)
+    return tuple(linked)
 
 
 def _copy_files(repo_root: Path, worktree_path: Path, files: Sequence[str]) -> None:
@@ -271,7 +277,15 @@ def _copy_files(repo_root: Path, worktree_path: Path, files: Sequence[str]) -> N
         if not source.is_file():
             logger.debug("Skipping copy of %r: source missing or not a file", file_name)
             continue
-        if target.exists():
+        # A link out of the repository would copy an outside file into a
+        # directory whose content gets committed and pushed.
+        if not source.resolve().is_relative_to(repo_root.resolve()):
+            logger.warning("Not copying %r: it resolves outside the repository", file_name)
+            continue
+        if not target.parent.resolve().is_relative_to(worktree_path.resolve()):
+            logger.warning("Not copying %r: its destination is outside the worktree", file_name)
+            continue
+        if target.exists() or target.is_symlink():
             logger.debug("Skipping copy of %r: target already exists", file_name)
             continue
         try:
@@ -299,7 +313,9 @@ def _escape_gitignore_path(rel: str) -> str:
     return stripped + "\\ " * (len(escaped) - len(stripped))
 
 
-def _copy_files_exclude_entries(repo_root: Path, files: Sequence[str]) -> tuple[str, ...]:
+def _copy_files_exclude_entries(
+    repo_root: Path, files: Sequence[str], worktree_path: Path | None = None
+) -> tuple[str, ...]:
     """Build worktree-local exclude entries for the names in ``copy_files``.
 
     ``copy_files`` gives each worktree its own copy of untracked per-checkout
@@ -313,33 +329,38 @@ def _copy_files_exclude_entries(repo_root: Path, files: Sequence[str]) -> tuple[
     file already present at the target is skipped by :func:`_copy_files` and is
     just as stageable.
 
-    Each entry is the name's resolved path relative to the repository root, in
-    POSIX form, anchored with a leading ``/`` so it cannot hide a same-named
-    file the project tracks elsewhere, and with gitignore metacharacters
-    escaped so ``a[1].env`` matches that file and nothing else. Names that
-    resolve outside the repository, or to a directory, are skipped:
-    :func:`_copy_files` only copies files, and an anchored directory entry
-    would hide every new file the agent writes under it.
+    An entry names the destination, not what the source resolves to: a source
+    that is a symlink is copied to the configured name. When a directory of the
+    destination is itself a link inside the worktree, the path behind it is
+    listed too. Entries are in POSIX form, anchored with a leading ``/`` so
+    they cannot hide a same-named file the project tracks elsewhere, and with
+    gitignore metacharacters escaped so ``a[1].env`` matches that file and
+    nothing else. Names that leave the repository, or are directories, are
+    skipped: :func:`_copy_files` only copies files, and an anchored directory
+    entry would hide every new file the agent writes under it.
     """
-    root = repo_root.resolve()
     entries: list[str] = []
     for file_name in files:
         if not file_name.strip():
             continue
-        candidate = (root / file_name).resolve()
-        try:
-            rel = candidate.relative_to(root)
-        except ValueError:
-            logger.warning("Not excluding copy_files entry %r: it resolves outside the repository", file_name)
+        rel = os.path.normpath(file_name)
+        if os.path.isabs(rel) or rel.split(os.sep)[0] in (os.curdir, os.pardir):
+            logger.warning("Not excluding copy_files entry %r: it is not a path inside the repository", file_name)
             continue
-        if not rel.parts or candidate.is_dir():
+        if (repo_root / rel).is_dir():
             continue
-        entries.append("/" + _escape_gitignore_path(rel.as_posix()))
-    return tuple(entries)
+        paths = [Path(rel)]
+        if worktree_path is not None:
+            root = worktree_path.resolve()
+            real = (worktree_path / rel).parent.resolve() / Path(rel).name
+            if real.is_relative_to(root):
+                paths.append(real.relative_to(root))
+        entries.extend("/" + _escape_gitignore_path(path.as_posix()) for path in paths)
+    return tuple(dict.fromkeys(entries))
 
 
-def _symlink_dirs_exclude_entries(repo_root: Path, worktree_path: Path, dirs: Sequence[str]) -> tuple[str, ...]:
-    """Build worktree-local exclude entries for the links ``symlink_dirs`` creates.
+def _symlink_dirs_exclude_entries(linked: Sequence[str]) -> tuple[str, ...]:
+    """Build worktree-local exclude entries for the links ``symlink_dirs`` created.
 
     Projects ignore a shared directory as ``.venv/``. A pattern with a trailing
     slash matches directories only, so the symlink was stageable: an agent's
@@ -347,18 +368,15 @@ def _symlink_dirs_exclude_entries(repo_root: Path, worktree_path: Path, dirs: Se
     as the work of an agent that had done nothing. These entries carry no
     trailing slash, so they match the link.
 
-    Call this before :func:`_symlink_dirs`. Only names it is about to link are
-    included: one already present in the checkout is the project's own
-    directory, and an entry would hide every new file the agent writes there.
+    Pass only the names :func:`_symlink_dirs` really linked: an entry for any
+    other name would hide files the agent later writes there.
     """
     entries: list[str] = []
-    for dir_name in dirs:
+    for dir_name in linked:
         rel = os.path.normpath(dir_name)
         if os.path.isabs(rel) or rel.split(os.sep)[0] in (os.curdir, os.pardir):
             continue
-        target = worktree_path / rel
-        if (repo_root / rel).exists() and not (target.exists() or target.is_symlink()):
-            entries.append("/" + _escape_gitignore_path(Path(rel).as_posix()))
+        entries.append("/" + _escape_gitignore_path(Path(rel).as_posix()))
     return tuple(entries)
 
 
@@ -366,12 +384,13 @@ def setup_worktree_env(
     repo_root: Path,
     worktree_path: Path,
     config: WorktreeSetupConfig,
+    on_linked: Callable[[tuple[str, ...]], None] | None = None,
 ) -> None:
     """Set up the environment inside a newly-created worktree.
 
     1. Symlinks large shared directories so the agent doesn't need to
        reinstall dependencies. ``WorktreeManager.create`` excludes the links
-       the same way (see :func:`_symlink_dirs_exclude_entries`).
+       that were made (see :func:`_symlink_dirs_exclude_entries`).
     2. Copies per-worktree files (e.g. ``.env``) so each agent has its
        own editable copy. ``WorktreeManager.create`` excludes them, scoped to
        the worktree, before this runs (see :func:`_copy_files_exclude_entries`).
@@ -386,8 +405,11 @@ def setup_worktree_env(
         repo_root: Absolute path to the repository root.
         worktree_path: Path to the newly-created worktree directory.
         config: Environment setup configuration.
+        on_linked: Called with the linked names before anything else runs.
     """
-    _symlink_dirs(repo_root, worktree_path, config.symlink_dirs)
+    linked = _symlink_dirs(repo_root, worktree_path, config.symlink_dirs)
+    if linked and on_linked is not None:
+        on_linked(linked)
     _copy_files(repo_root, worktree_path, config.copy_files)
 
     # --- Apply sparse checkout ------------------------------------------------
@@ -1215,9 +1237,8 @@ class WorktreeManager:
             # setup step that might itself write into the worktree.
             setup_entries: tuple[str, ...] = ()
             if self._setup_config is not None:
-                setup_entries = (
-                    *_copy_files_exclude_entries(self.repo_root, self._setup_config.copy_files),
-                    *_symlink_dirs_exclude_entries(self.repo_root, worktree_path, self._setup_config.symlink_dirs),
+                setup_entries = _copy_files_exclude_entries(
+                    self.repo_root, self._setup_config.copy_files, worktree_path
                 )
             _ensure_worktree_local_excludes(worktree_path, setup_entries)
 
@@ -1227,7 +1248,14 @@ class WorktreeManager:
 
             allowed_symlinks: tuple[str, ...] = ()
             if self._setup_config is not None:
-                setup_worktree_env(self.repo_root, worktree_path, self._setup_config)
+                setup_worktree_env(
+                    self.repo_root,
+                    worktree_path,
+                    self._setup_config,
+                    on_linked=lambda linked: _ensure_worktree_local_excludes(
+                        worktree_path, (*setup_entries, *_symlink_dirs_exclude_entries(linked))
+                    ),
+                )
                 allowed_symlinks = self._setup_config.symlink_dirs
 
             isolation_result = validate_worktree_isolation(

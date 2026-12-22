@@ -478,6 +478,21 @@ class EmptyCompletionError(TaskDomainError):
         )
 
 
+class StaleClaimError(Exception):
+    """A terminal report named a claim the task is no longer under."""
+
+
+def _require_claim(task: Task, expected_claimed_at: float | None) -> None:
+    """Raise unless *task* is still under the claim the caller names.
+
+    ``claimed_at`` is set by every claim and cleared when the task returns to
+    the pool; unlike ``version`` it does not move on edits to a claimed task.
+    Call under the store lock.
+    """
+    if expected_claimed_at is not None and task.claimed_at != expected_claimed_at:
+        raise StaleClaimError(f"task {task.id} is no longer under the claim taken at {expected_claimed_at}")
+
+
 class AttachmentPreview(NamedTuple):
     """Derived tasks and manifest digest returned by read-only attachment preview."""
 
@@ -2729,6 +2744,7 @@ class TaskStore:
         result_summary: str,
         *,
         completion: WorkerCompletion | None = None,
+        expected_claimed_at: float | None = None,
     ) -> Task:
         """Mark a task as done.
 
@@ -2739,6 +2755,8 @@ class TaskStore:
                 (#2244). When provided, the payload, contract version, and
                 validation outcome are persisted in ``task.metadata`` and
                 recorded as an HMAC-chained audit event.
+            expected_claimed_at: If set, reject unless the task is still
+                under the claim taken at that time.
 
         Returns:
             The updated Task.
@@ -2762,6 +2780,7 @@ class TaskStore:
                 task = self._tasks.get(task_id)
                 if task is None:
                     raise KeyError(task_id)
+                _require_claim(task, expected_claimed_at)
                 # If the task is already in a terminal state, do not re-fail.
                 if task.status in (
                     TaskStatus.DONE,
@@ -2803,6 +2822,7 @@ class TaskStore:
             task = self._tasks.get(task_id)
             if task is None:
                 raise KeyError(task_id)
+            _require_claim(task, expected_claimed_at)
 
             if task.status == TaskStatus.STOP_REQ:
                 raise IllegalTransitionError("task", task_id, task.status.value, TaskStatus.DONE.value)
@@ -2910,7 +2930,14 @@ class TaskStore:
             await self._append_jsonl(self._task_to_record(task))
             return task
 
-    async def fail(self, task_id: str, reason: str, *, terminal_reason: str | None = None) -> Task:
+    async def fail(
+        self,
+        task_id: str,
+        reason: str,
+        *,
+        terminal_reason: str | None = None,
+        expected_claimed_at: float | None = None,
+    ) -> Task:
         """Mark a task as failed.
 
         Args:
@@ -2918,6 +2945,8 @@ class TaskStore:
             reason: Why it failed.
             terminal_reason: Optional machine-readable failure class
                 (e.g. ``"contract_violation"``) persisted on the task.
+            expected_claimed_at: If set, reject unless the task is still
+                under the claim taken at that time.
 
         Returns:
             The updated Task.
@@ -2929,6 +2958,7 @@ class TaskStore:
             task = self._tasks.get(task_id)
             if task is None:
                 raise KeyError(task_id)
+            _require_claim(task, expected_claimed_at)
             _validate_task_transition(task, TaskStatus.FAILED)
             snapshot = self._claim_snapshot(task)
             self._index_remove(task)
@@ -2946,7 +2976,9 @@ class TaskStore:
             await self._cascade_failed_dependency(task_id)
             return task
 
-    async def fail_contract_violation(self, task_id: str, violation: ContractViolation) -> Task:
+    async def fail_contract_violation(
+        self, task_id: str, violation: ContractViolation, *, expected_claimed_at: float | None = None
+    ) -> Task:
         """Fail a task whose terminal payload violated the completion contract.
 
         Distinct from a plain :meth:`fail` in that the contract version,
@@ -2973,6 +3005,7 @@ class TaskStore:
             task = self._tasks.get(task_id)
             if task is None:
                 raise KeyError(task_id)
+            _require_claim(task, expected_claimed_at)
             _validate_task_transition(task, TaskStatus.FAILED)
             snapshot = self._claim_snapshot(task)
             self._index_remove(task)
@@ -2993,7 +3026,7 @@ class TaskStore:
         self._audit_contract_outcome(task_id, outcome="violation", schema_error_path=violation.path)
         return task
 
-    async def refuse(self, task_id: str, refusal: WorkerRefusal) -> Task:
+    async def refuse(self, task_id: str, refusal: WorkerRefusal, *, expected_claimed_at: float | None = None) -> Task:
         """Mark *task_id* as :class:`TaskStatus.REFUSED` with a typed refusal.
 
         Distinct from :meth:`fail`: REFUSED is the terminal state for a
@@ -3021,6 +3054,7 @@ class TaskStore:
             task = self._tasks.get(task_id)
             if task is None:
                 raise KeyError(task_id)
+            _require_claim(task, expected_claimed_at)
             _validate_task_transition(task, TaskStatus.REFUSED)
             snapshot = self._claim_snapshot(task)
             self._index_remove(task)

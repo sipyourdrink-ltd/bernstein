@@ -22645,6 +22645,17 @@
               }
             ],
             "title": "Agent Sha"
+          },
+          "expected_claimed_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Claimed At"
           }
         },
         "type": "object",
@@ -23297,6 +23308,17 @@
             "type": "string",
             "title": "Reason",
             "default": ""
+          },
+          "expected_claimed_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Claimed At"
           }
         },
         "type": "object",
