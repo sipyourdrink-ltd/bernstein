@@ -255,13 +255,15 @@ Eine Befehlsschleife wird am letzten Prüfpunkt mit der ursprünglichen Iteratio
 Repository-Hygieneprüfungen: `bernstein readme-l10n verify` lässt PRs fehlschlagen, deren übersetzte READMEs von der englischen Quelle abweichen (mit Nennung des veralteten Abschnitts), `bernstein readme-l10n sync` aktualisiert die Bindungen nach englischen Änderungen. Siehe [readme-l10n](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/playbooks/readme-l10n.md).
 
 ### unterstützte Agenten
-<!-- l10n: en="supported agents" hash="sha256:a485539ca836" -->
+<!-- l10n: en="supported agents" hash="sha256:a8145514c9c1" -->
 
 Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Muse Code, OpenAI Agents SDK, Amp, Cody, Continue, Devin Terminal, Junie, Kilo, Kiro, AWS Q Developer, Ollama, OpenCode, OpenHands, Open Interpreter, gptme, Plandex, AIChat, Letta Code, Qwen und mehr. Der [Adapter-Index](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/adapters/index.md) enthält Installationsbefehle für 30 davon. `bernstein integrations list` führt alle 57 angebundenen Integrationen aus `src/bernstein/adapters/registry.py` auf, der zentralen Quelle der Wahrheit. 55 davon sind wählbare Agentenadapter; die beiden anderen Zeilen sind der Test-Stub `mock` und das Endpunkt-Profil `self-hosted-endpoints`. Jedes andere Werkzeug mit `--prompt`-Flag funktioniert über den generischen Wrapper. `bernstein adapters list` → `Selectable CLI agent adapter names: 55` (`generic`; `agy` = `antigravity`).
 
 Kombinieren Sie lokale und Cloud-Modelle in einem Lauf. `bernstein integrations list --installed` zeigt Adapter mit ausführbaren Dateien im `PATH`.
 
 Wähle bei Codex mit `--model` ein Modell, das für dein Konto verfügbar ist. Nach Abschluss einer Codex-Aufgabe kann Bernstein die Tokenzahlen aus dem Sitzungsprotokoll auslesen.
+
+Bei Aider werden die vorhandenen Dateien, die eine Aufgabe in `owned_files` angibt, ohne Rückfrage zum Bearbeiten geöffnet.
 
 ### hinter den Kulissen
 <!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->

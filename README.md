@@ -261,6 +261,8 @@ Mix local and cloud models in one run. `bernstein integrations list --installed`
 
 With Codex, use `--model` to select a model available to your account. After a Codex task completes, Bernstein can recover token counts from the session log.
 
+With Aider, the existing files that a task lists in `owned_files` open for editing without a confirmation prompt.
+
 ### beyond the front page
 
 Everything deep lives on the [docs site](https://docs.bernstein.run/):
