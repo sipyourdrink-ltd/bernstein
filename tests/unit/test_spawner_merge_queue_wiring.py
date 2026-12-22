@@ -22,13 +22,15 @@ from bernstein.core.agents.spawner_merge import _do_merge
 
 # Upper limit for anything another thread has to do, in seconds. Every wait
 # returns as soon as that thread gets there, so a passing run never spends it.
-# It has to be generous: a worker runs a dozen git commands before it reaches
+# It has to be generous: a worker can run a dozen git commands before it gets to
 # the merge function, and a busy machine can take many seconds over them.
 _WAIT_S = 60.0
 
 # How long a queued merge is watched while it has to stay out, in seconds.
 # Being held back leaves no sign, so a passing run spends all of it. A queue
-# that let the merge through would have it running within a small part of it.
+# that let the merge through would normally have it running within a small part
+# of it. On a very busy machine the watch can miss that, but it does not fail a
+# queue that works.
 _HELD_S = 1.0
 
 
