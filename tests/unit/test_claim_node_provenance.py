@@ -180,3 +180,25 @@ async def test_jsonl_replay_restores_it_and_a_release_clears_it(tmp_path: Path) 
 
     assert replayed.get_task(kept.id).claimed_by_node == "node-1"
     assert replayed.get_task(released.id).claimed_by_node is None
+
+
+@pytest.mark.anyio
+async def test_reopen_and_force_claim_clear_it_with_the_owner_and_replay_agrees(tmp_path: Path) -> None:
+    jsonl = tmp_path / "runtime" / "tasks.jsonl"
+    store = TaskStore(jsonl, archive_path=tmp_path / "archive" / "tasks.jsonl")
+    reopened = await store.create(_req())
+    forced = await store.create(_req())
+    for task_id in (reopened.id, forced.id):
+        await store.claim_by_id(task_id, claimed_by_session="node-1", claimed_by_node="node-1")
+    await store.complete(reopened.id, "done on node-1")
+    await store.reopen(reopened.id, "janitor rejected the posted artifact")
+    await store.force_claim(forced.id)
+    await store.flush_buffer()
+
+    replayed = TaskStore(jsonl, archive_path=tmp_path / "archive" / "tasks.jsonl")
+    replayed.replay_jsonl()
+
+    for live in (store, replayed):
+        for task_id in (reopened.id, forced.id):
+            task = live.get_task(task_id)
+            assert (task.claimed_by_session, task.claimed_by_node) == (None, None)
