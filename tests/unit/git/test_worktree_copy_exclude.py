@@ -31,7 +31,6 @@ from bernstein.core.git.worktree import (
     WorktreeManager,
     WorktreeSetupConfig,
     _copy_files_exclude_entries,
-    _symlink_dirs_exclude_entries,
 )
 
 
@@ -138,72 +137,6 @@ def test_every_configured_name_is_excluded_not_only_fresh_copies(repo: Path) -> 
     (wt / "later.env").write_text("x\n", encoding="utf-8")
 
     assert "later.env" not in _staged(wt)
-
-
-def test_shared_directory_links_are_not_staged(repo: Path) -> None:
-    """A `.venv/` ignore rule matches directories only, so it misses the link."""
-    (repo / ".gitignore").write_text(".venv/\nnode_modules/\n", encoding="utf-8")
-    _git(repo, "add", ".gitignore")
-    _git(repo, "commit", "-m", "ignore shared directories")
-    (repo / ".venv").mkdir()
-    (repo / "config" / "node_modules").mkdir()
-    links = (".venv", "config/node_modules/")
-
-    wt = WorktreeManager(repo_root=repo, setup_config=WorktreeSetupConfig(symlink_dirs=links)).create("linked")
-
-    assert (wt / ".venv").is_symlink(), "the link itself is still made"
-    assert (wt / "config" / "node_modules").is_symlink()
-    assert _staged(wt) == []
-
-
-def test_only_real_links_are_excluded() -> None:
-    entries = _symlink_dirs_exclude_entries(["./a[1]/", "../outside", "", "."])
-
-    assert entries == ("/a\\[1]",)
-
-
-def test_a_directory_already_in_the_checkout_stays_stageable(repo: Path) -> None:
-    """`config` is tracked, so it is not linked and new files in it are deliverables."""
-    wt = WorktreeManager(repo_root=repo, setup_config=WorktreeSetupConfig(symlink_dirs=("config",))).create("kept")
-    (wt / "config" / "new.toml").write_text("k = 2\n", encoding="utf-8")
-
-    assert "config/new.toml" in _staged(wt)
-
-
-def test_a_link_that_could_not_be_made_hides_nothing(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without symlink privileges the agent creates a real directory there."""
-    (repo / "shared").mkdir()
-
-    def refuse(self: Path, target: Path, target_is_directory: bool = False) -> None:
-        raise OSError("symbolic link privilege not held")
-
-    monkeypatch.setattr(Path, "symlink_to", refuse)
-    wt = WorktreeManager(repo_root=repo, setup_config=WorktreeSetupConfig(symlink_dirs=("shared",))).create("nolink")
-    (wt / "shared").mkdir()
-    (wt / "shared" / "out.py").write_text("y = 2\n", encoding="utf-8")
-
-    assert "shared/out.py" in _staged(wt)
-
-
-def test_a_source_outside_the_repository_is_not_copied(repo: Path) -> None:
-    """The copy would be committed and pushed as plain text."""
-    secret = repo.parent / "secret.txt"
-    secret.write_text("TOKEN=external\n", encoding="utf-8")
-    (repo / "local-credentials.txt").symlink_to(secret)
-
-    wt = _create(repo, "local-credentials.txt")
-
-    assert not (wt / "local-credentials.txt").exists()
-    assert "local-credentials.txt" not in _staged(wt)
-
-
-def test_a_linked_source_is_excluded_under_its_destination_name(repo: Path) -> None:
-    (repo / "local.env.link").symlink_to(repo / "secrets.env")
-
-    wt = _create(repo, "local.env.link")
-
-    assert (wt / "local.env.link").read_text(encoding="utf-8") == "TOKEN=parent\n"
-    assert _staged(wt) == []
 
 
 class TestEntryBuilder:

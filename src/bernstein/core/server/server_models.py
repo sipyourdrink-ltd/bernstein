@@ -483,9 +483,6 @@ class TaskCompleteRequest(BaseModel):
     payload: dict[str, Any] | None = None
     agent_branch: str | None = None
     agent_sha: str | None = None
-    #: ``claimed_at`` from the claim response. When set, the report applies
-    #: only while the task is still under that claim, and answers 409 otherwise.
-    expected_claimed_at: float | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -505,9 +502,6 @@ class TaskFailRequest(BaseModel):
     """Body for POST /tasks/{task_id}/fail."""
 
     reason: str = ""
-    #: ``claimed_at`` from the claim response. When set, the report applies
-    #: only while the task is still under that claim, and answers 409 otherwise.
-    expected_claimed_at: float | None = None
 
     @field_validator("reason")
     @classmethod

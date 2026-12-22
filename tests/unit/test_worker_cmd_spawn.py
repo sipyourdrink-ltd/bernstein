@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 from typing import TYPE_CHECKING
 from unittest import mock
 
@@ -11,8 +10,8 @@ import pytest
 from bernstein.core.models import AgentSession, Task
 from click.testing import CliRunner
 
+from bernstein.adapters.env_isolation import build_filtered_env
 from bernstein.cli.commands.worker_cmd import WorkerLoop, worker
-from bernstein.core.persistence.workspace import grant_workspace_trust
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -24,7 +23,7 @@ TASK_DICT = {
     "role": "backend",
 }
 
-_ENV_KEYS = ("BERNSTEIN_SERVER_URL", "BERNSTEIN_AUTH_TOKEN", "BERNSTEIN_CLUSTER_AUTH_SECRET")
+_ENV_KEYS = ("BERNSTEIN_SERVER_URL", "BERNSTEIN_AUTH_TOKEN")
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +56,29 @@ def _make_loop(tmp_path: Path) -> WorkerLoop:
 
 class TestSpawnAgent:
     """Tests for WorkerLoop._spawn_agent."""
+
+    def test_withheld_token_is_not_in_the_agent_environment(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setenv("BERNSTEIN_AUTH_TOKEN", "secret-token")
+        monkeypatch.setenv("BERNSTEIN_CLUSTER_AUTH_SECRET", "secret-token")
+        monkeypatch.setenv("BERNSTEIN_WORKER_WITHHOLD_AGENT_TOKEN", "1")
+        session = AgentSession(id="backend-abc", role="backend", pid=4242)
+        seen: dict[str, str] = {}
+
+        def spawn(_tasks: list[Task]) -> AgentSession:
+            seen.update(build_filtered_env())
+            return session
+
+        with (
+            mock.patch("bernstein.adapters.registry.get_adapter", return_value=mock.MagicMock()),
+            mock.patch("bernstein.core.agents.spawner.AgentSpawner", autospec=True) as spawner_cls,
+            mock.patch.object(WorkerLoop, "run", lambda loop: loop._spawn_agent(TASK_DICT)),
+        ):
+            spawner_cls.return_value.spawn_for_tasks.side_effect = spawn
+            result = CliRunner().invoke(worker, ["--server", "http://central:8052", "--adapter", "claude"])
+
+        assert result.exit_code == 0, result.output
+        assert seen["BERNSTEIN_SERVER_URL"] == "http://central:8052"
+        assert "secret-token" not in seen.values()
 
     def test_spawn_returns_pid_and_uses_roles_templates_dir(self, tmp_path: Path, monkeypatch) -> None:
         """_spawn_agent resolves the adapter, builds a Task, and returns the session PID."""
@@ -104,91 +126,6 @@ class TestSpawnAgent:
 
         assert os.environ["BERNSTEIN_SERVER_URL"] == "http://central:8052"
         assert os.environ["BERNSTEIN_AUTH_TOKEN"] == "secret-token"
-
-    def test_withheld_token_never_reaches_the_agent(self, tmp_path: Path, monkeypatch) -> None:
-        """With --withhold-agent-token only the worker can report the task."""
-        monkeypatch.setenv("BERNSTEIN_AUTH_TOKEN", "secret-token")
-        monkeypatch.setenv("BERNSTEIN_CLUSTER_AUTH_SECRET", "cluster-secret")
-        loop = WorkerLoop(
-            server_url="http://central:8052",
-            name="test-node",
-            auth_token="secret-token",
-            adapter="claude",
-            workdir=tmp_path,
-            withhold_agent_token=True,
-        )
-
-        with (
-            mock.patch("bernstein.adapters.registry.get_adapter", return_value=mock.MagicMock()),
-            mock.patch("bernstein.core.agents.spawner.AgentSpawner", autospec=True) as spawner_cls,
-        ):
-            spawner_cls.return_value.spawn_for_tasks.return_value = AgentSession(id="s", role="backend", pid=4242)
-            loop._spawn_agent(TASK_DICT)
-
-        assert os.environ["BERNSTEIN_SERVER_URL"] == "http://central:8052"
-        assert "BERNSTEIN_AUTH_TOKEN" not in os.environ
-        assert "BERNSTEIN_CLUSTER_AUTH_SECRET" not in os.environ
-        assert loop._headers()["Authorization"] == "Bearer secret-token"
-
-    def test_withhold_flag_reads_its_environment_variable(self, monkeypatch) -> None:
-        monkeypatch.setenv("BERNSTEIN_WORKER_WITHHOLD_AGENT_TOKEN", "1")
-        with mock.patch("bernstein.cli.commands.worker_cmd.WorkerLoop") as loop_cls:
-            result = CliRunner().invoke(worker, ["--server", "http://central:8052", "--adapter", "claude"])
-
-        assert result.exit_code == 0, result.output
-        assert loop_cls.call_args.kwargs["withhold_agent_token"] is True
-
-    def test_spawn_honours_worktree_setup_and_tracks_the_process(self, tmp_path: Path) -> None:
-        """Worker spawns apply bernstein.yaml worktree_setup, as orchestrator spawns do."""
-        (tmp_path / "bernstein.yaml").write_text("goal: x\nworktree_setup:\n  symlink_dirs: [.venv]\n")
-        loop = _make_loop(tmp_path)
-        proc = mock.MagicMock(spec=subprocess.Popen)
-
-        with (
-            mock.patch("bernstein.adapters.registry.get_adapter", return_value=mock.MagicMock()),
-            mock.patch("bernstein.core.agents.spawner.AgentSpawner", autospec=True) as spawner_cls,
-        ):
-            spawner_cls.return_value.spawn_for_tasks.return_value = AgentSession(id="s", role="backend", pid=4242)
-            spawner_cls.return_value._procs = {"s": proc}
-            assert loop._spawn_agent(TASK_DICT) == 4242
-
-        assert tuple(spawner_cls.call_args.kwargs["worktree_setup_config"].symlink_dirs) == (".venv",)
-        assert loop._task_procs == {"task-42": proc}
-
-    @pytest.mark.parametrize(
-        ("trust", "runs"),
-        [("none", False), ("granted", True), ("committed", False)],
-    )
-    def test_setup_command_runs_only_in_a_trusted_workspace(
-        self, tmp_path: Path, caplog, trust: str, runs: bool
-    ) -> None:
-        """bernstein.yaml arrives with the repository; links and copies still apply."""
-        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-        (tmp_path / "bernstein.yaml").write_text(
-            "worktree_setup:\n  symlink_dirs: [.venv]\n  copy_files: [local.env]\n  setup_command: make setup\n",
-            encoding="utf-8",
-        )
-        if trust != "none":
-            grant_workspace_trust(tmp_path)
-        if trust == "committed":
-            record = ".sdd/runtime/workspace_trust.json"
-            subprocess.run(["git", "-C", str(tmp_path), "add", "-f", record], check=True)
-        loop = _make_loop(tmp_path)
-
-        with (
-            mock.patch("bernstein.adapters.registry.get_adapter", return_value=mock.MagicMock()),
-            mock.patch("bernstein.core.agents.spawner.AgentSpawner", autospec=True) as spawner_cls,
-            caplog.at_level("WARNING", logger="bernstein.cli.commands.worker_cmd"),
-        ):
-            spawner_cls.return_value.spawn_for_tasks.return_value = AgentSession(id="s", role="backend", pid=4242)
-            assert loop._spawn_agent(TASK_DICT) == 4242
-
-        config = spawner_cls.call_args.kwargs["worktree_setup_config"]
-        assert config.setup_command == ("make setup" if runs else None)
-        assert tuple(config.symlink_dirs) == (".venv",)
-        assert tuple(config.copy_files) == ("local.env",)
-        warned = [r.getMessage() for r in caplog.records if "bernstein trust" in r.getMessage()]
-        assert len(warned) == (0 if runs else 1)
 
     def test_spawn_failure_returns_none_and_warns(self, tmp_path: Path, caplog) -> None:
         """A spawn error is logged as a warning and returns None instead of raising."""

@@ -76,7 +76,7 @@ from bernstein.core.server import (
     TaskWaitForSubtasksRequest,
     task_to_response,
 )
-from bernstein.core.task_store import ArchiveRecord, EmptyCompletionError, SnapshotEntry, StaleClaimError
+from bernstein.core.task_store import ArchiveRecord, EmptyCompletionError, SnapshotEntry
 from bernstein.core.tasks.contracts import (
     WORKER_CONTRACT_VERSION as _CONTRACT_VERSION,
 )
@@ -1810,7 +1810,6 @@ async def _handle_contract_violation(
     violation: ContractViolation,
     store: TaskStore,
     sse_bus: SSEBus,
-    claim: dict[str, float] | None = None,
 ) -> HTTPException:
     """Fail a task whose terminal payload violated the contract.
 
@@ -1820,7 +1819,7 @@ async def _handle_contract_violation(
     schema error path, or 409 when the task is already terminal).
     """
     try:
-        failed_task = await store.fail_contract_violation(task_id, violation, **(claim or {}))
+        failed_task = await store.fail_contract_violation(task_id, violation)
     except IllegalTransitionError as exc:
         return HTTPException(status_code=409, detail=str(exc))
     logger.warning(
@@ -1949,13 +1948,6 @@ async def complete_task(task_id: str, body: TaskCompleteRequest, request: Reques
             _require_task_access(task, request)
             # Auto-claim if task reverted to "open" (e.g. after orchestrator
             # restart reconciliation).  Prevents agents from looping on 409.
-            # A report bound to a claim is refused before any side effect
-            # once that claim is gone. The store repeats the check under lock.
-            claim: dict[str, float] = {}
-            if body.expected_claimed_at is not None:
-                if task.claimed_at != body.expected_claimed_at:
-                    raise StaleClaimError(f"task {task_id} is no longer under the reporting claim")
-                claim["expected_claimed_at"] = body.expected_claimed_at
             if task.status.value == "open":
                 logger.info(
                     "task.complete auto-claim: task_id=%s reverted to open, re-claiming before complete",
@@ -1965,7 +1957,7 @@ async def complete_task(task_id: str, body: TaskCompleteRequest, request: Reques
             structured = _parse_terminal_body(body)
             if isinstance(structured, WorkerRefusal):
                 refusal = structured
-                task = await store.refuse(task_id, refusal, **claim)
+                task = await store.refuse(task_id, refusal)
             else:
                 if structured is not None:
                     result_summary = structured.summary
@@ -1982,7 +1974,7 @@ async def complete_task(task_id: str, body: TaskCompleteRequest, request: Reques
                 # the bounded-reopen path.  Logging contract in
                 # ``_run_auto_commit_pre_complete``.
                 _run_auto_commit_pre_complete(request, task)
-                task = await store.complete(task_id, result_summary, completion=structured, **claim)
+                task = await store.complete(task_id, result_summary, completion=structured)
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found") from None
         except RoleMismatchError as exc:
@@ -1990,12 +1982,7 @@ async def complete_task(task_id: str, body: TaskCompleteRequest, request: Reques
             # claim (and so finish) an open task of another role.
             raise HTTPException(status_code=403, detail=str(exc)) from None
         except ContractViolation as exc:
-            try:
-                raise await _handle_contract_violation(request, task_id, exc, store, sse_bus, claim) from None
-            except StaleClaimError as stale:
-                raise HTTPException(status_code=409, detail=str(stale)) from None
-        except StaleClaimError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from None
+            raise await _handle_contract_violation(request, task_id, exc, store, sse_bus) from None
         except EmptyCompletionError as exc:
             # empty summary is handled inside ``complete()``
             # (task is auto-failed under the lock).  Surface a structured
@@ -2100,18 +2087,13 @@ async def fail_task(task_id: str, body: TaskFailRequest, request: Request) -> Ta
             raise KeyError
         _require_task_access(existing_task, request)
         # Auto-claim if task reverted to "open" (same rationale as /complete).
-        if existing_task.status.value == "open" and body.expected_claimed_at is None:
+        if existing_task.status.value == "open":
             logger.info(
                 "task.fail auto-claim: task_id=%s reverted to open, re-claiming before fail",
                 for_log(task_id),
             )
             await store.claim_by_id(task_id, agent_role=_caller_agent_role(request))
-        claim: dict[str, float] = {}
-        if body.expected_claimed_at is not None:
-            claim["expected_claimed_at"] = body.expected_claimed_at
-        task = await store.fail(task_id, body.reason, **claim)
-    except StaleClaimError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from None
+        task = await store.fail(task_id, body.reason)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found") from None
     except RoleMismatchError as exc:
