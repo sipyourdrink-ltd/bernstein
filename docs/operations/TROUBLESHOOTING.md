@@ -337,6 +337,14 @@ python3 -c "import yaml; yaml.safe_load(open('bernstein.yaml'))"
 - Boolean values must be `true`/`false` (not `yes`/`no` in strict mode).
 - Refer to `CONFIG.md` for the full schema.
 
+### 10a. `Rules in .bernstein/rules.yaml cannot be enforced as written`
+
+**Symptom:** `bernstein run` exits `3` with this message and starts no agents. If the file breaks while a run is in progress, finished tasks are not merged and the log names `rules.yaml` as the reason.
+
+**Cause:** A mistake in `.bernstein/rules.yaml`: YAML that does not parse, an unknown `type` or `severity`, a missing field, or a regex that does not compile. Such a rule used to be skipped with a warning, or to report a violation without blocking, so the work it should have stopped was merged.
+
+**Resolution:** Correct each line the message lists. The comment at the top of this repository's own [`.bernstein/rules.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/rules.yaml) lists every field.
+
 ---
 
 ## 11. MCP Server Connection Failures
