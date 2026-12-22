@@ -498,3 +498,11 @@ def test_spawn_relays_declared_files_only_to_adapters_that_take_them(tmp_path: P
     )
 
     assert received == ({"context_files": ["docs/spec.md"], "owned_files": ["src/a.py"]} if accepts else {})
+
+
+def test_wrapper_reports_the_inner_adapters_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The spawner judges the wrapped adapter's URL, so the wrapper must relay it."""
+    from bernstein.adapters.aider import AiderAdapter
+
+    monkeypatch.setenv("OPENAI_API_BASE", "https://gateway.example/v1")
+    assert CachingAdapter(AiderAdapter(), tmp_path).forwarded_endpoint() == "https://gateway.example/v1"

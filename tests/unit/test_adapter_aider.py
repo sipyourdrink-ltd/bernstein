@@ -191,6 +191,8 @@ class TestAiderAdapterSpawn:
     def test_declared_files_limit_what_aider_can_open(self, tmp_path: Path) -> None:
         (tmp_path / "docs").mkdir()
         (tmp_path / "docs" / "spec.md").write_text("spec")
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "new [1].py").write_text("x")
         inner, _ = self._spawn(
             tmp_path,
             owned_files=["src/new [1].py", "src/new [1].py"],
@@ -228,6 +230,8 @@ class TestAiderAdapterSpawn:
     def test_directories_and_globs_are_allowed_but_not_opened(self, tmp_path: Path) -> None:
         """aider exits on a directory among several files and creates a file named like a glob."""
         (tmp_path / "src").mkdir()
+        (tmp_path / "app" / "[id]").mkdir(parents=True)
+        (tmp_path / "app" / "[id]" / "page.tsx").write_text("x")
         inner, _ = self._spawn(tmp_path, owned_files=["src", "new/", "tests/**", "app/[id]/page.tsx"])
         assert [v for k, v in itertools.pairwise(inner) if k == "--file"] == [str(tmp_path / "app/[id]/page.tsx")]
         ignore = Path(inner[inner.index("--aiderignore") + 1]).read_text()
@@ -242,6 +246,89 @@ class TestAiderAdapterSpawn:
         inner, _ = self._spawn(tmp_path)
         assert "--aiderignore" not in inner
         assert "--file" not in inner
+
+    @staticmethod
+    def _files(inner: list[str], flag: str) -> list[str]:
+        return [v for k, v in itertools.pairwise(inner) if k == flag]
+
+    @staticmethod
+    def _allowed(inner: list[str], path: str) -> bool:
+        """Match the generated ignore file with the library aider uses."""
+        pathspec = pytest.importorskip("pathspec")
+        lines = Path(inner[inner.index("--aiderignore") + 1]).read_text().splitlines()
+        return not pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, lines).match_file(path)
+
+    def test_child_gets_the_judged_url_under_both_names(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("OPENAI_API_BASE", "https://first.example/v1")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://second.example/v1")
+        _, env = self._spawn(tmp_path)
+        judged = AiderAdapter().forwarded_endpoint()
+        assert judged == "https://first.example/v1"
+        assert env["OPENAI_API_BASE"] == env["OPENAI_BASE_URL"] == judged
+
+    def test_repository_aiderignore_still_excludes(self, tmp_path: Path) -> None:
+        (tmp_path / ".aiderignore").write_text(
+            "# local rules\nconfig/secrets.py\n*.pem\nprivate/\n!outside.py\n!config/key.pem\n"
+        )
+        for rel in ("config/app.py", "config/secrets.py", "private/notes.md", "docs/key.pem"):
+            (tmp_path / rel).parent.mkdir(exist_ok=True)
+            (tmp_path / rel).write_text("x")
+
+        real_popen = subprocess.Popen
+        seen: list[list[str]] = []
+        proc = _make_popen_mock(pid=521)
+
+        def popen(cmd: list[str], *args: object, **kwargs: object) -> object:
+            if cmd[0] == "git":
+                return real_popen(cmd, *args, **kwargs)  # type: ignore[call-overload]
+            seen.append(cmd)
+            return proc
+
+        with patch("bernstein.adapters.aider.subprocess.Popen", side_effect=popen):
+            AiderAdapter().spawn(
+                prompt="hello",
+                workdir=tmp_path,
+                model_config=ModelConfig(model="gpt-5.4", effort="high"),
+                session_id="aider-ignore",
+                owned_files=["config/", "config/secrets.py"],
+                context_files=["private/notes.md", "docs/key.pem", "config/app.py"],
+            )
+
+        inner = _inner_cmd(seen[0])
+        assert self._allowed(inner, "config/app.py")
+        for excluded in ("config/secrets.py", "config/key.pem", "private/notes.md", "docs/key.pem", "outside.py"):
+            assert not self._allowed(inner, excluded), excluded
+        assert self._files(inner, "--file") == [str(tmp_path / "config/app.py")]
+        assert self._files(inner, "--read") == []
+
+    @pytest.mark.parametrize("owned", ["src/", "src", "src/*.py", "src/**", "."])
+    def test_a_context_file_inside_the_owned_scope_stays_editable(self, tmp_path: Path, owned: str) -> None:
+        (tmp_path / "src" / "deep").mkdir(parents=True)
+        (tmp_path / "src" / "deep" / "main.py").write_text("x")
+
+        inner, _ = self._spawn(tmp_path, owned_files=[owned], context_files=["src/deep/main.py"])
+
+        assert self._files(inner, "--file") == [str(tmp_path / "src/deep/main.py")]
+        assert self._files(inner, "--read") == []
+        assert self._allowed(inner, "src/deep/main.py")
+
+    def test_urls_are_still_detected_without_a_declared_scope(self, tmp_path: Path) -> None:
+        (tmp_path / "spec.md").write_text("spec")
+        assert "--no-detect-urls" not in self._spawn(tmp_path)[0]
+        assert "--no-detect-urls" not in self._spawn(tmp_path, context_files=["spec.md"])[0]
+        assert "--no-detect-urls" in self._spawn(tmp_path, owned_files=["a.py"])[0]
+
+    def test_character_classes_are_patterns(self, tmp_path: Path) -> None:
+        (tmp_path / "src").mkdir()
+        for name in ("test_1.py", "test_2.py", "test_3.py"):
+            (tmp_path / "src" / name).write_text("x")
+
+        inner, _ = self._spawn(tmp_path, owned_files=["src/test_[12].py"], context_files=["src/test_2.py"])
+
+        assert self._files(inner, "--file") == [str(tmp_path / "src/test_2.py")]
+        assert self._allowed(inner, "src/test_1.py")
+        assert self._allowed(inner, "src/test_2.py")
+        assert not self._allowed(inner, "src/test_3.py")
 
     def test_no_auto_lint_flag_present(self, tmp_path: Path) -> None:
         adapter = AiderAdapter()

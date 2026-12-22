@@ -233,6 +233,33 @@ def _in_process_observer(spawner: Any, session: AgentSession) -> Callable[[], bo
     return handle.thread.is_alive if handle is not None else None
 
 
+def _forwarded_endpoint(adapter: CLIAdapter) -> str:
+    """The base URL *adapter* takes from the host environment, ``""`` if none.
+
+    Credentials written into the URL are removed, because admission records
+    and lineage keep this value.
+    """
+    reader = getattr(adapter, "forwarded_endpoint", None)
+    url = reader() if callable(reader) else ""
+    if not isinstance(url, str):
+        return ""
+    return re.sub(r"^([^/?#]*//)[^/?#]*@", r"\1", url)
+
+
+def _worktree_relative(paths: list[str], worktree: Path) -> list[str]:
+    """Rewrite absolute paths that point inside *worktree* as relative ones."""
+    root = os.path.realpath(worktree)
+    relative: list[str] = []
+    for path in paths:
+        if os.path.isabs(path) and "\0" not in path:
+            resolved = os.path.realpath(path)
+            if resolved == root or resolved.startswith(os.path.join(root, "")):
+                suffix = "/" if path.endswith("/") else ""
+                path = os.path.relpath(resolved, root) + suffix
+        relative.append(path)
+    return relative
+
+
 def _leader_pgid(pid: int | None) -> int | None:
     """Return a process group only when the spawned process leads it safely."""
     if pid is None:
@@ -5354,6 +5381,13 @@ class AgentSpawner:
         ):
             resolved_endpoint_adapter_name = "openclaw"
             resolved_endpoint_base_url = self._openclaw_host_endpoint(model_config, endpoint_base_url)
+        # An adapter may take its base URL from the host environment; the
+        # admission policy must judge that URL, not the empty role setting.
+        # A launch attempt that selects a different adapter is judged again below.
+        preflight_forwarded = ""
+        if self._runtime_bridge is None and resolved_endpoint_adapter_name != "openclaw":
+            preflight_forwarded = _forwarded_endpoint(self._adapter)
+            resolved_endpoint_base_url = preflight_forwarded or resolved_endpoint_base_url
 
         # Model-registry gate: the final model choice (router, role policy,
         # operator pin, override) is fully resolved here and no process has
@@ -5946,11 +5980,18 @@ class AgentSpawner:
                                     len(role_council.get("candidates") or ()),
                                 )
 
-                        if self._policy_hook_registry is not None or openclaw_endpoint is not None:
+                        forwarded = ""
+                        if openclaw_endpoint is None:
+                            forwarded = _forwarded_endpoint(
+                                getattr(self._in_process, "_adapter", self._adapter)
+                                if self._in_process is not None and self._backend == AgentBackend.IN_PROCESS
+                                else target_adapter
+                            )
+                        if self._policy_hook_registry is not None or openclaw_endpoint is not None or forwarded:
                             endpoint = (
                                 openclaw_endpoint
                                 if openclaw_endpoint is not None
-                                else (attempt_mcp or {}).get("base_url", "")
+                                else forwarded or (attempt_mcp or {}).get("base_url", "")
                             )
                             if not isinstance(endpoint, str):
                                 raise SpawnError("external admission cannot bind a non-string endpoint")
@@ -6177,6 +6218,15 @@ class AgentSpawner:
                                 session.endpoint_adapter_name = "openclaw"
                                 session.endpoint_model = model_config.model
                                 session.endpoint_base_url = openclaw_endpoint
+                            elif forwarded:
+                                session.endpoint_adapter_name = recording_adapter.name()
+                                session.endpoint_model = model_config.model
+                                session.endpoint_base_url = forwarded
+                            elif preflight_forwarded:
+                                # A failover left the adapter that had the URL.
+                                session.endpoint_adapter_name = recording_adapter.name()
+                                session.endpoint_model = model_config.model
+                                session.endpoint_base_url = endpoint_base_url
                             break
                         except RateLimitError as exc:
                             if _spawn_call_record is not None and isinstance(getattr(self, "_workdir", None), Path):
@@ -6629,6 +6679,19 @@ class AgentSpawner:
             adapter=resume_adapter,
             routing_path="spawner_resume",
         )
+        resume_endpoint = _forwarded_endpoint(resume_adapter)
+        if resume_endpoint:
+            self._enforce_admission_policy(
+                session_id=session_id,
+                subject=AdmissionSubject(
+                    role=role,
+                    adapter=resume_adapter.name(),
+                    model=model_config.model,
+                    endpoint=resume_endpoint,
+                    sandbox=self._admission_sandbox_tier(IsolationMode.WORKTREE),
+                    task_type=getattr(tasks[0].task_type, "value", str(tasks[0].task_type)),
+                ),
+            )
 
         meta_messages = ["This is a crash recovery session. Continue from where the previous agent left off."]
 
@@ -6695,7 +6758,7 @@ class AgentSpawner:
             # the adapter and model that actually serve this spawn.
             endpoint_adapter_name=resume_adapter.name(),
             endpoint_model=model_config.model,
-            endpoint_base_url=_policy_preview.get("base_url", ""),
+            endpoint_base_url=resume_endpoint or _policy_preview.get("base_url", ""),
             endpoint_profile_name=_policy_preview.get("endpoint", ""),
         )
 
@@ -6750,10 +6813,12 @@ class AgentSpawner:
                     "spawn() does not accept multimodal_context."
                 )
             _resume_extra["multimodal_context"] = _resume_attachments
-        _resume_pinned = pinned_context_paths(session.context_attachments)
+        # Absolute declarations inside the preserved worktree are made relative
+        # here: the worktree is renamed below, before the adapter starts.
+        _resume_pinned = _worktree_relative(pinned_context_paths(session.context_attachments), worktree_path)
         if _resume_pinned and "context_files" in _resume_params:
             _resume_extra["context_files"] = _resume_pinned
-        _resume_owned = [f for t in tasks for f in t.owned_files]
+        _resume_owned = _worktree_relative([f for t in tasks for f in t.owned_files], worktree_path)
         if _resume_owned and "owned_files" in _resume_params:
             _resume_extra["owned_files"] = _resume_owned
         # Issue #3565: a resumed agent goes straight to ``resume_adapter``

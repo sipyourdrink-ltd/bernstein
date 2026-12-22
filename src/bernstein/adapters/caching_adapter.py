@@ -96,6 +96,9 @@ class CachingAdapter(CLIAdapter):
         else:
             super().__setattr__(name, value)
 
+    def forwarded_endpoint(self) -> str:
+        return self._inner.forwarded_endpoint()
+
     def _record_cache_break(self, event: CacheBreakEvent) -> None:
         """Append a cache break event to the JSONL file and correlate across agents.
 

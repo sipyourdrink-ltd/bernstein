@@ -406,8 +406,10 @@ Plan-level `context_files` reach the workers, verifiably:
 5. An adapter whose `spawn()` accepts `context_files` or `owned_files`
    also receives them: the context files that resolved, and the owned
    files as declared. The `aider` adapter passes them as `--read` and
-   `--file`. Container, sandbox, runtime-bridge and in-process spawns do
-   not forward these lists.
+   `--file`; a context file inside the owned scope goes to `--file`. On
+   resume, an absolute path inside the preserved worktree is passed as a
+   relative one, because the worktree is renamed. Container, sandbox,
+   runtime-bridge and in-process spawns do not forward these lists.
 
 Backlog tickets declare the same field in Ticket Format v1 frontmatter;
 see [operations/task_format.md](../operations/task_format.md). Source:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -413,6 +414,65 @@ def test_adapter_gets_only_the_context_files_the_run_record_pins(tmp_path: Path,
     assert received == {"context_files": ["docs/adr.md"], "owned_files": ["src/a.py"]}
     reasons = [entry["reason_code"] for entry in session.context_attachments]
     assert reasons == ["", REASON_OUTSIDE_ROOT, REASON_OUTSIDE_ROOT, REASON_MISSING]
+
+
+@pytest.mark.parametrize("declare", ["absolute", "relative"])
+def test_resume_passes_declared_paths_that_survive_the_worktree_rename(tmp_path: Path, declare: str) -> None:
+    """The preserved worktree is renamed before the adapter starts."""
+    import subprocess
+
+    from bernstein.core.spawner import AgentSpawner
+
+    from bernstein.adapters.aider import AiderAdapter
+    from bernstein.adapters.base import SpawnResult
+
+    received: dict[str, Any] = {}
+
+    class _Recording(AiderAdapter):
+        def spawn(self, **kwargs: Any) -> SpawnResult:  # type: ignore[override]
+            received.update(kwargs)
+            return SpawnResult(pid=42, log_path=tmp_path / "agent.log")
+
+    _Recording.spawn.__signature__ = inspect.signature(AiderAdapter.spawn)  # type: ignore[attr-defined]
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+    preserved = tmp_path / ".sdd" / "worktrees" / "preserved"
+
+    def spelled(rel: str) -> str:
+        return str(preserved / rel) if declare == "absolute" else rel
+
+    task = Task(
+        id="T-1",
+        title="Resume me",
+        description="Continue the work.",
+        role="backend",
+        owned_files=[spelled("src/a.py")],
+        metadata={"context_files": [spelled("docs/adr.md")]},
+    )
+    spawner = AgentSpawner(
+        adapter=_Recording(),
+        templates_dir=tmp_path / "templates",
+        workdir=tmp_path,
+        default_model="mock-model",
+        use_worktrees=True,
+    )
+    # Created after the spawner, which sweeps stale worktrees when it starts.
+    git("worktree", "add", "-q", "-b", "agent/preserved", str(preserved))
+    (preserved / "docs").mkdir()
+    (preserved / "docs" / "adr.md").write_text("decision", encoding="utf-8")
+
+    session = spawner.spawn_for_resume([task], worktree_path=preserved, changed_files=[])
+
+    workdir = received["workdir"]
+    assert workdir != preserved and not preserved.exists()
+    assert received["context_files"] == ["docs/adr.md"]
+    assert received["owned_files"] == ["src/a.py"]
+    assert (workdir / received["context_files"][0]).read_text(encoding="utf-8") == "decision"
+    assert session.context_attachments[0]["reason_code"] == ""
 
 
 # ---------------------------------------------------------------------------
