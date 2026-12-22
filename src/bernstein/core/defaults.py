@@ -613,6 +613,8 @@ class JanitorDefaults:
     run_retention_count: int = 20  # keep last 20 runs; older are pruned
     # Per-run WAL file retention under .sdd/runtime/wal/
     wal_retention_count: int = 50  # keep last 50 WAL files per run
+    # Per-session log directories under .sdd/runtime/agent_logs/
+    agent_log_retention_count: int = 200  # keep the last 200 sessions
 
     # Rotation thresholds for append-only JSONL files (bytes).
     bridge_lineage_rotate_bytes: int = 10 * 1024 * 1024  # 10 MiB

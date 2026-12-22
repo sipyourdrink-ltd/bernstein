@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING
 from bernstein.core.git.git_basic import run_git
 from bernstein.core.git.git_ops import branch_delete, worktree_add, worktree_list, worktree_remove
 from bernstein.core.git.git_pr import _MERGE_DENY_EXACT, _MERGE_DENY_PREFIXES
-from bernstein.core.git.salvage import SalvageResult, salvage_worktree
+from bernstein.core.git.salvage import SalvageResult, preserve_runner_logs, salvage_worktree
 from bernstein.core.git.worktree_isolation import validate_worktree_isolation
 from bernstein.core.persistence.file_locks import cross_process_lock
 from bernstein.core.platform_compat import IS_WINDOWS, process_alive, robust_rmtree
@@ -1080,8 +1080,8 @@ class WorktreeManager:
         repo_root: Absolute path to the repository root.
         setup_config: Optional environment setup applied after each worktree is
             created (symlinks, file copies, setup command).
-        salvage_on_cleanup: Attempt to preserve uncommitted work and
-            unmerged commits during cleanup. Defaults to True.
+        salvage_on_cleanup: Attempt to preserve runner logs, uncommitted
+            work and unmerged commits during cleanup. Defaults to True.
         salvage_push: Let cleanup attempt to push a salvaged branch.
             Defaults to True and applies when cleanup salvages work.
     """
@@ -1365,8 +1365,9 @@ class WorktreeManager:
         Best-effort: logs warnings for individual failures but does not raise.
         Safe to call even if the worktree was never created or already cleaned.
 
-        Before the destructive ``git worktree remove --force`` call, any
-        uncommitted work in the worktree is salvaged via
+        Before the destructive ``git worktree remove --force`` call, the
+        session's runner logs are copied to ``.sdd/runtime/agent_logs/<id>/``
+        and any uncommitted work in the worktree is salvaged via
         :func:`~bernstein.core.git.salvage.salvage_worktree` so the diff is
         recoverable post-cleanup. The salvage step is purely
         best-effort: on failure the original cleanup proceeds as before.
@@ -1385,8 +1386,18 @@ class WorktreeManager:
         worktree_path = self._base_dir / session_id
         branch_name = f"agent/{session_id}"
 
-        # 0. Salvage uncommitted work BEFORE anything destructive happens.
+        # 0. Keep the runner logs and salvage uncommitted work BEFORE anything
+        #    destructive happens. The logs are copied here, not only by the
+        #    callers, so that no path to cleanup can forget them.
         if self._salvage_on_cleanup and worktree_path.exists():
+            try:
+                preserve_runner_logs(self.repo_root, worktree_path, session_id)
+            except Exception as exc:
+                logger.warning(
+                    "Keeping the runner logs crashed for %s (continuing cleanup): %s",
+                    session_id,
+                    exc,
+                )
             try:
                 self._last_salvage = salvage_worktree(
                     self.repo_root,

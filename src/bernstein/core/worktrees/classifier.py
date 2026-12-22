@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from bernstein.core.git.salvage import preserve_runner_logs
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -630,6 +632,8 @@ def reap_worktree(
 ) -> bool:
     """Delete the worktree directory and prune git state.
 
+    The session's runner logs are copied to ``.sdd/runtime/agent_logs/`` first.
+
     The caller MUST hold the GC lock at :data:`GC_LOCK_RELPATH`. This
     function never acquires the lock on its own - leave that decision to
     the CLI / TUI driver so a batch reap takes the lock once.
@@ -653,6 +657,7 @@ def reap_worktree(
         logger.info("reap (dry-run): would remove %s", target)
         return True
 
+    preserve_runner_logs(repo_root, target, worktree.session_id)
     try:
         shutil.rmtree(target)
     except FileNotFoundError:

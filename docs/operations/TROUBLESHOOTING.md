@@ -394,6 +394,7 @@ grep mcp_servers bernstein.yaml           # project-level overrides
 ```bash
 grep -i "timeout" .sdd/runtime/<session>.log
 ```
+Once the agent's worktree has been removed, its log is in `.sdd/runtime/agent_logs/<session>/`.
 
 **Resolution:**
 - Increase `timeout_seconds` per-agent or in the orchestrator config.
