@@ -33,6 +33,7 @@ import os
 import re
 import sys
 import tomllib
+import zipfile
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Final
@@ -351,6 +352,32 @@ def _restore_replaced(replaced: dict[Path, str | None]) -> None:
         print(f"restored {label}", file=sys.stderr)
 
 
+def build_portable_zip(output: Path) -> None:
+    """Package only reviewed portable assets, independent of checkout metadata."""
+    if discover_skills() != ["bernstein-run"]:
+        raise ValueError("Review the portable package file list for the changed skill set")
+    assets = (
+        "LICENSE",
+        "mcp.json",
+        "plugin.json",
+        "skills/bernstein-run/SKILL.md",
+        "skills/bernstein-run/references/worked-examples.md",
+    )
+    payload = {}
+    for name in assets:
+        source = REPO / name
+        if source.resolve() != source or not source.is_file():
+            raise ValueError(f"Expected a regular package file: {name}")
+        payload[name] = source.read_text(encoding="utf-8").encode("utf-8")
+
+    with zipfile.ZipFile(output, "x") as archive:
+        for name, content in payload.items():
+            entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            entry.create_system = 3
+            entry.external_attr = 0o100644 << 16
+            archive.writestr(entry, content)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -358,7 +385,10 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exit 1 when a manifest differs from its regenerated form.",
     )
+    parser.add_argument("--portable-zip", type=Path, help="With --check, create a new portable plugin ZIP.")
     args = parser.parse_args(argv)
+    if args.portable_zip and not args.check:
+        parser.error("--portable-zip requires --check")
 
     version = pyproject_version()
     try:
@@ -436,6 +466,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check:
         print(f"distribution manifests in sync (version {version})")
+    if args.portable_zip:
+        try:
+            build_portable_zip(args.portable_zip)
+        except (OSError, ValueError) as exc:
+            print(f"Cannot build portable plugin: {exc}", file=sys.stderr)
+            return 1
     print(f"signed-image provenance OK: {provenance.image_ref}")
     return 0
 

@@ -257,6 +257,10 @@ nav:
           - ServiceNow: trackers/servicenow.md
           - OData (system of record): operations/odata.md
           - Webhooks: trackers/webhooks.md
+      - Editors and assistants:
+          - Packages and setup: integrations/distribution.md
+          - Host verification: integrations/agent-plugin-verification.md
+          - Installation evidence: integrations/host-evidence.md
       - Git hosting & CI:
           - GitHub Action: integrations/github-action.md
           - GitHub App: integrations/github-app-setup.md

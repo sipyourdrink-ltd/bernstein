@@ -6,6 +6,8 @@ This page tracks the consumer checks in
 [#8367](https://github.com/sipyourdrink-ltd/bernstein/issues/8367), separately
 from Bernstein passing MCP configuration to its own workers.
 
+See the [distribution inventory and portable build steps](distribution.md) for package sources and host routes.
+
 ## Choose the interface
 
 | Interface | What it provides | What it requires |
@@ -78,6 +80,8 @@ the deliverable and acceptance result, then interpret the receipt within
 its recorded scope. Embedded-key signature checks establish internal
 consistency, not independent producer identity; HMAC checks need the
 corresponding trusted key. Keep missing evidence explicit.
+
+See the [16 December native checks](host-evidence.md) for subsequent Codex and VS Code results.
 
 ## Evidence at the inspected revision
 

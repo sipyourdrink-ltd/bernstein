@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 import tomllib
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -590,3 +591,40 @@ def test_stdlib_schema_evaluator_agrees_with_jsonschema() -> None:
             f"evaluator disagreement on {schema_file} for {document!r}: "
             f"jsonschema valid={reference_valid}, stdlib errors={stdlib_errors}"
         )
+
+
+def test_portable_zip_is_reproducible_and_scoped(tmp_path: Path) -> None:
+    gen = _load_gen_module()
+    first, second = tmp_path / "first.zip", tmp_path / "second.zip"
+    for output in (first, second):
+        assert gen.main(["--check", "--portable-zip", str(output)]) == 0
+    assert first.read_bytes() == second.read_bytes()
+    with zipfile.ZipFile(first) as package:
+        assert package.namelist() == [
+            "LICENSE",
+            "mcp.json",
+            "plugin.json",
+            "skills/bernstein-run/SKILL.md",
+            "skills/bernstein-run/references/worked-examples.md",
+        ]
+        for name in package.namelist():
+            assert package.read(name) == (_REPO / name).read_text(encoding="utf-8").encode()
+    assert gen.main(["--check", "--portable-zip", str(first)]) == 1
+    assert first.read_bytes() == second.read_bytes()
+
+
+def test_portable_zip_requires_check_mode(tmp_path: Path) -> None:
+    output = tmp_path / "plugin.zip"
+    with pytest.raises(SystemExit) as exc:
+        _load_gen_module().main(["--portable-zip", str(output)])
+    assert exc.value.code == 2
+    assert not output.exists()
+
+
+def test_portable_zip_rejects_unreviewed_skill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gen = _load_gen_module()
+    monkeypatch.setattr(gen, "discover_skills", lambda: ["bernstein-run", "other"])
+    output = tmp_path / "plugin.zip"
+    with pytest.raises(ValueError, match="skill set"):
+        gen.build_portable_zip(output)
+    assert not output.exists()

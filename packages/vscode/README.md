@@ -44,20 +44,38 @@ active and can appear again after the flag clears and becomes active again.
 
 ## Requirements
 
-- VS Code 1.100+ (or compatible forks: Cursor, VSCodium)
+- VS Code 1.100+ per the manifest. Check other editors independently.
 - Bernstein running locally - install from [github.com/sipyourdrink-ltd/bernstein](https://github.com/sipyourdrink-ltd/bernstein)
 
 ## Quick Start
 
-1. Install the extension from the VS Code Marketplace (or Open VSX)
-2. Start the orchestrator: run `bernstein run` in your project directory
-3. The extension auto-connects to `localhost:8052` and starts streaming updates
-4. Click the Bernstein icon in the activity bar to see agents, tasks, and the dashboard
+Install from [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=alex-chernysh.bernstein)
+or [Open VSX](https://open-vsx.org/extension/alex-chernysh/bernstein).
+To install the tested Marketplace version from a terminal, run
+
+```sh
+code --install-extension alex-chernysh.bernstein@0.2.1
+code --list-extensions --show-versions
+```
+
+Open the Bernstein sidebar with an approved coordinator already running.
+Use **Bernstein: Refresh** to read its dashboard. For evaluation, use an
+isolated profile, synthetic data and a coordinator that rejects writes.
+The extension can start a terminal and issue task and agent commands.
+Leave these controls unused unless separately authorized.
 
 ## Privacy
 
-The extension only communicates with your local Bernstein server. No telemetry, no external network calls.
+The extension connects to `bernstein.apiUrl` (default `http://127.0.0.1:8052`).
+The configured server receives requests and any configured bearer token.
+Check the destination before use. Keep tokens out of shared settings.
+Task details, costs and agent output may appear in the editor.
+
+Run `code --uninstall-extension alex-chernysh.bernstein` and restart.
+Remove any `bernstein.*` settings you added for testing. Uninstalling the
+extension does not stop an orchestrator or remove its records.
 
 ## License
 
-Apache-2.0
+The manifest declares Apache-2.0 and the bundled LICENSE contains MIT
+terms. Maintainer clarification is pending before the next distribution.
