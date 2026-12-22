@@ -12,6 +12,7 @@ terminal outcome per reaped agent (success/failure from the exit code) and
 
 from __future__ import annotations
 
+import subprocess
 from typing import TYPE_CHECKING
 from unittest import mock
 
@@ -112,6 +113,74 @@ class TestReapEnqueuesTerminalOutcome:
             ("task-5", True, "worker reaped agent process (exit status unavailable)", ("agent/sess-5", "def456"))
         ]
 
+    @pytest.mark.parametrize(("code", "ok"), [(0, True), (3, False), (-9, False)])
+    def test_child_reaped_by_another_thread_reports_its_real_exit_code(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, ok: bool
+    ) -> None:
+        """The adapter's watcher may reap first; its Popen still holds the code."""
+        loop = _make_loop(tmp_path)
+        loop._active_tasks = {"task-6": 666}
+        loop._task_procs["task-6"] = mock.MagicMock(returncode=code, poll=lambda: code)
+        monkeypatch.setattr(worker_cmd.os, "waitpid", mock.MagicMock(side_effect=ChildProcessError))
+        monkeypatch.setattr(loop, "_push_agent_work", lambda tid: ("agent/sess-6", "f00"))
+
+        assert loop._reap_finished() is True
+        assert loop._pending_reports == [
+            ("task-6", ok, f"agent exited with code {code}", ("agent/sess-6", "f00") if ok else None)
+        ]
+        assert loop._task_procs == {}
+
+    def test_child_being_reaped_right_now_waits_for_the_next_pass(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        loop = _make_loop(tmp_path)
+        loop._active_tasks = {"task-7": 777}
+        loop._task_procs["task-7"] = mock.MagicMock(returncode=None, poll=lambda: None)
+        monkeypatch.setattr(worker_cmd.os, "waitpid", mock.MagicMock(side_effect=ChildProcessError))
+
+        assert loop._reap_finished() is False
+        assert loop._active_tasks == {"task-7": 777}
+        assert loop._pending_reports == []
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class TestPushAgentWork:
+    """Delivery needs commits on the agent branch, not just a clean exit."""
+
+    @pytest.fixture
+    def loop(self, tmp_path: Path) -> WorkerLoop:
+        origin = tmp_path / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        _git(repo, "config", "user.email", "worker@example.invalid")
+        _git(repo, "config", "user.name", "worker")
+        _git(repo, "config", "commit.gpgsign", "false")
+        _git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+        _git(repo, "remote", "add", "origin", str(origin))
+        _git(repo, "branch", "agent/sess-8")
+        loop = _make_loop(repo)
+        loop._task_sessions["task-8"] = "sess-8"
+        return loop
+
+    def test_branch_without_new_commits_is_not_delivered(self, loop: WorkerLoop) -> None:
+        assert loop._push_agent_work("task-8") is None
+        assert _git(loop._workdir, "ls-remote", "origin") == ""
+        assert loop._nothing_to_deliver == {"task-8"}
+
+    def test_branch_with_a_commit_is_pushed(self, loop: WorkerLoop) -> None:
+        repo = loop._workdir
+        tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        sha = _git(repo, "commit-tree", tree, "-p", "HEAD", "-m", "agent work")
+        _git(repo, "branch", "-f", "agent/sess-8", sha)
+
+        assert loop._push_agent_work("task-8") == ("agent/sess-8", sha)
+        assert _git(repo, "ls-remote", "origin", "refs/heads/agent/sess-8").startswith(sha)
+
 
 class TestReportFinished:
     def test_drains_queue_to_complete_and_fail(self, tmp_path: Path) -> None:
@@ -142,6 +211,45 @@ class TestReportFinished:
 
         posted = client.post.call_args_list[0].kwargs.get("json")
         assert posted == {"result_summary": "done locally"}
+
+    @pytest.mark.parametrize("status", ["done", "closed", "pending_approval"])
+    def test_missing_commits_do_not_overwrite_the_agents_own_completion(self, tmp_path: Path, status: str) -> None:
+        """A review task ends without commits; its agent already completed it."""
+        loop = _make_loop(tmp_path)
+        loop._nothing_to_deliver = {"t-review"}
+        loop._pending_reports = [("t-review", False, "no new commits", None)]
+        client = mock.MagicMock()
+        client.get.return_value.json.return_value = {"status": status}
+
+        loop._report_finished(client)
+
+        assert client.get.call_args.args[0] == "http://central:8052/tasks/t-review"
+        client.post.assert_not_called()
+        assert loop._nothing_to_deliver == set()
+
+    def test_missing_commits_fail_a_task_nobody_completed(self, tmp_path: Path) -> None:
+        loop = _make_loop(tmp_path)
+        loop._nothing_to_deliver = {"t-idle"}
+        loop._pending_reports = [("t-idle", False, "no new commits", None)]
+        client = mock.MagicMock()
+        client.get.return_value.json.return_value = {"status": "claimed"}
+
+        loop._report_finished(client)
+
+        (call,) = client.post.call_args_list
+        assert call.args[0] == "http://central:8052/tasks/t-idle/fail"
+
+    def test_unpushed_commits_fail_the_task_without_asking_the_server(self, tmp_path: Path) -> None:
+        """Commits that never left the node are lost work, whoever reported the task done."""
+        loop = _make_loop(tmp_path)
+        loop._pending_reports = [("t-lost", False, "agent branch not pushed", None)]
+        client = mock.MagicMock()
+
+        loop._report_finished(client)
+
+        client.get.assert_not_called()
+        (call,) = client.post.call_args_list
+        assert call.args[0] == "http://central:8052/tasks/t-lost/fail"
 
     def test_noop_when_queue_empty(self, tmp_path: Path) -> None:
         loop = _make_loop(tmp_path)
