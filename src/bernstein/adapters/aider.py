@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -32,27 +33,36 @@ _MODEL_MAP: dict[str, str] = {
 def _declared_files(workdir: Path, declared: list[str]) -> list[str]:
     """Entries of *declared* that name an existing file inside *workdir*, outside ``.git``.
 
-    Globs, absolute paths, option-like names and unprintable characters are
-    left out. So is a missing file: aider would create it empty even when the
-    model writes nothing.
+    Globs, anchored paths, ``..`` parts, option-like names, unprintable
+    characters and hard-linked files are left out. So is a missing file: aider
+    would create it empty even when the model writes nothing. The file can
+    change before aider opens it: this is a filter for mistakes in a task, not
+    a security boundary.
     """
     root = workdir.resolve()
     files: list[str] = []
     for name in dict.fromkeys(declared):
+        posix, windows = PurePosixPath(name), PureWindowsPath(name)
         if (
             not name.isprintable()
-            or name.startswith(("-", "/"))
+            or name.startswith("-")
             or name.endswith(("/", "/."))
             or any(c in name for c in "*?[")
+            or posix.anchor
+            or windows.anchor
+            or ".." in windows.parts  # splits on both separators
         ):
             continue
         try:
-            target = (root / name).resolve(strict=True)
+            target = (root / name).resolve()
+            links = target.stat().st_nlink
         except (OSError, RuntimeError):  # missing, too long or a symlink loop
             continue
         # Lower-cased: the filesystem may be case-insensitive.
+        # A second hard link may sit outside the worktree or inside ``.git``.
         if (
             target.is_file()
+            and links <= 1
             and target.is_relative_to(root)
             and ".git" not in (part.lower() for part in target.relative_to(root).parts)
         ):

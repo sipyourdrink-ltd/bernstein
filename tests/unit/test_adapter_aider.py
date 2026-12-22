@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from typing import TYPE_CHECKING, Any
@@ -478,48 +479,64 @@ class TestDeclaredFiles:
         # A missing file is aider's to create, if the model writes it.
         assert not (tmp_path / "new").exists()
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="creates names and files Windows cannot")
     def test_everything_else_leaves_the_command_line_unchanged(self, tmp_path: Path) -> None:
         workdir = tmp_path / "wt"
-        (workdir / ".git").mkdir(parents=True)
-        (workdir / ".git" / "config").write_text("")
-        (workdir / "src").mkdir()
-        (workdir / "real.py").write_text("")
-        (workdir / "dangling.py").symlink_to(workdir / "gone.py")
-        (tmp_path / "outside.py").write_text("")
-        (workdir / "out.py").symlink_to(tmp_path / "outside.py")
-        (workdir / "out_dir").symlink_to(tmp_path)
-        (workdir / "git_link").symlink_to(workdir / ".git" / "config")
-        (workdir / "loop").symlink_to(workdir / "loop")
-        declared = [
-            "",
-            ".",
-            "src",
-            "src/",
-            "src/.",
-            "real.py/",
-            "real.py/.",
-            "missing.py",
-            "missing/../real.py",
-            "dangling.py",
-            ".git/config/x",
-            "out.py/x",
-            "new_dir/",
-            "*.py",
+        workdir.mkdir()
+        # Every name below that can exist does, so only its own rule rejects it.
+        existing = [
+            "real.py",
+            "sub/real.py",
+            "-a.py",
+            "--model=x",
+            "a*.py",
             "a?.py",
             "a[1].py",
             "a\n.py",
             "a\u2028.py",
-            "a\x00.py",
-            "-a.py",
-            "--model=x",
-            str(workdir / "abs.py"),
-            "../outside.py",
-            "out.py",
-            "out_dir/new.py",
+            "C:a.py",
+            "C:\\repo\\a.py",
+            "\\a.py",
+            "sub\\..\\real.py",
             ".git/config",
             ".GIT/config",
+            ".git/linked",
+        ]
+        for name in existing:
+            (workdir / name).parent.mkdir(exist_ok=True)
+            (workdir / name).write_text("")
+        (tmp_path / "outside.py").write_text("")
+        (tmp_path / "linked.py").write_text("")
+        os.link(tmp_path / "linked.py", workdir / "hard.py")
+        os.link(workdir / ".git" / "linked", workdir / "hard_git.py")
+        (workdir / "out.py").symlink_to(tmp_path / "outside.py")
+        (workdir / "out_dir").symlink_to(tmp_path)
+        (workdir / "git_link").symlink_to(workdir / ".git" / "config")
+        (workdir / "dangling.py").symlink_to(workdir / "gone.py")
+        (workdir / "loop").symlink_to(workdir / "loop")
+        os.mkfifo(workdir / "pipe")
+        declared = [
+            *existing[2:],
+            "",
+            ".",
+            "sub",
+            "sub/",
+            "real.py/",
+            "real.py/.",
+            "sub/../real.py",
+            "real.py/../real.py",
+            "missing.py",
+            "a\x00.py",
+            str(workdir / "real.py"),
+            "../outside.py",
+            "hard.py",
+            "hard_git.py",
+            "out.py",
+            "out_dir/outside.py",
             "git_link",
+            "dangling.py",
             "loop",
+            "pipe",
             "x" * 5000,
         ]
         assert self._argv(workdir, owned_files=declared) == self._argv(workdir)

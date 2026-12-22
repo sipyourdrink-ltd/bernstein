@@ -197,3 +197,30 @@ def test_each_spawn_and_resume_receives_only_its_own_tasks_declared_files(repo: 
         preserved = _agent_worktree(spawner._worktree_mgr, "backend-aaa")
         spawner.spawn_for_resume([first], worktree_path=preserved, changed_files=[])
         assert spawn.call_args.kwargs["owned_files"] == ["a.py"]
+
+
+def test_a_positional_only_owned_files_parameter_is_not_passed_by_keyword(repo: Path) -> None:
+    received: list[dict[str, object]] = []
+
+    def spawn(self: AiderAdapter, owned_files: object = None, /, **kwargs: object) -> SpawnResult:
+        received.append(kwargs)
+        return SpawnResult(pid=42, proc=None, log_path=None)
+
+    spawner = AgentSpawner(
+        adapter=AiderAdapter(),
+        templates_dir=repo.parent / "templates",
+        workdir=repo,
+        default_model="m",
+        enable_caching=False,
+    )
+    task = _make_task()
+    task.owned_files = ["a.py"]
+    with patch.object(AiderAdapter, "spawn", spawn):
+        spawner.spawn_for_tasks([task])
+        first_spawns = len(received)
+        assert spawner._worktree_mgr is not None
+        preserved = _agent_worktree(spawner._worktree_mgr, "backend-aaa")
+        spawner.spawn_for_resume([task], worktree_path=preserved, changed_files=[])
+
+    assert 0 < first_spawns < len(received)  # both paths reached the adapter
+    assert all("owned_files" not in kwargs for kwargs in received)

@@ -480,3 +480,39 @@ def test_spawn_relays_owned_files_only_to_an_inner_adapter_that_accepts_them(tmp
         )
     assert _Inner.received == [["a.py"]]
     assert "owned_files" not in plain.spawn.call_args.kwargs
+
+
+def test_cache_answers_only_a_call_that_hands_the_inner_adapter_no_declared_files(tmp_path: Path) -> None:
+    class _Takes(_SchemaFixture):
+        def spawn(self, *, owned_files: list[str] | None = None, **kwargs: Any) -> SpawnResult:
+            return SpawnResult(pid=1, log_path=tmp_path / "a.log")
+
+    class _PositionalOnly(_SchemaFixture):
+        def spawn(self, owned_files: list[str] | None = None, /, **kwargs: Any) -> SpawnResult:
+            assert "owned_files" not in kwargs
+            return SpawnResult(pid=2, log_path=tmp_path / "b.log")
+
+    def spawn(inner: CLIAdapter, owned_files: list[str] | None) -> int:
+        wrapper = CachingAdapter(inner, tmp_path)
+        cache = _response_cache(wrapper)
+        cache.store(cache.task_key(inner.name(), "task", "task"), "done", verified=True)
+        return wrapper.spawn(
+            prompt="task",
+            workdir=tmp_path,
+            model_config=_model_config("sonnet"),
+            session_id="s1",
+            owned_files=owned_files,
+        ).pid
+
+    assert spawn(_Takes(), ["a.py"]) == 1
+    assert spawn(_Takes(), None) == 0
+    assert spawn(_PositionalOnly(), ["a.py"]) == 0
+    # A cache miss must not pass the keyword to a positional-only parameter.
+    result = CachingAdapter(_PositionalOnly(), tmp_path).spawn(
+        prompt="another task",
+        workdir=tmp_path,
+        model_config=_model_config("sonnet"),
+        session_id="s2",
+        owned_files=["a.py"],
+    )
+    assert result.pid == 2

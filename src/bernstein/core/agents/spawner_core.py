@@ -29,6 +29,7 @@ from bernstein.adapters.base import (
     RateLimitError,
     SpawnError,
     SpawnResult,
+    accepts_keyword,
 )
 from bernstein.adapters.openclaw import API_KEY_ENV as OPENCLAW_API_KEY_ENV
 from bernstein.adapters.openclaw import resolve_openclaw_route
@@ -6137,7 +6138,7 @@ class AgentSpawner:
                                             "adapter (claude, gemini) or drop the attachments."
                                         )
                                     _extra_spawn_kwargs["multimodal_context"] = _attachments.context
-                                if "owned_files" in _spawn_params:
+                                if accepts_keyword(_spawn_params, "owned_files"):
                                     _extra_spawn_kwargs["owned_files"] = [f for t in tasks for f in t.owned_files]
                                 # Cacheable prefix extraction is deferred to adapters
                                 # that support provider-specific caching.
@@ -6736,7 +6737,7 @@ class AgentSpawner:
             _resume_extra["task_title"] = tasks[0].title
         if "task_titles" in _resume_params:
             _resume_extra["task_titles"] = [t.title for t in tasks]
-        if "owned_files" in _resume_params:
+        if accepts_keyword(_resume_params, "owned_files"):
             _resume_extra["owned_files"] = [f for t in tasks for f in t.owned_files]
         if _resume_attachments is not None:
             if "multimodal_context" not in _resume_params:

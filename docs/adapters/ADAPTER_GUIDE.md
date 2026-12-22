@@ -210,7 +210,7 @@ pipx install aider-chat
 - Larger repo map (`--map-tokens 2048`) for better codebase navigation
 - No auto-lint (orchestrator handles linting)
 - Multi-provider: works with Anthropic, OpenAI, and Azure models
-- A task's `owned_files` are passed as `--file`, so aider edits them without asking. Only relative paths to existing files inside the worktree and outside `.git` are passed. Globs, directories and files that do not exist yet are not passed
+- A task's `owned_files` are passed as `--file`, so aider edits them without asking. Only relative paths to existing files inside the worktree and outside `.git` are passed. Globs, directories, hard-linked files and files that do not exist yet are not passed. Container, sandbox, runtime-bridge and in-process launches do not forward the files
 - For an OpenAI-compatible gateway, set `openai-api-base:` in `~/.aider.conf.yml` and name a provider-prefixed model such as `openai/<name>`
 
 **Model mapping:**
