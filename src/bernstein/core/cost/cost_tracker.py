@@ -1099,7 +1099,7 @@ class CostTracker:
         """
         with self._lock:
             # Hard cap (issue #1320) trips independently of the soft cap.
-            if self.hard_budget_usd > 0 and self._spent_usd >= self.hard_budget_usd:
+            if self.hard_cap_reached:
                 return False
             if quota_envelope is not None:
                 env_cfg = self.envelopes.get(quota_envelope)
@@ -1251,7 +1251,7 @@ class CostTracker:
         # Hard cap kill-switch (issue #1320). When the hard cap is hit we
         # always advertise ``should_stop=True`` so the orchestrator stops
         # spawning, even when the soft budget is unlimited or unset.
-        hard_trip = self.hard_budget_usd > 0 and self._spent_usd >= self.hard_budget_usd
+        hard_trip = self.hard_cap_reached
 
         if self.budget_usd <= 0:
             return BudgetStatus(
@@ -1280,6 +1280,16 @@ class CostTracker:
     def spent_usd(self) -> float:
         """Total USD spent so far."""
         return self._spent_usd
+
+    @property
+    def hard_cap_reached(self) -> bool:
+        """Whether spend has reached the hard cap; ``False`` when none is set."""
+        return self.hard_budget_usd > 0 and self._spent_usd >= self.hard_budget_usd
+
+    @property
+    def stop_cap_usd(self) -> float:
+        """The cap that stops the run: the hard cap once reached, else the soft budget."""
+        return self.hard_budget_usd if self.hard_cap_reached else self.budget_usd
 
     @property
     def usages(self) -> list[TokenUsage]:

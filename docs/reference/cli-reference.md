@@ -112,6 +112,7 @@ The full flag list is large (see `bernstein run --help` and `cli/run_bootstrap.p
 | `PLAN_FILE` | none | A YAML plan to execute. Optional. |
 | `--budget USD` | 0.0 | Cost cap. 0 = unlimited. |
 | `--max-cost-usd N` | unset | Hard cap on cumulative routed model spend; aborts the run when crossed. Sets `BERNSTEIN_MAX_COST_USD`. |
+| `--hard-budget USD` | unset | Kill switch: at this spend no new agent starts and live agents are shut down. Works without `--budget`. Sets `BERNSTEIN_HARD_BUDGET_USD`. |
 | `--cli` | auto | Force agent: any registered adapter name (see `bernstein adapters list`) or `auto`. |
 | `--model` | none | Force a specific model. |
 | `--auto-approve` | off | Skip the interactive plan-approval gate. |
