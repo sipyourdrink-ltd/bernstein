@@ -17,6 +17,8 @@ import shutil
 import subprocess
 from typing import TYPE_CHECKING
 
+from bernstein.core.git.salvage import preserve_runner_logs
+
 if TYPE_CHECKING:
     import threading
     from pathlib import Path
@@ -58,11 +60,13 @@ def cleanup_artifact_workspace(
     Best-effort and safe to call for sessions that never had one - the
     function is a no-op in that case. There is nothing to merge or salvage:
     the session's durable output is its signed lineage receipt, not the
-    scratch directory.
+    scratch directory. Only the runner logs are copied out first.
     """
     workspace = artifact_workdirs.pop(session_id, None)
     if workspace is None:
         return
+    # The path is <repo root>/.sdd/workspaces/<session id>.
+    preserve_runner_logs(workspace.parents[2], workspace, session_id)
     try:
         shutil.rmtree(workspace)
     except FileNotFoundError:
@@ -139,6 +143,7 @@ def cleanup_worktree(
         if worktree_path is not None and worktree_path.exists():
             import shutil
 
+            preserve_runner_logs(worktree_root, worktree_path, session_id)
             try:
                 shutil.rmtree(worktree_path)
             except OSError as exc:
@@ -206,6 +211,7 @@ def prune_orphan_worktrees(
             for entry in workspaces_dir.iterdir():
                 if entry.is_dir() and entry.name not in active_session_ids:
                     logger.info("Removing orphan artifact workspace: %s", entry.name)
+                    preserve_runner_logs(mgr.repo_root, entry, entry.name)
                     try:
                         shutil.rmtree(entry)
                     except OSError as exc:
