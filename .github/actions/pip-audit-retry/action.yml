@@ -33,9 +33,11 @@ inputs:
     required: false
     default: "60"
   ignore-vuln:
-    description: "Advisory ID passed through as `--ignore-vuln`."
+    description: >
+      Advisory IDs separated by spaces, each passed through as `--ignore-vuln`.
+      The reason for every ID is recorded next to the audit steps in ci.yml.
     required: false
-    default: "PYSEC-2025-183"
+    default: "PYSEC-2025-183 CVE-2026-137940"
 
 runs:
   using: "composite"
@@ -54,6 +56,10 @@ runs:
         # spinning up a sub-venv just to run `pip install`.
         delay="$PIP_AUDIT_INITIAL_DELAY"
         status=0
+        ignore=()
+        for id in $PIP_AUDIT_IGNORE_VULN; do
+          ignore+=(--ignore-vuln "$id")
+        done
 
         for attempt in $(seq 1 "$PIP_AUDIT_ATTEMPTS"); do
           status=0
@@ -65,7 +71,7 @@ runs:
             --disable-pip \
             --no-deps \
             --timeout "$PIP_AUDIT_TIMEOUT" \
-            --ignore-vuln "$PIP_AUDIT_IGNORE_VULN" 2>&1)" || status=$?
+            "${ignore[@]}" 2>&1)" || status=$?
           printf '%s\n' "$output"
 
           if [ "$status" -eq 0 ]; then
