@@ -210,6 +210,8 @@ pipx install aider-chat
 - Larger repo map (`--map-tokens 2048`) for better codebase navigation
 - No auto-lint (orchestrator handles linting)
 - Multi-provider: works with Anthropic, OpenAI, and Azure models
+- A task's `owned_files` are passed as `--file` and its `context_files` as `--read`. When `owned_files` is set, an ignore file limits the chat and the repo map to that set
+- URLs in the task prompt are not fetched (`--no-detect-urls`)
 
 **Model mapping:**
 | Short name | Aider model ID |
@@ -220,7 +222,7 @@ pipx install aider-chat
 | `gpt-5` | `openai/gpt-5` |
 | `gpt-5-mini` | `openai/gpt-5-mini` |
 
-**Env vars:** `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AZURE_OPENAI_API_KEY` (at least one).
+**Env vars:** `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AZURE_OPENAI_API_KEY` (at least one). `OPENAI_API_BASE` or `OPENAI_BASE_URL` points aider at an OpenAI-compatible endpoint; a model name without a provider prefix is then sent as `openai/<model>`.
 
 **Best for:** Focused file-editing tasks. Particularly good when you want per-change commits in the worktree history.
 

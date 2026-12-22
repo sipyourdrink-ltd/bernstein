@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
+import itertools
 import subprocess
 import sys
-from typing import TYPE_CHECKING
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 from bernstein.core.models import ModelConfig
 
 from bernstein.adapters.aider import AiderAdapter
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -165,6 +163,49 @@ class TestAiderAdapterSpawn:
         inner = _inner_cmd(popen.call_args.args[0])
         assert "--map-tokens" in inner
         assert inner[inner.index("--map-tokens") + 1] == "2048"
+
+    def _spawn(self, workdir: Path, model: str = "gpt-5.4", **kwargs: object) -> tuple[list[str], dict[str, str]]:
+        with patch("bernstein.adapters.aider.subprocess.Popen", return_value=_make_popen_mock(pid=520)) as popen:
+            AiderAdapter().spawn(
+                prompt="hello",
+                workdir=workdir,
+                model_config=ModelConfig(model=model, effort="high"),
+                session_id="aider-files",
+                **kwargs,  # type: ignore[arg-type]
+            )
+        return _inner_cmd(popen.call_args.args[0]), popen.call_args.kwargs["env"]
+
+    def test_bare_model_goes_to_a_configured_gateway(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """litellm rejects a bare name; with a custom base it is an OpenAI-compatible route."""
+        monkeypatch.setenv("OPENAI_API_BASE", "http://gateway:20128/v1")
+        inner, env = self._spawn(tmp_path, model="fleet-coder")
+        assert inner[inner.index("--model") + 1] == "openai/fleet-coder"
+        assert env["OPENAI_API_BASE"] == "http://gateway:20128/v1"
+
+    def test_bare_model_is_untouched_without_a_gateway(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        inner, _ = self._spawn(tmp_path, model="fleet-coder")
+        assert inner[inner.index("--model") + 1] == "fleet-coder"
+
+    def test_declared_files_limit_what_aider_can_open(self, tmp_path: Path) -> None:
+        (tmp_path / "docs").mkdir()
+        (tmp_path / "docs" / "spec.md").write_text("spec")
+        inner, _ = self._spawn(
+            tmp_path,
+            owned_files=["src/new [1].py", "src/new [1].py"],
+            context_files=["docs/spec.md", "docs/missing.md", "src/new [1].py"],
+        )
+        pairs = list(itertools.pairwise(inner))
+        assert [v for k, v in pairs if k == "--file"] == [str(tmp_path / "src/new [1].py")]
+        assert [v for k, v in pairs if k == "--read"] == [str(tmp_path / "docs/spec.md")]
+        ignore = Path(inner[inner.index("--aiderignore") + 1]).read_text()
+        assert ignore.splitlines() == ["*", "!/src/new \\[1\\].py", "!/docs/spec.md"]
+
+    def test_no_whitelist_without_owned_files(self, tmp_path: Path) -> None:
+        inner, _ = self._spawn(tmp_path)
+        assert "--aiderignore" not in inner
+        assert "--file" not in inner
 
     def test_no_auto_lint_flag_present(self, tmp_path: Path) -> None:
         adapter = AiderAdapter()

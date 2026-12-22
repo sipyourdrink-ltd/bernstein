@@ -457,3 +457,44 @@ def test_wrapped_direct_adapter_shares_registered_identity_and_spawn_only_remain
             ledger=ledger, capability_id="test", model="local", input_text="hello"
         )
     assert len(ledger.list_records()) == 3
+
+
+@pytest.mark.parametrize("accepts", [True, False])
+def test_spawn_relays_declared_files_only_to_adapters_that_take_them(tmp_path: Path, accepts: bool) -> None:
+    """Declared files must survive the wrapper; adapters without the parameter keep working."""
+    received: dict[str, Any] = {}
+
+    class _Plain(CLIAdapter):
+        def name(self) -> str:
+            return "plain"
+
+        def spawn(  # type: ignore[override]
+            self, *, prompt: str, workdir: Path, model_config: ModelConfig, session_id: str, **_: Any
+        ) -> SpawnResult:
+            return SpawnResult(pid=1, log_path=tmp_path / "agent.log")
+
+    class _Files(_Plain):
+        def spawn(  # type: ignore[override]
+            self,
+            *,
+            prompt: str,
+            workdir: Path,
+            model_config: ModelConfig,
+            session_id: str,
+            context_files: list[str] | None = None,
+            owned_files: list[str] | None = None,
+            **_: Any,
+        ) -> SpawnResult:
+            received.update(context_files=context_files, owned_files=owned_files)
+            return SpawnResult(pid=1, log_path=tmp_path / "agent.log")
+
+    CachingAdapter(_Files() if accepts else _Plain(), tmp_path).spawn(
+        prompt="Edit the module",
+        workdir=tmp_path,
+        model_config=_model_config("sonnet"),
+        session_id="session-files",
+        context_files=["docs/spec.md"],
+        owned_files=["src/a.py"],
+    )
+
+    assert received == ({"context_files": ["docs/spec.md"], "owned_files": ["src/a.py"]} if accepts else {})
