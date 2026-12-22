@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from bernstein.core.git import salvage
+from bernstein.core.git.git_basic import GitResult, run_git
 from bernstein.core.git.salvage import salvage_worktree
 from bernstein.core.git.worktree import WorktreeManager
 
@@ -131,33 +133,66 @@ def test_salvage_creates_branch_and_filesystem_fallback(
     # 3. The recorded untracked list must mention our new file.
     assert "new_feature.py" in result.untracked_files
 
-    # 4. Branch was not pushed (no remote).
+    # 4. Local-only salvage must not report a failed remote operation.
     assert result.branch_pushed is False
+    assert result.errors == []
 
 
+@pytest.mark.parametrize(
+    ("options", "push_result"),
+    [
+        pytest.param({"push": False}, GitResult(0, "", ""), id="local-only"),
+        pytest.param({}, GitResult(0, "", ""), id="default"),
+        pytest.param({"push": True}, GitResult(0, "", ""), id="enabled"),
+        pytest.param({"push": True}, GitResult(1, "", "rejected"), id="rejected"),
+    ],
+)
 def test_salvage_logs_each_branch_step(
     repo_with_worktree: tuple[Path, Path, str],
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, bool],
+    push_result: GitResult,
 ) -> None:
-    """Logging gap: ``_try_salvage_branch``'s 4 git steps (add/commit/rename/
-    push) previously only surfaced failures via a returned errors list --
-    nothing was logged per-step, so a stuck salvage looked identical to a
-    silent one in the logs. Assert each step logs its own line, and that a
-    push failure (no remote configured in this fixture) logs a WARNING
-    rather than staying silent."""
+    """Run local Git operations and intercept every push, including an unintended one."""
     caplog.set_level("INFO", logger="bernstein.core.git.salvage")
     repo_root, worktree_path, session_id = repo_with_worktree
     _dirty_the_worktree(worktree_path)
+    commands: list[list[str]] = []
 
-    result = salvage_worktree(repo_root, worktree_path, session_id, push=True)
+    def record_git(args: list[str], cwd: Path, *, timeout: int) -> GitResult:
+        commands.append(args)
+        if "push" in args:
+            return push_result
+        return run_git(args, cwd, timeout=timeout)
 
+    monkeypatch.setattr(salvage, "run_git", record_git)
+    result = salvage_worktree(repo_root, worktree_path, session_id, **options)
+
+    branch = f"salvage/{session_id}"
+    should_push = options.get("push", True)
+    assert [cmd[0] for cmd in commands[:4]] == ["status", "diff", "rev-parse", "add"]
+    assert "commit" in commands[4]
+    assert commands[5] == ["branch", "-M", branch]
+    assert commands[6:] == ([["push", "--set-upstream", "origin", branch]] if should_push else [])
     assert result.salvaged is True
+    assert result.branch == branch
+    assert result.branch_pushed is (should_push and push_result.ok)
+    assert result.patch_path is not None
+    assert "modified by agent" in (result.patch_path / "diff.patch").read_text(encoding="utf-8")
     messages = [r.message for r in caplog.records]
     assert any("salvage step 1/4 ok (git add -A)" in m for m in messages), messages
     assert any("salvage step 2/4 ok (git commit" in m for m in messages), messages
     assert any("salvage step 3/4 ok (branch renamed" in m for m in messages), messages
-    # No remote is configured in the fixture, so push must fail loudly.
-    assert any("salvage step 4/4 FAILED (git push" in m for m in messages), messages
+    if should_push and not push_result.ok:
+        assert result.errors == [f"git push origin {branch}: rejected"]
+        assert any(
+            r.levelname == "WARNING" and "salvage step 4/4 FAILED (git push" in r.message for r in caplog.records
+        ), messages
+    else:
+        assert result.errors == []
+        outcome = "ok (pushed" if should_push else "skipped (push disabled)"
+        assert any(f"salvage step 4/4 {outcome}" in m for m in messages), messages
 
 
 def test_salvage_diff_is_recoverable_from_branch(
@@ -240,6 +275,8 @@ def test_worktree_manager_cleanup_runs_salvage_before_remove(
     assert mgr.last_salvage.had_changes is True
     assert mgr.last_salvage.salvaged is True
     assert mgr.last_salvage.branch == f"salvage/{session_id}"
+    assert mgr.last_salvage.branch_pushed is False
+    assert mgr.last_salvage.errors == []
 
     # 4. Filesystem fallback is still there after the worktree is gone.
     assert mgr.last_salvage.patch_path is not None

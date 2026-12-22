@@ -31,10 +31,13 @@ from httpx import ConnectError, ReadTimeout
 from bernstein.core.platform_compat import kill_process
 from bernstein.core.process_utils import is_process_alive
 from bernstein.core.runtime_state import SupervisorStateSnapshot, rotate_log_file, write_supervisor_state
-from bernstein.core.server.seed_selection import _apply_selected_seed
+from bernstein.core.server.orphan_watchdog import cluster_enabled_in_env, configure_orphan_watchdog, owner_gone
+from bernstein.core.server.seed_selection import apply_selected_seed
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from bernstein.core.config.seed_config import SeedOverrides
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +58,7 @@ def supervised_server(
     auth_token: str | None = None,
     evolve_mode: bool = False,
     seed_path: Path | None = None,
+    seed_overrides: SeedOverrides | None = None,
 ) -> int:
     """Launch the task server with automatic restart on crash.
 
@@ -71,6 +75,7 @@ def supervised_server(
         auth_token=auth_token,
         evolve_mode=evolve_mode,
         seed_path=seed_path,
+        seed_overrides=seed_overrides,
     )
 
     # Start initial server
@@ -111,14 +116,16 @@ class _SupervisorState:
         auth_token: str | None,
         evolve_mode: bool,
         seed_path: Path | None = None,
+        seed_overrides: SeedOverrides | None = None,
     ) -> None:
         self.workdir = workdir
         self.port = port
         self.bind_host = bind_host
-        self.cluster_enabled = cluster_enabled
+        self.cluster_enabled = cluster_enabled or cluster_enabled_in_env(os.environ)
         self.auth_token = auth_token
         self.evolve_mode = evolve_mode
         self.seed_path = seed_path.resolve() if seed_path is not None else None
+        self.seed_overrides = seed_overrides
 
         self.current_pid: int = 0
         self.restart_count: int = 0
@@ -148,11 +155,15 @@ def _launch_server(state: _SupervisorState) -> int:
 
     pid_path = workdir / ".sdd" / "runtime" / "server.pid"
 
+    from bernstein.core.server.dashboard_tokens import is_loopback_host
+
     env = os.environ.copy()
-    _apply_selected_seed(env, state.seed_path)
+    apply_selected_seed(env, state.seed_path, state.seed_overrides)
     if state.cluster_enabled:
         env["BERNSTEIN_CLUSTER_ENABLED"] = "1"
     env["BERNSTEIN_BIND_HOST"] = bind_host
+    configure_orphan_watchdog(env)
+    env["BERNSTEIN_LOOPBACK_HOST_GUARD"] = "1" if is_loopback_host(bind_host) else "0"
     if state.auth_token:
         env["BERNSTEIN_AUTH_TOKEN"] = state.auth_token
     for var in ("BERNSTEIN_STORAGE_BACKEND", "BERNSTEIN_DATABASE_URL", "BERNSTEIN_REDIS_URL"):
@@ -216,6 +227,12 @@ def _supervisor_loop(state: _SupervisorState) -> None:
 
         if _is_alive(pid):
             continue
+
+        # Leave recovery of a dead pair to the process watchdog, which owns
+        # the orchestrator restart budget and the deliberate-stop marker.
+        if not state.cluster_enabled and owner_gone(state.workdir / ".sdd" / "runtime" / "spawner.pid"):
+            state.stopped = True
+            return
 
         # Server died - attempt restart
         logger.warning("Server process %d died. Attempting restart...", pid)

@@ -16,11 +16,16 @@ chain: they can be edited without breaking anything a verifier checks.
 
 from __future__ import annotations
 
+import asyncio
+import json
+import os
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
-from bernstein.core.approval.models import ApprovalDecision, ApprovalPrincipal, PendingApproval
+from bernstein.core.approval.models import ApprovalDecision, ApprovalPrincipal, ApprovalTimeoutError, PendingApproval
 from bernstein.core.approval.queue import ApprovalQueue
 from bernstein.core.security.audit import AuditLog
 
@@ -146,29 +151,75 @@ def test_channel_is_unspecified_rather_than_invented(tmp_path: Path) -> None:
     assert "user" not in details and "identity" not in details
 
 
-def test_chain_write_failure_does_not_leave_queue_inconsistent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Apply-then-record: a broken audit directory must not strand the operator.
-
-    Recording first would let a chain entry assert a decision that then failed
-    to apply, and a verifier cannot tell such an entry from a true one. A
-    missing entry is the safer failure -- the resolved file exists without a
-    matching event, which is detectable.
-    """
+@pytest.mark.asyncio
+async def test_audit_initialization_failure_does_not_wake_a_waiter(tmp_path: Path) -> None:
     queue = _queue(tmp_path)
     approval_id, nonce = _enqueue(queue)
+    waiter = asyncio.create_task(queue.wait_for(approval_id, timeout_seconds=5))
+    await asyncio.sleep(0)
+    with (
+        patch.object(AuditLog, "__init__", side_effect=OSError("audit unavailable")),
+        pytest.raises(OSError, match="audit unavailable"),
+    ):
+        queue.resolve(approval_id, ApprovalDecision.ALLOW, nonce=nonce, principal=_PRINCIPAL)
 
-    import bernstein.core.security.audit as audit_mod
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    assert _queue(tmp_path).get_resolution(approval_id) is None
+    result = queue.resolve(approval_id, ApprovalDecision.REJECT, nonce=nonce, principal=_PRINCIPAL)
+    assert await waiter == result
+    assert result.decision is ApprovalDecision.REJECT
 
-    def _boom(*_a: object, **_k: object) -> None:
-        raise OSError("audit directory is not writable")
 
-    monkeypatch.setattr(audit_mod.AuditLog, "log", _boom)
+@pytest.mark.asyncio
+async def test_timeout_remains_a_denial_when_its_record_cannot_be_written(tmp_path: Path) -> None:
+    queue = _queue(tmp_path)
+    approval_id, _ = _enqueue(queue)
+    with patch.object(AuditLog, "log", side_effect=OSError("disk full")), pytest.raises(ApprovalTimeoutError) as error:
+        await queue.wait_for(approval_id, timeout_seconds=0)
+    assert isinstance(error.value.__cause__, OSError)
+    assert queue.get_resolution(approval_id) is None
+    assert _queue(tmp_path).get(approval_id) is not None
 
-    resolution = queue.resolve(approval_id, ApprovalDecision.REJECT, nonce=nonce, principal=_PRINCIPAL)
 
-    # The decision still applied and is durable.
-    assert resolution.decision is ApprovalDecision.REJECT
-    assert queue.get_resolution(approval_id) is not None
-    assert approval_id not in {p.id for p in queue.list_pending()}
-    # And it survives a reload from disk.
-    assert _queue(tmp_path).get_resolution(approval_id) is not None
+@pytest.mark.parametrize("fault", ["promotion", "publication"])
+def test_partial_write_is_not_a_resolution_and_a_retry_is_distinguishable(tmp_path: Path, fault: str) -> None:
+    queue = _queue(tmp_path)
+    approval_id, nonce = _enqueue(queue)
+    sentinel = queue.base_dir / f"{approval_id}.resolved.json"
+    append, replace = AuditLog.log, os.replace
+
+    def fail_promotion(log: AuditLog, **kwargs: Any) -> object:
+        assert not sentinel.exists()
+        assert queue.get_resolution(approval_id) is None
+        assert _queue(tmp_path).get(approval_id) is not None
+        if fault == "promotion" and kwargs["event_type"] == "always_allow_promotion":
+            raise OSError("promotion")
+        return append(log, **kwargs)
+
+    def fail_publication(src: Path, dst: Path) -> None:
+        if fault == "publication" and dst == sentinel:
+            raise OSError("publication")
+        replace(src, dst)
+
+    with (
+        patch.object(AuditLog, "log", fail_promotion),
+        patch.object(os, "replace", fail_publication),
+        pytest.raises(OSError, match=fault),
+    ):
+        queue.resolve(approval_id, ApprovalDecision.ALWAYS, nonce=nonce, principal=_PRINCIPAL)
+
+    assert not sentinel.exists()
+    assert queue.get_resolution(approval_id) is None
+    reopened = _queue(tmp_path)
+    assert reopened.get(approval_id) is not None
+    assert reopened.get_resolution(approval_id) is None
+    [attempt] = _events(tmp_path, "human_approval_decision")
+    assert len(_events(tmp_path, "always_allow_promotion")) == (0 if fault == "promotion" else 1)
+
+    reopened.resolve(approval_id, ApprovalDecision.ALWAYS, nonce=nonce, principal=_PRINCIPAL)
+    published = json.loads(sentinel.read_text(encoding="utf-8"))["resolution_id"]
+    assert attempt.details["resolution_id"] != published
+    for kind in ("human_approval_decision", "always_allow_promotion"):
+        assert [e.details["resolution_id"] for e in _events(tmp_path, kind)].count(published) == 1
+    assert _audit(tmp_path).verify() == (True, [])

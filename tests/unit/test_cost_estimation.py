@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from bernstein.core.cost_estimation import (
     PreSpawnEstimate,
     estimate_fits_budget,
@@ -53,6 +54,30 @@ def test_explicit_model_used() -> None:
     task = _make_task(model="opus")
     estimate = estimate_spawn_cost(task)
     assert "opus" in estimate.model.lower()
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_usd"),
+    [
+        ("gateway/GPT-5.5-MINI", 0.078),
+        ("gpt-5.4-mini", 0.1125),
+        ("gpt-5-mini", 0.065),
+        ("o4-mini", 0.121),
+        ("gemini-3.1-pro", 0.075),
+        ("gemini-3-flash", 0.0245),
+    ],
+)
+def test_spawn_estimate_uses_variant_rate(model: str, expected_usd: float) -> None:
+    # A medium task predicts 30k input and 20k output. Each parent rate exceeds this budget.
+    estimate = estimate_spawn_cost(_make_task(model=model))
+    assert estimate.estimated_cost_usd == pytest.approx(expected_usd)
+    assert estimate_fits_budget(estimate, 0.125)
+    assert not estimate_fits_budget(estimate, 0.02)
+
+
+def test_unpriced_model_keeps_zero_spawn_estimate() -> None:
+    estimate = estimate_spawn_cost(_make_task(model="gateway/unlisted-model"))
+    assert estimate.estimated_cost_usd == 0.0
 
 
 def test_to_dict_serialisation() -> None:

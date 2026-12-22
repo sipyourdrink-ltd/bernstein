@@ -135,10 +135,50 @@ as a person's. The principal is written to the resolution sentinel under
 `.sdd/runtime/approvals` and to the `human_approval_decision` audit-chain
 event, whose actor is the principal's identifier.
 
+The queue stages the private resolution file and appends the audit event
+before publishing the file or notifying a waiter. An always-allow decision
+also requires an `always_allow_promotion` event. If an audit write or the
+final rename fails, the resolver receives an error and the request stays
+pending. Restore storage access before retrying a still-valid request.
+If the wait expires during an outage, the timeout still denies the call.
+
 The agent observes the decision as the hook's exit code: an allow (or an
 always-allow promotion) lets the call proceed, a reject refuses it with the
 operator's reason on stderr, and **TTL expiry is a denial, not a hang** — the
 worker is never left waiting on an operator who never came back.
+
+### Review the arguments after resolution
+
+Open `.sdd/runtime/approvals/<approval-id>.resolved.json` to recover the
+`tool_name` and full `tool_args` that were queued. The same file records the
+decision and principal for an allow, reject, or always-allow decision. It may
+contain file contents or other sensitive inputs. Keep it with the private
+workspace evidence when collecting a run for review.
+
+To check that file, verify the audit chain with `bernstein audit verify` and
+find the `human_approval_decision` event with the same `approval_id` and
+`resolution_id` as the file. For always-allow, check both events against
+those IDs. The chain can retain entries from an interrupted attempt. A retry
+gets a new `resolution_id`, and only the published file identifies which
+attempt the queue accepted.
+
+Compare the decision event's `tool` with the file's `tool_name` and
+`tool_args_sha256` with this digest of the stored arguments. This example
+prints only the digest.
+
+```python
+import hashlib
+import json
+from pathlib import Path
+
+record = json.loads(Path(".sdd/runtime/approvals/<approval-id>.resolved.json").read_text())
+encoded = json.dumps(record["tool_args"], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+print(hashlib.sha256(encoded.encode("ascii")).hexdigest())
+```
+
+Older decisions can lack a `resolution_id` or the argument evidence.
+Earlier versions could also publish a resolution without an audit entry.
+In that case the file alone cannot establish a verified decision.
 
 ### Coverage caveat
 

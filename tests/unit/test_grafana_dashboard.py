@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
+import runpy
 from pathlib import Path
 
 from bernstein.core.grafana_dashboard import (
     generate_grafana_dashboard,
     save_dashboard,
 )
+from prometheus_client.parser import text_string_to_metric_families
+
+from bernstein.core.observability import prometheus
 
 
 class TestGrafanaDashboard:
@@ -31,19 +36,43 @@ class TestGrafanaDashboard:
 
         # Check for expected panel types
         panel_types = [p["type"] for p in panels]
-        assert "graph" in panel_types
+        assert "timeseries" in panel_types
         assert "stat" in panel_types or "gauge" in panel_types
 
     def test_dashboard_has_datasource(self) -> None:
         """Test dashboard datasource configuration."""
         dashboard = generate_grafana_dashboard(datasource="MyPrometheus")
 
-        # Check panels have correct datasource
         for panel in dashboard["dashboard"]["panels"]:
-            if "targets" in panel:
-                for target in panel["targets"]:
-                    # D datasource should be referenced in queries
-                    assert "expr" in target
+            assert panel["datasource"] == "MyPrometheus"
+
+    def test_dashboard_queries_match_prometheus_scrape(self) -> None:
+        """Use the /metrics status sync with a fresh registry and counter history."""
+        before = prometheus.generate_latest(prometheus.registry)
+        # The status sync keeps both the registry and counter deltas at module scope.
+        metrics = runpy.run_path(prometheus.__file__)
+        metrics["update_metrics_from_status"](
+            {
+                "open": 2,
+                "done": 3,
+                "failed": 1,
+                "total_cost_usd": 4.0,
+                "per_role": [{"role": "backend", "claimed": 1, "done": 3, "failed": 1}],
+            }
+        )
+        scrape = prometheus.generate_latest(metrics["registry"]).decode()
+        assert prometheus.generate_latest(prometheus.registry) == before
+        sample_names = {sample.name for family in text_string_to_metric_families(scrape) for sample in family.samples}
+        panels = generate_grafana_dashboard()["dashboard"]["panels"]
+        queried_names = {
+            name
+            for panel in panels
+            for target in panel["targets"]
+            for name in re.findall(r"\bbernstein_\w+", target["expr"])
+        }
+
+        assert queried_names
+        assert queried_names <= sample_names
 
     def test_save_dashboard(self, tmp_path: Path) -> None:
         """Test saving dashboard to file."""
@@ -84,8 +113,11 @@ class TestGrafanaDashboard:
                 break
 
         assert panel is not None
-        assert panel["type"] == "graph"
-        assert len(panel["targets"]) >= 2
+        assert panel["type"] == "timeseries"
+        assert [target["expr"] for target in panel["targets"]] == [
+            'rate(bernstein_tasks_total{status="done",role="all"}[5m]) * 60',
+            'rate(bernstein_tasks_total{status="failed",role="all"}[5m]) * 60',
+        ]
 
     def test_cost_tracking_panel(self) -> None:
         """Test cost tracking panel configuration."""
@@ -99,4 +131,5 @@ class TestGrafanaDashboard:
                 break
 
         assert panel is not None
-        assert panel["type"] == "graph"
+        assert panel["type"] == "timeseries"
+        assert panel["targets"][1]["expr"] == 'increase(bernstein_cost_usd_total{adapter="total"}[1h])'

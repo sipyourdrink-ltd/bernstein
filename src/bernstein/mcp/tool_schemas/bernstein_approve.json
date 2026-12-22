@@ -4,9 +4,32 @@
   "description": "Sign off a finished result only when the task is in pending_approval; every other status is refused. This completes the task on the Bernstein server. Host effects: makes network requests.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["task_id"],
+  "required": [
+    "task_id"
+  ],
   "properties": {
-    "task_id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[A-Za-z0-9_.:-]+$"},
-    "note": {"type": "string", "maxLength": 8192}
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "not": {
+        "anyOf": [
+          {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          {
+            "pattern": "[\\x00-\\x1f]"
+          }
+        ]
+      }
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 8192
+    }
   }
 }

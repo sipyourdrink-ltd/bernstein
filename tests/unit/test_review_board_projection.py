@@ -70,6 +70,30 @@ def _column_of(board: dict[str, Any], task_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def test_completion_after_merge_keeps_the_card_merged(tmp_path: Path) -> None:
+    """The orchestrator journals ``task_merged`` before ``task_completed``.
+
+    Completion for the same attempt must not pull the card back into
+    review; a later retry still re-queues it.
+    """
+    journal = EventJournal("run-order", tmp_path / ".sdd")
+    journal.record("task_claimed", task_id="t-1", agent_id="agent-a")
+    journal.record(EVENT_TASK_MERGED, task_id="t-1", agent_id="agent-a", merge_commit="abc123")
+    journal.record("task_completed", task_id="t-1", agent_id="agent-a", cost_usd=0.1)
+    journal.record("task_claimed", task_id="t-2", agent_id="agent-b")
+    journal.record(EVENT_TASK_MERGED, task_id="t-2", agent_id="agent-b")
+    journal.record("task_completed", task_id="t-2", agent_id="agent-b")
+    journal.record("task_retried", task_id="t-2")
+    journal.record("task_claimed", task_id="t-2", agent_id="agent-b")
+    journal.record("task_completed", task_id="t-2", agent_id="agent-b")
+
+    board = project_board(load_events(journal.path).events)
+
+    assert _column_of(board, "t-1") == "merged"
+    assert board["columns"]["merged"][0]["cost_usd"] == 0.1
+    assert _column_of(board, "t-2") == "needs_review"
+
+
 def test_board_columns_are_the_documented_five() -> None:
     """The projection exposes exactly the five review-queue columns."""
     assert BOARD_COLUMNS == ("queued", "running", "gated", "needs_review", "merged")
@@ -215,6 +239,26 @@ def test_list_board_runs_returns_journal_backed_runs(tmp_path: Path) -> None:
     (sdd / "runs" / "empty-run").mkdir(parents=True)
 
     assert list_board_runs(sdd) == ["run-2026-02", "run-2026-01"]
+
+
+def test_list_board_runs_puts_orchestrator_runs_before_task_journals(tmp_path: Path) -> None:
+    """Per-task checkpoint journals never become the board's default run.
+
+    ``task-*`` sorts after a timestamped run id, so a plain descending sort
+    would select a one-task retry journal with no cards over the real run.
+    """
+    sdd = tmp_path / ".sdd"
+    _write_lifecycle_journal(sdd, "20261211-152409")
+    _write_lifecycle_journal(sdd, "20261210-090000")
+    _write_lifecycle_journal(sdd, "task-0a7411077530")
+    _write_lifecycle_journal(sdd, "task-f82e33513b15")
+
+    assert list_board_runs(sdd) == [
+        "20261211-152409",
+        "20261210-090000",
+        "task-f82e33513b15",
+        "task-0a7411077530",
+    ]
 
 
 def test_list_board_runs_empty_when_no_runs(tmp_path: Path) -> None:

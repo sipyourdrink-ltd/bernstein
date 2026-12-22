@@ -36,6 +36,7 @@ from bernstein.core.quality.gate_pipeline import (
     GatePipelineStep,
     GateReport,
     GateStatus,
+    VerificationScope,
     build_default_pipeline,
     normalize_gate_condition,
 )
@@ -61,8 +62,15 @@ from bernstein.core.telemetry import start_span
 #: Matched on the message as well as the code, because those two shapes are what a caller's
 #: `dead_code_command` can produce, and neither of them is a finding about the code under test.
 _MISSING_COMMAND = re.compile(
-    r"No module named |command not found|is not recognized as an internal",
-    re.IGNORECASE,
+    # `<interp>: No module named <name>` -- `python -m <missing>`, which exits
+    # 1 with the unquoted name on a line prefixed by the interpreter path.
+    # Distinguished from `ModuleNotFoundError: No module named '<name>'`,
+    # which is an import failure *inside* a script that did run; that one is
+    # a finding about the code, not about whether the tool exists.
+    r"^(?!ModuleNotFoundError)\S.*: No module named [\w.]+[ \t\r]*$"
+    r"|command not found"
+    r"|is not recognized as an internal",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -491,6 +499,8 @@ class GateRunner:
             duration_ms=0,
             details=plugin_result.details,
             metadata=dict(plugin_result.metadata),
+            reason=plugin_result.reason,
+            scope=plugin_result.scope,
         )
 
     async def _execute_gate(
@@ -567,14 +577,13 @@ class GateRunner:
         if detail.startswith(_TIMED_OUT_PREFIX):
             status = "timeout"
             blocked = step.required
-        elif exit_code == 127:
-            # Exit code 127 indicates command not found
-            status = "command_not_found"
-            blocked = step.required
-            normalized_detail = f"Command not found: {detail}"
         elif ok:
             status = "pass"
             normalized_detail = pass_detail or detail
+        elif _command_is_missing(exit_code, detail):
+            status = "command_not_found"
+            blocked = step.required
+            normalized_detail = f"Command not found: {detail}"
         else:
             status = "fail"
             blocked = step.required
@@ -868,7 +877,7 @@ class GateRunner:
                     details="no import cycles detected",
                     metadata={"command": command},
                 )
-            if exit_code == 127:
+            if _command_is_missing(exit_code, detail):
                 return GateResult(
                     name=step.name,
                     status="command_not_found",
@@ -921,7 +930,7 @@ class GateRunner:
                     details=detail,
                     metadata={"command": command},
                 )
-            if exit_code == 127:
+            if _command_is_missing(exit_code, detail):
                 return GateResult(
                     name=step.name,
                     status="command_not_found",
@@ -1969,6 +1978,27 @@ class GateRunner:
         status = raw.get("status")
         if status not in {"pass", "fail", "warn", "skipped"}:
             return None
+        raw_scope = raw.get("scope")
+        scope = None
+        if raw_scope is not None:
+            if not isinstance(raw_scope, dict):
+                return None
+            # Validate the wire shape before from_dict converts sequences:
+            # tuple("path.py") would otherwise invent character coverage.
+            for field_name in ("checked", "cannot_check"):
+                values = raw_scope.get(field_name)
+                if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
+                    return None
+            for field_name in ("oracle_id", "kind"):
+                value = raw_scope.get(field_name)
+                if value is not None and not isinstance(value, str):
+                    return None
+            if not isinstance(raw_scope.get("evidence_ref", ""), str):
+                return None
+            try:
+                scope = VerificationScope.from_dict(raw_scope)
+            except (KeyError, TypeError, ValueError):
+                return None
         return GateResult(
             name=str(raw["name"]),
             status=status,
@@ -1978,6 +2008,7 @@ class GateRunner:
             duration_ms=int(raw["duration_ms"]),
             details=str(raw["details"]),
             metadata=dict(raw.get("metadata", {})),
+            scope=scope,
         )
 
     def _store_cached_result_sync(self, cache_key: str, result: GateResult) -> None:
@@ -1991,6 +2022,7 @@ class GateRunner:
                 "duration_ms": result.duration_ms,
                 "details": result.details,
                 "metadata": result.metadata,
+                "scope": result.scope.to_dict() if result.scope is not None else None,
             }
             cache_path = self._workdir / ".sdd" / "caching" / "gate_cache.json"
             cache_path.parent.mkdir(parents=True, exist_ok=True)

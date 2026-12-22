@@ -1,4 +1,10 @@
-"""Tests for the Orchestrator - httpx calls and spawner are always mocked."""
+"""Tests for the Orchestrator - httpx calls and spawner are always mocked.
+
+``_bound_process_growth`` carries this file's #6042 process-budget ratchet:
+it fails the test whose teardown leaves this file's pytest subprocess over
+its thread/RSS budget, so the shard can never again lose the whole file to a
+silent external kill (recorded in that fixture's docstring).
+"""
 
 from __future__ import annotations
 
@@ -6,6 +12,7 @@ import collections
 import json
 import logging
 import subprocess
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack
@@ -20,6 +27,7 @@ from bernstein.core.models import (
     AgentSession,
     CompletionSignal,
     Complexity,
+    DispatchTier,
     OrchestratorConfig,
     Scope,
     Task,
@@ -74,6 +82,69 @@ def _join_test_owned_executors(monkeypatch: pytest.MonkeyPatch) -> Iterator[None
 
         monkeypatch.setattr(Orchestrator, "__init__", initialize_owned)
         yield
+
+
+#: Process-wide budgets for this file's pytest subprocess (#6042). The file
+#: peaks around 230 MB RSS and single-digit threads today; the budgets are
+#: several times that headroom so ordinary variance cannot trip them, while
+#: any real leak outgrows them long before the subprocess can become the
+#: largest process on a memory-pressured shard runner.
+_PROCESS_RSS_BUDGET_BYTES = 1536 * 1024 * 1024
+_PROCESS_THREAD_BUDGET = 32
+
+
+def _process_rss_bytes() -> int | None:
+    """Current RSS of this process in bytes, or ``None`` when it cannot be read."""
+    import psutil
+
+    try:
+        return int(psutil.Process().memory_info().rss)
+    except (MemoryError, OSError, psutil.Error):
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _bound_process_growth(_join_test_owned_executors: None) -> Iterator[None]:
+    """Fail the test whose teardown leaves this file's subprocess over budget (#6042).
+
+    Recorded cause, so the failure cannot return silently:
+
+    CI intermittently reported ``FAIL tests/unit/test_orchestrator.py``
+    (about 53s) with no FAILURES section, no short test summary and no
+    traceback anywhere in the job log. The file legitimately takes ~50s, so
+    the death landed at end-of-run; every pytest-native error path prints
+    something, and the harness's only internal SIGKILL (the 600s per-file
+    timeout) reports ``TIMEOUT``, not ``FAIL`` — so the process was killed
+    externally with no chance to flush, which reproduces the exact signature
+    (a block-buffered pipe loses the already-printed summary on SIGKILL).
+    The only such killer on a shard runner is the kernel OOM killer, and
+    this file — among the shard's longest-lived processes — is its natural
+    victim whenever its own footprint outgrows its neighbours.
+
+    The in-file defect that fed this was per-test resource growth without
+    deterministic teardown: every test built a real 4-worker thread pool
+    whose lifetime rode on cyclic GC. #6763's ``_join_test_owned_executors``
+    (on which this fixture depends, so pools are joined before measuring)
+    fixed the leak; this ratchet is the pin. If a test again lets the
+    subprocess outgrow its budget, the offending test fails here by name
+    with a precise message, instead of the whole file dying without a
+    summary and reddening unrelated pull requests.
+    """
+    yield
+    threads = threading.active_count()
+    rss_bytes = _process_rss_bytes()
+    rss_over = rss_bytes is not None and rss_bytes > _PROCESS_RSS_BUDGET_BYTES
+    if threads > _PROCESS_THREAD_BUDGET or rss_over:
+        rss_mb = "unknown" if rss_bytes is None else f"{rss_bytes / (1024 * 1024):.0f} MB"
+        raise AssertionError(
+            f"process-growth budget exceeded (#6042): {threads} active threads "
+            f"(budget {_PROCESS_THREAD_BUDGET}) and RSS {rss_mb} "
+            f"(budget {_PROCESS_RSS_BUDGET_BYTES // (1024 * 1024)} MB) after this test. "
+            "This file was once the shard's silent OOM-kill victim (no pytest summary, "
+            "no traceback); unbounded growth made its subprocess the largest on the "
+            "runner. Find what this test leaked and join/close it, or raise the budget "
+            "in _bound_process_growth with a reason."
+        )
 
 
 def _make_task(
@@ -315,6 +386,34 @@ class TestTaskFromDict:
 
 
 class TestGroupByRole:
+    @pytest.mark.parametrize("merge_path", ["file_affinity", "file_bridge", "agent_affinity", "packing"])
+    @pytest.mark.parametrize("left_tier", list(DispatchTier))
+    @pytest.mark.parametrize("right_tier", list(DispatchTier))
+    def test_dispatch_tiers_stay_separate(
+        self, merge_path: str, left_tier: DispatchTier, right_tier: DispatchTier
+    ) -> None:
+        tasks = [_make_task(id=f"T-{i}") for i in range(3)]
+        for task, tier in zip(tasks, (left_tier, right_tier, left_tier), strict=True):
+            task.dispatch_tier = tier
+            task.cli = "codex"
+            task.model = "gpt-5"
+        affinity = None
+        if merge_path == "file_affinity":
+            for task in tasks:
+                task.owned_files = ["shared.py"]
+        elif merge_path == "file_bridge":
+            tasks[0].owned_files = ["a.py"]
+            tasks[1].owned_files = ["b.py"]
+            tasks[2].owned_files = ["a.py", "b.py"]
+        elif merge_path == "agent_affinity":
+            affinity = {task.id: "agent-1" for task in tasks}
+
+        batches = group_by_role(tasks, max_per_batch=3, agent_affinity=affinity)
+
+        assert len(batches) == (1 if left_tier == right_tier else 2)
+        assert all(len({task.dispatch_tier for task in batch}) == 1 for batch in batches)
+        assert sorted(task.id for batch in batches for task in batch) == [task.id for task in tasks]
+
     def test_single_role_single_batch(self) -> None:
         tasks = [_make_task(id="T-1"), _make_task(id="T-2")]
         batches = group_by_role(tasks, max_per_batch=3)
@@ -1717,6 +1816,51 @@ class TestRunStop:
         assert closure.status is RunClosureStatus.CLOSED
         target_events = [event.event_type for event in chain.query() if event.details.get("run_id") == orch._run_id]
         assert target_events[-3:] == ["intent.journal_seal", "otel.projection", "run.closure"]
+
+    @pytest.mark.parametrize("write_fails", [False, True])
+    def test_run_close_declares_delegation_head_in_manifest(self, tmp_path: Path, monkeypatch, write_fails) -> None:
+        from bernstein.core.config.manifest import load_manifest
+        from bernstein.core.identity import delegation
+
+        monkeypatch.setenv("BERNSTEIN_CONFIDENCE_DB", str(tmp_path / "confidence.sqlite"))
+        monkeypatch.setattr(delegation, "_audit_key", lambda: b"k" * 32)
+        transport = _mock_transport({"GET /tasks": httpx.Response(200, json=[])})
+        config = OrchestratorConfig(poll_interval_s=0, server_url="http://testserver", dry_run=True)
+        orch = _build_orchestrator(tmp_path, transport, config=config)
+        ledger = delegation.DelegationLedger(tmp_path / ".sdd" / "audit", b"k" * 32)
+        receipt = ledger.record_hop(run_id=orch._run_id, issuer="p", subject="o", audience="a", act="spawn")
+        manifest_path = tmp_path / ".sdd" / "runtime" / "manifests" / f"{orch._run_id}.json"
+        startup = manifest_path.read_bytes()
+        cleanup = orch._cleanup
+
+        def finish_writers():
+            nonlocal receipt
+            cleanup()
+            receipt = ledger.record_hop(run_id=orch._run_id, issuer="o", subject="a", audience="a", act="spawn")
+
+        monkeypatch.setattr(orch, "_cleanup", finish_writers)
+        if write_fails:
+            from bernstein.core.persistence import atomic_write
+
+            replace_file = atomic_write.os.replace
+
+            def fail_manifest_replace(source, target):
+                if str(target) == str(manifest_path):
+                    raise OSError("simulated manifest commit failure")
+                return replace_file(source, target)
+
+            monkeypatch.setattr(atomic_write.os, "replace", fail_manifest_replace)
+        orch.run()
+        manifest = load_manifest(tmp_path / ".sdd", orch._run_id)
+        if write_fails:
+            assert manifest_path.read_bytes() == startup
+            assert manifest.delegation_head_hmac is None
+            result = delegation.verify_run(orch._run_id, root=ledger.root)
+            assert result.incomplete and not result.valid
+        else:
+            assert getattr(manifest, "delegation_head_hmac", None) == receipt.hmac
+            assert getattr(manifest, "delegation_hop_count", None) == 2
+            assert manifest.manifest_hash == manifest.compute_hash()
 
     def test_stop_breaks_loop(self, tmp_path: Path) -> None:
         transport = _mock_transport(
@@ -3292,8 +3436,11 @@ class TestDeadAgentFileOwnershipEdgeCases:
 class TestStaleHeartbeatReapingDefault:
     """An agent whose heartbeat exceeds the configured timeout is reaped and its tasks failed."""
 
+    @patch("bernstein.core.agents.agent_lifecycle._is_process_alive", return_value=False)
     @patch("bernstein.core.agent_recycling._is_process_alive", return_value=False)
-    def test_stale_heartbeat_reaps_agent(self, _mock_alive: MagicMock, tmp_path: Path) -> None:
+    def test_stale_heartbeat_reaps_agent(
+        self, _mock_recycle_alive: MagicMock, _mock_lifecycle_alive: MagicMock, tmp_path: Path
+    ) -> None:
         """Heartbeat older than heartbeat_timeout_s triggers reaping and task failure."""
         adapter = _mock_adapter()
         config = OrchestratorConfig(
@@ -3603,13 +3750,15 @@ class TestMaybeRetryTask:
         *,
         max_retries: int = 2,
         default_model: str | None = "mock-model",
+        adapter_name: str | None = None,
     ) -> tuple[Orchestrator, list[dict]]:
         """Return (orchestrator, captured_post_bodies) with POST /tasks mocked.
 
         ``default_model`` is the run-level ``--model`` pin. Tests that assert
-        the Claude tier ladder must pass ``None``: a pinned model is carried
-        through retries verbatim rather than escalated (#4274), so with a pin
-        in place there is no ladder to observe.
+        the Claude tier ladder must pass ``default_model=None`` and a
+        Claude-compatible ``adapter_name`` (e.g. ``"claude"``): a pinned model
+        is carried through retries verbatim (#4274), and non-Claude adapters
+        do not use the Claude tier ladder (#6605).
         """
         posted: list[dict] = []
 
@@ -3621,7 +3770,10 @@ class TestMaybeRetryTask:
 
         transport = httpx.MockTransport(handler)
         cfg = OrchestratorConfig(server_url="http://testserver", max_task_retries=max_retries)
-        orch = _build_orchestrator(tmp_path, transport, config=cfg, default_model=default_model)
+        adapter = _mock_adapter()
+        if adapter_name is not None:
+            adapter.name.return_value = adapter_name
+        orch = _build_orchestrator(tmp_path, transport, adapter=adapter, config=cfg, default_model=default_model)
         return orch, posted
 
     def test_first_retry_bumps_effort_keeps_model(self, tmp_path: Path) -> None:
@@ -3634,8 +3786,8 @@ class TestMaybeRetryTask:
             model="sonnet",
             effort="low",
         )
-        # No run-level pin: this test is about the tier ladder itself.
-        orch, posted = self._build(tmp_path, default_model=None)
+        # No run-level pin on a Claude adapter: this test is about the Claude tier ladder itself.
+        orch, posted = self._build(tmp_path, default_model=None, adapter_name="claude")
 
         result = orch._maybe_retry_task(task)
 
@@ -3674,8 +3826,8 @@ class TestMaybeRetryTask:
             effort="medium",
             retry_count=1,
         )
-        # No run-level pin: this test is about the tier ladder itself.
-        orch, posted = self._build(tmp_path, default_model=None)
+        # No run-level pin on a Claude adapter: this test is about the Claude tier ladder itself.
+        orch, posted = self._build(tmp_path, default_model=None, adapter_name="claude")
 
         result = orch._maybe_retry_task(task)
 
@@ -3758,8 +3910,8 @@ class TestMaybeRetryTask:
             effort="medium",
             retry_count=1,
         )
-        # No run-level pin: this test is about the tier ladder itself.
-        orch, posted = self._build(tmp_path, default_model=None)
+        # No run-level pin on a Claude adapter: this test is about the Claude tier ladder itself.
+        orch, posted = self._build(tmp_path, default_model=None, adapter_name="claude")
 
         orch._maybe_retry_task(task)
 
@@ -5763,8 +5915,11 @@ class TestEvolutionAgentLifetimeRecording:
         assert kw["role"] == "qa"
         assert kw["tasks_completed"] == 0  # timed out before completing
 
+    @patch("bernstein.core.agents.agent_lifecycle._is_process_alive", return_value=False)
     @patch("bernstein.core.agent_recycling._is_process_alive", return_value=False)
-    def test_heartbeat_reap_records_agent_lifetime(self, _mock_alive: MagicMock, tmp_path: Path) -> None:
+    def test_heartbeat_reap_records_agent_lifetime(
+        self, _mock_recycle_alive: MagicMock, _mock_lifecycle_alive: MagicMock, tmp_path: Path
+    ) -> None:
         """_reap_dead_agents (heartbeat path) calls record_agent_lifetime."""
         transport = _mock_transport({"GET /tasks": httpx.Response(200, json=[])})
         cfg = OrchestratorConfig(
@@ -6729,6 +6884,236 @@ class TestSelfStopOrderingDrain:
             evolution_enabled=False,
         )
         return _build_orchestrator(tmp_path, transport, config=cfg)
+
+    @pytest.mark.parametrize("passes", [True, False])
+    def test_refetch_records_each_verdict_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, passes: bool
+    ) -> None:
+        """The final refetch repeats an earlier result and adds a newly done task."""
+        monkeypatch.setenv("BERNSTEIN_QUIESCENCE_SETTLE_S", "0")
+        monkeypatch.setenv("BERNSTEIN_JANITOR_REOPEN_MAX", "0")
+        early = _task_as_dict(_make_task(id="early", status="done"))
+        late = _task_as_dict(_make_task(id="late", status="done"))
+        late["completion_signals"] = [{"type": "path_exists", "value": "result.txt"}]
+        if passes:
+            (tmp_path / "result.txt").write_text("done")
+        failed = _task_as_dict(_make_task(id="failed", status="failed"))
+        initial = iter([[early]])
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path == "/tasks":
+                return _tasks_response(request.url, next(initial, [early, late, failed]))
+            if request.method == "POST" and request.url.path == "/tasks/late/fail":
+                late["status"] = "failed"
+            return httpx.Response(200, json={})
+
+        cfg = OrchestratorConfig(server_url="http://testserver", evolve_mode=False, evolution_enabled=False)
+        orch = _build_orchestrator(tmp_path, httpx.MockTransport(handler), config=cfg)
+        result = orch.tick()
+
+        expected = ["early", "late"] if passes else ["early"]
+        assert result.verified == expected
+        assert [tid for tid, _ in result.verification_failures] == ([] if passes else ["late"])
+        events = [json.loads(line) for line in orch._recorder.path.read_text().splitlines()]
+        assert [e["task_id"] for e in events if e["event"] == "task_completed"] == expected
+        failures = [(e["task_id"], e["failed_signals"]) for e in events if e["event"] == "task_verification_failed"]
+        assert failures == result.verification_failures
+        if not passes:
+            assert "result.txt" in failures[0][1][0]
+        assert "failed" in orch._processed_done_tasks
+
+    @pytest.mark.parametrize(
+        ("case", "action", "failure"),
+        [
+            ("gate_error", "reopen", "verification_gate_exception"),
+            ("merge_reopen", "reopen", "merge_back_failed"),
+            ("merge_exhausted", "fail", "merge_back_failed"),
+            ("merge_success", "close", None),
+            ("review", None, None),
+        ],
+    )
+    def test_late_completion_waits_for_verification_and_merge(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, action: str | None, failure: str | None
+    ) -> None:
+        """A provisional pass must not survive an interrupted gate or a rejected merge."""
+        from bernstein.core.approval import ApprovalGate
+        from bernstein.core.git.git_pr import MergeResult
+        from bernstein.core.quality.quality_gates import QualityGatesConfig
+
+        monkeypatch.setenv("BERNSTEIN_QUIESCENCE_SETTLE_S", "0")
+        monkeypatch.setenv("BERNSTEIN_JANITOR_REOPEN_MAX", "0" if case == "merge_exhausted" else "1")
+        early, accepted, late = [
+            _task_as_dict(_make_task(id=tid, status="done")) for tid in ("early", "accepted", "late")
+        ]
+        first = iter([[early]])
+        posts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path == "/tasks":
+                return _tasks_response(request.url, next(first, [early, accepted, late]))
+            if request.method == "POST" and request.url.path.startswith("/tasks/late/"):
+                posts.append(request.url.path.split("/")[-1])
+                late["status"] = {"reopen": "open", "fail": "failed", "close": "closed"}[posts[-1]]
+            return httpx.Response(200, json={})
+
+        cfg = OrchestratorConfig(server_url="http://testserver", merge_strategy="direct", evolution_enabled=False)
+        orch = _build_orchestrator(tmp_path, httpx.MockTransport(handler), config=cfg)
+        session = AgentSession(id="worker", role="backend", task_ids=["late"], status="dead", exit_code=0)
+        orch._agents[session.id] = session
+        orch._task_to_session["late"] = session.id
+        if case == "gate_error":
+            orch._quality_gate_config = QualityGatesConfig(enabled=True)
+            gate = MagicMock(spec=orch._gate_coalescer.run, side_effect=OSError("unavailable input"))
+            monkeypatch.setattr(orch._gate_coalescer, "run", gate)
+        if case == "review":
+            orch._approval_gate = MagicMock(spec=ApprovalGate)
+            orch._approval_gate.evaluate.return_value = SimpleNamespace(approved=False, rejected=False)
+        merge = MergeResult(success=case == "merge_success", conflicting_files=[])
+        with (
+            patch.object(orch._spawner, "reap_completed_agent", return_value=merge) as reap,
+            patch.object(orch._spawner, "cleanup_worktree"),
+        ):
+            result = orch.tick()
+
+        expected = ["early", "accepted"] if failure else ["early", "accepted", "late"]
+        assert result.verified == expected
+        assert result.verification_failures == ([("late", [failure])] if failure else [])
+        assert posts == ([action] if action else [])
+        assert reap.call_count == (0 if case == "gate_error" else 1)
+        events = [json.loads(line) for line in orch._recorder.path.read_text().splitlines()]
+        assert [e["task_id"] for e in events if e["event"] == "task_completed"] == expected
+        assert [e["task_id"] for e in events if e["event"] == "task_merged"] == (["late"] if action == "close" else [])
+        assert [e["failed_signals"] for e in events if e["event"] == "task_verification_failed"] == (
+            [[failure]] if failure else []
+        )
+
+    @pytest.mark.parametrize("case", ["fail", "reopen", "approved", "held"])
+    @pytest.mark.parametrize("marker", [False, True])
+    def test_active_verification_interruption_reaps_without_merging(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, marker: bool
+    ) -> None:
+        """A marker arriving during verification cannot turn a failed check into a merge."""
+        from bernstein.core.agents import agent_lifecycle
+        from bernstein.core.approval import ApprovalGate
+        from bernstein.core.git.git_pr import MergeResult
+        from bernstein.core.quality.quality_gates import QualityGatesConfig
+        from bernstein.core.tasks import task_lifecycle
+
+        interrupted = case in {"fail", "reopen"}
+        action = {"fail": "fail", "reopen": "reopen", "approved": "close", "held": None}[case]
+        monkeypatch.setenv("BERNSTEIN_JANITOR_REOPEN_MAX", "0" if case == "fail" else "1")
+        monkeypatch.setenv("BERNSTEIN_QUIESCENCE_SETTLE_S", "0")
+        early, active = [_task_as_dict(_make_task(id=tid, status="done", max_retries=0)) for tid in ("early", "active")]
+        posts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path == "/tasks":
+                return _tasks_response(request.url, [early, active])
+            if request.method == "POST" and request.url.path.startswith("/tasks/active/"):
+                posts.append(request.url.path.split("/")[-1])
+                active["status"] = {"reopen": "open", "fail": "failed", "close": "closed"}[posts[-1]]
+            return httpx.Response(200, json={})
+
+        cfg = OrchestratorConfig(
+            server_url="http://testserver", merge_strategy="direct", evolve_mode=False, evolution_enabled=False
+        )
+        orch = _build_orchestrator(tmp_path, httpx.MockTransport(handler), config=cfg)
+        session = AgentSession(
+            id="active-worker", role="backend", task_ids=["active"], status="working", isolation="worktree", pid=4242
+        )
+        orch._agents[session.id] = session
+        orch._task_to_session["active"] = session.id
+        assert orch._spawner.check_alive(session)
+        orch._quality_gate_config = QualityGatesConfig(enabled=True)
+        order: list[str] = []
+
+        def gate_result(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+            order.append("gate")
+            if marker:
+                completed = tmp_path / ".sdd" / "runtime" / "completed" / session.id
+                completed.parent.mkdir(parents=True, exist_ok=True)
+                completed.write_text("finished")
+            if interrupted:
+                raise TimeoutError("verification unavailable")
+            return SimpleNamespace(passed=True, gate_results=[])
+
+        monkeypatch.setattr(orch._gate_coalescer, "run", gate_result)
+        if case == "held":
+            orch._approval_gate = MagicMock(spec=ApprovalGate)
+            orch._approval_gate.evaluate.return_value = SimpleNamespace(approved=False, rejected=False)
+        worktree = tmp_path / "synthetic-worker"
+        worktree.mkdir()
+        no_git = MagicMock(spec=subprocess)
+        no_git.run.return_value.returncode = 1
+
+        def reap_result(_session: AgentSession, *, skip_merge: bool, defer_cleanup: bool) -> MergeResult | None:
+            order.append("reap" if skip_merge else "merge")
+            return None if skip_merge else MergeResult(success=True, conflicting_files=[])
+
+        try:
+            with (
+                patch.object(orch._spawner, "get_worktree_path", return_value=worktree),
+                patch.object(orch._spawner, "reap_completed_agent", side_effect=reap_result) as reap,
+                patch.object(orch._spawner, "cleanup_worktree") as cleanup,
+                patch.object(orch._spawner, "kill", side_effect=lambda s: setattr(s, "status", "dead")),
+                patch.object(agent_lifecycle, "subprocess", no_git),
+                patch.object(agent_lifecycle, "_capture_salvage_diff"),
+                patch.object(task_lifecycle, "_capture_review_diff"),
+                patch.object(task_lifecycle, "_get_git_diff_line_count_in_worktree", return_value=1),
+                patch.object(task_lifecycle, "_create_approval_pr"),
+            ):
+                result = orch.tick()
+
+            assert order == ["gate", "merge" if case == "approved" else "reap"]
+            assert posts == ([action] if action else [])
+            assert result.verified == (["early"] if interrupted else ["early", "active"])
+            assert result.verification_failures == (
+                [("active", ["verification_gate_exception"])] if interrupted else []
+            )
+            rows = [json.loads(line) for line in orch._recorder.path.read_text().splitlines()]
+            events = [
+                (row["event"], row["task_id"])
+                for row in rows
+                if row["event"] in {"task_completed", "task_merged", "task_verification_failed"}
+            ]
+            assert events.count(("task_completed", "early")) == 1
+            assert events.count(("task_completed", "active")) == (0 if interrupted else 1)
+            assert events.count(("task_merged", "active")) == (1 if case == "approved" else 0)
+            assert reap.call_count == 1
+            assert reap.call_args.kwargs["skip_merge"] is (case != "approved")
+            assert session.status == "dead"
+            if interrupted:
+                assert reap.call_args.kwargs["defer_cleanup"] is True
+                cleanup.assert_not_called()
+        finally:
+            orch._executor.shutdown(wait=True, cancel_futures=True)
+            orch._client.close()
+
+    def test_failed_refetch_does_not_retry_a_verdict_on_a_stale_snapshot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Reopening clears the processed marker, but the old done row is still stale."""
+        monkeypatch.setenv("BERNSTEIN_QUIESCENCE_SETTLE_S", "0")
+        monkeypatch.setenv("BERNSTEIN_JANITOR_REOPEN_MAX", "1")
+        task = _task_as_dict(_make_task(id="retry", status="done"))
+        task["completion_signals"] = [{"type": "path_exists", "value": "missing.txt"}]
+        reopens: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path == "/tasks":
+                if reopens:
+                    return httpx.Response(503)
+                return _tasks_response(request.url, [task])
+            if request.method == "POST" and request.url.path == "/tasks/retry/reopen":
+                reopens.append(request.url.path)
+            return httpx.Response(200, json={})
+
+        cfg = OrchestratorConfig(server_url="http://testserver", evolve_mode=False, evolution_enabled=False)
+        orch = _build_orchestrator(tmp_path, httpx.MockTransport(handler), config=cfg)
+        result = orch.tick()
+
+        assert [tid for tid, _ in result.verification_failures] == ["retry"]
+        assert reopens == ["/tasks/retry/reopen"]
 
     def test_summary_defers_when_post_complete_chain_not_yet_run(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

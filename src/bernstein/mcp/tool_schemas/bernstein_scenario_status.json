@@ -4,8 +4,28 @@
   "description": "Deprecated status action folded into bernstein_scenario. Retrieves orchestration status from the Bernstein server without changing it. Host effects: makes network requests.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["orchestration_id"],
+  "required": [
+    "orchestration_id"
+  ],
   "properties": {
-    "orchestration_id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[A-Za-z0-9_.:-]+$"}
+    "orchestration_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "not": {
+        "anyOf": [
+          {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          {
+            "pattern": "[\\x00-\\x1f]"
+          }
+        ]
+      }
+    }
   }
 }
