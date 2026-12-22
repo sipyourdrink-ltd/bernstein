@@ -45,7 +45,6 @@ _OUTPUT_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
     ("credit_card", re.compile(r"\b(?:4\d{12}(?:\d{3})?|5[1-5]\d{14}|3[47]\d{13})\b")),
-    # Last: a key can be a part of a value that an earlier pattern removes whole.
     ("anthropic_key", ANTHROPIC_KEY),
     ("openai_project_key", OPENAI_PROJECT_KEY),
 ]
@@ -122,11 +121,15 @@ def _redact(text: str) -> tuple[str, list[str]]:
     found: list[str] = []
     rest = text
     for name, pattern in _OUTPUT_SECRET_PATTERNS:
-        rest, count = pattern.subn(hide, rest)
-        if count:
+        before = len(spans)
+        # Two secrets can overlap, so each pattern reads the text as it came. It also
+        # reads the text without the earlier secrets: it can match in what they leave.
+        spans += [match.span() for match in pattern.finditer(text)]
+        rest = pattern.sub(hide, rest)
+        if len(spans) > before:
             found.append(name)
     # The pattern of a private key is its header only; the key is below it.
-    keys = [(key.start, key.end) for key in private_keys(text)]
+    keys = [span for key in private_keys(text) for span in key.spans]
     if keys and "private_key" not in found:
         found.append("private_key")
 

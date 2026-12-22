@@ -6,16 +6,42 @@ the compaction gate. Each keeps its own action and its other rules.
 
 from __future__ import annotations
 
+import base64
 import re
+from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+#: The exact shapes, as gitleaks and trufflehog have them: 93 characters and
+#: ``AA`` after the kind of an Anthropic key, and ``OpenAI`` in base64 in the
+#: middle of an OpenAI key. Branch names and placeholders have neither. That is
+#: enough to find a key with other text directly before or after it.
+ANTHROPIC_KEY = re.compile(r"sk-ant-[a-z]+[0-9]{2}-[A-Za-z0-9_-]{93}AA")
+OPENAI_PROJECT_KEY = re.compile(r"sk-proj-[A-Za-z0-9_-]{20,100}?T3BlbkFJ[A-Za-z0-9_-]{20,}")
+
+#: A PEM private-key header, with or without a label such as ``RSA``.
+PEM_HEADER = r"-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----"
+#: The header without a label.
+PLAIN_PEM_HEADER = r"-----BEGIN\s+PRIVATE\s+KEY-----"
+
+_B64 = "[A-Za-z0-9+/]"
+#: A line of base64, or the footer below the last one.
+_LINE = re.compile(rf"{_B64}+={{0,2}}|={{1,2}}|-----END\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----")
+
+#: How many characters show whether base64 is a key: 18 bytes.
+_START = 24
+_WHOLE_START = re.compile(f"{_B64}{{{_START}}}")
+#: How the fields of an unencrypted key start: the INTEGER 0 or 1, then a
+#: SEQUENCE, INTEGER or OCTET STRING.
+_FIELDS = tuple(bytes((2, 1, version, kind)) for version in (0, 1) for kind in (0x30, 2, 4))
+#: Password-based encryption in PKCS #5 and PKCS #12, as object identifiers.
+_ENCRYPTION = (bytes.fromhex("06092a864886f70d0105"), bytes.fromhex("060a2a864886f70d010c"))
+
 #: Ends of the escape sequences that finish with a letter or digit: ``\n`` and
 #: ``\x3d`` as literal text, ``%3D``, ``=3D``, and the terminal codes for colour
-#: and erase-line. What follows one starts a new token. Each has a fixed width,
-#: as a lookbehind needs.
+#: and erase-line. What follows one starts a new token.
 _ESCAPES = (
     r"\\[abefnrtv0]",
     r"\\x[0-9A-Fa-f]{2}",
@@ -28,106 +54,92 @@ _ESCAPES = (
 def _not_after(chars: str, read: str = "") -> str:
     """Return a check that no character of *chars* comes before the token.
 
-    The end of an escape sequence does not count. *read* is the literal text
-    already matched: a pattern that starts with it lets the regex engine skip
-    to each occurrence.
+    The end of an escape sequence does not count. *read* stands for what the
+    pattern has already matched.
     """
-    escapes = "".join(rf"|(?<={escape}{read})" for escape in _ESCAPES)
-    return rf"(?:(?<![{chars}]{read}){escapes})"
+    return rf"(?:(?<![{chars}]{read}){''.join(f'|(?<={escape}{read})' for escape in _ESCAPES)})"
 
 
-#: A letter next to a digit: every fourth pair of neighbours in a generated key.
-_JOIN = r"(?:[A-Za-z](?=[0-9])|[0-9](?=[A-Za-z]))"
+#: Where a key can start: a SEQUENCE or "openssh-key" in base64. The letters come
+#: first so that the regex engine can skip to them.
+_FIRST_LINE = re.compile("(?:M[A-I]|b3)" + _not_after("A-Za-z0-9/", ".."))
+#: A key in lines shorter than ``_START`` has to start this close to its header.
+_NARROW_REACH = 160
 
-
-def _key(prefix: str) -> re.Pattern[str]:
-    """Compile a key with a fixed *prefix* that starts a token.
-
-    ``task-ant-...`` is therefore not one. The body has 40 or more characters,
-    with a capital letter and four places where a letter meets a digit. Branch
-    names such as ``sk-proj-2026-RotateSigningKeyNow`` and placeholders such as
-    ``sk-ant-api03-your-key-goes-here`` have fewer. The lookaheads are bounded
-    so that a long run of prefixes is still scanned in linear time; 1 key in
-    340 has more than 40 characters between two such places, so 80 are allowed.
-    """
-    body = "[A-Za-z0-9_-]"
-    mixed = rf"(?=[a-z0-9_-]{{0,120}}[A-Z])(?=(?:(?:(?!{_JOIN}){body}){{0,80}}+{_JOIN}){{4}})"
-    return re.compile(prefix + _not_after("A-Za-z0-9", prefix) + mixed + body + "{40,}")
-
-
-ANTHROPIC_KEY = _key("sk-ant-")
-OPENAI_PROJECT_KEY = _key("sk-proj-")
-
-#: A PEM private-key header, with or without a label such as ``RSA``.
-PEM_HEADER = r"-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----"
-#: The header without a label.
-PLAIN_PEM_HEADER = r"-----BEGIN\s+PRIVATE\s+KEY-----"
-
-#: Everything up to the footer, but never past the next header: without that
-#: stop, many headers and no footer would take quadratic time.
-_THROUGH_FOOTER = re.compile(r"(?s:(?:(?!-----BEGIN).)*?)-----END\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----")
-
-#: How the base64 of a private key starts, ``.`` being any base64 character. An
-#: unencrypted key is a SEQUENCE that opens with the INTEGER 0 or 1, an encrypted
-#: one a SEQUENCE that opens with a SEQUENCE and an OBJECT IDENTIFIER; the three
-#: forms of each are the encodings of its length. The last one is "openssh-key".
-_KEY_STARTS = (
-    "M[A-H][AEIMQUYcgkosw048]CAQ[AE]",
-    "MI[E-H].AgE[AB]",
-    "MI[I-L]..[AQgw]IBA[ADQT]",
-    "M[A-H][AEIMQUYcgkosw048]w.[AQgw]Y[JK]",
-    "MI[E-H].M[A-H][AEIMQUYcgkosw048]G",
-    "MI[I-L]..[DTjz][AB].Bg",
-    "b3BlbnNzaC1rZXk",
-)
-_B64 = "[A-Za-z0-9+/]"
-
-#: The start of a key and 16 more characters. A header is often named in text,
-#: so what follows it has to be a key before anything else is removed or refused.
-_KEY = re.compile(f"(?:{'|'.join(_KEY_STARTS).replace('.', _B64)}){_B64}{{16}}")
-
-#: How far below its header a key may start: line breaks, quotes, log or diff
-#: prefixes stand between them.
-_REACH = 160
-_FIRST_LINE = re.compile(_not_after("A-Za-z0-9/") + "(?=M[A-I]|b3)")
-
-#: The fields above a key encrypted in the older format. Its base64 is random
-#: from the first character, so they are what tells it from other text.
-_FIELDS = re.compile(
-    rf"(?s:(?P<lead>(?:(?!-----).){{0,{_REACH}}}?)Proc-Type: ?4,ENCRYPTED(?:(?!-----).){{0,{_REACH}}}?)"
-    r"DEK-Info: ?[A-Z0-9-]+,[0-9A-Fa-f]+"
-)
+#: The fields above a key encrypted in the older format.
+_ENCRYPTED = re.compile(r"Proc-Type: ?4,ENCRYPTED")
+_CIPHER = re.compile(r"DEK-Info: ?[A-Z0-9-]+,[0-9A-Fa-f]{1,32}")
 
 #: A line break, real or written as text in JSON or a shell string.
-_BREAK = r"(?:(?:\\+r|\r)?(?:\\+n|\n)|\\+r|\r)"
+_BREAK = r"(?:(?:(?<!\\)\\+r|\r)?(?:(?<!\\)\\+n|\n)|(?<!\\)\\+r|\r)"
 _LINE_BREAK = re.compile(rf"[ \t]*{_BREAK}")
-_LINE = re.compile(rf"{_B64}+={{0,2}}")
 #: What follows a whole line: its end, that of a string or that of the output.
-_LINE_END = re.compile(rf"[ \t]*(?:{_BREAK}|\\*[\"']|\.\.\.|…|[\[<]|\Z)")
-_NUMBER = re.compile(r"( *[0-9]+)")
+_LINE_END = re.compile(rf"[ \t]*(?:{_BREAK}|\\*[\"']|\.\.\.|…|[\[<]|\Z)|-----")
+_NUMBER = re.compile(r"((?<! ) *[0-9]+)")
+#: Text without letters or digits, other than those of ``\n`` and the like.
+_PUNCTUATION = re.compile(r"(?:\\++[abefnrtv0]?|[^\w\\]|_)*+")
 
-#: Text that can have the length of a key line by chance: a digest or one word.
-_WORD_OR_DIGEST = re.compile(r"[A-Z]?[a-z]{,24}|[A-Z]{,24}|(?=[A-Fa-f]*[0-9])(?:[0-9a-f]+|[0-9A-F]+)")
-
+_DIGEST = re.compile(r"(?=[A-Fa-f]*[0-9])(?:[0-9a-f]+|[0-9A-F]+)")
 #: What random text has and a name rarely does: a change between lower case, upper
 #: case and digits that starts no word, and the rare letters.
 _ODD = re.compile(r"(?<=[a-z])(?=[A-Z0-9])|(?<=[A-Z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])|[+JKQVXZjkqvxz]")
-#: What names mostly consist of: the common letters, and digits in a row.
-_USUAL = re.compile(r"[AEHINORSTaehinorst]|(?<=[0-9])[0-9]")
+#: What names mostly consist of: the common letters, digits in a row, and words.
+_USUAL = re.compile(r"[aehinorst]|(?<=[0-9])[0-9]")
+_WORDS = re.compile(r"[A-Za-z][a-z]{2,}|(?:(?!AA)[A-Z]){5,}|[0-9]{3,}")
+
+#: Base64 with other text around it, and how far below the last line of a cut-off
+#: key it can still be the next one.
+_TOKEN = re.compile(rf"{_not_after('A-Za-z0-9_+/=.-')}{_B64}++={{0,2}}+(?![\w+/=-])", re.ASCII)
+_REACH = 1000
 
 
-def _randomness(text: str) -> float:
-    """Tell a piece of base64 from a name such as ``DocumentationReference2026``.
+def _is_key(data: str) -> bool:
+    """Tell whether base64 *data* is the start of a private key.
 
-    Base64 of a key gives 4.7 on average and names give less than 0. Of 16
-    random characters 1 text in 45 is below 1, of 40 characters 1 in 4,000.
+    An unencrypted key is a SEQUENCE of ``_FIELDS``. An encrypted one is a SEQUENCE
+    that opens with the name of the encryption. Certificates and public keys are
+    neither.
     """
-    return (10 * len(_ODD.findall(text)) - 5 * len(_USUAL.findall(text))) / len(text)
+    if not _WHOLE_START.match(data):
+        return False
+    raw = base64.b64decode(data[:_START])
+    fields = raw[2:] if raw[1] < 0x80 else raw[raw[1] - 0x7E :]
+    return raw.startswith(b"openssh-key-v1") or fields.startswith(_FIELDS) or fields.startswith(_ENCRYPTION, 2)
 
 
-def _after(text: str, pos: int, lead: str) -> int | None:
-    """Return where *lead* ends when it stands at *pos*, whatever the numbers in it."""
-    for index, piece in enumerate(_NUMBER.split(lead)):
+def _is_random(line: str, width: int) -> bool:
+    """Tell a line of a key, whose lines have *width* characters, from other text.
+
+    Of random lines of 64 characters, 1 in 4,000 is taken for a name such as
+    ``DocumentationReference2026``. A shorter line needs a clearer difference.
+    """
+    size = len(line)
+    if size > width or size < min(width, 16) or _DIGEST.fullmatch(line):
+        return False
+    usual = len(_USUAL.findall(line)) + sum(map(len, _WORDS.findall(line)))
+    limit = min(size / 15 - 4.5, -0.25)
+    return (10 * len(_ODD.findall(line)) - 5 * usual) / size >= (limit if size == width else max(limit, -1))
+
+
+class _Around(NamedTuple):
+    """What can stand between two lines of a key, split at its numbers."""
+
+    #: All that is between the header and the first line.
+    between: list[str]
+    #: What ends a line, and what starts one.
+    suffix: list[str]
+    prefix: list[str]
+
+
+def _around(lead: str) -> _Around:
+    """Split *lead*, the text between the header and the first line."""
+    parts = re.split(_BREAK, lead)
+    return _Around(*(_NUMBER.split(part) for part in (lead, parts[0].rstrip(" \t"), parts[-1])))
+
+
+def _after(text: str, pos: int, pieces: list[str]) -> int | None:
+    """Return where *pieces* end when they stand at *pos*, whatever the numbers in them."""
+    for index, piece in enumerate(pieces):
         if index % 2:
             number = _NUMBER.match(text, pos)
             if number is None:
@@ -140,76 +152,95 @@ def _after(text: str, pos: int, lead: str) -> int | None:
     return pos
 
 
-def _lines(text: str, start: int, lead: str) -> Iterator[re.Match[str]]:
-    """Yield the lines of base64 from *start* on.
+def _lines(text: str, start: int, around: _Around) -> Iterator[re.Match[str]]:
+    """Yield the lines of base64 from *start* on, and the footer if they reach it.
 
-    *lead* is what stands between the header and the first line. The same stands
-    between two lines, or a line break and the prefix a log or a diff adds.
+    Between two lines stands the same as between the header and the first one, or a
+    line break and the prefix a log or a diff adds.
     """
-    around = _LINE_BREAK.split(lead)
-    suffix, prefix = around[0], around[-1]
     line = _LINE.match(text, start)
     while line is not None:
         yield line
-        line_break = _LINE_BREAK.match(text, line.end())
-        places = [_after(text, line.end(), lead), line_break and _after(text, line_break.end(), prefix)]
+        if line[0].startswith("-"):
+            return
+        end = line.end()
+        line_break = _LINE_BREAK.match(text, end)
+        places = [end, _after(text, end, around.between)]
+        if line_break:
+            places.append(_after(text, line_break.end(), around.prefix))
         line = next((found for place in places if place and (found := _LINE.match(text, place))), None)
-        if line is None or _LINE_END.match(text, line.end()):
+        if line is None or line[0].startswith("-") or _LINE_END.match(text, line.end()):
             continue
         # A table or a terminal colour also ends each line with the same text.
-        if not suffix or _after(text, line.end(), suffix) is None:
+        if around.suffix == [""] or _after(text, line.end(), around.suffix) is None:
             return
 
 
-def _first_lines(text: str, pos: int) -> Iterator[tuple[int, str, bool]]:
-    """Yield where a key below the header that ends at *pos* can start.
-
-    With each place comes what stands above it, and whether the fields of the
-    older encrypted format do.
-    """
-    fields = _FIELDS.match(text, pos)
-    if fields is not None:
-        prefix = _LINE_BREAK.split(fields["lead"])[-1]
-        for line_break in _LINE_BREAK.finditer(text, fields.end(), fields.end() + _REACH):
-            start = _after(text, line_break.end(), prefix)
-            if start is not None:
-                yield start, fields["lead"], True
-        return
-    dashes = text.find("-----", pos, pos + _REACH)
-    for first in _FIRST_LINE.finditer(text, pos, pos + _REACH if dashes < 0 else dashes):
-        yield first.start(), text[pos : first.start()], False
+def _joined(text: str, start: int, around: _Around, size: int) -> str:
+    """Return the first *size* characters of base64 from *start* on, without the line breaks."""
+    data = ""
+    for line in _lines(text, start, around):
+        data += line[0]
+        if len(data) >= size:
+            break
+    return data[:size]
 
 
-def _key_end(text: str, pos: int) -> tuple[int, bool]:
-    """Return where the key below the header that ends at *pos* stops, and whether it is whole.
+def _first_line(text: str, pos: int, stop: int) -> tuple[int, _Around] | None:
+    """Find the key below the header that ends at *pos*, and what stands between its lines."""
+    encrypted = _ENCRYPTED.search(text, pos, stop)
+    cipher = encrypted and _CIPHER.search(text, encrypted.end(), stop)
+    if encrypted and cipher:
+        around = _around(text[pos : encrypted.start()])
+        breaks = [found.end() for found in islice(re.compile(_BREAK).finditer(text, cipher.end(), stop), 6)]
+        # The base64 is random from its first character: only the fields tell what it is.
+        for start in (*(_after(text, end, around.prefix) for end in breaks), cipher.end()):
+            data = _joined(text, start, around, 40) if start else ""
+            if start and len(data) >= 30 and _is_random(data, len(data)):
+                return start, around
+        return None
+    for first in _FIRST_LINE.finditer(text, pos, stop):
+        start = first.start()
+        near = start - pos <= _NARROW_REACH
+        if _is_key(text[start : start + _START]) or (
+            near and _is_key(_joined(text, start, _around(text[pos:start]), _START))
+        ):
+            return start, _around(text[pos:start])
+    return None
 
-    That is *pos* when no key follows. A key that is cut off goes on while the
-    lines have the width of its first one or look random, so other text is kept.
-    """
-    for start, lead, encrypted in _first_lines(text, pos):
-        lines = _lines(text, start, lead)
-        data, end, width = "", start, 0
-        for line in lines:
+
+def _cut_off(text: str, start: int, around: _Around, stop: int) -> list[re.Match[str]]:
+    """Return the lines from *start* on that look like a key, when no footer shows where it ends."""
+    kept: list[re.Match[str]] = []
+    size = width = 0
+
+    def expected(line: re.Match[str]) -> int:
+        """Return the length of a line in the place of *line*: right above the footer it is the last, of any length."""
+        last = any(below.start() == stop for below in islice(_lines(text, line.start(), around), 1, 2))
+        return len(line[0]) if last else width
+
+    while True:
+        doubtful: list[re.Match[str]] = []
+        for index, line in enumerate(_lines(text, start, around)):
             width = width or len(line[0])
-            if len(line[0]) != width:
+            # Every key of a kind starts the same way, so its first lines need not look random.
+            if index == 0 or size < _START or _is_random(line[0], expected(line)):
+                kept += [*doubtful, line]
+                doubtful = []
+                size += len(line[0])
+            elif len(line[0]) == width:
+                doubtful.append(line)
+            else:
                 break
-            data, end = data + line[0], line.end()
-            if len(data) >= 40 or _KEY.match(data):
+        # Other text can stand between two lines, for example in the log of several services.
+        for line in _TOKEN.finditer(text, kept[-1].end(), stop):
+            if line.start() > kept[-1].end() + _REACH:
+                return kept
+            if _is_random(line[0], len(line[0])) and len(line[0]) == expected(line):
+                start = line.start()
                 break
-        if not _KEY.match(data) and not (encrypted and len(data) >= 30 and _randomness(data) > 0):
-            continue
-        footer = _THROUGH_FOOTER.match(text, end)
-        if footer is not None:
-            return footer.end(), True
-        for line in lines:
-            size = len(line[0])
-            if _WORD_OR_DIGEST.fullmatch(line[0]) or size > width:
-                break
-            if size < width and (size < 16 or _randomness(line[0]) < 1):
-                break
-            end = line.end()
-        return end, False
-    return pos, False
+        else:
+            return kept
 
 
 class PrivateKey(NamedTuple):
@@ -219,11 +250,27 @@ class PrivateKey(NamedTuple):
     header_end: int
     #: Equal to *header_end* when no key follows.
     end: int
-    #: Whether the footer is there.
+    #: Whether its lines reach the footer.
     whole: bool
+    #: The header, the lines of the key and the footer, joined where only
+    #: punctuation stands between them.
+    spans: list[tuple[int, int]]
 
 
 def private_keys(text: str, header: str = PEM_HEADER) -> Iterator[PrivateKey]:
     """Yield every PEM private key in *text*, cut off or not."""
     for match in re.finditer(header, text):
-        yield PrivateKey(*match.span(), *_key_end(text, match.end()))
+        dashes = text.find("-----", match.end())
+        stop = len(text) if dashes < 0 else dashes
+        first = _first_line(text, match.end(), stop)
+        lines = list(_lines(text, *first)) if first else []
+        whole = bool(lines) and lines[-1][0].split()[1:] == match[0].split()[1:]
+        if first and not whole:
+            lines = _cut_off(text, *first, stop)
+        spans = [match.span()]
+        for line in lines:
+            if _PUNCTUATION.fullmatch(text, spans[-1][1], line.start()):
+                spans[-1] = (spans[-1][0], line.end())
+            else:
+                spans.append(line.span())
+        yield PrivateKey(match.start(), match.end(), spans[-1][1], whole, spans)
