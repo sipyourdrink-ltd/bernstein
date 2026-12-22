@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 from typing import Any, ClassVar, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 import pytest
 from bernstein.core.models import ModelConfig
@@ -459,50 +459,24 @@ def test_wrapped_direct_adapter_shares_registered_identity_and_spawn_only_remain
     assert len(ledger.list_records()) == 3
 
 
-@pytest.mark.parametrize("accepts", [True, False])
-def test_spawn_relays_declared_files_only_to_adapters_that_take_them(tmp_path: Path, accepts: bool) -> None:
-    """Declared files must survive the wrapper; adapters without the parameter keep working."""
-    received: dict[str, Any] = {}
+def test_spawn_relays_owned_files_only_to_an_inner_adapter_that_accepts_them(tmp_path: Path) -> None:
+    class _Inner(_SchemaFixture):
+        received: ClassVar[list[list[str] | None]] = []
 
-    class _Plain(CLIAdapter):
-        def name(self) -> str:
-            return "plain"
+        def spawn(self, *, owned_files: list[str] | None = None, **kwargs: Any) -> SpawnResult:
+            self.received.append(owned_files)
+            return SpawnResult(pid=1, log_path=tmp_path / "a.log")
 
-        def spawn(  # type: ignore[override]
-            self, *, prompt: str, workdir: Path, model_config: ModelConfig, session_id: str, **_: Any
-        ) -> SpawnResult:
-            return SpawnResult(pid=1, log_path=tmp_path / "agent.log")
-
-    class _Files(_Plain):
-        def spawn(  # type: ignore[override]
-            self,
-            *,
-            prompt: str,
-            workdir: Path,
-            model_config: ModelConfig,
-            session_id: str,
-            context_files: list[str] | None = None,
-            owned_files: list[str] | None = None,
-            **_: Any,
-        ) -> SpawnResult:
-            received.update(context_files=context_files, owned_files=owned_files)
-            return SpawnResult(pid=1, log_path=tmp_path / "agent.log")
-
-    CachingAdapter(_Files() if accepts else _Plain(), tmp_path).spawn(
-        prompt="Edit the module",
-        workdir=tmp_path,
-        model_config=_model_config("sonnet"),
-        session_id="session-files",
-        context_files=["docs/spec.md"],
-        owned_files=["src/a.py"],
-    )
-
-    assert received == ({"context_files": ["docs/spec.md"], "owned_files": ["src/a.py"]} if accepts else {})
-
-
-def test_wrapper_reports_the_inner_adapters_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The spawner judges the wrapped adapter's URL, so the wrapper must relay it."""
-    from bernstein.adapters.aider import AiderAdapter
-
-    monkeypatch.setenv("OPENAI_API_BASE", "https://gateway.example/v1")
-    assert CachingAdapter(AiderAdapter(), tmp_path).forwarded_endpoint() == "https://gateway.example/v1"
+    plain = create_autospec(CLIAdapter, instance=True)
+    plain.spawn.return_value = SpawnResult(pid=2, log_path=tmp_path / "b.log")
+    plain.name.return_value = "plain"
+    for inner in (_Inner(), plain):
+        CachingAdapter(inner, tmp_path).spawn(
+            prompt=f"task for {inner.name()}",
+            workdir=tmp_path,
+            model_config=_model_config("sonnet"),
+            session_id="s1",
+            owned_files=["a.py"],
+        )
+    assert _Inner.received == [["a.py"]]
+    assert "owned_files" not in plain.spawn.call_args.kwargs

@@ -712,14 +712,6 @@ class CLIAdapter(ABC):
         """
         record_rate_limit_hit(self.rate_limit_meter, error_code=error_code)
 
-    def forwarded_endpoint(self) -> str:
-        """Return the base URL that ``spawn()`` takes from the host environment.
-
-        The spawner shows it to the admission policy before the launch.
-        ``""`` means the adapter reports none.
-        """
-        return ""
-
     def enforce_network_policy(self) -> None:
         """Refuse to spawn when the adapter's known endpoints are denied.
 

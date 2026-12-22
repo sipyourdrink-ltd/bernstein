@@ -22,7 +22,6 @@ required_flags:
   - "--auto-commits"
   - "--map-tokens"
   - "--no-auto-lint"
-  - "--no-detect-urls"
 required_subcommands: []
 expected_models:
   command: []

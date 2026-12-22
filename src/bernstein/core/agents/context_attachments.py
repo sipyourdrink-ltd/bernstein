@@ -53,7 +53,6 @@ __all__ = [
     "REASON_OUTSIDE_ROOT",
     "REASON_UNREADABLE",
     "collect_declared_context_files",
-    "pinned_context_paths",
     "resolve_context_attachments",
     "verify_context_attachments",
 ]
@@ -158,16 +157,6 @@ def resolve_context_attachments(*, root: Path, declared: Sequence[str]) -> list[
             }
         )
     return entries
-
-
-def pinned_context_paths(entries: Iterable[Mapping[str, object]]) -> list[str]:
-    """Return the declared paths whose bytes *entries* pin, in declared order.
-
-    An entry with a reason code was missing or refused when it was recorded.
-    An adapter that opens declared files itself must not get such a path, or a
-    model could read a file that the run record lists as ``outside_root``.
-    """
-    return [str(entry["path"]) for entry in entries if not entry["reason_code"]]
 
 
 def verify_context_attachments(*, root: Path, entries: Sequence[Mapping[str, object]]) -> list[str]:

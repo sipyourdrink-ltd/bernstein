@@ -210,10 +210,8 @@ pipx install aider-chat
 - Larger repo map (`--map-tokens 2048`) for better codebase navigation
 - No auto-lint (orchestrator handles linting)
 - Multi-provider: works with Anthropic, OpenAI, and Azure models
-- A task's `owned_files` are passed as `--file` and its `context_files` as `--read`. A context file inside the owned scope is passed as `--file`. A path outside the worktree is not passed
-- When `owned_files` is set, an ignore file limits the chat and the repo map to the declared files. Directories and globs (`*`, `?`, `[`) are allowed there but not opened up front. A name that exists on disk is literal
-- The exclusions in the repository's `.aiderignore` always apply. Its `!` lines are not applied while `owned_files` is set
-- When `owned_files` is set, URLs in the task prompt are not fetched (`--no-detect-urls`)
+- A task's `owned_files` are passed as `--file`, so aider edits them without asking. Only relative paths to single files inside the worktree and outside `.git` are passed; a file that does not exist yet is created, empty, even if the model writes nothing. Globs and directories are not passed
+- For an OpenAI-compatible gateway, set `openai-api-base:` in `~/.aider.conf.yml` and name a provider-prefixed model such as `openai/<name>`
 
 **Model mapping:**
 | Short name | Aider model ID |
@@ -224,7 +222,7 @@ pipx install aider-chat
 | `gpt-5` | `openai/gpt-5` |
 | `gpt-5-mini` | `openai/gpt-5-mini` |
 
-**Env vars:** `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AZURE_OPENAI_API_KEY` (at least one). `OPENAI_API_BASE` or `OPENAI_BASE_URL` points aider at an OpenAI-compatible endpoint; a model name without a provider prefix is then sent as `openai/<model>`. `OPENAI_API_BASE` wins when both are set. The `endpoints` axis of the admission policy judges that URL on first spawn and on resume. `bernstein admission check` reads the config only and does not show it.
+**Env vars:** `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AZURE_OPENAI_API_KEY` (at least one).
 
 **Best for:** Focused file-editing tasks. Particularly good when you want per-change commits in the worktree history.
 
