@@ -1668,6 +1668,11 @@ jobs:
         # The maintainer disputes it because the key length is chosen by the
         # calling application, not the library. There is nothing to upgrade
         # to, so it is ignored with the rationale recorded here.
+        #
+        # `--ignore-vuln CVE-2026-137940` (GHSA-rr9w-vmjp-9cg9): Pillow crashes
+        # when ImageMath divides INT32_MIN by -1. No fixed release exists, and
+        # neither this project nor reportlab calls ImageMath. Remove the ID when
+        # Pillow publishes a fix.
         uses: ./.github/actions/pip-audit-retry
         with:
           requirements: /tmp/req-prod.txt
