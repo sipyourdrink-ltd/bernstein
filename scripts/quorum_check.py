@@ -107,6 +107,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import tomllib
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -221,9 +222,50 @@ GITHUB_ACTIONS_BOT = "github-actions[bot]"
 BACKLOG_WINDOW_ENDS = datetime(2026, 10, 5, 12, 0, tzinfo=UTC)
 
 
+# When GitHub fails to answer a call, the call is made again after these waits,
+# in seconds. On 2026-12-22 every read of a pull request's commits failed for
+# over a minute, and the merge queue dropped two pull requests because of it.
+RETRY_WAITS = (5, 15, 30, 60)
+# No retry starts later than this many seconds into the run, however many calls
+# fail: quorum.yml stops the job after five minutes.
+RETRY_WINDOW = 160
+# A call that takes longer than this hangs; an ordinary one takes a second.
+CALL_TIMEOUT = 60
+# These get the same answer however often they are asked: a 4xx, and a missing
+# login, which `gh` reports by its exit status. Everything else is worth a
+# retry, because `gh` does not always name the status of a 5xx.
+REFUSED = re.compile(r"\bHTTP 4\d\d\b")
+NOT_LOGGED_IN = 4
+_STARTED = time.monotonic()
+
+
 def gh_json(*args: str) -> Any:
-    result = subprocess.run(["gh", *args], capture_output=True, text=True, check=True)
-    return json.loads(result.stdout)
+    """The JSON one `gh` call returns, asked for again when GitHub fails to answer.
+
+    Every failure is printed with what `gh` said about it. The last one is
+    raised, so a pull request this check could not read does not pass it. If the
+    last attempt hung, that is a TimeoutExpired. NetDiff does not catch it, so
+    the run ends there instead of waiting for the next call to hang.
+    """
+    waits = iter(RETRY_WAITS)
+    while True:
+        try:
+            result = subprocess.run(["gh", *args], capture_output=True, text=True, check=True, timeout=CALL_TIMEOUT)
+            return json.loads(result.stdout)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                said, refused = f"no answer in {CALL_TIMEOUT}s", False
+            else:
+                said = " ".join((exc.stderr or "").split()) or f"exit status {exc.returncode}"
+                refused = exc.returncode == NOT_LOGGED_IN or bool(REFUSED.search(said))
+            wait = None if refused else next(waits, None)
+            if wait is not None and time.monotonic() - _STARTED + wait > RETRY_WINDOW:
+                wait = None
+            then = "" if wait is None else f" - trying again in {wait}s"
+            print(f"quorum: `gh {' '.join(args[:2])}` failed: {said}{then}", file=sys.stderr)
+            if wait is None:
+                raise
+        time.sleep(wait)
 
 
 # Review charter, "Roles and terms": an area reviewer's approval counts as a
