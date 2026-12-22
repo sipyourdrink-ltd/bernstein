@@ -118,7 +118,7 @@ class OrchestratorDefaults:
     server_failure_threshold: int = 12  # ticks of server unreachability → stop
     server_failure_warn: int = 3  # warn after N consecutive server failures
 
-    stale_claim_timeout_s: float = 900.0  # 15 min
+    stale_claim_timeout_s: float = 900.0  # 15 min after a live agent's runtime budget ends
     deadline_warning_window_s: float = 300.0  # 5 min warning before deadline
 
     # Terminal state for a run that reaches quiescence having produced zero
