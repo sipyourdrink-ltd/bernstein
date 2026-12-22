@@ -44,6 +44,13 @@ def _warnings(tmp_path: Path, caplog: pytest.LogCaptureFixture, body: str) -> li
             "clude",
             "claude",
         ),
+        # An alias of the adapter, not its name in the registry.
+        (
+            "role_model_policy:\n  backend:\n    cli: anthropc\n",
+            "role_model_policy.backend.cli",
+            "anthropc",
+            "anthropic",
+        ),
     ],
 )
 def test_misspelt_name_is_named_with_its_suggestion(
@@ -94,27 +101,53 @@ def test_project_role_counts_as_known(tmp_path: Path, caplog: pytest.LogCaptureF
     ]
 
 
-@pytest.mark.parametrize("kind", ["roles", "skills"])
-def test_directory_without_a_prompt_is_no_role(tmp_path: Path, caplog: pytest.LogCaptureFixture, kind: str) -> None:
-    """It neither hides a misspelling nor is suggested for one."""
+@pytest.mark.parametrize("inside", ["roles/{}", "roles/{}/system_prompt.md", "skills/{}", "skills/{}/SKILL.md"])
+def test_directory_without_a_prompt_is_no_role(tmp_path: Path, caplog: pytest.LogCaptureFixture, inside: str) -> None:
+    """It neither hides a misspelling nor is suggested for one, also when a directory stands in place of the file."""
     for name in ("bakcend", "release-notes"):
-        (tmp_path / "templates" / kind / name).mkdir(parents=True)
+        (tmp_path / "templates" / inside.format(name)).mkdir(parents=True)
     assert _warnings(tmp_path, caplog, "team: [bakcend, release-note]\n") == [
         "Unknown name 'bakcend' in team of the seed file; did you mean 'backend'?"
     ]
 
 
-def test_role_of_the_downloaded_agency_catalog_is_silent(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    division = tmp_path / "agency" / "backends_team"
-    division.mkdir(parents=True)
-    (division / "persona.md").write_text("---\nname: Persona\ndescription: A specialist.\n---\nDo it.\n", "utf-8")
-    monkeypatch.setattr(AgencyProvider, "default_cache_path", lambda: tmp_path / "agency")
-    assert [agent.role for agent in asyncio.run(AgencyProvider(tmp_path / "agency").fetch_agents())] == ["backends"]
+@pytest.fixture
+def agency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A downloaded Agency catalog with one agent, whose role is ``backends``, and an empty division."""
+    root = tmp_path / "agency"
+    for division in ("backends_team", "bakcend"):
+        (root / division).mkdir(parents=True)
+    persona = "---\nname: Persona\ndescription: A specialist.\n---\nDo it.\n"
+    (root / "backends_team" / "persona.md").write_text(persona, "utf-8")
+    monkeypatch.setattr(AgencyProvider, "default_cache_path", lambda: root)
+    return root
+
+
+@pytest.mark.usefixtures("agency")
+def test_role_of_the_downloaded_agency_catalog_is_known(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     body = "team: [{0}]\nrole_model_policy:\n  {0}:\n    model: opus\n"
     assert _warnings(tmp_path, caplog, body.format("backends")) == []
-    assert len(_warnings(tmp_path, caplog, body.format("bakcend"))) == 2
+    assert _warnings(tmp_path, caplog, "team: [bakcend, backendsx]\n") == [
+        "Unknown name 'bakcend' in team of the seed file; did you mean 'backend'?",
+        "Unknown name 'backendsx' in team of the seed file; did you mean 'backends'?",
+    ]
+
+
+@pytest.mark.usefixtures("agency")
+def test_agency_catalog_is_read_while_an_event_loop_runs(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    async def load() -> list[str]:
+        return _warnings(tmp_path, caplog, "team: [backends, bakcend]\n")
+
+    assert len(asyncio.run(load())) == 1
+
+
+def test_agency_catalog_that_a_run_refuses_never_rejects_a_seed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, agency: Path
+) -> None:
+    (agency / "agents.lock").write_text('{"content_digest": "0000"}', "utf-8")
+    assert _warnings(tmp_path, caplog, "team: [bakcend]\nrole_model_policy:\n  qa:\n    cli: clude\n") == [
+        "Unknown name 'clude' in role_model_policy.qa.cli of the seed file; did you mean 'claude'?"
+    ]
 
 
 @pytest.mark.parametrize("written", ["backend-e\u0301quipe", "Backend-\u00e9quipe"])
@@ -341,7 +374,11 @@ def test_no_logger_prints_a_long_cli_value_whole(tmp_path: Path, caplog: pytest.
     assert value not in caplog.text
 
 
-@pytest.mark.parametrize("hostile", ["a\nWARNING forged", "a\x1b[31m", "a\u202eb\u2066c", "a\u200bb", "x" * 100_000])
+@pytest.mark.parametrize(
+    "hostile",
+    ["a\nWARNING forged", "a\x1b[31m", "a\u202eb\u2066c", "a\u200bb", "x" * 100_000],
+    ids=["newline", "terminal code", "direction marks", "zero-width space", "very long"],
+)
 def test_logged_seed_values_stay_on_one_bounded_line(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, hostile: str
 ) -> None:

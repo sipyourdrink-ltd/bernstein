@@ -9,9 +9,12 @@ and neither may a later lookup in the adapter registry.
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import logging
 import os
+import stat
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import entry_points
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -48,17 +51,16 @@ def _shown(value: object) -> str:
     return for_log(value, limit=80, escape_nonprintable=True)
 
 
-def _may_exist(path: Path) -> bool:
-    """Return ``False`` when *path* is missing, but not when it cannot be read."""
+def _may_be_file(path: Path) -> bool:
+    """Return whether *path* is a file, and ``True`` when that cannot be read."""
     try:
-        path.stat()
+        return stat.S_ISREG(path.stat().st_mode)
     except OSError as exc:
         return not isinstance(exc, (FileNotFoundError, NotADirectoryError))
-    return True
 
 
-def _subdirectories(directory: Path, holding: str = "") -> set[str]:
-    """Return the names of the directories in *directory* with the file *holding*.
+def _directories_with(file: str, directory: Path) -> set[str]:
+    """Return the names of the directories in *directory* that hold *file*.
 
     None if *directory* is missing. One that cannot be read raises ``OSError``;
     ``Path.is_dir`` would report it as missing on Python 3.14.
@@ -68,7 +70,7 @@ def _subdirectories(directory: Path, holding: str = "") -> set[str]:
             names = [entry.name for entry in entries if entry.is_dir()]
     except (FileNotFoundError, NotADirectoryError):
         return set()
-    return {name for name in names if _may_exist(directory / name / holding)}
+    return {name for name in names if _may_be_file(directory / name / file)}
 
 
 def _known_roles(team: Iterable[str], seed_dir: Path) -> set[str]:
@@ -85,8 +87,8 @@ def _known_roles(team: Iterable[str], seed_dir: Path) -> set[str]:
     """
     known = set(KNOWN_ROLES)
     for templates in {get_templates_dir(seed_dir), get_templates_dir(Path.cwd())}:
-        known |= _subdirectories(templates / "skills", "SKILL.md")
-        known |= _subdirectories(templates / "roles", "system_prompt.md")
+        known |= _directories_with("SKILL.md", templates / "skills")
+        known |= _directories_with("system_prompt.md", templates / "roles")
         known.update(name for name in team if os.path.isfile(templates / "roles" / name / "system_prompt.md"))
     return known
 
@@ -108,13 +110,13 @@ def _has_unlisted_roles(config: SeedConfig) -> bool:
 
 
 def _agency_roles() -> set[str]:
-    """Return the roles the downloaded Agency catalog can add: one per division."""
-    from bernstein.agents.agency_provider import (
-        AgencyProvider,
-        _division_to_role,  # type: ignore[reportPrivateUsage]
-    )
+    """Return the roles of the downloaded Agency catalog, read the way a run reads it."""
+    from bernstein.agents.agency_provider import AgencyProvider
 
-    return {_division_to_role(division) for division in _subdirectories(AgencyProvider.default_cache_path())}
+    agents = AgencyProvider(AgencyProvider.default_cache_path()).fetch_agents()
+    # In a thread of its own: the server loads seeds while its event loop runs.
+    with ThreadPoolExecutor(1) as pool:
+        return {agent.role for agent in pool.submit(asyncio.run, agents).result()}
 
 
 def _misspelt_roles(config: SeedConfig, seed_dir: Path) -> list[_Finding]:
@@ -124,28 +126,30 @@ def _misspelt_roles(config: SeedConfig, seed_dir: Path) -> list[_Finding]:
     if not team and not policy:
         return []
     known = _known_roles(team, seed_dir)
-    found = [
-        (field, name, suggestion)
+    suspects = [
+        (field, name)
         for field, names in (("team", team), ("role_model_policy", policy))
         for name in dict.fromkeys(names)
-        if (suggestion := closest_name(name, known)) is not None
+        if closest_name(name, known) is not None
     ]
-    if not found or _has_unlisted_roles(config):
+    if not suspects or _has_unlisted_roles(config):
         return []
-    agency = _agency_roles()
-    return [finding for finding in found if finding[1] not in agency]
+    # Reading the catalog takes a moment, so it is left until a name looks misspelt.
+    known |= _agency_roles()
+    return [(field, name, meant) for field, name in suspects if (meant := closest_name(name, known)) is not None]
 
 
 def _misspelt_adapters(config: SeedConfig, adapters: Collection[str]) -> list[_Finding]:
-    from bernstein.adapters.registry import provider_name_resolves, removed_adapter_message
+    from bernstein.adapters.registry import provider_aliases, provider_name_resolves, removed_adapter_message
 
+    known = sorted({*adapters, *provider_aliases()})
     found: list[_Finding] = []
     for role, settings in (config.role_model_policy or {}).items():
         cli = settings.get("cli")
         if not isinstance(cli, str) or cli.strip() == "auto":
             continue
         name = cli.strip()
-        matches = difflib.get_close_matches(name.lower(), sorted(adapters), n=1, cutoff=_CUTOFF)
+        matches = difflib.get_close_matches(name.lower(), known, n=1, cutoff=_CUTOFF)
         # Only a value that a spawn would refuse without telling the reason.
         if matches and removed_adapter_message(name) is None and not provider_name_resolves(name):
             found.append((f"role_model_policy.{_shown(role)}.cli", cli, matches[0]))

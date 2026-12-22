@@ -517,22 +517,29 @@ def _registered_adapter_name(name: str) -> str | None:
     return None
 
 
+def provider_aliases() -> frozenset[str]:
+    """Return the names that :func:`adapter_name_for_provider` knows besides registry names.
+
+    Without its effects, for a check made before any spawn: the alias table is not
+    built, so an adapter registered later still contributes its aliases. Two
+    adapters that claim one alias are not an error here; the first spawn reports
+    them. Once a spawn has built the table, it alone decides, whatever was
+    registered since.
+    """
+    if _provider_aliases_built:
+        return frozenset(_PROVIDER_ALIAS_TABLE)
+    _load_entrypoint_adapters()
+    declared = (alias for entry in _ADAPTERS.values() for alias in getattr(entry, "provides", ()) or ())
+    return frozenset(alias.strip().lower() for alias in declared)
+
+
 def provider_name_resolves(provider_name: str) -> bool:
     """Return whether :func:`adapter_name_for_provider` knows *provider_name*.
 
-    The same answer without the effects, for a check made before any spawn: the
-    alias table is not built, so an adapter registered later still contributes
-    its aliases, and the name is not logged. Two adapters that claim one alias
-    are not an error here; the first spawn reports them. Once a spawn has built
-    the table, it alone decides, whatever was registered since.
+    Without its effects, as :func:`provider_aliases`; the name is not logged.
     """
     key = provider_name.strip().lower()
-    if _registered_adapter_name(key) is not None:
-        return True
-    if _provider_aliases_built:
-        return key in _PROVIDER_ALIAS_TABLE
-    aliases = (alias for entry in _ADAPTERS.values() for alias in getattr(entry, "provides", ()) or ())
-    return any(alias.strip().lower() == key for alias in aliases)
+    return _registered_adapter_name(key) is not None or key in provider_aliases()
 
 
 def adapter_name_for_provider(provider_name: str | None, model: str) -> str | None:

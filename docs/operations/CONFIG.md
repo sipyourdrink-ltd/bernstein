@@ -153,14 +153,16 @@ A per-role `cli:` accepts any adapter registry name that `bernstein adapters lis
 
 Loading the seed file logs a warning when a role name in `team` or
 `role_model_policy`, or a `role_model_policy.<role>.cli` value, looks like a
-misspelling of a known one, and names the likely intended value. Role names are
-compared with the built-in roles and with the roles and skills in the project's
-templates. The warning changes nothing: a custom role name is kept, and a name
-that resembles no known one is not reported. It is logged only for a seed that
-loads. Role names are not checked when the templates or the metadata of an
-installed package cannot be read, or when roles can also come from
-`agent_catalog`, a `generic` entry in `catalogs` or an installed skill plugin.
-Model names are not checked.
+misspelling of a known one, and names the likely intended value. Known are the
+built-in roles, the roles of the downloaded Agency catalog, and every role with a
+`system_prompt.md` or `SKILL.md` in the project's templates, whatever that file
+holds; for `cli`, the adapters and their aliases such as `anthropic`. The warning
+changes nothing: a custom role name is kept, and a name that resembles no known
+one is not reported. It is logged only for a seed that loads. Role names are not
+checked when the templates, the Agency catalog or the metadata of an installed
+package cannot be read, or when roles can also come from `agent_catalog`, a
+`generic` entry in `catalogs` or an installed skill plugin. Model names are not
+checked.
 
 Within a role, file-affinity batching respects conflicting per-task `cli`,
 `model`, and preferred-agent hints. A task with no routing hint that touches
