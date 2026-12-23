@@ -4635,11 +4635,17 @@ class AgentSpawner:
             )
             return resolved
 
-        from bernstein.adapters.registry import removed_adapter_message, selectable_adapter_names
+        from bernstein.adapters.registry import (
+            closest_adapter_name,
+            removed_adapter_message,
+            selectable_adapter_names,
+        )
 
         guidance = removed_adapter_message(cli_name)
         if guidance is None:
-            guidance = f"Available adapters: {', '.join(sorted(selectable_adapter_names()))}."
+            closest = closest_adapter_name(cli_name)
+            guidance = f"Did you mean {closest!r}? " if closest else ""
+            guidance += f"Available adapters: {', '.join(sorted(selectable_adapter_names()))}."
         logger.error(
             "spawn refused: configured cli=%r does not name a known adapter",
             cli_name,

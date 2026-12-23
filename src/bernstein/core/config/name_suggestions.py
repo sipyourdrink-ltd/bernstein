@@ -1,10 +1,12 @@
-"""Warn about role and adapter names in a seed file that look misspelt.
+"""Warn about role names in a seed file that look misspelt.
 
 A warning only. Custom role names are legitimate, so nothing is rejected or
 rewritten, and a name that resembles no known one is left alone. The warning
 prints seed values, so call it only once the whole seed has validated. What it
-cannot check it skips: loading a seed must not fail or change because of it,
-and neither may a later lookup in the adapter registry.
+cannot check it skips: loading a seed must not fail because of it.
+
+A misspelt adapter needs no such guess: whatever looks one up refuses the name,
+and that error suggests the closest adapter.
 """
 
 from __future__ import annotations
@@ -142,47 +144,23 @@ def _misspelt_roles(config: SeedConfig, seed_dir: Path, workdir: Path) -> list[_
     return [] if found and _has_unlisted_roles(config) else found
 
 
-def _misspelt_adapters(config: SeedConfig, adapters: Collection[str]) -> list[_Finding]:
-    from bernstein.adapters.registry import provider_aliases, provider_name_resolves, removed_adapter_message
-
-    # A spawn looks a name up in lower case, so it would refuse a custom adapter registered with capitals.
-    accepted = {*adapters, *provider_aliases()}
-    known = sorted(name for name in accepted if name == "auto" or provider_name_resolves(name))
-    found: list[_Finding] = []
-    for role, settings in (config.role_model_policy or {}).items():
-        cli = settings.get("cli")
-        if not isinstance(cli, str) or cli.strip() == "auto":
-            continue
-        name = cli.strip()
-        matches = difflib.get_close_matches(name.lower(), known, n=1, cutoff=_CUTOFF)
-        # Only a value that a spawn would refuse without telling the reason.
-        if matches and removed_adapter_message(name) is None and not provider_name_resolves(name):
-            found.append((f"role_model_policy.{_shown(role)}.cli", cli, matches[0]))
-    return found
-
-
-def warn_misspelt_names(config: SeedConfig, *, adapters: Collection[str], seed_dir: Path, workdir: Path) -> None:
-    """Warn about likely misspellings in ``team`` and ``role_model_policy``.
+def warn_misspelt_roles(config: SeedConfig, *, seed_dir: Path, workdir: Path) -> None:
+    """Warn about likely misspellings among the roles in ``team`` and ``role_model_policy``.
 
     Args:
         config: The validated seed.
-        adapters: Every name accepted as an adapter selection.
         seed_dir: Directory of the seed file.
         workdir: Directory the run works in.
     """
-    for check in (
-        lambda: _misspelt_roles(config, seed_dir, workdir),
-        lambda: _misspelt_adapters(config, adapters),
-    ):
-        try:
-            found = check()
-        except Exception as exc:
-            # Unreadable templates, broken metadata of an installed package or an
-            # adapter with malformed aliases. Whatever needs those reports them. The
-            # text of the error can name a directory of the user, so only its type is logged.
-            logger.debug("Names in the seed file not checked: %s", type(exc).__name__)
-            continue
-        for field, name, suggestion in found:
-            logger.warning(
-                "Unknown name '%s' in %s of the seed file; did you mean '%s'?", _shown(name), field, _shown(suggestion)
-            )
+    try:
+        found = _misspelt_roles(config, seed_dir, workdir)
+    except Exception as exc:
+        # Unreadable templates or broken metadata of an installed package. Whatever
+        # needs those reports them. The text of the error can name a directory of
+        # the user, so only its type is logged.
+        logger.debug("Role names in the seed file not checked: %s", type(exc).__name__)
+        return
+    for field, name, suggestion in found:
+        logger.warning(
+            "Unknown role '%s' in %s of the seed file; did you mean '%s'?", _shown(name), field, _shown(suggestion)
+        )

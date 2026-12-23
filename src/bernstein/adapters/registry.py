@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import inspect
 import logging
 from importlib.metadata import entry_points
@@ -517,30 +518,19 @@ def _registered_adapter_name(name: str) -> str | None:
     return None
 
 
-def provider_aliases() -> frozenset[str]:
-    """Return the names that :func:`adapter_name_for_provider` knows besides registry names.
+def closest_adapter_name(cli_name: str) -> str | None:
+    """Return the adapter name or alias that *cli_name* resembles, else ``None``.
 
-    Without its effects, for a check made before any spawn: the alias table is not
-    built, so an adapter registered later still contributes its aliases. Two
-    adapters that claim one alias are not an error here; the first spawn reports
-    them. Once a spawn has built the table, it alone decides, whatever was
-    registered since. Only the discovery of third-party adapters happens here as
-    in every lookup, once per process, and logs the ones that fail to load.
+    For the message about a name that :func:`adapter_name_for_provider` does not
+    know. Whatever is returned works in its place: that lookup compares in lower
+    case, so an adapter registered with a capital letter is left out.
     """
-    if _provider_aliases_built:
-        return frozenset(_PROVIDER_ALIAS_TABLE)
-    _load_entrypoint_adapters()
-    declared = (alias for entry in _ADAPTERS.values() for alias in getattr(entry, "provides", ()) or ())
-    return frozenset(alias.strip().lower() for alias in declared)
-
-
-def provider_name_resolves(provider_name: str) -> bool:
-    """Return whether :func:`adapter_name_for_provider` knows *provider_name*.
-
-    Without its effects, as :func:`provider_aliases`; the name is not logged.
-    """
-    key = provider_name.strip().lower()
-    return _registered_adapter_name(key) is not None or key in provider_aliases()
+    _build_provider_alias_table()
+    selectable = selectable_adapter_names()
+    names = {name for name in selectable if name == name.lower()} | {"auto"}
+    names.update(alias for alias, name in _PROVIDER_ALIAS_TABLE.items() if name in selectable)
+    matches = difflib.get_close_matches(cli_name.strip().lower(), sorted(names), n=1)
+    return matches[0] if matches else None
 
 
 def adapter_name_for_provider(provider_name: str | None, model: str) -> str | None:

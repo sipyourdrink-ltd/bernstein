@@ -1,4 +1,4 @@
-"""Warnings for misspelt role and adapter names, and the ``--cli`` suggestion."""
+"""Warnings for misspelt role names in a seed, and suggestions in the errors for an unknown adapter."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from collections.abc import Callable
 from functools import partial
 from importlib.metadata import entry_points
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import click
@@ -20,14 +21,17 @@ from click.testing import CliRunner
 from bernstein.adapters import registry
 from bernstein.adapters.claude import ClaudeCodeAdapter
 from bernstein.agents.agency_provider import AgencyProvider
+from bernstein.cli import run_bootstrap, run_preflight
 from bernstein.cli.commands.acp_cmd import acp_group
 from bernstein.cli.helpers import SuggestingChoice, adapter_cli_choice
 from bernstein.core.config import name_suggestions
 from bernstein.core.config.seed import SeedError
 from bernstein.core.config.seed_parser import parse_launch_seed, parse_seed
+from bernstein.core.orchestration import preflight
 from bernstein.core.orchestration.bootstrap import _start_watchdog, bootstrap_from_goal, bootstrap_from_seed
 from bernstein.core.server.server_launch import _start_server, _start_spawner
 from bernstein.core.server.server_supervisor import supervised_server
+from tests.unit.test_issue_3255_plan_only_honors_plan_file import _run_impl_environment
 from tests.unit.test_seed_launch_policy import launches as launches
 from tests.unit.test_server_seed_selection import launch_harness as launch_harness
 
@@ -62,26 +66,13 @@ def _warnings(tmp_path: Path, caplog: pytest.LogCaptureFixture, body: str, workd
     [
         ("role_model_policy:\n  bakcend:\n    model: opus\n", "role_model_policy", "bakcend", "backend"),
         ("team: [bakcend, qa, bakcend]\n", "team", "bakcend", "backend"),
-        (
-            "role_model_policy:\n  backend:\n    cli: clude\n",
-            "role_model_policy.backend.cli",
-            "clude",
-            "claude",
-        ),
-        # An alias of the adapter, not its name in the registry.
-        (
-            "role_model_policy:\n  backend:\n    cli: anthropc\n",
-            "role_model_policy.backend.cli",
-            "anthropc",
-            "anthropic",
-        ),
     ],
 )
 def test_misspelt_name_is_named_with_its_suggestion(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, body: str, field: str, written: str, meant: str
 ) -> None:
     assert _warnings(tmp_path, caplog, body) == [
-        f"Unknown name {written!r} in {field} of the seed file; did you mean {meant!r}?"
+        f"Unknown role {written!r} in {field} of the seed file; did you mean {meant!r}?"
     ]
 
 
@@ -121,7 +112,7 @@ def test_project_role_counts_as_known(tmp_path: Path, caplog: pytest.LogCaptureF
     _role_template(tmp_path, "backends", kind)
     assert _warnings(tmp_path, caplog, "team: [backends]\n") == []
     assert _warnings(tmp_path, caplog, "team: [bakcends]\n") == [
-        "Unknown name 'bakcends' in team of the seed file; did you mean 'backends'?"
+        "Unknown role 'bakcends' in team of the seed file; did you mean 'backends'?"
     ]
 
 
@@ -131,7 +122,7 @@ def test_directory_without_a_prompt_is_no_role(tmp_path: Path, caplog: pytest.Lo
     for name in ("bakcend", "release-notes"):
         (tmp_path / "templates" / inside.format(name)).mkdir(parents=True)
     assert _warnings(tmp_path, caplog, "team: [bakcend, release-note]\n") == [
-        "Unknown name 'bakcend' in team of the seed file; did you mean 'backend'?"
+        "Unknown role 'bakcend' in team of the seed file; did you mean 'backend'?"
     ]
 
 
@@ -152,9 +143,9 @@ def test_role_of_the_downloaded_agency_catalog_is_known(tmp_path: Path, caplog: 
     body = "team: [{0}]\nrole_model_policy:\n  {0}:\n    model: opus\n"
     assert _warnings(tmp_path, caplog, body.format("backends")) == []
     assert _warnings(tmp_path, caplog, "team: [bakcend, backendsx, finace]\n") == [
-        "Unknown name 'bakcend' in team of the seed file; did you mean 'backend'?",
-        "Unknown name 'backendsx' in team of the seed file; did you mean 'backends'?",
-        "Unknown name 'finace' in team of the seed file; did you mean 'finance'?",
+        "Unknown role 'bakcend' in team of the seed file; did you mean 'backend'?",
+        "Unknown role 'backendsx' in team of the seed file; did you mean 'backends'?",
+        "Unknown role 'finace' in team of the seed file; did you mean 'finance'?",
     ]
 
 
@@ -178,16 +169,17 @@ def test_unreadable_agency_catalog_never_rejects_or_misjudges_a_seed(
     caplog.set_level(logging.DEBUG)
     (agency / locked).chmod(0o000)
     try:
-        seed = _seed(tmp_path, "team: [backends, bakcend]\nrole_model_policy:\n  qa:\n    cli: clude\n")
+        seed = _seed(tmp_path, "team: [backends, bakcend]\n")
         parse_launch_seed(seed, workdir=tmp_path)
     finally:
         (agency / locked).chmod(0o755)
     messages = [record.getMessage() for record in caplog.records if record.name == _LOGGER]
     # The error names a directory of the user, the log does not.
-    skipped = [] if checked else ["Names in the seed file not checked: PermissionError"]
-    assert messages[: len(skipped)] == skipped
-    named = [message.split("'")[1] for message in messages[len(skipped) :]]
-    assert named == (["bakcend", "clude"] if checked else ["clude"])
+    assert messages == (
+        ["Unknown role 'bakcend' in team of the seed file; did you mean 'backend'?"]
+        if checked
+        else ["Role names in the seed file not checked: PermissionError"]
+    )
 
 
 @pytest.mark.parametrize("written", ["backend-e\u0301quipe", "Backend-\u00e9quipe"])
@@ -216,7 +208,7 @@ def test_role_the_file_system_finds_is_silent_when_its_directory_is_locked(
 
 def test_name_that_no_file_can_have_does_not_stop_the_check(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     assert _warnings(tmp_path, caplog, 'team: ["ui\\0ux", bakcend]\n') == [
-        "Unknown name 'bakcend' in team of the seed file; did you mean 'backend'?"
+        "Unknown role 'bakcend' in team of the seed file; did you mean 'backend'?"
     ]
 
 
@@ -225,7 +217,7 @@ def test_policy_entry_is_compared_exactly_on_every_file_system(
 ) -> None:
     """The policy of ``Backend`` never applies to the role ``backend``."""
     assert _warnings(tmp_path, caplog, "role_model_policy:\n  Backend:\n    model: opus\n") == [
-        "Unknown name 'Backend' in role_model_policy of the seed file; did you mean 'backend'?"
+        "Unknown role 'Backend' in role_model_policy of the seed file; did you mean 'backend'?"
     ]
 
 
@@ -248,24 +240,21 @@ def test_roles_are_not_judged_when_a_run_may_load_more_of_them(
     checked: bool,
 ) -> None:
     monkeypatch.setattr(name_suggestions, "entry_points", lambda *, group: plugins)
-    messages = _warnings(tmp_path, caplog, f"team: [backends]\nrole_model_policy:\n  qa:\n    cli: clude\n{source}")
-    assert [message.split("'")[1] for message in messages] == (["backends", "clude"] if checked else ["clude"])
+    messages = _warnings(tmp_path, caplog, f"team: [backends]\n{source}")
+    assert [message.split("'")[1] for message in messages] == (["backends"] if checked else [])
 
 
 def test_broken_metadata_of_an_installed_package_never_rejects_a_seed(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    registry.selectable_adapter_names()  # entry-point adapters are discovered once
     metadata = tmp_path / "packages" / "example-1.0.dist-info"
     metadata.mkdir(parents=True)
     (metadata / "METADATA").write_text("Name: example\nVersion: 1.0\n", "utf-8")
     (metadata / "entry_points.txt").write_bytes(b"\xff")
     monkeypatch.syspath_prepend(tmp_path / "packages")
     monkeypatch.setattr(name_suggestions, "entry_points", entry_points)
-    # Roles that a skill plugin adds are unknown then; adapter names are still checked.
-    assert _warnings(tmp_path, caplog, "team: [bakcend]\nrole_model_policy:\n  qa:\n    cli: clude\n") == [
-        "Unknown name 'clude' in role_model_policy.qa.cli of the seed file; did you mean 'claude'?"
-    ]
+    # Whether a skill plugin adds roles is unknown then.
+    assert _warnings(tmp_path, caplog, "team: [bakcend]\n") == []
 
 
 @click.command()
@@ -331,7 +320,7 @@ def test_run_warns_once_and_knows_the_project_role_templates(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, launch: Callable[..., object]
 ) -> None:
     assert _launch(launch, tmp_path, caplog, monkeypatch) == [
-        "Unknown name 'bakcends' in team of the seed file; did you mean 'backends'?"
+        "Unknown role 'bakcends' in team of the seed file; did you mean 'backends'?"
     ]
 
 
@@ -377,13 +366,11 @@ def test_unreadable_templates_never_reject_or_misjudge_a_seed(
     _role_template(tmp_path, "audits", "skills")
     (tmp_path / locked).chmod(mode)
     try:
-        messages = _warnings(
-            tmp_path, caplog, "team: [bakcends, backends]\nrole_model_policy:\n  qa:\n    cli: clude\n"
-        )
+        messages = _warnings(tmp_path, caplog, "team: [bakcends, backends]\n")
     finally:
         (tmp_path / locked).chmod(0o755)
-    # Roles cannot be judged unless every template directory can be listed; adapter names still are.
-    assert [message.split("'")[1] for message in messages] == (["bakcends", "clude"] if checked else ["clude"])
+    # Roles cannot be judged unless every template directory can be listed.
+    assert [message.split("'")[1] for message in messages] == (["bakcends"] if checked else [])
 
 
 @_needs_permissions
@@ -428,6 +415,73 @@ def test_rejected_seed_logs_none_of_its_values(tmp_path: Path, caplog: pytest.Lo
         assert value not in caplog.text
 
 
+@pytest.mark.parametrize(
+    "written",
+    ["back\nend", "back\x1bend", "back\u202eend", "back\u200bend", "x" * 199],
+    ids=["newline", "terminal code", "direction mark", "zero-width space", "very long"],
+)
+def test_logged_seed_values_stay_on_one_bounded_line(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, written: str
+) -> None:
+    monkeypatch.setattr(name_suggestions, "KNOWN_ROLES", {"backend", "x" * 200})
+    _role_template(tmp_path, "front\u202eends")
+    seed = {"goal": "ok", "team": ["front\u202eend", written], "role_model_policy": {written: {"model": "opus"}}}
+    path = tmp_path / "bernstein.yaml"
+    path.write_text(yaml.safe_dump(seed), "utf-8")
+    with caplog.at_level(logging.DEBUG):
+        parse_launch_seed(path, workdir=tmp_path)
+    messages = [record.getMessage() for record in caplog.records if record.name == _LOGGER]
+    assert len(messages) == 3
+    assert all(message.isprintable() and len(message) < 300 for message in messages)
+    assert written not in caplog.text
+
+
+def _run(monkeypatch: pytest.MonkeyPatch, *args: str) -> str:
+    """Return what ``bernstein run`` prints when it refuses to start and only ``codex`` is installed."""
+    monkeypatch.setattr(preflight.shutil, "which", lambda name, **_: f"/bin/{name}" if name == "codex" else None)
+    check = run_preflight._abort_if_no_cli_adapter
+    with _run_impl_environment(), monkeypatch.context() as patched:
+        patched.setattr(run_bootstrap, "_abort_if_no_cli_adapter", check)
+        result = CliRunner().invoke(run_bootstrap.run, ["--auto-approve", *args])
+    assert result.exit_code == 1, result.output
+    return " ".join(result.output.split())
+
+
+@pytest.mark.parametrize(
+    ("cli", "error", "suggestion"),
+    [
+        ("clude", "Unknown adapter 'clude'", "Did you mean 'claude'?"),
+        # An alias of the adapter, not its name in the registry.
+        ("anthropc", "Unknown adapter 'anthropc'", "Did you mean 'anthropic'?"),
+        ("zzzzzzzz", "Unknown adapter 'zzzzzzzz'", None),
+        ("cloudflare", "Unknown adapter 'cloudflare'", None),
+        ("gemini", "'gemini' not found in PATH", None),
+    ],
+)
+def test_run_tells_a_misspelt_adapter_from_one_that_is_not_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launches: Any, cli: str, error: str, suggestion: str | None
+) -> None:
+    seed = _seed(tmp_path, f"cli: codex\nrole_model_policy:\n  backend:\n    cli: {cli}\n")
+    output = _run(monkeypatch, "--seed", str(seed))
+    assert error in output
+    assert suggestion in output if suggestion else "Did you mean" not in output
+    assert ("has been removed" in output) is (cli == "cloudflare")
+    assert ("not installed" in output) is (cli == "gemini")
+    assert not launches.launches
+
+
+def test_run_suggests_an_adapter_for_a_misspelt_plan_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = tmp_path / "plan.yaml"
+    plan.write_text("name: p\nstages:\n  - name: s\n    steps:\n      - title: t\n        cli: clude\n", "utf-8")
+    monkeypatch.setattr(preflight.shutil, "which", lambda name, **_: f"/bin/{name}" if name == "codex" else None)
+    with pytest.raises(SystemExit):
+        run_preflight._abort_if_no_cli_adapter(cli="codex", plan_file=plan)
+    captured = capsys.readouterr()
+    assert "Did you mean 'claude'?" in captured.out + captured.err
+
+
 @pytest.fixture
 def fresh_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     """A registry of its own for the test, before any lookup was made."""
@@ -438,119 +492,34 @@ def fresh_registry(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("fresh_registry")
-def test_conflicting_adapter_aliases_never_reject_a_seed(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """A subclass inherits the aliases of its parent. The first spawn reports that, not the seed."""
+def test_every_suggested_adapter_is_one_that_a_spawn_accepts() -> None:
+    class _InHouseAdapter(ClaudeCodeAdapter):
+        provides = ("in-house-alias",)
+
+    # A lookup compares in lower case, so it never finds a name with a capital.
+    registry.register_adapter("Zz-inhouse-agent", _InHouseAdapter)
+    assert registry.closest_adapter_name("in-house-alas") == "in-house-alias"
+    names = {*registry._PROVIDER_ALIAS_TABLE, *registry._ADAPTERS, "auto", ""}
+    for misspelt in {name[:-1] for name in names} | {name + "x" for name in names}:
+        meant = registry.closest_adapter_name(misspelt)
+        assert meant in (None, "auto") or registry.adapter_name_for_provider(meant, "") is not None, misspelt
+        assert meant != "mock", misspelt
+
+
+@pytest.mark.usefixtures("fresh_registry")
+def test_conflicting_aliases_do_not_hide_that_a_program_is_missing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A subclass inherits the aliases of its parent, and then every lookup by alias raises an error."""
 
     class _InHouseAdapter(ClaudeCodeAdapter):
         pass
 
     registry.register_adapter("in-house", _InHouseAdapter)
-    assert _warnings(tmp_path, caplog, "role_model_policy:\n  qa:\n    cli: claude\n  backend:\n    cli: clude\n") == [
-        "Unknown name 'clude' in role_model_policy.backend.cli of the seed file; did you mean 'claude'?"
-    ]
     with pytest.raises(ValueError, match="claimed by both"):
         registry.adapter_name_for_provider("claude", "")
-
-
-@pytest.mark.usefixtures("fresh_registry")
-def test_adapter_registered_after_the_seed_loads_keeps_its_aliases(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    class _InHouseAdapter(ClaudeCodeAdapter):
-        provides = ("in-house-alias",)
-
-    assert _warnings(tmp_path, caplog, "role_model_policy:\n  qa:\n    cli: claude\n  backend:\n    cli: clude\n")
-    registry.register_adapter("in-house", _InHouseAdapter)
-    assert registry.adapter_name_for_provider("in-house-alias", "") == "in-house"
-
-
-@pytest.mark.usefixtures("fresh_registry")
-def test_effect_free_lookup_agrees_with_a_spawn_after_later_registrations() -> None:
-    """A spawn keeps the alias table that the first one built."""
-
-    class _InHouseAdapter(ClaudeCodeAdapter):
-        provides = ("in-house-alias",)
-
-    class _RenamedAdapter(ClaudeCodeAdapter):
-        provides = ("renamed-alias",)
-
-    registry.register_adapter("in-house", _InHouseAdapter)
-    assert registry.provider_name_resolves("in-house-alias")
-    assert registry.adapter_name_for_provider("in-house-alias", "") == "in-house"
-    registry.register_adapter("in-house", _RenamedAdapter)
-    names = ("in-house", "in-house-alias", "renamed-alias")
-    spawned = [registry.adapter_name_for_provider(name, "") is not None for name in names]
-    assert [registry.provider_name_resolves(name) for name in names] == spawned == [True, True, False]
-
-
-@pytest.mark.usefixtures("fresh_registry")
-def test_adapter_with_malformed_aliases_never_rejects_a_seed(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    class _MalformedAdapter(ClaudeCodeAdapter):
-        provides = 5  # type: ignore[assignment]
-
-    registry.register_adapter("malformed", _MalformedAdapter)
-    assert _warnings(tmp_path, caplog, "role_model_policy:\n  backend:\n    cli: clude\n") == []
-
-
-@pytest.mark.usefixtures("fresh_registry")
-def test_adapter_that_a_spawn_would_refuse_is_not_suggested(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """A spawn looks names up in lower case, so it never finds one registered with a capital."""
-
-    class _InHouseAdapter(ClaudeCodeAdapter):
-        provides = ()
-
-    registry.register_adapter("In-house-agent", _InHouseAdapter)
-    assert not registry.provider_name_resolves("In-house-agent")
-    assert name_suggestions.closest_name("in-house-agen", ["In-house-agent"]) == "In-house-agent"
-    assert _warnings(tmp_path, caplog, "role_model_policy:\n  backend:\n    cli: in-house-agen\n") == []
-
-
-@pytest.mark.usefixtures("fresh_registry")
-def test_no_logger_prints_a_long_cli_value_whole(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    registry.register_adapter("in-house-" + "a" * 110, ClaudeCodeAdapter)
-    value = "in-house-" + "a" * 110 + "-private"
-    caplog.set_level(logging.DEBUG)
-    assert len(_warnings(tmp_path, caplog, f"role_model_policy:\n  backend:\n    cli: {value}\n")) == 1
-    assert value not in caplog.text
-
-
-@pytest.mark.parametrize(
-    "hostile",
-    ["a\nWARNING forged", "a\x1b[31m", "a\u202eb\u2066c", "a\u200bb", "x" * 100_000],
-    ids=["newline", "terminal code", "direction marks", "zero-width space", "very long"],
-)
-def test_logged_seed_values_stay_on_one_bounded_line(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, hostile: str
-) -> None:
-    _role_template(tmp_path, "back\u202eends")
-    seed = {
-        "goal": "ok",
-        "team": ["back\u202eend"],
-        "role_model_policy": {hostile: {"cli": "clude\n"}},
-    }
-    path = tmp_path / "bernstein.yaml"
-    path.write_text(yaml.safe_dump(seed), "utf-8")
-    with caplog.at_level(logging.WARNING, logger=_LOGGER):
-        parse_launch_seed(path, workdir=tmp_path)
-    messages = [record.getMessage() for record in caplog.records if record.name == _LOGGER]
-    assert len(messages) == 2
-    assert all(message.isprintable() and len(message) < 400 for message in messages)
-
-
-def _accepted_spellings() -> list[str]:
-    registry.adapter_name_for_provider("claude", "")  # builds the alias table
-    names = {*registry._PROVIDER_ALIAS_TABLE, *registry.selectable_adapter_names(), "auto"}
-    return sorted(names | {"openai-agents", "Claude", "' claude '"})
-
-
-def test_every_value_the_spawner_accepts_is_silent(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    body = "role_model_policy:\n" + "".join(
-        f"  role-{index:03d}-x:\n    cli: {value}\n" for index, value in enumerate(_accepted_spellings())
-    )
-    assert [m for m in _warnings(tmp_path, caplog, body) if ".cli of the seed file" in m] == []
-
-
-def test_effect_free_lookup_gives_the_answer_of_a_spawn() -> None:
-    names = {*_accepted_spellings(), *registry._ADAPTERS, "generic", " Claude ", "clude", ""}
-    for name in sorted(names):
-        assert registry.provider_name_resolves(name) is (registry.adapter_name_for_provider(name, "") is not None), name
+    monkeypatch.setattr(preflight.shutil, "which", lambda name, **_: None)
+    with pytest.raises(SystemExit):
+        preflight.ensure_cli_adapter_available("codex")
+    captured = capsys.readouterr()
+    assert "'codex' not found in PATH" in captured.out + captured.err
