@@ -104,7 +104,8 @@ compaction:
 
 An allowlist entry is either a rule id (`content.aws-access-key`) or a rule
 id plus the first 8 hex chars of the span hash
-(`content.aws-access-key:1a2b3c4d`).
+(`content.aws-access-key:1a2b3c4d`). It lets only that finding pass: another
+secret inside the allowed span is still redacted.
 
 ## `bernstein compaction log`
 

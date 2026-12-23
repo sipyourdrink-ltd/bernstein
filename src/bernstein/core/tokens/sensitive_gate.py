@@ -279,7 +279,8 @@ def shannon_entropy(value: str) -> float:
 
 
 def _span_hash(text: str, start: int, end: int) -> str:
-    return hashlib.sha256(text[start:end].encode("utf-8")).hexdigest()
+    # An emoji cut in half leaves a lone surrogate, which strict UTF-8 does not encode.
+    return hashlib.sha256(text[start:end].encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _normalize_name(name: str) -> str:
@@ -325,15 +326,17 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
                 complete_pem_spans.append((start, end))
 
     headers = [match.span() for match in _PEM_UNTERMINATED_RULE.pattern.finditer(text)]
-    # The rules above cover a header with a label. One without counts only when a key
-    # follows it: text often just names it, and without a footer it refuses the input.
+    # The rules above cover a header with a label up to the next footer, which can be
+    # that of another key. A header without a label counts only when a key follows it:
+    # text often just names it, and without a footer it refuses the input.
     for key in private_keys(text):
-        if key.label or not key.found:
-            continue
         if not key.whole:
-            headers.append(key.header)
+            if key.found and not key.label:
+                headers.append(key.header)
             continue
         start, end = key.spans[0]
+        if any(s <= start and end <= e for s, e in complete_pem_spans):
+            continue
         complete_pem_spans.append((start, end))
         findings.append(
             GateFinding(
@@ -409,13 +412,30 @@ def _is_suppressed(finding: GateFinding, allow: tuple[str, ...]) -> bool:
     return finding.rule_id in allow or specific in allow
 
 
-def _redact(text: str, findings: list[GateFinding]) -> str:
-    """Replace each finding span with its typed placeholder, right to left."""
-    result = text
-    for finding in sorted(findings, key=lambda f: f.start, reverse=True):
-        placeholder = f"[REDACTED:{finding.rule_id}:{finding.span_hash[:8]}]"
-        result = result[: finding.start] + placeholder + result[finding.end :]
-    return result
+def _one_per_span(findings: list[GateFinding]) -> list[GateFinding]:
+    """Keep one of the delimitable hits that several rules have on the same span.
+
+    It is one secret, so the allowlist entry of the rule that reports it decides.
+    """
+    kept: dict[tuple[int, int, str], GateFinding] = {}
+    for finding in sorted(findings, key=lambda f: f.rule_id):
+        kept.setdefault((finding.start, finding.end, "" if finding.delimitable else finding.rule_id), finding)
+    return list(kept.values())
+
+
+def _redact(text: str, findings: list[GateFinding], hits: list[GateFinding]) -> str:
+    """Replace each finding span with its typed placeholder.
+
+    *hits* are the findings before their overlaps were resolved: what one of them
+    covers beyond the finding that was kept goes too.
+    """
+    placeholders = {f.start: f"[REDACTED:{f.rule_id}:{f.span_hash[:8]}]" for f in findings}
+    parts: list[str] = []
+    pos = 0
+    for hit in sorted(hits, key=lambda f: (f.start, -f.end)):
+        parts += [text[pos : hit.start], placeholders.pop(hit.start, "")]
+        pos = max(pos, hit.end)
+    return "".join(parts) + text[pos:]
 
 
 # ---------------------------------------------------------------------------
@@ -440,16 +460,12 @@ def scan_for_sensitive_content(text: str, *, config: GateConfig | None = None) -
     if not config.enabled or not text:
         return GateDecision(action="allow", text=text)
 
-    raw = _collect_raw_findings(text, config)
-    deduped = _dedupe_overlaps(raw)
-
-    active: list[GateFinding] = []
-    suppressed: list[GateFinding] = []
-    for finding in deduped:
-        if _is_suppressed(finding, config.allow):
-            suppressed.append(finding)
-        else:
-            active.append(finding)
+    # The allowlist comes first: what it lets pass must not hide another secret inside.
+    hits: list[GateFinding] = []
+    allowed: list[GateFinding] = []
+    for finding in _one_per_span(_collect_raw_findings(text, config)):
+        (allowed if _is_suppressed(finding, config.allow) else hits).append(finding)
+    active, suppressed = _dedupe_overlaps(hits), _dedupe_overlaps(allowed)
 
     if not active:
         return GateDecision(action="allow", text=text, suppressed=tuple(suppressed))
@@ -464,7 +480,7 @@ def scan_for_sensitive_content(text: str, *, config: GateConfig | None = None) -
 
     return GateDecision(
         action="redacted",
-        text=_redact(text, active),
+        text=_redact(text, active, hits),
         findings=tuple(active),
         suppressed=tuple(suppressed),
     )

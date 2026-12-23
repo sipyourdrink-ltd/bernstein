@@ -29,7 +29,9 @@ AWS access keys, GitHub tokens, Anthropic (`sk-ant-`) and OpenAI project
 numbers.
 
 A PEM private key becomes one `[REDACTED]` from its header to its footer. That
-includes what a diff, a log or another program put between its lines.
+includes what a diff, a log or another program put between its lines. Two keys
+printed at the same time, with their lines mixed, become one `[REDACTED]` from
+the first header to the last footer.
 
 When the footer is missing, the header and the lines of the key that directly
 follow each other are removed. Each of them must have the same text before it as

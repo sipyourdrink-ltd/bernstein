@@ -8,6 +8,7 @@ key is assembled at run time, so no key-shaped string is stored in this file.
 from __future__ import annotations
 
 import functools
+import itertools
 import json
 import random
 import re
@@ -21,6 +22,7 @@ from cryptography.hazmat.primitives.serialization import (
     Encoding,
     NoEncryption,
     PrivateFormat,
+    PublicFormat,
 )
 
 from bernstein.core.security import guardrails, pii_output_gate, post_tool_enforcement
@@ -262,6 +264,7 @@ _ENCODINGS = {
     "p256-pkcs8": ("p256", PrivateFormat.PKCS8, False),
     "p256-pkcs8-encrypted": ("p256", PrivateFormat.PKCS8, True),
     "p256-sec1": ("p256", PrivateFormat.TraditionalOpenSSL, False),
+    "rsa-pkcs8": ("rsa", PrivateFormat.PKCS8, False),
     "rsa-pkcs1": ("rsa", PrivateFormat.TraditionalOpenSSL, False),
     "rsa-pkcs1-encrypted": ("rsa", PrivateFormat.TraditionalOpenSSL, True),
     "ed25519-openssh": ("ed25519", PrivateFormat.OpenSSH, False),
@@ -407,6 +410,95 @@ def test_the_footer_of_another_kind_of_key_ends_no_key() -> None:
     text = f"{key}\n普通文本, טקסט רגיל, ordinary text\nthe footer is {_header('RSA ', 'END')}"
     assert post_tool_enforcement.redact_tool_output(text) == text.replace(key, "[REDACTED]")
     assert _compaction(text).action == "refused"
+
+
+@pytest.mark.parametrize("names", [("rsa-pkcs8", "p256-pkcs8"), ("rsa-pkcs1", "p256-sec1")])
+@pytest.mark.parametrize("prefixes", [("", ""), ("worker 1: ", "worker 2: "), ("web  | ", "api  | ")])
+@pytest.mark.parametrize("swapped", [False, True])
+def test_two_keys_printed_at_the_same_time_are_removed_whole(
+    names: tuple[str, str], prefixes: tuple[str, str], swapped: bool
+) -> None:
+    """The longer key goes on below the footer of the shorter one."""
+    writers = [
+        [prefix + part for part in _generated(name).split("\n")] for prefix, name in zip(prefixes, names, strict=True)
+    ]
+    if swapped:
+        writers.reverse()
+    mixed = [line for pair in itertools.zip_longest(*writers) for line in pair if line is not None]
+    text = "\n".join(["before", *mixed, "after"])
+    want = f"before\n{mixed[0].partition(_DASHES)[0]}[REDACTED]\nafter"
+    assert post_tool_enforcement.redact_tool_output(text) == want
+    decision = _compaction(text)
+    assert decision.action == "redacted"
+    assert re.sub(r"\[REDACTED:[^\]]*\]", "[REDACTED]", decision.text) == want
+
+
+@pytest.mark.parametrize("label", ["", "RSA "])
+def test_constants_around_a_key_do_not_take_the_text_between_them(label: str) -> None:
+    pem = _pem(random.Random(_SEED), label)
+    text = f'BEGIN = "{_header(label)}"\nwidth = 64\nKEY = """\\\n{pem}\n"""\nname = "ci"\nEND = "{_header(label, "END")}"\n'
+    want = text.replace(pem, "[REDACTED]").replace(_header(label), "[REDACTED]")
+    assert post_tool_enforcement.redact_tool_output(text) == want
+
+
+@pytest.mark.parametrize("width", [12, 16, 20, 24, 64])
+def test_a_public_key_below_a_named_private_key_header_stays(width: int) -> None:
+    public = rsa.generate_private_key(65537, 2048).public_key()
+    pem = public.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode().strip()
+    _, data, footer = _split(pem, width, wrapped=False)
+    text = "\n".join([f"expected {_header()}, found", pem.split("\n")[0], *data, footer])
+    assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(), "[REDACTED]")
+    assert _compaction(text).action == "allow"
+
+
+@pytest.mark.parametrize("label", ["", "RSA "])
+def test_an_allowed_key_does_not_let_another_secret_inside_pass(label: str) -> None:
+    lines = _pem(random.Random(_SEED), label).split("\n")
+    other = "AK" + "IA" + "Z" * 16
+    text = "\n".join([*lines[:2], f"worker 2 got {other}", *lines[2:]])
+    config = sensitive_gate.GateConfig(allow=("content.pem-private-key",))
+    decision = sensitive_gate.scan_for_sensitive_content(text, config=config)
+    assert decision.action == "redacted"
+    assert re.sub(r"\[REDACTED:[^\]]*\]", other, decision.text) == text
+    assert [f.rule_id for f in decision.findings] == ["content.aws-access-key"]
+    assert [f.rule_id for f in decision.suppressed] == ["content.pem-private-key"]
+
+
+def test_an_allowlist_entry_for_a_block_covers_the_key_inside_it() -> None:
+    """The block of a labelled key starts at the first header that names one."""
+    text = f"expected {_header('RSA ')}, found:\n{_pem(random.Random(_SEED), 'RSA ')}"
+    (block,) = _compaction(text).findings
+    config = sensitive_gate.GateConfig(allow=(f"{block.rule_id}:{block.span_hash[:8]}",))
+    assert sensitive_gate.scan_for_sensitive_content(text, config=config).action == "allow"
+
+
+def test_an_allowed_secret_that_two_rules_find_passes() -> None:
+    text = "DEPLOY_TOKEN=" + _FAMILIES["anthropic"](random.Random(_SEED))
+    assert len(sensitive_gate._collect_raw_findings(text, sensitive_gate.GateConfig())) == 2
+    config = sensitive_gate.GateConfig(allow=("content.anthropic-key",))
+    assert sensitive_gate.scan_for_sensitive_content(text, config=config).action == "allow"
+
+
+def test_compaction_gate_hides_all_of_two_secrets_that_overlap() -> None:
+    config = sensitive_gate.GateConfig(extra_deny=("bcd", "cde"))
+    decision = sensitive_gate.scan_for_sensitive_content("abcdef", config=config)
+    assert re.sub(r"\[REDACTED:[^\]]*\]", "[REDACTED]", decision.text) == "a[REDACTED]f"
+
+
+def test_half_an_emoji_between_the_lines_of_a_key_is_no_error() -> None:
+    """A log cut by UTF-16 length can end in one, and JSON carries it."""
+    lines = _pem(random.Random(_SEED)).split("\n")
+    text = "\n".join([*lines[:2], json.loads('"build status: \\ud83d"'), *lines[2:]])
+    assert _compaction(text).action == "redacted"
+    assert post_tool_enforcement.redact_tool_output(text) == "[REDACTED]"
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("line", ["{}\n", "{} "])
+def test_many_open_headers_do_not_stall_the_redactor(line: str) -> None:
+    text = line.format(_header()) * 10_000 + "no key here\n" + line.format(_header("", "END")) * 10_000
+    out = post_tool_enforcement.redact_tool_output(text)
+    assert out == text.replace(_header(), "[REDACTED]")
 
 
 @pytest.mark.parametrize(
