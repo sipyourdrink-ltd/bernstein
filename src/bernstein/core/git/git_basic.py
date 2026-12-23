@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
 from collections import Counter
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +139,49 @@ def run_git(
         stdout=result.stdout,
         stderr=result.stderr,
     )
+
+
+def run_git_z(
+    args: list[str],
+    cwd: Path,
+    *,
+    timeout: int = 30,
+    names: Iterable[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> tuple[list[str] | None, str]:
+    """Run a git command that prints NUL-ended records and return them unchanged.
+
+    :func:`run_git` reads text, which turns a carriage return in a file name
+    into a newline and drops bytes that are not UTF-8. Use this one where the
+    names decide what may be deleted.
+
+    Args:
+        args: Git sub-command and arguments, with the ``-z`` it needs.
+        cwd: Working directory for the command.
+        timeout: Seconds before the command is killed.
+        names: Records to pass on stdin, NUL-ended.
+        env: Complete environment for the child. ``None`` inherits ours.
+
+    Returns:
+        ``(records, stderr)``. *records* is ``None`` when git failed, timed out
+        or could not start, which is not the same as an empty answer.
+    """
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            timeout=timeout,
+            input=b"".join(os.fsencode(name) + b"\0" for name in names),
+            env=dict(env) if env is not None else None,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc)
+    stderr = result.stderr.decode("utf-8", "replace").strip()
+    if result.returncode != 0:
+        return None, stderr
+    return [os.fsdecode(record) for record in result.stdout.split(b"\0") if record], stderr
 
 
 # ------------------------------------------------------------------

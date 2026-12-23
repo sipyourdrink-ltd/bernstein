@@ -568,7 +568,7 @@ def run_gc(
             # exception here aborts the sweep with the worktree intact.
             _append_reap_event(log, row, dry_run=dry_run, reaped=True, forced=force_unsaved)
             # 3: only now is it safe to destroy.
-            removed = reap_worktree(repo_root, row, dry_run=dry_run)
+            removed = reap_worktree(repo_root, row, dry_run=dry_run, force_unsaved=force_selected)
             if on_progress is not None:
                 on_progress(row, removed)
             removed_on_apply = removed and not dry_run

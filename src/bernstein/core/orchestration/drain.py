@@ -627,44 +627,13 @@ class DrainCoordinator:
         and uncommitted work inside. As with branches (#4677), work that
         cannot be saved is not deleted.
         """
-        from bernstein.core.git.salvage import (
-            hidden_edits,
-            holds_unregistered_work,
-            preserve_runner_logs,
-            registered_worktrees,
-            salvage_worktree,
-        )
+        from bernstein.core.git.salvage import prepare_removal
 
-        try:
-            preserve_runner_logs(self._workdir, entry, entry.name)
-            registered = registered_worktrees(self._workdir)
-            if registered is None or entry.is_symlink() or entry.resolve() not in registered:
-                # Git would answer for another repository here, so only the files themselves can tell.
-                if not holds_unregistered_work(entry, registered or set()):
-                    return True
-                logger.warning("Not removing %s: git does not list it as a worktree and it holds files", entry)
-                return False
-            hidden = hidden_edits(entry)
-            status = _run_git(["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"], cwd=entry)
-            changed = [item[3:] for item in status.stdout.split("\0") if item]
-            if hidden is None:
-                logger.warning("Not removing %s: git cannot tell which of its files are changed", entry)
-                return False
-            changed += hidden
-            if status.returncode == 0 and not changed:
-                return True
-            branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=entry).stdout.strip()
-            # Of a repository inside the worktree a commit keeps only a link, not the files.
-            nested = any((entry / path / ".git").exists() for path in changed)
-            if status.returncode == 0 and branch.startswith("agent/") and not nested:
-                saved = salvage_worktree(self._workdir, entry, entry.name, push=False)
-                if saved.branch is not None:
-                    self._salvaged.append(saved.branch)
-                    return True
-        except Exception:
-            logger.exception("Could not save the work in %s", entry)
-        logger.warning("Not removing %s: its uncommitted work is not saved anywhere else", entry)
-        return False
+        # ``.claude/worktrees`` is swept too, and people work there on their own branches.
+        saved = prepare_removal(self._workdir, entry, entry.name, agent_branch_only=True)
+        if saved is not None and saved.branch is not None:
+            self._salvaged.append(saved.branch)
+        return saved is not None
 
     async def _try_remove_worktree(self, entry: Path) -> bool:
         """Try to remove a single worktree with platform-aware retries."""

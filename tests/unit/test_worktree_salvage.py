@@ -171,11 +171,10 @@ def test_salvage_logs_each_branch_step(
 
     branch = f"salvage/{session_id}"
     should_push = options.get("push", True)
-    assert commands.pop(0) == ["ls-files", "-v", "-z"]  # Looks for edits ``git status`` does not show.
-    assert [cmd[0] for cmd in commands[:4]] == ["status", "diff", "rev-parse", "add"]
-    assert "commit" in commands[4]
-    assert commands[5] == ["branch", "-M", branch]
-    assert commands[6:] == ([["push", "--set-upstream", "origin", branch]] if should_push else [])
+    assert [cmd[0] for cmd in commands[:3]] == ["diff", "rev-parse", "add"]
+    assert "commit" in commands[3]
+    assert commands[4] == ["branch", "-M", branch]
+    assert commands[5:] == ([["push", "--set-upstream", "origin", branch]] if should_push else [])
     assert result.salvaged is True
     assert result.branch == branch
     assert result.branch_pushed is (should_push and push_result.ok)
@@ -382,12 +381,9 @@ def test_salvage_refuses_a_plain_directory_that_resolves_to_the_operator_branch(
     ).stdout.strip()
     assert branches == "", f"unexpected salvage branch: {branches!r}"
 
-    # The work is still captured by the filesystem fallback.
-    assert result.salvaged is True
-    assert result.patch_path is not None
-    assert (result.patch_path / "diff.patch").is_file()
-    assert (result.patch_path / "untracked.json").is_file()
-    assert (result.patch_path / "README.txt").is_file()
+    # Git answers for the enclosing checkout here, so the copy misses the file and must not count.
+    assert result.salvaged is False
+    assert (stale_dir / "work.py").read_text(encoding="utf-8") == "agent output\n"
 
 
 def test_salvage_branch_leaves_out_backup_and_editor_files(

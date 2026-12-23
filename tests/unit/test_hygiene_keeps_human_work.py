@@ -9,18 +9,26 @@ checkout, or a directory under ``.sdd/worktrees`` that git no longer lists.
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
+import hashlib
+import json
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from bernstein.core.agents.spawner_worktree import cleanup_worktree
+from bernstein.cli.commands.stop_cmd import _cleanup_runtime_artifacts
+from bernstein.core.agents.spawner_worktree import cleanup_worktree, prune_orphan_worktrees
+from bernstein.core.git.git_basic import run_git_z
 from bernstein.core.git.git_hygiene import run_hygiene
 from bernstein.core.git.incremental_merge import incremental_merge_files
 from bernstein.core.git.salvage import hidden_edits
-from bernstein.core.git.worktree import WorktreeManager
+from bernstein.core.git.worktree import WorktreeManager, write_worktree_lock
 from bernstein.core.git.worktree_claude_md import restore_claude_md, write_claude_md
 from bernstein.core.orchestration.drain import DrainCoordinator
 from bernstein.core.worktrees.classifier import classify_worktrees, reap_worktree
@@ -226,7 +234,7 @@ SWEEPS = {
 
 
 @pytest.mark.parametrize("sweep", SWEEPS)
-@pytest.mark.parametrize("file", ["notes.txt", ".sdd/project.md", ".sdd/runtime/notes.md"])
+@pytest.mark.parametrize("file", ["notes.txt", ".sdd/project.md"])
 def test_no_sweep_removes_a_file_we_did_not_write(repo: Path, sweep: str, file: str) -> None:
     notes = repo / ".sdd" / "worktrees" / "s-1" / file
     notes.parent.mkdir(parents=True)
@@ -235,6 +243,171 @@ def test_no_sweep_removes_a_file_we_did_not_write(repo: Path, sweep: str, file: 
     SWEEPS[sweep](repo)
 
     assert notes.read_text(encoding="utf-8") == "only copy\n"
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+@pytest.mark.parametrize("name", ["notes.md", "s-1.notes.md", "s-1-prompt.txt"])
+def test_runner_state_is_set_aside_whatever_its_name(repo: Path, sweep: str, name: str) -> None:
+    """A name like the session's does not prove that a runner wrote the file."""
+    leftover = repo / ".sdd" / "worktrees" / "s-1"
+    notes = leftover / ".sdd" / "runtime" / name
+    notes.parent.mkdir(parents=True)
+    notes.write_text("only copy\n", encoding="utf-8")
+
+    SWEEPS[sweep](repo)
+
+    if leftover.exists():
+        assert sweep == "gc"  # It reports the directory instead.
+    else:
+        [notes] = (repo / ".sdd" / "runtime" / "salvage").glob(f"s-1-*/sdd/runtime/{name}")
+    assert notes.read_text(encoding="utf-8") == "only copy\n"
+
+
+@pytest.mark.parametrize("sweep", ["hygiene", "stale", "session", "drain", "spawner"])
+def test_a_leftover_with_only_kept_logs_goes_without_a_second_copy(repo: Path, sweep: str) -> None:
+    leftover = repo / ".sdd" / "worktrees" / "s-1"
+    (leftover / ".sdd" / "runtime").mkdir(parents=True)
+    (leftover / ".sdd" / "runtime" / "s-1.log").write_text("log\n", encoding="utf-8")
+    (leftover / ".git").write_text("gitdir: /gone\n", encoding="utf-8")
+
+    SWEEPS[sweep](repo)
+
+    assert not leftover.exists()
+    assert (repo / ".sdd" / "runtime" / "agent_logs" / "s-1" / "s-1.log").is_file()
+    assert not (repo / ".sdd" / "runtime" / "salvage").exists()
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_no_sweep_removes_a_repository_inside_a_worktree(repo: Path, sweep: str) -> None:
+    """A commit of the worktree would keep a link to it and none of its files."""
+    inner = _worktree(repo) / "inner"
+    inner.mkdir()
+    _git(inner, "init", "-b", "main")
+    (inner / "own.txt").write_text("only copy\n", encoding="utf-8")
+
+    SWEEPS[sweep](repo)
+
+    assert (inner / "own.txt").read_text(encoding="utf-8") == "only copy\n"
+    assert not (repo / ".sdd" / "runtime" / "salvage").exists()
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_a_link_to_a_live_worktree_changes_nothing_there(repo: Path, sweep: str) -> None:
+    live = repo.parent / "live"
+    _git(repo, "worktree", "add", "-b", "agent/live", str(live))
+    (live / "local.cfg").write_text("live edit\n", encoding="utf-8")
+    link = repo / ".sdd" / "worktrees" / "s-1"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(live, target_is_directory=True)
+
+    SWEEPS[sweep](repo)
+
+    assert (live / "local.cfg").read_text(encoding="utf-8") == "live edit\n"
+    assert _git(live, "branch", "--show-current") == "agent/live"
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+@pytest.mark.parametrize("failing", ["worktree", "ls-files", "status"])
+def test_no_sweep_removes_a_worktree_while_git_fails(
+    repo: Path, sweep: str, failing: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worktree = _worktree(repo)
+    (worktree / "local.cfg").write_text("only copy\n", encoding="utf-8")
+
+    def fail(args: list[str], *rest: object, **options: object) -> tuple[list[str] | None, str]:
+        return (None, "timed out") if args[0] == failing else run_git_z(args, *rest, **options)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("bernstein.core.git.salvage.run_git_z", fail)
+
+    SWEEPS[sweep](repo)
+
+    assert (worktree / "local.cfg").read_text(encoding="utf-8") == "only copy\n"
+
+
+def test_a_worktree_stays_when_salvage_crashes(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    worktree = _worktree(repo)
+    (worktree / "local.cfg").write_text("only copy\n", encoding="utf-8")
+    monkeypatch.setattr("bernstein.core.git.salvage.salvage_worktree", Mock(side_effect=OSError("disk full")))
+
+    WorktreeManager(repo, salvage_push=False).cleanup("s-1")
+
+    assert (worktree / "local.cfg").read_text(encoding="utf-8") == "only copy\n"
+
+
+def test_the_copy_of_a_worktree_on_another_branch_is_complete(repo: Path) -> None:
+    """Salvage renames only ``agent/*`` branches, so here the files are all there is."""
+    worktree = repo / ".sdd" / "worktrees" / "s-1"
+    worktree.parent.mkdir(parents=True)
+    _git(repo, "worktree", "add", "-b", "local/s-1", str(worktree))
+    binary = b"\x00\xff\r\nbinary\x00"
+    (worktree / "local.cfg").write_bytes(binary)
+    (worktree / "new folder").mkdir()
+    (worktree / "new folder" / "own.bin").write_bytes(binary)
+
+    WorktreeManager(repo, salvage_push=False).cleanup("s-1")
+
+    assert not worktree.exists()
+    [saved] = (repo / ".sdd" / "runtime" / "salvage").iterdir()
+    [entry] = json.loads((saved / "untracked.json").read_text(encoding="utf-8"))["files"]
+    assert entry["path"] == "new folder/own.bin"
+    assert base64.b64decode(entry["base64"]) == binary
+    _git(repo, "apply", str(saved / "diff.patch"))
+    assert (repo / "local.cfg").read_bytes() == binary
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not allow a carriage return in a name")
+def test_a_carriage_return_in_a_name_does_not_hide_an_edit(repo: Path) -> None:
+    name = "local\r.cfg"
+    (repo / name).write_text("committed\n", encoding="utf-8")
+    runtime = repo / ".sdd" / "runtime" / "pids" / "local\r.pid"
+    runtime.parent.mkdir(parents=True)
+    runtime.write_text("tracked", encoding="utf-8")
+    _git(repo, "add", "-f", name, str(runtime))
+    _git(repo, "commit", "-m", "odd names")
+    worktree = _worktree(repo)
+    (worktree / name).write_text("my own setting\n", encoding="utf-8")
+    _git(worktree, "update-index", "--skip-worktree", name)
+
+    assert hidden_edits(worktree) == [name]
+    run_hygiene(repo, full=True)
+    WorktreeManager(repo, salvage_push=False).cleanup("s-1")
+
+    assert runtime.is_file()
+    assert not worktree.exists()
+    assert _git(repo, "show", f"salvage/s-1:{name}") == "my own setting"
+
+
+@pytest.mark.parametrize("holder", ["worker", "orchestrator"])
+def test_pruning_leaves_the_worktree_of_a_live_process(repo: Path, holder: str) -> None:
+    worktree = _worktree(repo)
+    alive = os.getppid()
+    if holder == "worker":
+        pids = repo / ".sdd" / "runtime" / "pids"
+        pids.mkdir(parents=True)
+        (pids / "s-1.json").write_text(json.dumps({"worker_pid": alive}), encoding="utf-8")
+    else:
+        write_worktree_lock(repo, "s-1", pid=alive)
+
+    assert _prune(repo) == 0
+
+    assert worktree.is_dir()
+
+
+def test_pruning_ignores_its_own_lock_and_counts_only_removals(repo: Path) -> None:
+    """The orchestrator writes its own PID into the lock of every worktree it creates."""
+    mine = _worktree(repo)
+    write_worktree_lock(repo, "s-1", pid=os.getpid())
+    kept = _unregistered(repo)
+
+    assert _prune(repo) == 1
+
+    assert not mine.exists()
+    assert (kept / "unsaved.txt").is_file()
+
+
+def _prune(repo: Path) -> int:
+    manager = WorktreeManager(repo, salvage_push=False)
+    return prune_orphan_worktrees(set(), worktree_managers={repo: manager}, worktree_paths={}, worktree_roots={})
 
 
 @pytest.mark.parametrize("sweep", SWEEPS)
@@ -331,6 +504,53 @@ def test_a_shim_without_a_hash_is_copied_before_it_is_replaced(repo: Path) -> No
     assert copy.read_text(encoding="utf-8") == SHIM + "maybe mine\n"
 
 
+@pytest.mark.parametrize("full", [True, False])
+def test_new_line_endings_count_as_an_edit_of_the_shim(repo: Path, full: bool) -> None:
+    shim = write_claude_md(repo, [], session_id="s-1", role="backend", workdir=repo)
+    edited = shim.read_bytes().replace(b"\n", b"\r\n")
+    shim.write_bytes(edited)
+
+    run_hygiene(repo, full=full)
+
+    assert shim.read_bytes() == edited
+
+
+def test_a_shim_written_with_carriage_returns_is_still_ours(repo: Path) -> None:
+    write_claude_md(repo, [], session_id="s-1", role="backend", workdir=repo, extra_instructions="one\r\ntwo")
+
+    run_hygiene(repo)
+
+    assert (repo / "CLAUDE.md").read_text(encoding="utf-8") == "project rules\n"
+
+
+def test_a_copy_never_goes_through_a_link(repo: Path) -> None:
+    text = SHIM + "maybe mine\n"
+    (repo / "CLAUDE.md").write_text(text, encoding="utf-8")
+    _git(repo, "update-index", "--skip-worktree", "CLAUDE.md")
+    copies = repo / ".sdd" / "runtime" / "salvage"
+    copies.mkdir(parents=True)
+    name = f"CLAUDE-{hashlib.sha256(text.encode()).hexdigest()[:16]}"
+    (copies / f"{name}.md").symlink_to(repo / "local.cfg")
+
+    run_hygiene(repo)
+
+    assert (repo / "local.cfg").read_text(encoding="utf-8") == "committed\n"
+    assert (copies / f"{name}-2.md").read_text(encoding="utf-8") == text
+
+
+def test_a_linked_claude_md_is_recorded_before_it_is_replaced(repo: Path) -> None:
+    (repo / "mine.md").write_text("mine\n", encoding="utf-8")
+    (repo / "CLAUDE.md").unlink()
+    (repo / "CLAUDE.md").symlink_to("mine.md")
+
+    assert restore_claude_md(repo)
+
+    assert (repo / "CLAUDE.md").read_text(encoding="utf-8") == "project rules\n"
+    assert (repo / "mine.md").read_text(encoding="utf-8") == "mine\n"
+    [copy] = (repo / ".sdd" / "runtime" / "salvage").glob("CLAUDE-link-*.md")
+    assert copy.read_text(encoding="utf-8") == "mine.md"
+
+
 def test_the_quality_gate_restore_keeps_a_copy_outside_the_worktree(repo: Path) -> None:
     worktree = _worktree(repo)
     (worktree / "CLAUDE.md").write_text("my rules\n", encoding="utf-8")
@@ -351,8 +571,13 @@ def test_claude_md_stays_when_no_copy_can_be_written(repo: Path) -> None:
     assert (repo / "CLAUDE.md").read_text(encoding="utf-8") == "my rules\n"
 
 
+def _hard_stop(repo: Path) -> None:
+    with contextlib.chdir(repo):
+        _cleanup_runtime_artifacts()
+
+
 @pytest.mark.parametrize(
-    "clean", [lambda repo: run_hygiene(repo, full=True), lambda r: DrainCoordinator(r)._clean_runtime()]
+    "clean", [lambda repo: run_hygiene(repo, full=True), lambda r: DrainCoordinator(r)._clean_runtime(), _hard_stop]
 )
 def test_a_tracked_runtime_file_survives(repo: Path, clean) -> None:
     tracked = repo / ".sdd" / "runtime" / "agents.json"

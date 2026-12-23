@@ -18,10 +18,8 @@ import subprocess
 from typing import TYPE_CHECKING
 
 from bernstein.core.git.salvage import (
-    holds_unregistered_work,
+    prepare_removal,
     preserve_runner_logs,
-    registered_worktrees,
-    salvage_worktree,
 )
 
 if TYPE_CHECKING:
@@ -145,23 +143,15 @@ def cleanup_worktree(
     else:
         # No manager available -- try manual removal of the directory
         worktree_path = worktree_paths.get(session_id)
-        if worktree_path is not None and worktree_path.exists():
-            import shutil
-
-            preserve_runner_logs(worktree_root, worktree_path, session_id)
-            registered = registered_worktrees(worktree_root) or set()
-            if worktree_path.resolve() in registered:
-                saved = salvage_worktree(worktree_root, worktree_path, session_id, push=False)
-                unsaved = saved.had_changes and not saved.salvaged
-            else:
-                unsaved = holds_unregistered_work(worktree_path, registered)
-            if unsaved:
-                logger.warning("Keeping %s: it holds files that are not saved anywhere else", worktree_path)
-            else:
-                try:
-                    shutil.rmtree(worktree_path)
-                except OSError as exc:
-                    logger.warning("Manual worktree removal failed for %s: %s", session_id, exc)
+        if (
+            worktree_path is not None
+            and worktree_path.exists()
+            and prepare_removal(worktree_root, worktree_path, session_id) is not None
+        ):
+            try:
+                shutil.rmtree(worktree_path)
+            except OSError as exc:
+                logger.warning("Manual worktree removal failed for %s: %s", session_id, exc)
     worktree_paths.pop(session_id, None)
     worktree_roots.pop(session_id, None)
     logger.info("Cleaned up worktree for dead agent %s", session_id)
@@ -213,12 +203,15 @@ def prune_orphan_worktrees(
         if base_dir.exists():
             for entry in base_dir.iterdir():
                 if entry.is_dir() and entry.name != ".locks" and entry.name not in active_session_ids:
+                    if mgr.is_held_by_another_process(entry.name):
+                        logger.debug("Keeping worktree %s: a live process uses it", entry.name)
+                        continue
                     logger.info("Removing orphan worktree: %s", entry.name)
                     mgr.cleanup(entry.name)
                     # Also pop from spawner dicts in case they were tracked
                     worktree_paths.pop(entry.name, None)
                     worktree_roots.pop(entry.name, None)
-                    cleaned += 1
+                    cleaned += not entry.exists()
 
         workspaces_dir = mgr.repo_root / ARTIFACT_WORKSPACES_RELPATH
         if workspaces_dir.exists():

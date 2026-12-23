@@ -8,8 +8,14 @@ shutdown and `worktrees gc` had similar gaps.
 - Hygiene replaces only a `CLAUDE.md` that Bernstein wrote. A hash in the file shows
   whether it was edited since; an edited one stays, and the log says so. A file from
   an older version has no hash, so it is copied to `.sdd/runtime/salvage/` first.
-- A directory that git does not list is removed only when everything in it is named
-  after its session.
+- A directory that git does not list is removed only when it holds nothing but runner
+  state, which is kept under `.sdd/runtime/`.
 - Changes hidden by `skip-worktree` or `assume-unchanged` are salvaged before a
   worktree is removed, and an incremental merge no longer overwrites them.
-- Files under `.sdd/runtime` that the repository tracks are not removed.
+- A worktree stays when its changes cannot be read or saved completely. The copy in
+  `.sdd/runtime/salvage/` now includes binary changes and files in new directories.
+- Pruning leaves a worktree alone while another live process uses it.
+- Files under `.sdd/runtime` that the repository tracks are not removed, also on a
+  hard stop.
+
+Files that `.gitignore` matches are still removed together with their worktree.

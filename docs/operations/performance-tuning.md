@@ -274,12 +274,21 @@ leaves alone local edits in tracked files marked `skip-worktree`. A `CLAUDE.md`
 that a killed run left in the checkout is replaced with the committed one, unless
 it was edited after Bernstein wrote it.
 
-A directory under `.sdd/worktrees` that git no longer lists is removed only when
-everything in it is named after its session. Otherwise it stays, and the log names
-it. Delete it yourself once you have moved out what you need. A worktree with
-uncommitted changes, including changes hidden by `skip-worktree` or
+A directory under `.sdd/worktrees` that git no longer lists is removed only when it
+holds nothing but `.sdd/runtime` and `.sdd/logs`. Runner logs go to
+`.sdd/runtime/agent_logs/`, and anything else in there moves to
+`.sdd/runtime/salvage/`. With other files in it the directory stays, and the log
+names it. Delete it yourself once you have moved out what you need.
+
+A worktree with uncommitted changes, including changes hidden by `skip-worktree` or
 `assume-unchanged`, is saved to a `salvage/<session>` branch or to
-`.sdd/runtime/salvage/` before removal. If neither works, the worktree stays.
+`.sdd/runtime/salvage/` before removal. It stays when neither copy is complete, when
+git cannot tell what changed, or when it contains a separate repository.
+
+What counts as a change is git's decision. Files that `.gitignore` matches are
+removed with the worktree and are not saved, as with `git worktree remove`. A file
+that differs from the commit only in line endings that `.gitattributes` normalizes
+is not a change.
 
 ```bash
 bernstein cleanup            # removes inactive worktrees and their branches

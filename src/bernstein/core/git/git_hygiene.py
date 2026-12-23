@@ -33,8 +33,8 @@ import sys
 import time
 from typing import TYPE_CHECKING
 
-from bernstein.core.git.git_basic import run_git
-from bernstein.core.git.salvage import holds_unregistered_work, preserve_runner_logs, registered_worktrees
+from bernstein.core.git.git_basic import run_git, run_git_z
+from bernstein.core.git.salvage import prepare_removal, registered_worktrees
 from bernstein.core.git.worktree_claude_md import claude_md_origin, restore_claude_md
 
 if TYPE_CHECKING:
@@ -43,8 +43,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Hygiene runs every few ticks; one warning per directory is enough.
-_reported_unregistered: set[Path] = set()
+# Hygiene runs every few ticks; one warning per file is enough.
 _reported_edited_shims: set[Path] = set()
 
 
@@ -219,17 +218,7 @@ def _clean_stale_worktrees(workdir: Path) -> int:
     for entry in worktree_dir.iterdir():
         if not entry.is_dir() or entry.name == ".locks" or entry.resolve() in registered:
             continue
-        if holds_unregistered_work(entry, registered):
-            if entry not in _reported_unregistered:
-                _reported_unregistered.add(entry)
-                logger.warning(
-                    "Keeping %s: git does not list it as a worktree and it holds files that may exist nowhere else. "
-                    "Move out what you need, then delete the directory.",
-                    entry,
-                )
-            continue
-        preserve_runner_logs(workdir, entry, entry.name)
-        if _rmtree_windows_safe(entry):
+        if prepare_removal(workdir, entry, entry.name) is not None and _rmtree_windows_safe(entry):
             cleaned += 1
             logger.debug("Removed stale worktree dir: %s", entry.name)
 
@@ -448,10 +437,10 @@ def tracked_runtime_files(workdir: Path) -> set[Path] | None:
     Someone committed those, so they are not leftovers of a run. ``None`` when
     git could not answer.
     """
-    result = run_git(["ls-files", "-z", "--", ".sdd/runtime"], workdir, timeout=10)
-    if result.ok:
-        return {workdir / name for name in result.stdout.split("\0") if name}
-    return set() if "not a git repository" in result.stderr else None
+    names, stderr = run_git_z(["ls-files", "-z", "--", ".sdd/runtime"], workdir, timeout=10)
+    if names is not None:
+        return {workdir / name for name in names}
+    return set() if "not a git repository" in stderr else None
 
 
 def _clean_stale_runtime(workdir: Path) -> None:

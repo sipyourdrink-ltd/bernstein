@@ -32,10 +32,7 @@ from bernstein.core.git.git_ops import branch_delete, worktree_add, worktree_lis
 from bernstein.core.git.git_pr import _MERGE_DENY_EXACT, _MERGE_DENY_PREFIXES
 from bernstein.core.git.salvage import (
     SalvageResult,
-    holds_unregistered_work,
-    preserve_runner_logs,
-    registered_worktrees,
-    salvage_worktree,
+    prepare_removal,
 )
 from bernstein.core.git.worktree_isolation import validate_worktree_isolation
 from bernstein.core.persistence.file_locks import cross_process_lock
@@ -1375,8 +1372,7 @@ class WorktreeManager:
         session's runner logs are copied to ``.sdd/runtime/agent_logs/<id>/``
         and any uncommitted work in the worktree is salvaged via
         :func:`~bernstein.core.git.salvage.salvage_worktree` so the diff is
-        recoverable post-cleanup. The salvage step is purely
-        best-effort: on failure the original cleanup proceeds as before.
+        recoverable post-cleanup. When that fails, the worktree stays.
 
         Args:
             session_id: The session whose worktree should be removed.
@@ -1392,48 +1388,22 @@ class WorktreeManager:
         worktree_path = self._base_dir / session_id
         branch_name = f"agent/{session_id}"
 
-        # Git resolves a command in a directory it does not list to the checkout
-        # around it, so salvage would look at the wrong files here.
-        if os.path.lexists(worktree_path) and holds_unregistered_work(
-            worktree_path, registered_worktrees(self.repo_root) or set()
-        ):
-            logger.warning("Keeping %s: git does not list it as a worktree and it holds files", worktree_path)
-            return
-
         # 0. Keep the runner logs and salvage uncommitted work BEFORE anything
         #    destructive happens. The logs are copied here, not only by the
         #    callers, so that no path to cleanup can forget them.
-        if self._salvage_on_cleanup and worktree_path.exists():
-            try:
-                preserve_runner_logs(self.repo_root, worktree_path, session_id)
-            except Exception as exc:
-                logger.warning(
-                    "Keeping the runner logs crashed for %s (continuing cleanup): %s",
-                    session_id,
-                    exc,
-                )
-            try:
-                self._last_salvage = salvage_worktree(
-                    self.repo_root,
-                    worktree_path,
-                    session_id,
-                    push=self._salvage_push,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Salvage step crashed for %s (continuing cleanup): %s",
-                    session_id,
-                    exc,
-                )
-            else:
-                if self._last_salvage.had_changes and not self._last_salvage.salvaged:
-                    logger.warning("Keeping %s: its uncommitted work is not saved anywhere else", worktree_path)
-                    return
+        if self._salvage_on_cleanup and os.path.lexists(worktree_path):
+            self._last_salvage = prepare_removal(self.repo_root, worktree_path, session_id, push=self._salvage_push)
+            if self._last_salvage is None:
+                return
 
         # 1. Remove the worktree (--force handles dirty state)
         try:
             result = worktree_remove(self.repo_root, worktree_path)
-            if not result.ok and "not a working tree" not in result.stderr:
+            if "not a working tree" in result.stderr:
+                # An orphan that git does not list. Step 0 has moved out what it held.
+                if self._salvage_on_cleanup and worktree_path.is_dir():
+                    robust_rmtree(worktree_path)
+            elif not result.ok:
                 logger.warning(
                     "git worktree remove failed for %s: %s",
                     session_id,
@@ -1576,10 +1546,6 @@ class WorktreeManager:
             return False
 
         worktree_path = self._base_dir / session_id
-        if holds_unregistered_work(worktree_path, registered_worktrees(self.repo_root) or set()):
-            logger.warning("Keeping %s: git does not list it as a worktree and it holds files", worktree_path)
-            return False
-
         # Preserve unmerged commits to the graveyard before we nuke
         # the branch. A crashed agent may have committed
         # work locally that never reached main; ``git worktree
@@ -1620,6 +1586,21 @@ class WorktreeManager:
         pid_alive = self._session_has_live_pid(session_id)
         lock_not_stale = not is_worktree_lock_stale(self.repo_root, session_id)
         return pid_alive or lock_not_stale
+
+    def is_held_by_another_process(self, session_id: str) -> bool:
+        """Return True when a live worker, or another live orchestrator, uses the worktree.
+
+        This process writes its own PID into the lock of every worktree it
+        creates, so its own lock says nothing about the session.
+        """
+        if self._session_has_live_pid(session_id):
+            return True
+        lock = self.repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock"
+        try:
+            pid = int(json.loads(lock.read_text(encoding="utf-8")).get("pid", 0))
+        except (OSError, ValueError):
+            return False
+        return pid > 0 and pid != os.getpid() and bool(process_alive(pid))
 
     def _session_has_live_pid(self, session_id: str) -> bool:
         """Return True when the session has a live recorded worker process."""

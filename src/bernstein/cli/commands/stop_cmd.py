@@ -784,25 +784,33 @@ def _find_port_pids_unix(port: int) -> list[int]:
 
 
 def _cleanup_runtime_artifacts() -> None:
-    """Remove stale PID files and agents.json so the next stop is clean."""
+    """Remove stale PID files and agents.json so the next stop is clean.
+
+    Files that the repository tracks stay: someone committed those.
+    """
+    from bernstein.core.git.git_hygiene import tracked_runtime_files
+
+    tracked = tracked_runtime_files(Path())
+    if tracked is None:
+        return
+    runtime = Path(".sdd/runtime")
+    signals = [path for path in (runtime / "signals").rglob("*") if path.is_symlink() or not path.is_dir()]
     for path in (
         Path(_AGENTS_JSON_PATH),
-        Path(".sdd/runtime/draining"),
-        Path(".sdd/runtime/supervisor_state.json"),
-        Path(".sdd/runtime/watchdog_state.json"),
-        Path(".sdd/runtime/bernstein.pid"),
+        runtime / "draining",
+        runtime / "supervisor_state.json",
+        runtime / "watchdog_state.json",
+        runtime / "bernstein.pid",
         Path(SDD_PID_SERVER),
         Path(SDD_PID_SPAWNER),
         Path(SDD_PID_WATCHDOG),
+        *(runtime / "pids").glob("*.json"),
+        *signals,
     ):
-        path.unlink(missing_ok=True)
-    signals_dir = Path(".sdd/runtime/signals")
-    if signals_dir.is_dir():
-        shutil.rmtree(signals_dir, ignore_errors=True)
-    pids_dir = Path(".sdd/runtime/pids")
-    if pids_dir.is_dir():
-        for f in pids_dir.glob("*.json"):
-            f.unlink(missing_ok=True)
+        if path not in tracked:
+            path.unlink(missing_ok=True)
+    if not any(path in tracked for path in signals):
+        shutil.rmtree(runtime / "signals", ignore_errors=True)
 
 
 def _count_reaped(killed_pids: set[int]) -> int:

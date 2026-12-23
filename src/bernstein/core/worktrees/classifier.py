@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from bernstein.core.git.salvage import hidden_edits, preserve_runner_logs, registered_worktrees
+from bernstein.core.git.salvage import hidden_edits, prepare_removal, registered_worktrees
 
 logger = logging.getLogger(__name__)
 
@@ -630,6 +630,7 @@ def reap_worktree(
     worktree: ClassifiedWorktree,
     *,
     dry_run: bool = False,
+    force_unsaved: bool = False,
 ) -> bool:
     """Delete the worktree directory and prune git state.
 
@@ -644,10 +645,13 @@ def reap_worktree(
         worktree: Classifier output for the directory to delete.
         dry_run: When ``True``, no filesystem mutation happens; the
             function returns ``True`` to mirror a real successful reap.
+        force_unsaved: Delete the directory even when its work cannot be
+            saved, because the operator asked for that.
 
     Returns:
         ``True`` when the directory was removed (or would have been in
-        dry-run mode); ``False`` if the directory was already gone.
+        dry-run mode); ``False`` if the directory was already gone or holds
+        work that could not be saved.
     """
     target = worktree.path
     if not target.exists():
@@ -658,7 +662,9 @@ def reap_worktree(
         logger.info("reap (dry-run): would remove %s", target)
         return True
 
-    preserve_runner_logs(repo_root, target, worktree.session_id)
+    # The directory may have changed since it was classified.
+    if prepare_removal(repo_root, target, worktree.session_id) is None and not force_unsaved:
+        return False
     try:
         shutil.rmtree(target)
     except FileNotFoundError:
