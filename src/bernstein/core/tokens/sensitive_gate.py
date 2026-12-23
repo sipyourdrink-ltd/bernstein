@@ -88,6 +88,7 @@ _SENSITIVE_NAME_KEYWORDS: tuple[str, ...] = (
 # Rule table
 # ---------------------------------------------------------------------------
 
+_PEM_RULE_ID = "content.pem-private-key"
 _PEM_HEADER = r"-----BEGIN [A-Z][A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
 _PEM_FOOTER = r"-----END [A-Z][A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
 
@@ -106,7 +107,7 @@ class _Rule:
 #: Content rules with safely delimitable spans -> redact on hit.
 _CONTENT_RULES: tuple[_Rule, ...] = (
     _Rule(
-        rule_id="content.pem-private-key",
+        rule_id=_PEM_RULE_ID,
         pattern=re.compile(_PEM_HEADER + r".*?" + _PEM_FOOTER, re.DOTALL),
         delimitable=True,
     ),
@@ -122,14 +123,7 @@ _CONTENT_RULES: tuple[_Rule, ...] = (
     ),
     _Rule(
         rule_id="content.anthropic-key",
-        # The first form is wider than the shared one and stays first, so that
-        # spans and the allowlist hashes computed from them do not change.
-        pattern=re.compile(rf"\bsk-ant-[A-Za-z0-9_-]{{24,}}\b|{ANTHROPIC_KEY.pattern}"),
-        delimitable=True,
-    ),
-    _Rule(
-        rule_id="content.openai-project-key",
-        pattern=OPENAI_PROJECT_KEY,
+        pattern=re.compile(r"\bsk-ant-[A-Za-z0-9_-]{24,}\b"),
         delimitable=True,
     ),
 )
@@ -322,10 +316,11 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
                     delimitable=rule.delimitable,
                 )
             )
-            if rule.rule_id == "content.pem-private-key":
+            if rule.rule_id == _PEM_RULE_ID:
                 complete_pem_spans.append((start, end))
 
     headers = [match.span() for match in _PEM_UNTERMINATED_RULE.pattern.finditer(text)]
+    shared: list[tuple[str, int, int]] = []
     # The rules above cover a header with a label up to the next footer, which can be
     # that of another key. A header without a label counts only when a key follows it:
     # text often just names it, and without a footer it refuses the input.
@@ -338,15 +333,7 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
         if any(s <= start and end <= e for s, e in complete_pem_spans):
             continue
         complete_pem_spans.append((start, end))
-        findings.append(
-            GateFinding(
-                rule_id="content.pem-private-key",
-                span_hash=_span_hash(text, start, end),
-                start=start,
-                end=end,
-                delimitable=True,
-            )
-        )
+        shared.append((_PEM_RULE_ID, start, end))
 
     # PEM headers not inside a complete block are unterminated -> refuse.
     for start, end in headers:
@@ -384,25 +371,32 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
             )
         )
 
+    # The patterns shared with the other checks come last. What another rule finds on
+    # the same span stays with that rule, so that an allowlist entry for it still counts.
+    shared += [("content.anthropic-key", *match.span()) for match in ANTHROPIC_KEY.finditer(text)]
+    shared += [("content.openai-project-key", *match.span()) for match in OPENAI_PROJECT_KEY.finditer(text)]
+    taken = {(finding.start, finding.end) for finding in findings if finding.delimitable}
+    for rule_id, start, end in shared:
+        if (start, end) not in taken:
+            findings.append(GateFinding(rule_id, _span_hash(text, start, end), start, end, delimitable=True))
     return findings
 
 
 def _dedupe_overlaps(findings: list[GateFinding]) -> list[GateFinding]:
-    """Resolve overlapping spans deterministically.
+    """Drop the delimitable hits that lie within another one.
 
-    Sort by (start, longest-first, rule id) and greedily keep spans that
-    do not overlap an already-accepted span. Non-delimitable hits are
-    always kept: they force refusal regardless of span geometry.
+    Hits that overlap only in part both stay, so that everything removed belongs
+    to a hit that is recorded. Non-delimitable hits are always kept: they force
+    refusal regardless of span geometry.
     """
-    ordered = sorted(findings, key=lambda f: (f.start, -(f.end - f.start), f.rule_id))
     accepted: list[GateFinding] = []
-    for finding in ordered:
-        if not finding.delimitable:
-            accepted.append(finding)
-            continue
-        overlaps = any(f.delimitable and finding.start < f.end and f.start < finding.end for f in accepted)
-        if not overlaps:
-            accepted.append(finding)
+    reach = 0
+    for finding in sorted(findings, key=lambda f: (f.start, -(f.end - f.start), f.rule_id)):
+        if finding.delimitable:
+            if finding.start < reach and finding.end <= reach:
+                continue
+            reach = finding.end
+        accepted.append(finding)
     return sorted(accepted, key=lambda f: (f.start, f.rule_id))
 
 
@@ -423,19 +417,28 @@ def _one_per_span(findings: list[GateFinding]) -> list[GateFinding]:
     return list(kept.values())
 
 
-def _redact(text: str, findings: list[GateFinding], hits: list[GateFinding]) -> str:
+def _redact(text: str, findings: list[GateFinding]) -> str:
     """Replace each finding span with its typed placeholder.
 
-    *hits* are the findings before their overlaps were resolved: what one of them
-    covers beyond the finding that was kept goes too.
+    *findings* are sorted by their start. Two that overlap leave two placeholders.
     """
-    placeholders = {f.start: f"[REDACTED:{f.rule_id}:{f.span_hash[:8]}]" for f in findings}
     parts: list[str] = []
     pos = 0
-    for hit in sorted(hits, key=lambda f: (f.start, -f.end)):
-        parts += [text[pos : hit.start], placeholders.pop(hit.start, "")]
-        pos = max(pos, hit.end)
+    for finding in findings:
+        parts += [text[pos : finding.start], f"[REDACTED:{finding.rule_id}:{finding.span_hash[:8]}]"]
+        pos = finding.end
     return "".join(parts) + text[pos:]
+
+
+def _covered(finding: GateFinding, allowed: list[GateFinding]) -> bool:
+    """Return whether *finding* lies within an *allowed* hit, which then lets it pass too.
+
+    A private key covers nothing: a log can have put another secret between its lines.
+    """
+    return finding.delimitable and any(
+        hit.delimitable and hit.rule_id != _PEM_RULE_ID and hit.start <= finding.start and finding.end <= hit.end
+        for hit in allowed
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -460,12 +463,12 @@ def scan_for_sensitive_content(text: str, *, config: GateConfig | None = None) -
     if not config.enabled or not text:
         return GateDecision(action="allow", text=text)
 
-    # The allowlist comes first: what it lets pass must not hide another secret inside.
     hits: list[GateFinding] = []
     allowed: list[GateFinding] = []
     for finding in _one_per_span(_collect_raw_findings(text, config)):
         (allowed if _is_suppressed(finding, config.allow) else hits).append(finding)
-    active, suppressed = _dedupe_overlaps(hits), _dedupe_overlaps(allowed)
+    active = _dedupe_overlaps([hit for hit in hits if not _covered(hit, allowed)])
+    suppressed = _dedupe_overlaps(allowed)
 
     if not active:
         return GateDecision(action="allow", text=text, suppressed=tuple(suppressed))
@@ -480,7 +483,7 @@ def scan_for_sensitive_content(text: str, *, config: GateConfig | None = None) -
 
     return GateDecision(
         action="redacted",
-        text=_redact(text, active, hits),
+        text=_redact(text, active),
         findings=tuple(active),
         suppressed=tuple(suppressed),
     )

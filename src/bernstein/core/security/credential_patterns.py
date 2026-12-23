@@ -178,8 +178,15 @@ def _footers(text: str, markers: list[re.Match[str]], starts: list[int]) -> dict
 
 
 def _line_start(text: str, pos: int, start: int) -> int:
-    """Return where the line that *start* is on begins, or *pos* when that is later."""
-    return max([pos, *(found.end() for found in _LINE_BREAK.finditer(text, pos, start))])
+    """Return where the line that *start* is on begins, or *pos*, the end of a header, when that is later.
+
+    It looks for the end of the last ``_BREAK`` from *start* back, as many starts can
+    be far below one header.
+    """
+    left = max(pos, text.rfind("\n", pos, start) + 1)
+    for written in (r"\n", r"\r"):
+        left = max(left, text.rfind(written, left, start) + 2)
+    return left
 
 
 def _next_line(text: str, pos: int, start: int, breaks: str = "", data: str = _DATA) -> re.Pattern[str]:

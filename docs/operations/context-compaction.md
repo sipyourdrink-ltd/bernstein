@@ -100,7 +100,7 @@ compaction:
 |-----|---------|---------|
 | `sensitive_gate_enabled` | `true` | Master switch for the gate. |
 | `sensitive_gate_extra_deny` | `[]` | Extra operator-supplied deny regexes; hits are redacted with a typed placeholder. |
-| `sensitive_gate_allow` | `[]` | Allowlist entries (`rule-id` or `rule-id:hash8`). Suppressions are audit-logged. |
+| `sensitive_gate_allow` | `[]` | Allowlist entries (`rule-id` or `rule-id:hash8`). Suppressions are audit-logged. An allowed hit also lets pass what other rules find inside it, except for a private key: a log can have put another secret between its lines. |
 
 An allowlist entry is either a rule id (`content.aws-access-key`) or a rule
 id plus the first 8 hex chars of the span hash

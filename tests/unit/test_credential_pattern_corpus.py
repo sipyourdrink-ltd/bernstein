@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import datetime
 import functools
+import hashlib
 import itertools
 import json
 import random
 import re
 import string
+import time
 from typing import TYPE_CHECKING
 
 import pytest
@@ -494,7 +496,7 @@ def test_two_keys_printed_at_the_same_time_are_removed_whole(
     assert post_tool_enforcement.redact_tool_output(text) == want
     decision = _compaction(text)
     assert decision.action == "redacted"
-    assert re.sub(r"\[REDACTED:[^\]]*\]", "[REDACTED]", decision.text) == want
+    assert re.sub(r"(?:\[REDACTED:[^\]]*\])+", "[REDACTED]", decision.text) == want
 
 
 @pytest.mark.parametrize(
@@ -618,10 +620,40 @@ def test_an_allowed_secret_that_two_rules_find_passes() -> None:
     assert sensitive_gate.scan_for_sensitive_content(text, config=config).action == "allow"
 
 
-def test_compaction_gate_hides_all_of_two_secrets_that_overlap() -> None:
-    config = sensitive_gate.GateConfig(extra_deny=("bcd", "cde"))
+def test_compaction_gate_hides_and_reports_all_of_two_secrets_that_overlap() -> None:
+    config = sensitive_gate.GateConfig(extra_deny=("bcd", "cd", "cde"))
     decision = sensitive_gate.scan_for_sensitive_content("abcdef", config=config)
-    assert re.sub(r"\[REDACTED:[^\]]*\]", "[REDACTED]", decision.text) == "a[REDACTED]f"
+    assert re.sub(r"\[REDACTED:[^\]]*\]", "[REDACTED]", decision.text) == "a[REDACTED][REDACTED]f"
+    assert ["abcdef"[found.start : found.end] for found in decision.findings] == ["bcd", "cde"]
+    assert [found.span_hash for found in decision.findings] == [
+        hashlib.sha256(part).hexdigest() for part in (b"bcd", b"cde")
+    ]
+
+
+@pytest.mark.parametrize("name", ["openai_project", "anthropic", "plain key"])
+@pytest.mark.parametrize("pattern", ["{key}", "deploy: {key}", "(?s){key}.*"], ids=["same", "wider", "open end"])
+@pytest.mark.parametrize("whole_rule", [True, False])
+def test_an_allowlist_entry_for_a_pattern_of_the_operator_still_counts(
+    name: str, pattern: str, whole_rule: bool
+) -> None:
+    """The gate now finds these keys itself, but what the operator allowed stays allowed."""
+    rng = random.Random(_SEED)
+    key = _pem(rng) if name == "plain key" else _FAMILIES[name](rng)
+    shape = {
+        "openai_project": "sk-proj-[A-Za-z0-9_-]+",
+        "anthropic": "xsk-ant-[A-Za-z0-9_-]+",
+        "plain key": f"{_header()}.*?{_header('', 'END')}",
+    }[name]
+    key = f"x{key}" if name == "anthropic" else key  # the rule from before wants a word break
+    rule = pattern.format(key=f"(?s:{shape})")
+    text = f"the fixture, deploy: {key} and more"
+    config = sensitive_gate.GateConfig(extra_deny=(rule,))
+    (found,) = sensitive_gate.scan_for_sensitive_content(text, config=config).findings
+    assert found.rule_id.startswith("extra.")
+    entry = found.rule_id if whole_rule else f"{found.rule_id}:{found.span_hash[:8]}"
+    config = sensitive_gate.GateConfig(extra_deny=(rule,), allow=(entry,))
+    assert sensitive_gate.scan_for_sensitive_content(text, config=config).action == "allow"
+    assert _compaction(text).action == "redacted"
 
 
 def test_half_an_emoji_between_the_lines_of_a_key_is_no_error() -> None:
@@ -790,6 +822,23 @@ def test_a_key_without_a_footer_stops_before_the_next_header() -> None:
         (False, [cut_off]),
         (True, [pem]),
     ]
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r\n", r"\n", r"\r\n", r"\\n"])
+def test_a_line_starts_behind_the_last_break_before_it(line_break: str) -> None:
+    header = "-----BEGIN PRIVATE KEY-----"
+    text = line_break.join((header, "one", "two"))
+    for start in range(len(header), len(text) + 1):
+        passed = [found.end() for found in credential_patterns._LINE_BREAK.finditer(text, len(header), start)]
+        assert credential_patterns._line_start(text, len(header), start) == max([len(header), *passed])
+
+
+def test_many_starts_below_one_header_do_not_take_quadratic_time() -> None:
+    """Each start is read once to the line above it, not to the header."""
+    text = "-----BEGIN PRIVATE KEY-----\n" + "MIIEvQIBADAN\n" * 8000
+    begin = time.perf_counter()
+    assert len(list(private_keys(text))) == 1
+    assert time.perf_counter() - begin < 10  # 0.05 s, and 30 s when it looks from the header down
 
 
 def test_compaction_gate_keeps_its_wider_anthropic_rule_and_span() -> None:

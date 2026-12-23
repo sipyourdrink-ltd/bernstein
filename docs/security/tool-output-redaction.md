@@ -44,8 +44,10 @@ characters counts as the last. So lines of fewer characters stay, and so does al
 below a line of other text; a single long word directly below the key is removed
 with it. A header that no key follows is replaced alone.
 
-A key in lines of fewer than 12 characters is not recognised, with a footer or
-without: only its header is replaced.
+A key is recognised by its first line. When that line is missing, or shows fewer
+than 12 characters of the key, only the header is replaced, with a footer or
+without. That is so for a key in such short lines, and for output that was wrapped
+again so that the first line of the key breaks near its start.
 
 **Blocking** (execution is refused): output that looks like credential
 exfiltration — `curl`/`wget`/`scp`/`rsync` aimed at a paste or tunnelling host.
