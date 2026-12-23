@@ -7,6 +7,7 @@ key is assembled at run time, so no key-shaped string is stored in this file.
 
 from __future__ import annotations
 
+import base64
 import datetime
 import functools
 import hashlib
@@ -15,6 +16,7 @@ import json
 import random
 import re
 import string
+import textwrap
 import time
 from typing import TYPE_CHECKING
 
@@ -578,6 +580,38 @@ def _signed(kind: str, key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey) -> s
     return revoked.sign(key, hashes.SHA256()).public_bytes(Encoding.PEM).decode().strip()
 
 
+#: The name of RSA-PSS with its parameters, as OpenSSL writes it for SHA-256.
+_PSS = bytes.fromhex(
+    "304106092a864886f70d01010a3034a00f300d06096086480165030402010500"
+    "a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120"
+)
+#: The curve P-256 with all its numbers, as ``openssl ecparam -param_enc explicit`` writes it.
+_CURVE = (
+    "MIH3AgEBMCwGByqGSM49AQECIQD/////AAAAAQAAAAAAAAAAAAAAAP///////////////zBbBCD/////AAAAAQAAAAAAAAAA"
+    "AAAAAP///////////////AQgWsY12Ko6k+ez671VdpiGvGUdBrDMU7D2O848PifSYEsDFQDEnTYIhucEk2pmeOETnSa3gZ9+"
+    "kARBBGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfUCIQD/"
+    "////AAAAAP//////////vOb6racXnoTzucrC/GMlUQIBAQ=="
+)
+
+
+def _der(tag: int, body: bytes) -> bytes:
+    size = len(body)
+    length = size.to_bytes((size.bit_length() + 7) // 8)
+    return bytes([tag, size] if size < 0x80 else [tag, 0x80 + len(length), *length]) + body
+
+
+def _public(kind: str, key: rsa.RSAPrivateKey) -> str:
+    """Return a public key in the usual form or for RSA-PSS only, or the parameters of a curve."""
+    public = key.public_key()
+    if kind == "public key":
+        return public.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode().strip()
+    data, name = _CURVE, "EC PARAMETERS"
+    if kind == "RSA-PSS public key":
+        bits = _der(3, b"\0" + public.public_bytes(Encoding.DER, PublicFormat.PKCS1))
+        data, name = base64.b64encode(_der(0x30, _PSS + bits)).decode(), "PUBLIC KEY"
+    return "\n".join([f"{_DASHES}BEGIN {name}{_DASHES}", *textwrap.wrap(data, 64), f"{_DASHES}END {name}{_DASHES}"])
+
+
 @pytest.mark.parametrize("kind", ["request", "certificate", "revocation list"])
 @pytest.mark.parametrize("size", [0, 2048, 4096], ids=["p256", "rsa2048", "rsa4096"])
 @pytest.mark.parametrize("width", [12, 16, 20, 24, 32, 48, 64, 76])
@@ -592,13 +626,14 @@ def test_a_signed_public_file_below_a_named_private_key_header_stays(kind: str, 
         assert label or _compaction(text).action == "allow"
 
 
-@pytest.mark.parametrize("kind", ["public key", "request", "certificate", "revocation list"])
-@pytest.mark.parametrize("width", [12, 16, 20, 32, 64])
+@pytest.mark.parametrize(
+    "kind", ["public key", "RSA-PSS public key", "curve parameters", "request", "certificate", "revocation list"]
+)
+@pytest.mark.parametrize("width", [12, 16, 20, 24, 32, 64])
 def test_a_public_file_in_records_with_their_own_ids_stays(kind: str, width: int) -> None:
     """No two lines have the same text before them, so each is judged by what it shows."""
     key = _rsa_key(2048)
-    public = key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode().strip()
-    pem = public if kind == "public key" else _signed(kind, key)
+    pem = _signed(kind, key) if kind in {"request", "certificate", "revocation list"} else _public(kind, key)
     _, data, footer = _split(pem, width, wrapped=False)
     rng = random.Random(_SEED)
     for label in ("", "RSA ", "ENCRYPTED "):

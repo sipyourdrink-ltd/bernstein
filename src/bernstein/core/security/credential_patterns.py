@@ -48,9 +48,6 @@ _FIELDS: dict[bytes, tuple[str | None, ...]] = {
 _NO_KEY = (bytes.fromhex("06072a8648ce3d01"), bytes.fromhex("06092a864886f70d0107"))
 #: Password-based encryption in PKCS #5 and PKCS #12, as object identifiers.
 _ENCRYPTION = (bytes.fromhex("06092a864886f70d0105"), bytes.fromhex("060a2a864886f70d010c"))
-#: The least length of the SEQUENCE that names it: it also holds a salt and a count.
-#: The one in a public key or a signature mostly holds a name alone, in 14 bytes or fewer.
-_ENCRYPTION_LENGTH = 20
 #: The last field above a key encrypted in the older format, whose base64 is
 #: random from its first character.
 _CIPHER = re.compile(r"DEK-Info: ?[A-Z0-9-]+,[0-9A-Fa-f]{16,32}")
@@ -101,28 +98,46 @@ def _content(raw: bytes) -> bytes:
     return raw[2:] if raw[1] < 0x80 else raw[raw[1] - 0x7E :]
 
 
+def _has_blocks(raw: bytes, algorithm: int) -> bool:
+    """Tell whether the SEQUENCE at the start of *raw* has room for whole cipher blocks.
+
+    They are its last field, below the one that names the *algorithm*, which has that
+    length. A public RSA key has an odd number of bytes there.
+    """
+    size = raw[1] if raw[1] < 0x80 else int.from_bytes(raw[2 : raw[1] - 0x7E])
+    field = size - 2 - algorithm
+    return (field - (2 if field < 0x82 else 3 if field < 0x103 else 4)) % 8 == 0
+
+
 def _is_key(data: str, encrypted: bool) -> bool:
     """Tell whether base64 *data*, 12 or more characters, is the start of a private key.
 
     An unencrypted key is a SEQUENCE of ``_FIELDS``, and where the next one is a
     SEQUENCE too, it opens with the name of the algorithm. An *encrypted* one is a
     SEQUENCE that opens with the name of the encryption. A short line shows only a
-    part of that name, and some public data starts with the same part, so ask for it
-    only below a header that says ``ENCRYPTED``. What is not shown counts as that of a key.
+    part of that name, and some public data starts with the same part. So ask for an
+    encrypted key only below a header that says ``ENCRYPTED``, and look at what else
+    is different. What is not shown counts as that of a key.
     """
     raw = base64.b64decode(data[: len(data) // 4 * 4])
     if raw.startswith(b"openssh-k"):
         return not encrypted
     fields = _content(raw)
     if encrypted:
-        if len(fields) < 2 or fields[0] != 0x30 or fields[1] < _ENCRYPTION_LENGTH:
+        if len(fields) < 2 or fields[0] != 0x30:
             return False
         name = fields[2:]
-        return any(name.startswith(oid) or oid.startswith(name) for oid in _ENCRYPTION)
+        if _ENCRYPTION[0].startswith(name) and name != _ENCRYPTION[0]:
+            return _has_blocks(raw, fields[1])  # the name in a public RSA key starts like this too
+        return name.startswith(_ENCRYPTION) or _ENCRYPTION[1].startswith(name)
     if fields[:4] not in _FIELDS:
         return False
-    algorithm = _content(fields[3:])
-    return not algorithm or (algorithm[0] == 6 and not algorithm.startswith(_NO_KEY))
+    if fields[3] != 0x30:
+        return True
+    name = _content(fields[3:])
+    if fields[2] == 1 and any(oid.startswith(name) for oid in _NO_KEY):
+        return False  # few keys have version 1, but the parameters of every curve do
+    return not name or (name[0] == 6 and not name.startswith(_NO_KEY))
 
 
 def _labels(start: re.Match[str]) -> tuple[str | None, ...]:
