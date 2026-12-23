@@ -444,12 +444,17 @@ class DrainCoordinator:
         killed = sum(1 for a in self._agents if a.status == "killed")
         phase.detail = f"{exited} exited, {killed} killed"
 
-    @staticmethod
-    def _try_commit_worktree(agent: AgentDrainStatus) -> bool:
+    def _try_commit_worktree(self, agent: AgentDrainStatus) -> bool:
         """Attempt to stage and commit dirty files in an agent worktree.
+
+        A commit holds one version of each file, as git normalizes it. So the
+        work is copied first, with what was staged and the exact bytes. Without
+        a complete copy there is no commit, and the cleanup phase decides.
 
         Returns True if a commit was made, False otherwise.
         """
+        from bernstein.core.git.salvage import save_before_commit
+
         if not agent.worktree_path:
             return False
         wt = Path(agent.worktree_path)
@@ -458,6 +463,11 @@ class DrainCoordinator:
 
         status_result = _run_git(["status", "--porcelain"], cwd=wt)
         if status_result.returncode != 0 or not status_result.stdout.strip():
+            return False
+
+        saved = save_before_commit(self._workdir, wt, agent.session_id)
+        if not saved.salvaged:
+            logger.warning("Not committing the work in %s: %s", wt, "; ".join(saved.errors))
             return False
 
         add_result = _run_git(["add", "-A"], cwd=wt)
@@ -473,7 +483,7 @@ class DrainCoordinator:
         diff_result = _run_git(["diff", "--name-only", "HEAD~1..HEAD"], cwd=wt)
         file_count = len(diff_result.stdout.strip().splitlines()) if diff_result.returncode == 0 else 0
         agent.committed_files = file_count
-        logger.info("Auto-committed %d files in %s", file_count, wt)
+        logger.info("Auto-committed %d files in %s, copy in %s", file_count, wt, saved.patch_path)
         return True
 
     def _detect_branches_ahead(self) -> None:
@@ -601,6 +611,7 @@ class DrainCoordinator:
         Returns:
             Number of worktrees successfully removed.
         """
+        from bernstein.core.git.salvage import worktree_directories
         from bernstein.core.git.worktree import remove_worktree_lock
 
         wt_dirs = [
@@ -609,11 +620,7 @@ class DrainCoordinator:
         ]
         count = 0
         for wt_dir in wt_dirs:
-            if not wt_dir.is_dir():
-                continue
-            for entry in sorted(wt_dir.iterdir()):
-                if not entry.is_dir() or entry.name == ".locks":
-                    continue
+            for entry in worktree_directories(wt_dir):
                 if not self._save_before_removal(entry):
                     self._left_in_place.append(entry.relative_to(self._workdir).as_posix())
                     continue
@@ -1005,23 +1012,7 @@ class DrainCoordinator:
 
     def _clean_runtime(self) -> None:
         """Remove ephemeral runtime files (agents.json, signals, PIDs)."""
-        runtime_dir = self._workdir / ".sdd" / "runtime"
-        if not runtime_dir.exists():
-            return
-
-        from bernstein.core.git.git_hygiene import is_tracked, remove_runtime_file, tracked_runtime_files
-
-        tracked = tracked_runtime_files(self._workdir)
-        if tracked is None:
-            return
-
-        signals_dir = runtime_dir / "signals"
-        if signals_dir.exists() and not (
-            is_tracked(signals_dir, tracked) or any(path.is_relative_to(signals_dir) for path in tracked)
-        ):
-            shutil.rmtree(signals_dir, ignore_errors=True)
+        from bernstein.core.git.git_hygiene import clean_runtime
 
         # agents.json, PID files and the shutdown coordination files of the finished run.
-        names = ("agents.json", "draining", "supervisor_state.json")
-        for stale in [*runtime_dir.glob("*.pid"), *(runtime_dir / name for name in names)]:
-            remove_runtime_file(stale, tracked)
+        clean_runtime(self._workdir, "*.pid", "agents.json", "draining", "supervisor_state.json", signals=True)

@@ -192,7 +192,7 @@ class TestIncrementalMergeFiles:
         assert commit_sha in loaded.merge_commits
 
     def test_nothing_to_commit_is_success(self, tmp_path: Path) -> None:
-        """If git commit says 'nothing to commit' the result is still success."""
+        """When the files are the same as in HEAD, the failed commit is still a success."""
         runtime_dir = tmp_path / "runtime"
 
         call_results = [
@@ -200,6 +200,7 @@ class TestIncrementalMergeFiles:
             _ok(""),  # git checkout
             _ok(""),  # git add
             _fail("nothing to commit, working tree clean"),  # git commit
+            _ok(""),  # git diff --cached: same as HEAD
         ]
 
         with patch(

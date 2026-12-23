@@ -22,11 +22,16 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path  # noqa: TC003 (runtime use in Path.iterdir / Path.rglob call sites)
+from typing import TYPE_CHECKING
 
 from bernstein.core.defaults import JANITOR
+
+if TYPE_CHECKING:
+    from bernstein.core.git.git_basic import TrackedFiles
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +113,7 @@ def _prune_oldest_dirs(sdd_dir: Path, subdir: str, keep: int, protected: set[str
     if not parent.is_dir():
         return 0, deleted, errors
 
-    entries = [p for p in parent.iterdir() if p.is_dir()]
+    entries = [p for p in parent.iterdir() if os.path.isdir(p)]
     scanned = len(entries)
     # Sort by mtime descending - newest first.
     entries.sort(key=lambda p: p.stat().st_mtime, reverse=True)
@@ -121,11 +126,13 @@ def _prune_oldest_dirs(sdd_dir: Path, subdir: str, keep: int, protected: set[str
         else:
             victims.append(entry)
 
-    tracked = _tracked_under(sdd_dir, subdir) if victims else set()
+    if not victims:
+        return scanned, deleted, errors
+    tracked = _tracked(sdd_dir)
     if tracked is None:
         return scanned, deleted, [f"git could not list the tracked files in {parent}; nothing deleted"]
     for victim in victims:
-        if any(path == victim or victim in path.parents for path in tracked):
+        if tracked.overlaps(victim):
             continue
         try:
             shutil.rmtree(victim)
@@ -137,11 +144,11 @@ def _prune_oldest_dirs(sdd_dir: Path, subdir: str, keep: int, protected: set[str
     return scanned, deleted, errors
 
 
-def _tracked_under(sdd_dir: Path, subdir: str) -> set[Path] | None:
-    """Return the tracked files in *subdir* of *sdd_dir*, or ``None`` when git could not answer."""
+def _tracked(sdd_dir: Path) -> TrackedFiles | None:
+    """Return the tracked files of the repository around *sdd_dir*, or ``None`` when git could not answer."""
     from bernstein.core.git.git_basic import tracked_files
 
-    return tracked_files(sdd_dir.parent, f"{sdd_dir.name}/{subdir}")
+    return tracked_files(sdd_dir.parent)
 
 
 def prune_old_wal_files(
@@ -206,11 +213,13 @@ def prune_old_wal_files(
             continue
         victims.extend(groups[stem])
 
-    tracked = _tracked_under(sdd_dir, "runtime/wal") if victims else set()
+    if not victims:
+        return scanned, deleted, errors
+    tracked = _tracked(sdd_dir)
     if tracked is None:
         return scanned, deleted, [f"git could not list the tracked files in {wal_dir}; nothing deleted"]
     for victim in victims:
-        if victim in tracked:
+        if tracked.overlaps(victim):
             continue
         try:
             victim.unlink()

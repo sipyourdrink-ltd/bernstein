@@ -17,15 +17,20 @@ shutdown and `worktrees gc` had similar gaps.
   file is gone or belongs to another repository, when a submodule in it has changes or
   commits that are on no remote, or when it has commits that are on no branch. The copy
   in `.sdd/runtime/salvage/` now includes binary changes, files in new directories,
-  versions that were only staged and the exact bytes of changed files.
+  versions that were only staged, both sides of unresolved merge conflicts and the
+  exact bytes of changed files. A drain writes this copy before it commits.
 - An incremental merge refuses to overwrite hidden changes and files that git does not
-  track or ignores, and commits only the files it was asked for.
+  track or ignores. It commits only the files it was asked for; what else is staged in
+  the checkout stays staged.
 - Copying a runner log no longer overwrites another file at the destination, unless
   that is an earlier, shorter copy of the same log.
 - Pruning, hygiene and `worktrees gc` leave a worktree alone while another live process
   uses it.
 - Files under `.sdd/runtime` that the repository tracks are not removed, also on a
-  hard stop and by the retention of old logs.
+  hard stop and by the retention of old logs. This holds when the name on disk differs
+  in case, or when a directory in the path is a link.
+- A file or directory that cannot be read no longer stops the cleanup. It stays.
+- A process that Bernstein may not signal counts as running.
 - `bernstein cleanup` counts only the worktrees it removed and names the others.
 
 Files that `.gitignore` matches are still removed together with their worktree. A

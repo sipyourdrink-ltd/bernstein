@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import subprocess
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -184,22 +185,60 @@ def run_git_z(
     return [os.fsdecode(record) for record in result.stdout.split(b"\0") if record], stderr
 
 
-def tracked_files(checkout: Path, directory: str) -> set[Path] | None:
-    """Return the files under *directory* that the repository at *checkout* tracks.
+def _folded(path: str) -> str:
+    """Return *path* as a file system compares it that ignores case and Unicode form."""
+    path = path.replace(os.sep, "/")
+    if path.isascii():
+        return path.lower()
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", path).casefold())
+
+
+class TrackedFiles:
+    """The files that a repository tracks, to ask what a cleanup may delete.
 
     Someone committed those, so they are not leftovers of a run, whatever their
-    name. ``None`` when git could not answer; outside a repository the set is
-    empty.
+    name. A file can have more names than the one git lists: many file systems
+    ignore case, and a directory on the way can be a link. In doubt two names
+    count as one, because the price is only a leftover that stays.
     """
-    names, stderr = run_git_z(["--literal-pathspecs", "ls-files", "-z", "--", directory], checkout, timeout=10)
+
+    def __init__(self, checkout: Path, names: Iterable[str]) -> None:
+        folded = [_folded(name) for name in names]
+        self._files: set[str] = set()
+        self._folders: set[str] = set()
+        for root in {os.path.abspath(checkout), os.path.realpath(checkout)}:
+            prefix = _folded(root).rstrip("/")
+            for name in folded:
+                self._files.add(f"{prefix}/{name}")
+                folder = f"{prefix}/{name}".rpartition("/")[0]
+                while folder and folder not in self._folders:
+                    self._folders.add(folder)
+                    folder = folder.rpartition("/")[0]
+
+    def overlaps(self, path: Path) -> bool:
+        """Return True when *path* is a tracked file, contains one, or is in a directory that replaced one."""
+        parent, name = os.path.split(os.path.abspath(path))
+        for folder in {parent, os.path.realpath(parent)}:
+            place = _folded(os.path.join(folder, name))
+            if place in self._folders:
+                return True
+            while place:
+                if place in self._files:
+                    return True
+                place = place.rpartition("/")[0]
+        return False
+
+
+def tracked_files(checkout: Path) -> TrackedFiles | None:
+    """Return the files that the repository at *checkout* tracks.
+
+    ``None`` when git could not answer; outside a repository there are none.
+    """
+    # All of them: a pathspec would miss the other names a directory can have.
+    names, stderr = run_git_z(["ls-files", "-z"], checkout, timeout=10)
     if names is not None:
-        return {checkout / name for name in names}
-    return set() if "not a git repository" in stderr else None
-
-
-def is_tracked(path: Path, tracked: set[Path]) -> bool:
-    """Return True when *path*, or a file that a directory above it replaced, is in *tracked*."""
-    return not tracked.isdisjoint((path, *path.parents))
+        return TrackedFiles(checkout, names)
+    return TrackedFiles(checkout, []) if "not a git repository" in stderr else None
 
 
 # ------------------------------------------------------------------

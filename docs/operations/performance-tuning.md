@@ -276,13 +276,16 @@ it was edited after Bernstein wrote it. If another version was staged, that one 
 to `.sdd/runtime/salvage/` first.
 
 Files under `.sdd/runtime` and `.sdd/runs` that the repository tracks, and tracked
-worktree locks, are left alone, by the retention of old runs and logs as well.
+worktree locks, are left alone, by the retention of old runs and logs as well. Names
+are compared without regard to case, and through linked directories. When git cannot
+list the tracked files, nothing there is deleted.
 
 A directory under `.sdd/worktrees` that git no longer lists is removed only when it
 holds nothing but `.sdd/runtime` and `.sdd/logs`. Those move to
 `.sdd/runtime/salvage/`, which nothing cleans up on its own, and runner logs are also
-copied to `.sdd/runtime/agent_logs/`. With other files in it the directory stays, and
-the log names it. Delete it yourself once you have moved out what you need.
+copied to `.sdd/runtime/agent_logs/`. With other files in it, or files that the
+repository tracks, the directory stays, and the log names it. Delete it yourself once
+you have moved out what you need.
 
 A worktree with uncommitted changes, including changes hidden by `skip-worktree` or
 `assume-unchanged`, is saved to `.sdd/runtime/salvage/` before removal, and to a
@@ -293,11 +296,19 @@ remote, and when it is on a detached HEAD with commits that are on no branch.
 
 In the saved directory, `diff.patch` and `staged.patch` are for `git apply`. A patch can
 have other line endings than the file had, so `modified.json` and `untracked.json` keep
-the exact bytes in base64. File modes and timestamps are not kept there.
+the exact bytes in base64. `conflicts.json` is there when a merge conflict was not
+resolved: it has the common ancestor and both sides of each file, which no patch can
+hold. File modes and timestamps of changed files are not kept.
+
+`bernstein stop` commits the work of agents that were still running. It writes the same
+copy first, because a commit drops what was staged in another version. Without a
+complete copy it does not commit.
 
 Background cleanup and `bernstein worktrees gc` leave a worktree alone while another
-live process holds its lock. The orchestrator holds the locks of all worktrees it
-created, so `gc` removes those only after it has stopped.
+live process holds its lock, and while the lock or the PID record cannot be read. The
+orchestrator holds the locks of all worktrees it created, so `gc` removes those only
+after it has stopped. A drain and the cleanup of a finished session do not check this:
+they remove the worktree of an agent they consider stopped.
 
 What counts as a change is git's decision. Files that `.gitignore` matches are
 removed with the worktree and are not saved, as with `git worktree remove`. A file

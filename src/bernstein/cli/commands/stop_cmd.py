@@ -7,7 +7,6 @@ import csv
 import io
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -788,28 +787,19 @@ def _cleanup_runtime_artifacts() -> None:
 
     Files that the repository tracks stay: someone committed those.
     """
-    from bernstein.core.git.git_hygiene import is_tracked, remove_runtime_file, tracked_runtime_files
+    from bernstein.core.git.git_hygiene import clean_runtime
 
-    tracked = tracked_runtime_files(Path())
-    if tracked is None:
-        return
-    runtime = Path(".sdd/runtime")
-    signals = [path for path in (runtime / "signals").rglob("*") if path.is_symlink() or not path.is_dir()]
-    for path in (
-        Path(_AGENTS_JSON_PATH),
-        runtime / "draining",
-        runtime / "supervisor_state.json",
-        runtime / "watchdog_state.json",
-        runtime / "bernstein.pid",
-        Path(SDD_PID_SERVER),
-        Path(SDD_PID_SPAWNER),
-        Path(SDD_PID_WATCHDOG),
-        *(runtime / "pids").glob("*.json"),
-        *signals,
-    ):
-        remove_runtime_file(path, tracked)
-    if not any(is_tracked(path, tracked) for path in signals):
-        shutil.rmtree(runtime / "signals", ignore_errors=True)
+    clean_runtime(
+        Path(),
+        "agents.json",
+        "draining",
+        "supervisor_state.json",
+        "watchdog_state.json",
+        "bernstein.pid",
+        *(Path(pid_file).name for pid_file in (SDD_PID_SERVER, SDD_PID_SPAWNER, SDD_PID_WATCHDOG)),
+        "pids/*.json",
+        signals=True,
+    )
 
 
 def _count_reaped(killed_pids: set[int]) -> int:

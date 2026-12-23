@@ -39,10 +39,12 @@ import itertools
 import json
 import logging
 import os
+import re
 import shutil
+import subprocess
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -51,6 +53,8 @@ from bernstein.core.git.worktree_claude_md import claude_md_origin
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
+
+    from bernstein.core.git.git_basic import TrackedFiles
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +67,7 @@ _SALVAGE_TIMEOUT_S = 30
 # Backup and editor leftovers never enter a salvage commit (#6539).
 SALVAGE_EXCLUDE_PATHSPECS: tuple[str, ...] = (":(exclude)*.bak", ":(exclude)*.orig", ":(exclude)*~")
 
-# What :func:`prepare_removal` has already said, so that periodic hygiene does not repeat it.
+# What :func:`_report_once` has said already.
 _reported: set[str] = set()
 
 
@@ -207,6 +211,8 @@ def _write_patch_fallback(
       target when the path is a symbolic link.
     - ``modified.json``: the same for changed tracked files. A diff has the
       content after git normalized its line endings or ran a clean filter.
+    - ``conflicts.json``: the versions of files with an unresolved merge
+      conflict, when there are any. No diff has them.
 
     Args:
         worktree_path: Path to the dirty worktree.
@@ -276,6 +282,12 @@ def _fill_salvage_dir(
             json.dumps({"session_id": session_id, "files": payload}, indent=2), encoding="utf-8"
         )
 
+    conflicts = _conflicting_versions(worktree_path, env)
+    if conflicts:
+        (out_dir / "conflicts.json").write_text(
+            json.dumps({"session_id": session_id, "files": conflicts}, indent=2), encoding="utf-8"
+        )
+
     # Human-readable marker so operators can spot the salvage at a glance.
     (out_dir / "README.txt").write_text(
         "Salvaged uncommitted worktree state.\n"
@@ -287,10 +299,38 @@ def _fill_salvage_dir(
         "  git apply diff.patch\n"
         "staged.patch is what was staged; apply it instead to get that version of the files.\n"
         "untracked.json lists the other files: base64 is the content, link_target is where a link points.\n"
-        "modified.json has the changed files in the same form, with the exact bytes that a patch can normalize.\n",
+        "modified.json has the changed files in the same form, with the exact bytes that a patch can normalize.\n"
+        + (
+            "conflicts.json has the versions of files with an unresolved merge conflict:\n"
+            "stage 1 is the common ancestor, 2 is ours, 3 is theirs. staged.patch leaves these files out.\n"
+            if conflicts
+            else ""
+        ),
         encoding="utf-8",
     )
     return errors
+
+
+def _conflicting_versions(checkout: Path, env: Mapping[str, str] | None) -> list[dict[str, str]]:
+    """Return every version that the index holds of files with an unresolved conflict.
+
+    Raises when one cannot be read: the index goes with the worktree, and after
+    that git deletes them.
+    """
+    entries, stderr = run_git_z(["ls-files", "--unmerged", "-z"], checkout, timeout=_SALVAGE_TIMEOUT_S, env=env)
+    if entries is None:
+        raise OSError(f"git could not list the merge conflicts: {stderr}")
+    versions: list[dict[str, str]] = []
+    for entry in entries:
+        description, path = entry.split("\t", 1)
+        mode, blob, stage = description.split(" ")
+        content = subprocess.run(
+            ["git", "cat-file", "blob", blob], cwd=checkout, capture_output=True, timeout=_SALVAGE_TIMEOUT_S, check=True
+        ).stdout
+        versions.append(
+            {"path": path, "stage": stage, "mode": mode, "base64": base64.b64encode(content).decode("ascii")}
+        )
+    return versions
 
 
 def _try_salvage_branch(
@@ -453,6 +493,28 @@ def registered_worktrees(repo_root: Path) -> set[Path] | None:
     return {Path(line.removeprefix("worktree ")).resolve() for line in records if line.startswith("worktree ")}
 
 
+def worktree_directories(base: Path) -> list[Path]:
+    """Return the directories in *base* that a sweep has to look at, sorted by name.
+
+    Our lock directory is not among them. Never raises: when *base* is something
+    else than a directory we can read, it is left alone and reported.
+    """
+    try:
+        entries = sorted(base.iterdir())
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        _report_once(f"Leaving {base} alone: {exc}")
+        return []
+    return [entry for entry in entries if entry.name.lower() != ".locks" and os.path.isdir(entry)]
+
+
+def _report_once(message: str) -> None:
+    """Warn about *message*. Hygiene runs all the time, so once per process."""
+    logger.log(logging.DEBUG if message in _reported else logging.WARNING, "%s", message)
+    _reported.add(message)
+
+
 def _is_only_runner_state(path: Path) -> bool:
     """Return True when *path* holds nothing but what runners leave behind.
 
@@ -472,7 +534,10 @@ def _is_only_runner_state(path: Path) -> bool:
             for name in files:
                 parts = (here / name).relative_to(path).parts
                 if parts == (".git",):
-                    if not (here / name).is_file() or not (here / name).read_bytes().startswith(b"gitdir:"):
+                    # Git writes one line. With anything more in it, someone else did.
+                    if not (here / name).is_file() or not re.fullmatch(
+                        rb"gitdir: [^\r\n]+\r?\n?", (here / name).read_bytes()
+                    ):
                         return False
                 elif len(parts) < 3 or parts[0] != ".sdd" or parts[1] not in {"runtime", "logs"}:
                     return False
@@ -507,7 +572,7 @@ def prepare_removal(
         copies = (repo_root / _SALVAGE_DIR_REL, repo_root / _AGENT_LOGS_DIR_REL / session_id)
         if registered is None or path.is_symlink():
             reason = "it is a link" if registered is not None else "git could not list the worktrees"
-        elif any(place.resolve().is_relative_to(path.resolve()) for place in copies):
+        elif any(_is_inside(place, path) for place in copies):
             reason = "a link puts the copies of its work inside it"
         elif path.resolve() in registered and _is_worktree_of(repo_root, path):
             preserve_runner_logs(repo_root, path, session_id)
@@ -519,9 +584,14 @@ def prepare_removal(
                     return saved
                 reason = f"its uncommitted work is not saved anywhere else ({'; '.join(saved.errors)})"
         elif _is_only_runner_state(path):
-            preserve_runner_logs(repo_root, path, session_id)
-            _set_aside_runner_state(repo_root, path, session_id)
-            return SalvageResult(salvaged=False, had_changes=False)
+            tracked = tracked_files(repo_root)
+            if tracked is not None and not tracked.overlaps(path):
+                preserve_runner_logs(repo_root, path, session_id)
+                _set_aside_runner_state(repo_root, path, session_id)
+                return SalvageResult(salvaged=False, had_changes=False)
+            reason = (
+                "the repository tracks files in it" if tracked is not None else "git could not list the tracked files"
+            )
         else:
             # Git resolves a command in here to the checkout around it, so salvage cannot help.
             reason = (
@@ -531,11 +601,14 @@ def prepare_removal(
     except Exception as exc:
         logger.warning("Could not save the work in %s", path, exc_info=True)
         reason = f"saving its work failed: {exc}"
-    message = f"Keeping {path}: {reason}"
-    # Hygiene runs all the time; say it once per process.
-    logger.log(logging.DEBUG if message in _reported else logging.WARNING, "%s", message)
-    _reported.add(message)
+    _report_once(f"Keeping {path}: {reason}")
     return None
+
+
+def _is_inside(place: Path, directory: Path) -> bool:
+    """Return True when *place* is *directory* or is in it, under whatever name."""
+    real = place.resolve()
+    return any(part.exists() and part.samefile(directory) for part in (real, *real.parents))
 
 
 def _is_clean_or_on_agent_branch(path: Path) -> bool:
@@ -658,7 +731,7 @@ def preserve_runner_logs(repo_root: Path, worktree_path: Path, session_id: str) 
     targets += [(src, dest_dir / "logs" / src.name) for src in (worktree_path / ".sdd" / "logs").glob(f"{stem}*.log")]
     # A link to a pipe or the like is no log, and reading it would block.
     targets = [(src, dest) for src, dest in targets if src.is_file()]
-    tracked = tracked_files(repo_root, f"{_AGENT_LOGS_DIR_REL}/{session_id}") if targets else set()
+    tracked = tracked_files(repo_root) if targets else None
     copied: list[str] = []
     for src, dest in targets:
         try:
@@ -679,7 +752,7 @@ def preserve_runner_logs(repo_root: Path, worktree_path: Path, session_id: str) 
     return dest_dir if any(dest.exists() for _src, dest in targets) else None
 
 
-def _copy_beside(src: Path, dest: Path, tracked: set[Path] | None) -> bool:
+def _copy_beside(src: Path, dest: Path, tracked: TrackedFiles | None) -> bool:
     """Copy *src* to *dest*, or to a numbered name next to it when *dest* holds something else.
 
     A log only grows, so an earlier copy that the new one begins with may be
@@ -697,7 +770,7 @@ def _copy_beside(src: Path, dest: Path, tracked: set[Path] | None) -> bool:
                 continue
             if filecmp.cmp(src, target, shallow=False):
                 return False
-            if tracked is None or target in tracked or not _begins_with(src, target):
+            if tracked is None or tracked.overlaps(target) or not _begins_with(src, target):
                 continue
         # Written aside first, so that a full disk does not cost the earlier copy.
         handle, temporary = tempfile.mkstemp(prefix=f".{dest.name}-", dir=dest.parent)
@@ -772,48 +845,24 @@ def salvage_worktree(
         SalvageResult describing what was saved.  Callers should log the
         return value so the operator can find the salvage later.
     """
-    errors: list[str] = []
-
     if not worktree_path.exists():
         return SalvageResult(salvaged=False, had_changes=False, errors=["worktree path does not exist"])
 
-    patch_path: Path | None = None
     try:
-        hidden = hidden_edits(worktree_path)
-        # Look at hidden edits through a copy of the index: when the work cannot be saved, the
-        # worktree stays, and its owner keeps the bits.
-        if hidden is None:
-            return _unsaved("git cannot tell which files are changed")
-        with _index_without_hiding_bits(worktree_path, hidden) as env:
-            # Quick status probe - if the worktree is clean we exit immediately with no
-            # side effects.  This is the common case for successful agent runs.
-            status = _collect_status(worktree_path, env=env) if env is not None else None
-            if status is None:
-                return _unsaved("git cannot tell which files are changed")
-            changed, untracked = status
-            reason = _held_only_here(worktree_path, changed)
-            if reason is not None:
-                return _unsaved(reason)
-            if not changed:
-                return SalvageResult(salvaged=False, had_changes=False)
-
-            # 1. Filesystem copy first: the branch path commits the work, which empties ``git diff HEAD``
-            #    and drops a version that was only staged.
-            patch_path, patch_errors = _write_patch_fallback(
-                worktree_path, repo_root, session_id, changed, untracked, int(time.time()), env=env
-            )
-            errors.extend(patch_errors)
+        saved, hidden = _save_copy(repo_root, worktree_path, session_id)
     except Exception as exc:
         logger.warning("salvage: could not save the work of %s: %s", session_id, exc)
         return _unsaved(str(exc))
+    if not saved.salvaged:
+        return saved  # Without a copy the worktree stays, and so does its branch.
 
+    # The branch, which is easier to work with.
+    errors = saved.errors.copy()
     branch: str | None = None
     pushed = False
-
-    # 2. The branch, which is easier to work with. Not without the copy: the worktree stays then.
-    if patch_path is not None and hidden and not _clear_hiding_bits(worktree_path, hidden):
+    if hidden and not _clear_hiding_bits(worktree_path, hidden):
         errors.append("branch path: git could not unhide the changed files")
-    elif patch_path is not None:
+    else:
         try:
             branch, pushed, branch_errors = _try_salvage_branch(worktree_path, repo_root, session_id, push=push)
             errors.extend(branch_errors)
@@ -821,30 +870,75 @@ def salvage_worktree(
             logger.warning("salvage: branch path failed for %s: %s", session_id, exc)
             errors.append(f"branch path: {exc}")
 
-    salvaged = patch_path is not None
+    logger.warning(
+        "Salvaged uncommitted work for session %s: branch=%s pushed=%s patch=%s untracked=%d",
+        session_id,
+        branch,
+        pushed,
+        saved.patch_path,
+        len(saved.untracked_files),
+    )
+    return replace(saved, branch=branch, branch_pushed=pushed, errors=errors)
 
-    if salvaged:
-        logger.warning(
-            "Salvaged uncommitted work for session %s: branch=%s pushed=%s patch=%s untracked=%d",
-            session_id,
-            branch,
-            pushed,
-            patch_path,
-            len(untracked),
+
+def save_before_commit(repo_root: Path, worktree_path: Path, session_id: str) -> SalvageResult:
+    """Copy the uncommitted work of a worktree that the caller will commit as a whole.
+
+    ``git add -A`` replaces the version that was staged, ends a merge conflict
+    and may normalize line endings. Commit only when the result is ``salvaged``.
+    Never raises.
+    """
+    try:
+        place = worktree_path.resolve()
+        # In a directory that is no worktree, git would commit in the checkout around it.
+        if (
+            place == repo_root.resolve()
+            or place not in (registered_worktrees(repo_root) or ())
+            or not _is_worktree_of(repo_root, worktree_path)
+        ):
+            return _unsaved("it is not a linked worktree of this repository")
+        return _save_copy(repo_root, worktree_path, session_id)[0]
+    except Exception as exc:
+        logger.warning("Could not copy the work in %s", worktree_path, exc_info=True)
+        return _unsaved(str(exc))
+
+
+def _save_copy(repo_root: Path, worktree_path: Path, session_id: str) -> tuple[SalvageResult, list[str]]:
+    """Write the filesystem copy. Return the result and the files whose changes git hides.
+
+    Changes nothing in the worktree: when its work cannot be saved it stays, and
+    its owner keeps the index bits.
+    """
+    hidden = hidden_edits(worktree_path)
+    if hidden is None:
+        return _unsaved("git cannot tell which files are changed"), []
+    with _index_without_hiding_bits(worktree_path, hidden) as env:
+        status = _collect_status(worktree_path, env=env) if env is not None else None
+        if status is None:
+            return _unsaved("git cannot tell which files are changed"), hidden
+        changed, untracked = status
+        reason = _held_only_here(worktree_path, changed)
+        if reason is not None:
+            return _unsaved(reason), hidden
+        if not changed:
+            # The common case after a successful run.
+            return SalvageResult(salvaged=False, had_changes=False), hidden
+        patch_path, errors = _write_patch_fallback(
+            worktree_path, repo_root, session_id, changed, untracked, int(time.time()), env=env
         )
-    else:
+    if patch_path is None:
         logger.error(
             "Failed to salvage uncommitted work for session %s - the worktree has to stay. errors=%s",
             session_id,
             errors,
         )
-
-    return SalvageResult(
-        salvaged=salvaged,
-        had_changes=True,
-        branch=branch,
-        branch_pushed=pushed,
-        patch_path=patch_path,
-        untracked_files=untracked.copy(),
-        errors=errors,
+    return (
+        SalvageResult(
+            salvaged=patch_path is not None,
+            had_changes=True,
+            patch_path=patch_path,
+            untracked_files=untracked,
+            errors=errors,
+        ),
+        hidden,
     )

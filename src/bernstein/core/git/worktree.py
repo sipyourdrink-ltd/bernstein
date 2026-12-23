@@ -19,6 +19,7 @@ import logging
 import os
 import re as _re
 import shutil
+import stat
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager
@@ -33,6 +34,7 @@ from bernstein.core.git.git_pr import _MERGE_DENY_EXACT, _MERGE_DENY_PREFIXES
 from bernstein.core.git.salvage import (
     SalvageResult,
     prepare_removal,
+    worktree_directories,
 )
 from bernstein.core.git.worktree_isolation import validate_worktree_isolation
 from bernstein.core.persistence.file_locks import cross_process_lock
@@ -1526,12 +1528,8 @@ class WorktreeManager:
         except Exception as exc:
             logger.debug("git worktree prune failed: %s", exc)
 
-        if not self._base_dir.exists():
-            return 0
         cleaned = 0
-        for entry in self._base_dir.iterdir():
-            if entry.name == ".locks" or not entry.is_dir():
-                continue
+        for entry in worktree_directories(self._base_dir):
             try:
                 with self._lock_slots(entry.name):
                     if entry.is_dir() and self._cleanup_if_stale_locked(entry.name):
@@ -1596,8 +1594,7 @@ class WorktreeManager:
 
     def _session_has_live_pid(self, session_id: str) -> bool:
         """Return True when the session has a live recorded worker process."""
-        worker_pid = _recorded_pid(self.repo_root / ".sdd" / "runtime" / "pids" / f"{session_id}.json", "worker_pid")
-        return worker_pid > 0 and process_alive(worker_pid)
+        return _live_pid(self.repo_root / ".sdd" / "runtime" / "pids" / f"{session_id}.json", "worker_pid") != 0
 
     def list_active(self) -> list[str]:
         """Return session IDs that currently have active worktrees.
@@ -1729,10 +1726,10 @@ def remove_worktree_lock(repo_root: Path, session_id: str) -> None:
         session_id: Agent session identifier.
     """
     lock_path = repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock"
-    if not lock_path.exists():
+    if not os.path.lexists(lock_path):
         return
-    tracked = tracked_files(repo_root, _WORKTREE_LOCK_DIR)
-    if tracked is None or lock_path in tracked:
+    tracked = tracked_files(repo_root)
+    if tracked is None or tracked.overlaps(lock_path):
         logger.debug("Leaving %s: the repository tracks it, or git could not tell", lock_path)
         return
     try:
@@ -1749,10 +1746,10 @@ def is_worktree_lock_stale(repo_root: Path, session_id: str) -> bool:
         session_id: Agent session identifier.
 
     Returns:
-        True if the lock file is absent or the recorded PID is dead.
+        True if the lock file is absent or the recorded PID is dead. A lock
+        that cannot be read is not stale.
     """
-    pid = _recorded_pid(repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock", "pid")
-    return pid <= 0 or not process_alive(pid)
+    return _live_pid(repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock", "pid") == 0
 
 
 def session_in_use(repo_root: Path, session_id: str, *, ignore_own_lock: bool = False) -> bool:
@@ -1765,22 +1762,29 @@ def session_in_use(repo_root: Path, session_id: str, *, ignore_own_lock: bool = 
             into the lock of every worktree it creates, so for a caller that
             knows its active sessions the lock says nothing more.
     """
-    worker = _recorded_pid(repo_root / ".sdd" / "runtime" / "pids" / f"{session_id}.json", "worker_pid")
-    if worker > 0 and process_alive(worker):
+    if _live_pid(repo_root / ".sdd" / "runtime" / "pids" / f"{session_id}.json", "worker_pid"):
         return True
-    holder = _recorded_pid(repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock", "pid")
-    return holder > 0 and not (ignore_own_lock and holder == os.getpid()) and bool(process_alive(holder))
+    holder = _live_pid(repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock", "pid")
+    return holder != 0 and not (ignore_own_lock and holder == os.getpid())
 
 
-def _recorded_pid(path: Path, key: str) -> int:
-    """Return the PID that the JSON file at *path* names under *key*, or 0 when there is none."""
-    if not path.is_file():
-        return 0
+def _live_pid(path: Path, key: str) -> int:
+    """Return the PID that the JSON file at *path* names under *key* when that process runs.
+
+    0 when there is no such process, -1 when the file is there and cannot be
+    read: then nobody can tell.
+    """
     try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            return 0
         data = json.loads(path.read_text(encoding="utf-8"))
-        return int(data.get(key) or 0) if isinstance(data, dict) else 0
-    except (OSError, OverflowError, TypeError, ValueError):
+        pid = int(data.get(key) or 0) if isinstance(data, dict) else 0
+    except (FileNotFoundError, NotADirectoryError, OverflowError, TypeError, ValueError):
         return 0
+    except OSError as exc:
+        logger.debug("Could not read %s: %s", path, exc)
+        return -1
+    return pid if pid > 0 and process_alive(pid) else 0
 
 
 # ---------------------------------------------------------------------------

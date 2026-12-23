@@ -570,11 +570,13 @@ def _execute_incremental_merge(
     commit_msg = message or (
         f"Incremental merge from {branch}: " + (", ".join(merged[:3]) + (" …" if len(merged) > 3 else ""))
     )
-    commit_result = run_git(["commit", "-m", commit_msg], workdir)
+    # ``--only``: what someone else has staged in this checkout is not part of the merge.
+    commit_result = run_git(["--literal-pathspecs", "commit", "--only", "-m", commit_msg, "--", *merged], workdir)
 
     if not commit_result.ok:
         return _handle_failed_commit(
             commit_result,
+            run_git(["--literal-pathspecs", "diff", "--cached", "--quiet", "HEAD", "--", *merged], workdir).ok,
             session_id,
             merged,
             already_merged_requested,
@@ -609,6 +611,7 @@ def _execute_incremental_merge(
 
 def _handle_failed_commit(
     commit_result: Any,
+    nothing_to_commit: bool,
     session_id: str,
     merged: list[str],
     already_merged_requested: list[str],
@@ -616,7 +619,7 @@ def _handle_failed_commit(
     conflicting: list[str],
 ) -> IncrementalMergeResult:
     """Handle a failed git commit during incremental merge."""
-    if "nothing to commit" in commit_result.stdout or "nothing to commit" in commit_result.stderr:
+    if nothing_to_commit:
         logger.info(
             "Incremental merge for %s: no changes to commit (files identical in both branches)",
             session_id,

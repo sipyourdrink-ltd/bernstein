@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from bernstein.core.git.salvage import (
     prepare_removal,
     preserve_runner_logs,
+    worktree_directories,
 )
 
 if TYPE_CHECKING:
@@ -199,19 +200,18 @@ def prune_orphan_worktrees(
         except Exception as exc:
             logger.debug("git worktree prune failed: %s", exc)
 
-        base_dir = mgr.repo_root / ".sdd" / "worktrees"
-        if base_dir.exists():
-            for entry in base_dir.iterdir():
-                if entry.is_dir() and entry.name != ".locks" and entry.name not in active_session_ids:
-                    if mgr.is_held_by_another_process(entry.name):
-                        logger.debug("Keeping worktree %s: a live process uses it", entry.name)
-                        continue
-                    logger.info("Removing orphan worktree: %s", entry.name)
-                    mgr.cleanup(entry.name)
-                    # Also pop from spawner dicts in case they were tracked
-                    worktree_paths.pop(entry.name, None)
-                    worktree_roots.pop(entry.name, None)
-                    cleaned += not entry.exists()
+        for entry in worktree_directories(mgr.repo_root / ".sdd" / "worktrees"):
+            if entry.name in active_session_ids:
+                continue
+            if mgr.is_held_by_another_process(entry.name):
+                logger.debug("Keeping worktree %s: a live process uses it", entry.name)
+                continue
+            logger.info("Removing orphan worktree: %s", entry.name)
+            mgr.cleanup(entry.name)
+            # Also pop from spawner dicts in case they were tracked
+            worktree_paths.pop(entry.name, None)
+            worktree_roots.pop(entry.name, None)
+            cleaned += not entry.exists()
 
         workspaces_dir = mgr.repo_root / ARTIFACT_WORKSPACES_RELPATH
         if workspaces_dir.exists():

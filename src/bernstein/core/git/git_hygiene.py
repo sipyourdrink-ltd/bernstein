@@ -31,15 +31,17 @@ import stat
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from bernstein.core.git.git_basic import is_tracked, run_git, tracked_files
-from bernstein.core.git.salvage import prepare_removal, registered_worktrees
+from bernstein.core.git.git_basic import run_git, tracked_files
+from bernstein.core.git.salvage import prepare_removal, registered_worktrees, worktree_directories
 from bernstein.core.git.worktree_claude_md import claude_md_origin, restore_claude_md
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
+
+    from bernstein.core.git.git_basic import TrackedFiles
 
 logger = logging.getLogger(__name__)
 
@@ -207,8 +209,8 @@ def _clean_stale_worktrees(workdir: Path, active_session_ids: frozenset[str] | s
     """Remove worktree directories git no longer lists, unless in use or with files we did not write."""
     from bernstein.core.git.worktree import session_in_use
 
-    worktree_dir = workdir / ".sdd" / "worktrees"
-    if not worktree_dir.exists():
+    entries = worktree_directories(workdir / ".sdd" / "worktrees")
+    if not entries:
         return 0
 
     registered = registered_worktrees(workdir)
@@ -217,8 +219,8 @@ def _clean_stale_worktrees(workdir: Path, active_session_ids: frozenset[str] | s
         return 0
 
     cleaned = 0
-    for entry in worktree_dir.iterdir():
-        if not entry.is_dir() or entry.name == ".locks" or entry.resolve() in registered:
+    for entry in entries:
+        if entry.resolve() in registered:
             continue
         if entry.name in active_session_ids or session_in_use(workdir, entry.name, ignore_own_lock=True):
             continue
@@ -435,38 +437,56 @@ def _delete_merged_agent_branches(
     return deleted, skipped
 
 
-def tracked_runtime_files(workdir: Path) -> set[Path] | None:
-    """Return the files under ``.sdd/runtime`` that the repository tracks, see :func:`tracked_files`."""
-    return tracked_files(workdir, ".sdd/runtime")
+def clean_runtime(workdir: Path, *patterns: str, signals: bool = False) -> None:
+    """Delete what a finished run left under ``.sdd/runtime``; never raises.
 
+    Files that the repository tracks stay. So does a directory with the name of
+    one of our files, because we only write files there.
 
-def remove_runtime_file(path: Path, tracked: set[Path]) -> None:
-    """Delete a leftover file of a run; never raises.
-
-    A tracked file stays, and so does a directory that has its name: we only
-    write files there.
+    Args:
+        workdir: Repository root.
+        patterns: Files to delete, as names or globs relative to ``.sdd/runtime``.
+        signals: Delete the ``signals`` directory too.
     """
-    if is_tracked(path, tracked) or (path.is_dir() and not path.is_symlink()):
+    runtime = workdir / ".sdd" / "runtime"
+    if not os.path.isdir(runtime):
         return
+    tracked = tracked_files(workdir)
+    if tracked is None:
+        return
+    for pattern in patterns:
+        try:
+            # A plain name is not looked up: that would follow a link to a place we may not read.
+            leftovers = list(runtime.glob(pattern)) if "*" in pattern else [runtime / pattern]
+        except OSError as exc:
+            logger.warning("Could not look for %s in %s: %s", pattern, runtime, exc)
+            continue
+        for path in leftovers:
+            _remove_leftover(path, tracked)
+
+    folder = runtime / "signals"
+    if not signals or os.path.islink(folder):
+        return
+    if not tracked.overlaps(folder):
+        shutil.rmtree(folder, ignore_errors=True)
+        return
+    for root, _dirs, files in os.walk(folder):
+        for name in files:
+            _remove_leftover(Path(root, name), tracked)
+
+
+def _remove_leftover(path: Path, tracked: TrackedFiles) -> None:
     try:
-        path.unlink(missing_ok=True)
+        if not tracked.overlaps(path) and (path.is_symlink() or not path.is_dir()):
+            path.unlink(missing_ok=True)
     except OSError as exc:
         logger.warning("Could not remove %s: %s", path, exc)
 
 
 def _clean_stale_runtime(workdir: Path) -> None:
     """Remove stale PID files and agent state from prior crashed runs."""
-    runtime = workdir / ".sdd" / "runtime"
-    if not runtime.exists():
-        return
-
-    tracked = tracked_runtime_files(workdir)
-    if tracked is None:
-        return
-
-    # Stale PID files, and agents.json, which the next run writes again.
-    for stale in [*(runtime / "pids").glob("*.pid"), runtime / "agents.json"]:
-        remove_runtime_file(stale, tracked)
+    # The next run writes agents.json again.
+    clean_runtime(workdir, "pids/*.pid", "agents.json")
 
 
 def _restore_shim_claude_md(workdir: Path) -> bool:

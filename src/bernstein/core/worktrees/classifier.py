@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from bernstein.core.git.salvage import hidden_edits, prepare_removal, registered_worktrees
+from bernstein.core.git.salvage import hidden_edits, prepare_removal, registered_worktrees, worktree_directories
 from bernstein.core.git.worktree import session_in_use
 
 logger = logging.getLogger(__name__)
@@ -212,17 +212,11 @@ def iter_worktree_dirs(repo_root: Path) -> list[Path]:
     Skips the ``.locks`` bookkeeping directory used by
     :mod:`bernstein.core.git.worktree`.
     """
-    root = worktrees_root(repo_root)
-    if not root.is_dir():
-        return []
-    entries: list[Path] = []
-    for entry in sorted(root.iterdir()):
-        if not entry.is_dir():
-            continue
-        if entry.name.startswith(".") or entry.name == "locks":
-            continue
-        entries.append(entry)
-    return entries
+    return [
+        entry
+        for entry in worktree_directories(worktrees_root(repo_root))
+        if not entry.name.startswith(".") and entry.name != "locks"
+    ]
 
 
 def format_size(size_bytes: int | None) -> str:
