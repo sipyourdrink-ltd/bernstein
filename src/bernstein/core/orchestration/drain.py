@@ -543,6 +543,29 @@ class DrainCoordinator:
             f"{'es' if len(self._branches_ahead) != 1 else ''} ahead of main"
         )
 
+    def _branches_free_to_merge(self) -> list[str]:
+        """Return the branches the merge agent may take.
+
+        A drain has nobody to ask, so a branch that changes protected files is
+        reported as skipped. Cleanup keeps its commits on a rescue ref.
+        """
+        from bernstein.core.git.protected_changes import ChangeUnreadableError, changed_files
+        from bernstein.core.security.protected_paths import protected_paths
+
+        free: list[str] = []
+        for branch in self._branches_ahead:
+            try:
+                held = protected_paths(changed_files(self._workdir, branch, base="main"))
+            except ChangeUnreadableError as exc:
+                held = [f"unreadable change ({exc})"]
+            if held:
+                reason = f"needs a person's approval: {', '.join(held[:5])}"
+                logger.warning("Drain leaves %s unmerged, %s", branch, reason)
+                self._merges.append(MergeResult(branch=branch, action="skipped", files_changed=0, reason=reason))
+            else:
+                free.append(branch)
+        return free
+
     async def _phase_merge(self) -> None:
         """Phase 5: Merge - spawn an Opus agent to cherry-pick branches."""
         phase = self._phases[4]
@@ -557,14 +580,20 @@ class DrainCoordinator:
             phase.detail = "Auto-merge disabled"
             return
 
-        phase.detail = f"Merging {len(self._branches_ahead)} branches via {self._config.merge_model}"
+        branches = self._branches_free_to_merge()
+        if not branches:
+            phase.status = "skipped"
+            phase.detail = "Every branch needs a person's approval"
+            return
+
+        phase.detail = f"Merging {len(branches)} branches via {self._config.merge_model}"
 
         try:
             from bernstein.core.orchestration.drain_merge import run_merge_agent  # type: ignore[import-not-found]
 
             raw_results: list[Any] = await run_merge_agent(
                 workdir=self._workdir,
-                branches=self._branches_ahead,
+                branches=branches,
                 model=self._config.merge_model,
                 effort=self._config.merge_effort,
                 timeout_s=self._config.merge_timeout_s,

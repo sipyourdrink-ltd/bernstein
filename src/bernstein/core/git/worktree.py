@@ -1510,10 +1510,8 @@ class WorktreeManager:
         saved = self._last_salvage
         if not self._salvage_push or saved is None or saved.branch is None:
             return
-        problem = push_salvage_branch(self.repo_root, saved.branch, session_id)
-        self._last_salvage = replace(
-            saved, branch_pushed=problem is None, errors=[*saved.errors, *([problem] if problem else [])]
-        )
+        pushed, errors = push_salvage_branch(self.repo_root, saved.branch, session_id)
+        self._last_salvage = replace(saved, branch_pushed=pushed, errors=[*saved.errors, *errors])
 
     @property
     def last_salvage(self) -> SalvageResult | None:

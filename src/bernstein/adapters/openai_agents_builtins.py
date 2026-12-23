@@ -35,7 +35,7 @@ The builtins split into two confinement tiers - do not conflate them:
     all work exactly as the model expects when it writes ordinary shell
     snippets (this is required for Bernstein's own manager-role prompt,
     which instructs agents to authenticate task-API calls with
-    ``Authorization: Bearer $(cat <token-file>)``/``$BERNSTEIN_AUTH_TOKEN`` -
+    ``Authorization: Bearer $(cat <token-file>)``/``$BERNSTEIN_AGENT_TOKEN`` -
     a no-shell argv exec cannot expand either). ``argv[0]`` here is always
     the literal ``/bin/bash`` invoked directly by this module - it never
     passes through :func:`resolve_command`, so it is **not** subject to the

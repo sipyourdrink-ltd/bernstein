@@ -775,8 +775,8 @@ class ClaudeCodeAdapter(CLIAdapter):
         so the orchestrator gets real-time visibility into agent activity.
 
         Each hook request is signed with HMAC-SHA256 over the raw body, using
-        the shared secret in ``BERNSTEIN_HOOK_SECRET`` (or
-        ``BERNSTEIN_AUTH_TOKEN``).  The server rejects unsigned requests.
+        the secret ``build_filtered_env()`` puts in ``BERNSTEIN_HOOK_SECRET``.
+        The server rejects unsigned requests.
 
         If the settings file already exists, the hooks key is merged in
         (preserving any other settings the user may have configured).
@@ -805,7 +805,7 @@ class ClaudeCodeAdapter(CLIAdapter):
         # var the adapter also exports when spawning the agent.
         curl_cmd = (
             "sh -c '"
-            'SECRET="${BERNSTEIN_HOOK_SECRET:-$BERNSTEIN_AUTH_TOKEN}"; '
+            'SECRET="$BERNSTEIN_HOOK_SECRET"; '
             "BODY=$(cat); "
             'SIG=$(printf "%s" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | awk "{print \\$2}"); '
             'curl -sS -X POST -H "Content-Type: application/json" '

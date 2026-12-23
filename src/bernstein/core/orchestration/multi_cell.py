@@ -383,6 +383,7 @@ class MultiCellOrchestrator:
                 continue
             if not self._spawner.check_alive(worker):
                 transition_agent(worker, "dead", actor="multi_cell", reason="process not alive")
+                self._spawner.revoke_agent_token(worker.id)
                 result.reaped.append(worker.id)
                 logger.info("Reaped dead worker %s from cell %s", worker.id, cell.id)
                 continue

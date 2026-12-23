@@ -24,6 +24,7 @@ from bernstein.cli.helpers import (
     server_get,
     server_post,
 )
+from bernstein.core.run_auth_token import AGENT_TOKEN_ENV
 from bernstein.core.tasks.artifacts import ArtifactKind
 
 # This will be populated by main.py after it creates the CLI group
@@ -919,8 +920,9 @@ def task_complete(task_id: str, summary: str, as_json: bool) -> None:
     First-class replacement for hand-assembling a completion ``curl`` (#3015).
     The command resolves the task-server URL and the session token itself -
     from ``BERNSTEIN_SERVER_URL`` / ``.sdd/runtime/server.port`` and
-    ``BERNSTEIN_AUTH_TOKEN`` / the persisted run-token file - so the agent
-    never nests a Bearer header and a JSON body inside one shell string.
+    ``BERNSTEIN_AGENT_TOKEN`` / ``BERNSTEIN_AUTH_TOKEN`` / the persisted
+    run-token file - so the agent never nests a Bearer header and a JSON body
+    inside one shell string.
 
     \b
     Example:
@@ -939,6 +941,13 @@ def task_complete(task_id: str, summary: str, as_json: bool) -> None:
             retry_delay=2.0,
         )
     except ServerAuthError:
+        if os.environ.get(AGENT_TOKEN_ENV):
+            console.print(
+                "[red]Task server rejected this agent's token.[/red] It covers only the tasks given to this "
+                "agent, on the server that issued it. Commit your work and exit: the process that started "
+                "you reports the result."
+            )
+            raise SystemExit(1) from None
         console.print(
             "[red]Task server rejected credentials.[/red] Ensure BERNSTEIN_AUTH_TOKEN is set "
             "(or run inside the workspace that holds the run token) and retry."

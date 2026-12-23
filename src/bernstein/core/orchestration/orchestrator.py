@@ -175,6 +175,7 @@ from bernstein.core.skills.provenance import record_usage
 from bernstein.core.slo import SLOTracker, apply_error_budget_adjustments, error_budget_from_task_board
 from bernstein.core.task_grouping import compact_small_tasks
 from bernstein.core.task_lifecycle import (
+    ask_about_protected_change,
     auto_decompose_task,
     claim_and_spawn_batches,
     collect_completion_data,
@@ -909,6 +910,8 @@ class Orchestrator:
                 if _approval_mode != ApprovalMode.AUTO
                 else None
             )
+        # In every mode, "auto" included, a change to protected files waits for a person.
+        self._spawner.set_protected_change_reviewer(lambda change: ask_about_protected_change(self, change))
 
         # Manager queue review: trigger after N completions/failures or stall.
         self._completions_since_review: int = 0

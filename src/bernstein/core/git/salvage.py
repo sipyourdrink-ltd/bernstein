@@ -480,6 +480,17 @@ def _conflicting_versions(checkout: Path, env: Mapping[str, str] | None) -> list
     return versions
 
 
+def _changes_protected_files(repo_root: Path, branch: str) -> bool:
+    """Return whether *branch* changes a protected file, or Git cannot tell."""
+    from bernstein.core.git.protected_changes import ChangeUnreadableError, changed_files
+    from bernstein.core.security.protected_paths import protected_paths
+
+    try:
+        return bool(protected_paths(changed_files(repo_root, branch)))
+    except ChangeUnreadableError:
+        return True
+
+
 def _try_salvage_branch(
     worktree_path: Path,
     repo_root: Path,
@@ -499,13 +510,13 @@ def _try_salvage_branch(
     3. Rename the current branch ref to ``salvage/<id>`` via
        ``git branch -M`` so the worktree's agent branch becomes the
        salvage branch (the worktree is about to be removed anyway).
-    4. If enabled, push ``salvage/<id>`` to the remote (best-effort).
+    4. If enabled, push ``salvage/<id>`` to the remote (best-effort),
+       unless the branch changes protected files.
 
     Args:
         worktree_path: Path to the dirty worktree.
-        repo_root: Repository root (used to resolve the main repo for
-            remote queries if needed - currently unused but kept for
-            future extensions).
+        repo_root: Repository root. What the branch changes is measured
+            against its ``HEAD``.
         session_id: Agent session identifier.
         push: Whether to push the local salvage branch to ``origin``.
 
@@ -513,7 +524,6 @@ def _try_salvage_branch(
         Tuple of (branch name, pushed, errors).  ``branch`` is ``None``
         if the branch could not be created for any reason.
     """
-    del repo_root  # reserved for future use
     errors: list[str] = []
     branch = f"{_SALVAGE_BRANCH_PREFIX}{session_id}"
 
@@ -600,27 +610,36 @@ def _try_salvage_branch(
         return branch, False, errors
 
     # 4. Push best-effort.
-    push_error = push_salvage_branch(worktree_path, branch, session_id)
-    if push_error is not None:
-        errors.append(push_error)
-    return branch, push_error is None, errors
+    pushed, push_errors = push_salvage_branch(repo_root, branch, session_id)
+    return branch, pushed, [*errors, *push_errors]
 
 
-def push_salvage_branch(checkout: Path, branch: str, session_id: str) -> str | None:
-    """Push *branch* to ``origin`` and return what went wrong, or ``None``.
+def push_salvage_branch(repo_root: Path, branch: str, session_id: str) -> tuple[bool, list[str]]:
+    """Push *branch* to ``origin`` unless it changes protected files. Return ``(pushed, errors)``.
 
-    This can take a minute. *checkout* can be any worktree of the repository, so
-    a cleanup pushes after it has removed the one that was saved: work that
-    someone saves there in the meantime would otherwise be lost.
+    This can take a minute, so a cleanup pushes after it has removed the
+    worktree that was saved: work that someone saves there in the meantime
+    would otherwise be lost.
+
+    What the branch changes is measured against the ``HEAD`` of *repo_root*. In
+    the worktree itself ``HEAD`` is the branch, so nothing would differ.
     """
+    # A pushed workflow can run at once, and nobody approved this branch.
+    if _changes_protected_files(repo_root, branch):
+        logger.warning(
+            "salvage step 4/4 skipped (%s changes protected files, so it stays on this machine): session=%s",
+            branch,
+            session_id,
+        )
+        return False, []
     try:
-        push_r = run_git(["push", "--set-upstream", "origin", branch], checkout, timeout=60)
+        push_r = run_git(["push", "--set-upstream", "origin", branch], repo_root, timeout=60)
         problem = None if push_r.ok else push_r.stderr.strip()
     except (OSError, subprocess.SubprocessError) as exc:
         problem = str(exc)
     if problem is None:
         logger.info("salvage step 4/4 ok (pushed %s to origin): session=%s", branch, session_id)
-        return None
+        return True, []
     logger.warning(
         "salvage step 4/4 FAILED (git push origin %s): session=%s stderr=%s "
         "-- branch is committed locally but not pushed; filesystem patch fallback still applies",
@@ -628,7 +647,7 @@ def push_salvage_branch(checkout: Path, branch: str, session_id: str) -> str | N
         session_id,
         problem,
     )
-    return f"git push origin {branch}: {problem}"
+    return False, [f"git push origin {branch}: {problem}"]
 
 
 def registered_worktrees(repo_root: Path) -> set[Path] | None:

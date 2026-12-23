@@ -21,6 +21,7 @@ Typical usage::
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -134,8 +135,11 @@ class InProcessAgent:
         def run_worker() -> None:
             self._run_worker(prompt, workdir, model_config, session, mcp_config, timeout_seconds)
 
+        # The adapter builds the agent's environment in this thread and finds
+        # the agent's own token in the context of the spawn that started it.
         thread = threading.Thread(
-            target=run_worker,
+            target=contextvars.copy_context().run,
+            args=(run_worker,),
             name=f"in-process-agent-{session_id}",
             daemon=True,
         )
