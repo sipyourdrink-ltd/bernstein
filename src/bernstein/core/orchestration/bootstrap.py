@@ -49,6 +49,7 @@ from bernstein.core.orchestration.preflight import (
     _claude_has_oauth_session,
     _codex_has_auth,
     check_adapter_configured,
+    check_rules_file,
     gemini_has_auth,
     preflight_checks,
     resolve_effective_cli,
@@ -722,6 +723,7 @@ def bootstrap_from_seed(
     # 0. Pre-startup git hygiene - clean stale worktrees/branches from prior runs
     _run_git_hygiene(workdir)
 
+    check_rules_file(workdir)
     preflight_checks(seed.cli, port)
     check_config_paths(seed, workdir)
 
@@ -1569,7 +1571,8 @@ def _bootstrap_from_goal_impl(
     except Exception:
         logger.debug("Failed to compute inline goal execution suggestion", exc_info=True)
 
-    # Pre-flight: verify binary, API key, and port before touching anything.
+    # Pre-flight: verify rules file, binary, API key, and port before touching anything.
+    check_rules_file(workdir)
     with Status("[bold]Running pre-flight checks...[/bold]", console=console):
         preflight_checks(cli, port)
 

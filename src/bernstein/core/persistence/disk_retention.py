@@ -10,6 +10,8 @@ Kept files:
   - ``.sdd/runtime/wal/<run_id>.wal.jsonl`` - newest
     :attr:`JanitorDefaults.wal_retention_count` files (plus their
     rotated ``.N`` backups) by mtime.
+  - ``.sdd/runtime/agent_logs/<session_id>/`` - newest
+    :attr:`JanitorDefaults.agent_log_retention_count` directories by mtime.
 
 Replay tooling (``bernstein replay <run_id>``) must check whether the
 requested run directory survived retention; retention never deletes the
@@ -38,6 +40,8 @@ class RetentionResult:
         runs_deleted: List of run IDs removed during the sweep.
         wal_scanned: Number of WAL run groups examined.
         wal_deleted: List of WAL file names removed during the sweep.
+        agent_logs_scanned: Number of agent log directories examined.
+        agent_logs_deleted: List of session IDs whose logs were removed.
         errors: Human-readable error messages for any deletion failures.
     """
 
@@ -45,6 +49,8 @@ class RetentionResult:
     runs_deleted: list[str] = field(default_factory=list[str])
     wal_scanned: int = 0
     wal_deleted: list[str] = field(default_factory=list[str])
+    agent_logs_scanned: int = 0
+    agent_logs_deleted: list[str] = field(default_factory=list[str])
     errors: list[str] = field(default_factory=list[str])
 
 
@@ -66,19 +72,42 @@ def prune_old_runs(
         Tuple of (scanned, deleted_run_ids, errors).
     """
     keep = retention_count if retention_count is not None else JANITOR.run_retention_count
-    runs_dir = sdd_dir / "runs"
+    # Always keep the active run, even if it is the oldest.
+    protected: set[str] = {active_run_id} if active_run_id else set()
+    return _prune_oldest_dirs(sdd_dir / "runs", keep, protected)
+
+
+def prune_old_agent_logs(
+    sdd_dir: Path,
+    *,
+    retention_count: int | None = None,
+) -> tuple[int, list[str], list[str]]:
+    """Keep the newest ``retention_count`` agent log directories, delete the rest.
+
+    Args:
+        sdd_dir: The ``.sdd`` directory root.
+        retention_count: How many sessions to keep. Defaults to
+            :attr:`JanitorDefaults.agent_log_retention_count`.
+
+    Returns:
+        Tuple of (scanned, deleted_session_ids, errors).
+    """
+    keep = retention_count if retention_count is not None else JANITOR.agent_log_retention_count
+    return _prune_oldest_dirs(sdd_dir / "runtime" / "agent_logs", keep, set())
+
+
+def _prune_oldest_dirs(parent: Path, keep: int, protected: set[str]) -> tuple[int, list[str], list[str]]:
+    """Delete all but the newest *keep* directories in *parent*, sparing *protected* names."""
     deleted: list[str] = []
     errors: list[str] = []
-    if not runs_dir.is_dir():
+    if not parent.is_dir():
         return 0, deleted, errors
 
-    entries = [p for p in runs_dir.iterdir() if p.is_dir()]
+    entries = [p for p in parent.iterdir() if p.is_dir()]
     scanned = len(entries)
     # Sort by mtime descending - newest first.
     entries.sort(key=lambda p: p.stat().st_mtime, reverse=True)
 
-    # Always keep the active run, even if it is the oldest.
-    protected: set[str] = {active_run_id} if active_run_id else set()
     kept: list[Path] = []
     victims: list[Path] = []
     for entry in entries:
@@ -177,8 +206,9 @@ def run_retention(
     active_run_id: str | None = None,
     run_retention_count: int | None = None,
     wal_retention_count: int | None = None,
+    agent_log_retention_count: int | None = None,
 ) -> RetentionResult:
-    """Sweep both runs/ and runtime/wal/ in a single pass.
+    """Sweep runs/, runtime/wal/ and runtime/agent_logs/ in a single pass.
 
     Args:
         sdd_dir: The ``.sdd`` directory root.
@@ -187,6 +217,8 @@ def run_retention(
             :attr:`JanitorDefaults.run_retention_count`.
         wal_retention_count: Override for
             :attr:`JanitorDefaults.wal_retention_count`.
+        agent_log_retention_count: Override for
+            :attr:`JanitorDefaults.agent_log_retention_count`.
 
     Returns:
         :class:`RetentionResult` summarising scanned and deleted items.
@@ -212,10 +244,20 @@ def run_retention(
         result.wal_deleted.extend(wal_deleted)
         result.errors.extend(wal_errors)
 
-    if result.runs_deleted or result.wal_deleted:
+    with contextlib.suppress(OSError):
+        logs_scanned, logs_deleted, logs_errors = prune_old_agent_logs(
+            sdd_dir,
+            retention_count=agent_log_retention_count,
+        )
+        result.agent_logs_scanned = logs_scanned
+        result.agent_logs_deleted.extend(logs_deleted)
+        result.errors.extend(logs_errors)
+
+    if result.runs_deleted or result.wal_deleted or result.agent_logs_deleted:
         logger.info(
-            "disk_retention: pruned %d run dirs, %d wal files",
+            "disk_retention: pruned %d run dirs, %d wal files, %d agent log dirs",
             len(result.runs_deleted),
             len(result.wal_deleted),
+            len(result.agent_logs_deleted),
         )
     return result

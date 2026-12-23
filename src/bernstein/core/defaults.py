@@ -118,7 +118,7 @@ class OrchestratorDefaults:
     server_failure_threshold: int = 12  # ticks of server unreachability → stop
     server_failure_warn: int = 3  # warn after N consecutive server failures
 
-    stale_claim_timeout_s: float = 900.0  # 15 min
+    stale_claim_timeout_s: float = 900.0  # 15 min after a live agent's runtime budget ends
     deadline_warning_window_s: float = 300.0  # 5 min warning before deadline
 
     # Terminal state for a run that reaches quiescence having produced zero
@@ -613,6 +613,8 @@ class JanitorDefaults:
     run_retention_count: int = 20  # keep last 20 runs; older are pruned
     # Per-run WAL file retention under .sdd/runtime/wal/
     wal_retention_count: int = 50  # keep last 50 WAL files per run
+    # Per-session log directories under .sdd/runtime/agent_logs/
+    agent_log_retention_count: int = 200  # keep the last 200 sessions
 
     # Rotation thresholds for append-only JSONL files (bytes).
     bridge_lineage_rotate_bytes: int = 10 * 1024 * 1024  # 10 MiB

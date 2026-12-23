@@ -25,6 +25,9 @@ request, which is what that staleness looks like from the API; those guards are 
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -190,3 +193,69 @@ def test_the_quiet_line_distinguishes_current_from_absent() -> None:
 
     assert "quorum last ran after the newest review; its verdict is current" in step
     assert "already green, still running, or never ran" in step
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="The rerun step needs POSIX bash")
+@pytest.mark.parametrize(
+    ("scenario", "posted"),
+    [
+        ("finished", ["41", "42"]),
+        ("stuck", ["41"]),
+        ("green", ["41"]),
+        ("moved", ["41"]),
+        ("running", ["41"]),
+        ("busy", []),
+        ("unavailable", []),
+        ("new-run", ["41"]),
+        ("lost-response", ["41"]),
+        ("head-read-error", ["41"]),
+    ],
+)
+def test_red_quorum_runs_on_one_head_do_not_cancel_each_other(tmp_path: Path, scenario: str, posted: list[str]) -> None:
+    """Run the actual review step against an offline API transcript like #8309."""
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("The rerun step needs bash")
+    script = r"""
+    sleep() { :; }
+    gh() {
+      case "$*" in
+        "pr view "*)
+          if [[ "$CASE" == head-read-error && -f posted ]]; then echo oldhead; return 1; fi
+          if [[ "$CASE" == moved && -f posted ]]; then echo newhead; else echo oldhead; fi ;;
+        *"/check-runs?check_name=quorum"*)
+          if [[ "$CASE" == busy || ( "$CASE" == new-run && -f posted ) ]]; then echo active; fi
+          printf '2026-12-10T01:00:00Z 41\n2026-12-10T02:00:00Z 42\n' ;;
+        *"/41/rerun")
+          echo 41 >> posted
+          # The server accepted the rerun but the response never reached the client.
+          if [[ "$CASE" == lost-response ]]; then return 1; fi ;;
+        *"/42/rerun")
+          if [[ ! -f done ]]; then touch overlap; fi
+          echo 42 >> posted ;;
+        *"/runs/41 "*)
+          if [[ "$CASE" == unavailable ]]; then return 33; fi
+          if [[ ! -f posted || "$CASE" == stuck ]]; then echo '1 completed oldhead failure'
+          elif [[ ! -f stale ]]; then touch stale; echo '1 completed oldhead failure'
+          elif [[ ! -f active ]]; then touch active; echo '2 in_progress oldhead'
+          else touch done; echo '2 completed oldhead success'; fi ;;
+        *"/runs/42 "*)
+          if [[ "$CASE" == green ]]; then echo '1 completed oldhead success'
+          elif [[ "$CASE" == running ]]; then echo '2 in_progress oldhead'
+          else echo '1 completed oldhead failure'; fi ;;
+        *) echo "Unexpected call $*" >&2; return 1 ;;
+      esac
+    }
+    """
+    result = subprocess.run(
+        [bash, "-c", script + _rerun_step()],
+        env={"REPO": "example/repo", "REVIEWED_PR": "8309", "CASE": scenario, "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "overlap").exists(), "a new POST would cancel the preceding quorum run"
+    log = tmp_path / "posted"
+    assert (log.read_text(encoding="utf-8").splitlines() if log.exists() else []) == posted

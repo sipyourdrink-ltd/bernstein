@@ -255,6 +255,8 @@ class DrainCoordinator:
         self._agents: list[AgentDrainStatus] = []
         self._merges: list[MergeResult] = []
         self._branches_ahead: list[str] = []
+        self._salvaged: list[str] = []
+        self._left_in_place: list[str] = []
         self._cancelled = False
         self._current_phase = 0
 
@@ -588,6 +590,10 @@ class DrainCoordinator:
             f"{worktrees_removed} worktree{'s' if worktrees_removed != 1 else ''} removed, "
             f"{branches_deleted} branch{'es' if branches_deleted != 1 else ''} deleted"
         )
+        if self._salvaged:
+            phase.detail += f"; unsaved work kept on {', '.join(self._salvaged)}"
+        if self._left_in_place:
+            phase.detail += f"; not removed, work not saved: {', '.join(self._left_in_place)}"
 
     async def _remove_all_worktrees(self) -> int:
         """Remove ALL agent worktrees from .sdd/worktrees/ and .claude/worktrees/.
@@ -606,9 +612,44 @@ class DrainCoordinator:
             for entry in sorted(wt_dir.iterdir()):
                 if not entry.is_dir():
                     continue
+                if not self._save_before_removal(entry):
+                    self._left_in_place.append(entry.relative_to(self._workdir).as_posix())
+                    continue
                 if await self._try_remove_worktree(entry):
                     count += 1
         return count
+
+    def _save_before_removal(self, entry: Path) -> bool:
+        """Copy out what only *entry* holds; return False when it has to stay.
+
+        The commit phase covers agents that were alive when the drain began. A
+        worktree left by an agent that died earlier still has its runner log
+        and uncommitted work inside. As with branches (#4677), work that
+        cannot be saved is not deleted.
+        """
+        from bernstein.core.git.salvage import preserve_runner_logs, salvage_worktree
+
+        try:
+            preserve_runner_logs(self._workdir, entry, entry.name)
+            if not (entry / ".git").exists():
+                # Not a worktree: git would answer for the checkout around it.
+                return True
+            status = _run_git(["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"], cwd=entry)
+            changed = [item[3:] for item in status.stdout.split("\0") if item]
+            if status.returncode == 0 and not changed:
+                return True
+            branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=entry).stdout.strip()
+            # Of a repository inside the worktree a commit keeps only a link, not the files.
+            nested = any((entry / path / ".git").exists() for path in changed)
+            if status.returncode == 0 and branch.startswith("agent/") and not nested:
+                saved = salvage_worktree(self._workdir, entry, entry.name, push=False)
+                if saved.branch is not None:
+                    self._salvaged.append(saved.branch)
+                    return True
+        except Exception:
+            logger.exception("Could not save the work in %s", entry)
+        logger.warning("Not removing %s: its uncommitted work is not saved anywhere else", entry)
+        return False
 
     async def _try_remove_worktree(self, entry: Path) -> bool:
         """Try to remove a single worktree with platform-aware retries."""

@@ -28,7 +28,7 @@ import httpx
 from bernstein.core import defaults as _defaults
 from bernstein.core import heartbeat as heartbeat_protocol  # type: ignore[attr-defined]  # meta-path redirect
 from bernstein.core.cost import price_model_usage
-from bernstein.core.git.salvage import SALVAGE_EXCLUDE_PATHSPECS
+from bernstein.core.git.salvage import SALVAGE_EXCLUDE_PATHSPECS, preserve_runner_logs
 from bernstein.core.lifecycle import transition_agent
 from bernstein.core.metrics import get_collector
 from bernstein.core.models import AbortReason, AgentSession, Task, TaskStatus, TransitionReason
@@ -255,14 +255,11 @@ def _capture_agent_crash(
 
 
 def _preserve_runner_logs(orch: Any, session: Any) -> Path | None:
-    """Copy the session's runner logs out of the worktree before cleanup.
+    """Copy the session's runner logs out of the worktree ahead of its cleanup.
 
-    Adapter runners (e.g. openai_agents) write their transcript to
-    ``<worktree>/.sdd/runtime/<session_id>*.log`` and their manifest to
-    ``<session_id>.manifest.json``. ``cleanup_worktree()`` deletes the
-    whole worktree, so a dead agent's ONLY diagnostic artifacts are
-    destroyed at exactly the moment they are needed. Copy them into the
-    orchestrator's ``.sdd/runtime/agent_logs/<session_id>/`` first.
+    ``WorktreeManager.cleanup`` makes the same copy on every path. The
+    dead-agent and recycle paths call this earlier because they read the copy
+    while they decide what to do with the task.
 
     All errors are suppressed so the cleanup path is never interrupted.
 
@@ -270,38 +267,11 @@ def _preserve_runner_logs(orch: Any, session: Any) -> Path | None:
         The destination directory when at least one file was preserved,
         ``None`` otherwise.
     """
-    import shutil
-
     try:
         worktree_path = orch._spawner.get_worktree_path(session.id)
         if worktree_path is None:
             return None
-        runtime_dir = Path(worktree_path) / ".sdd" / "runtime"
-        if not runtime_dir.is_dir():
-            return None
-        candidates = [
-            *runtime_dir.glob(f"{session.id}*.log"),
-            *runtime_dir.glob(f"{session.id}.manifest.json"),
-        ]
-        if not candidates:
-            return None
-        dest_dir = Path(orch._workdir) / ".sdd" / "runtime" / "agent_logs" / session.id
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        copied: list[str] = []
-        for src in candidates:
-            with contextlib.suppress(OSError):
-                shutil.copy2(src, dest_dir / src.name)
-                copied.append(src.name)
-        if not copied:
-            return None
-        logger.info(
-            "Preserved %d runner log/manifest file(s) for dead agent %s: %s -> %s",
-            len(copied),
-            session.id,
-            ", ".join(sorted(copied)),
-            dest_dir,
-        )
-        return dest_dir
+        return preserve_runner_logs(Path(orch._workdir), Path(worktree_path), session.id)
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("Runner log preservation for %s skipped: %s", session.id, exc)
         return None

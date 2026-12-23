@@ -1427,6 +1427,53 @@ class TestOrchestratorTick:
 
         assert len(result.spawned) == 1
 
+    @pytest.mark.parametrize("soft_budget_usd", [0.0, 100.0], ids=["no-soft-budget", "higher-soft-budget"])
+    def test_tick_stops_at_the_hard_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, soft_budget_usd: float
+    ) -> None:
+        """--hard-budget stops spawning and fires the kill switch, whatever the soft budget is."""
+        monkeypatch.setenv("BERNSTEIN_HARD_BUDGET_USD", "1.0")
+        transport = _mock_transport(
+            {
+                "GET /tasks": httpx.Response(200, json=[_task_as_dict(_make_task(id="T-001"))]),
+            }
+        )
+        adapter = _mock_adapter()
+        config = OrchestratorConfig(
+            max_agents=6,
+            poll_interval_s=1,
+            server_url="http://testserver",
+            budget_usd=soft_budget_usd,
+        )
+        orch = _build_orchestrator(tmp_path, transport, adapter=adapter, config=config)
+        orch._cost_tracker.record("prev-agent", "T-prev", "sonnet", 0, 0, cost_usd=2.0)
+
+        result = orch.tick()
+
+        adapter.spawn.assert_not_called()
+        assert result.spawned == []
+        assert orch._budget_stop_fired_at is not None
+
+    def test_tick_spawns_below_the_hard_budget(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A hard budget that is not reached yet holds nothing back."""
+        monkeypatch.setenv("BERNSTEIN_HARD_BUDGET_USD", "1.0")
+        transport = _mock_transport(
+            {
+                "GET /tasks": httpx.Response(200, json=[_task_as_dict(_make_task(id="T-001"))]),
+                "POST /tasks/T-001/claim": httpx.Response(
+                    200, json=_task_as_dict(_make_task(id="T-001", status="claimed"))
+                ),
+            }
+        )
+        adapter = _mock_adapter()
+        orch = _build_orchestrator(tmp_path, transport, adapter=adapter)
+        orch._cost_tracker.record("prev-agent", "T-prev", "sonnet", 0, 0, cost_usd=0.5)
+
+        result = orch.tick()
+
+        assert len(result.spawned) == 1
+        assert orch._budget_stop_fired_at is None
+
     def test_tick_no_budget_check_when_budget_is_zero(self, tmp_path: Path) -> None:
         """tick() never enforces a budget when budget_usd=0 (default)."""
         task = _make_task(id="T-001")

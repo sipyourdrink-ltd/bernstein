@@ -534,6 +534,36 @@ def check_adapter_configured(
     raise SystemExit(1)
 
 
+def check_rules_file(workdir: Path) -> None:
+    """Refuse to start a run whose ``.bernstein/rules.yaml`` has a mistake in it.
+
+    The merge step blocks on such a file, so every agent of the run would do its
+    work, bill for it, and then be held for the same reason.
+
+    Args:
+        workdir: Project root.
+
+    Raises:
+        SystemExit: With every mistake printed, when the file has any.
+    """
+    from rich.markup import escape
+
+    from bernstein.cli.errors import BernsteinError, ExitCode, handle_cli_error
+    from bernstein.core.security.rule_enforcer import load_rules_config
+
+    config = load_rules_config(workdir)
+    if config is None or not config.problems:
+        return
+    raise handle_cli_error(
+        BernsteinError(
+            what="Rules in .bernstein/rules.yaml cannot be enforced as written",
+            why=escape("\n    ".join(["", *config.problems])),
+            fix="Correct the file, then start the run again",
+            exit_code=ExitCode.CONFIG,
+        )
+    )
+
+
 def _routing_note(agent_count: int) -> str:
     """Describe how this run will pick adapters.
 

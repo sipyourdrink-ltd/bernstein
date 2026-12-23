@@ -46,8 +46,43 @@ _PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 _REDACTED = "[REDACTED]"
 
 
-def _redact_card(match: re.Match[str]) -> str:
-    """Redact a card-shaped match only when it actually checksums as a card.
+# Adapted from brand-impersonation-detector, bid/redact.py (Apache-2.0).
+_IBAN_START = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2}[0-9]{2}")
+_IBAN_BODY = re.compile(r"(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?(?![A-Za-z0-9])")
+
+
+def _iban_spans(text: str) -> list[tuple[int, int]]:
+    """Find checksum-valid uppercase IBANs, compact or spaced in groups of four."""
+    hits: dict[int, list[int]] = {}
+    for start in _IBAN_START.finditer(text):
+        body = _IBAN_BODY.match(text, start.end())
+        if body is None:
+            continue
+        end = body.end()
+        # Work back by group, since a trailing uppercase word can look like a group.
+        while end > start.end():
+            compact = text[start.start() : end].replace(" ", "")
+            if len(compact) < 15:
+                break
+            if len(compact) <= 34 and 2 <= int(compact[2:4]) <= 98:
+                digits = "".join(str(int(c, 36)) for c in compact[4:] + compact[:4])
+                if int(digits) % 97 == 1:
+                    hits.setdefault(start.start(), []).append(end)
+            end = text.rfind(" ", start.end(), end)
+
+    spans: list[tuple[int, int]] = []
+    for begin, ends in hits.items():
+        # Two accounts may also checksum across their shared separator. Prefer
+        # separate complete accounts and ignore matches bridging that boundary.
+        if spans and begin < spans[-1][1] and spans[-1][1] + 1 in hits:
+            continue
+        stop = next((end for end in ends if end + 1 in hits), ends[0])
+        spans.append((begin, stop))
+    return spans
+
+
+def _valid_card(match: re.Match[str]) -> bool:
+    """Check whether a card-shaped match actually checksums as a card.
 
     Sixteen consecutive digits on their own are not a card number: trace ids,
     order numbers, and ledger sequences share the shape. Redacting those
@@ -58,11 +93,11 @@ def _redact_card(match: re.Match[str]) -> str:
     sixteen digits, so the shape is already fixed by the time this runs.
     """
     digits = re.sub(r"[\s\-]", "", match.group(0))
-    return _REDACTED if luhn_check(digits) else match.group(0)
+    return luhn_check(digits)
 
 
 # Patterns whose match needs validating before it is treated as PII.
-_PII_VALIDATORS = {"credit_card": _redact_card}
+_PII_VALIDATORS = {"credit_card": _valid_card}
 
 # Credential matches deliberately require either a known prefix/header/block or
 # a sensitive field name.  Entropy alone is not a signal: content hashes,
@@ -90,6 +125,30 @@ _NAMED_VALUE_PATTERN = re.compile(
 # ---------------------------------------------------------------------------
 
 
+def _pii_spans(text: str) -> list[tuple[int, int]]:
+    spans = _iban_spans(text)
+    for label, pattern in _PII_PATTERNS:
+        validator = _PII_VALIDATORS.get(label)
+        for match in pattern.finditer(text):
+            if validator is None or validator(match):
+                spans.append(match.span())
+    return spans
+
+
+def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """Mask the union of original spans so a shorter match cannot split a longer one."""
+    if not spans:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for begin, end in sorted(spans):
+        if begin >= cursor:
+            parts.extend((text[cursor:begin], _REDACTED))
+        cursor = max(cursor, end)
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def redact_pii(text: str) -> str:
     """Replace all PII matches in *text* with ``[REDACTED]``.
 
@@ -99,11 +158,7 @@ def redact_pii(text: str) -> str:
     Returns:
         Sanitised copy with PII spans replaced.
     """
-    result = text
-    for label, pattern in _PII_PATTERNS:
-        validator = _PII_VALIDATORS.get(label)
-        result = pattern.sub(validator, result) if validator else pattern.sub(_REDACTED, result)
-    return result
+    return _mask_spans(text, _pii_spans(text))
 
 
 def _is_sensitive_name(name: str) -> bool:
@@ -122,14 +177,6 @@ def _looks_high_entropy(value: str) -> bool:
     return entropy >= 3.5
 
 
-def _redact_named_value(match: re.Match[str]) -> str:
-    name = match.group("name")
-    value = match.group("value")
-    if not _is_sensitive_name(name) or not _looks_high_entropy(value):
-        return match.group(0)
-    return f"{match.group('prefix')}{_REDACTED}{match.group('suffix')}"
-
-
 def redact_sensitive_text(text: str) -> str:
     """Redact PII and credential-shaped material from arbitrary text.
 
@@ -138,11 +185,14 @@ def redact_sensitive_text(text: str) -> str:
     to an explicitly sensitive name, preventing entropy-only false positives
     on hashes, UUIDs, and ordinary base64 trace data.
     """
-    result = redact_pii(text)
-    result = _PRIVATE_KEY_PATTERN.sub(_REDACTED, result)
-    result = _AUTHORIZATION_PATTERN.sub(rf"\1{_REDACTED}", result)
-    result = _PREFIXED_CREDENTIAL_PATTERN.sub(_REDACTED, result)
-    return _NAMED_VALUE_PATTERN.sub(_redact_named_value, result)
+    spans = _pii_spans(text)
+    spans.extend(match.span() for match in _PRIVATE_KEY_PATTERN.finditer(text))
+    spans.extend((match.end(1), match.end()) for match in _AUTHORIZATION_PATTERN.finditer(text))
+    spans.extend(match.span() for match in _PREFIXED_CREDENTIAL_PATTERN.finditer(text))
+    for match in _NAMED_VALUE_PATTERN.finditer(text):
+        if _is_sensitive_name(match["name"]) and _looks_high_entropy(match["value"]):
+            spans.append(match.span("value"))
+    return _mask_spans(text, spans)
 
 
 def redact_sensitive_bytes(data: bytes) -> bytes:

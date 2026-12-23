@@ -30,7 +30,8 @@ from bernstein.core.platform_compat import (
 from bernstein.core.resource_limits import ResourceLimits, make_preexec_fn
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterator
+    import inspect
+    from collections.abc import Callable, Generator, Iterator, Mapping
     from pathlib import Path
 
     from bernstein.core.config.platform_compat import ProcessReapReceipt
@@ -49,6 +50,12 @@ _SIGTERM_GRACE_SECONDS: int = 30
 #: plus the digit-run anchor keep the scan linear on untrusted subprocess
 #: output; see the matching constant in ``adapters/security_floor.py``.
 VERSION_TOKEN_RE = re.compile(r"(?<!\d)\d++(?:\.\d++){1,3}")
+
+
+def accepts_keyword(parameters: Mapping[str, inspect.Parameter], name: str) -> bool:
+    """Whether a signature with *parameters* lets *name* be passed by keyword."""
+    parameter = parameters.get(name)
+    return parameter is not None and parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY)
 
 
 # ---------------------------------------------------------------------------
