@@ -344,7 +344,7 @@ def _start_server(
     from bernstein.core.server.dashboard_tokens import is_loopback_host
 
     env = os.environ.copy()
-    apply_selected_seed(env, seed_path, workdir=workdir)
+    apply_selected_seed(env, seed_path)
     if cluster_enabled:
         env["BERNSTEIN_CLUSTER_ENABLED"] = "1"
     env["BERNSTEIN_BIND_HOST"] = bind_host
@@ -610,7 +610,7 @@ def _start_spawner(
         env["BERNSTEIN_ADAPTER"] = adapter
     if model:
         env["BERNSTEIN_MODEL"] = model
-    seed = apply_selected_seed(env, seed_path, seed_overrides, workdir=workdir)
+    seed = apply_selected_seed(env, seed_path, seed_overrides)
     if cells is None:
         cells = seed.cells if seed else 1
     if seed_path:

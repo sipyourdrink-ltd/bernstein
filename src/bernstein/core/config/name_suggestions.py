@@ -15,7 +15,6 @@ import os
 import stat
 from contextlib import suppress
 from importlib.metadata import entry_points
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from bernstein import get_templates_dir
@@ -24,6 +23,7 @@ from bernstein.core.planning.plan_schema import KNOWN_ROLES
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
+    from pathlib import Path
 
     from bernstein.core.config.seed_config import SeedConfig
 
@@ -125,13 +125,13 @@ def _has_unlisted_roles(config: SeedConfig) -> bool:
     )
 
 
-def _misspelt_roles(config: SeedConfig, seed_dir: Path, workdir: Path | None) -> list[_Finding]:
+def _misspelt_roles(config: SeedConfig, seed_dir: Path, workdir: Path) -> list[_Finding]:
     team = config.team if isinstance(config.team, list) else []
     # "default" is the policy entry for roles that have none of their own.
     policy = [role for role in config.role_model_policy or {} if role != "default"]
     if not team and not policy:
         return []
-    known = _known_roles(team, seed_dir, workdir or Path.cwd())
+    known = _known_roles(team, seed_dir, workdir)
     found = [
         (field, name, meant)
         for field, names in (("team", team), ("role_model_policy", policy))
@@ -161,16 +161,14 @@ def _misspelt_adapters(config: SeedConfig, adapters: Collection[str]) -> list[_F
     return found
 
 
-def warn_misspelt_names(
-    config: SeedConfig, *, adapters: Collection[str], seed_dir: Path, workdir: Path | None = None
-) -> None:
+def warn_misspelt_names(config: SeedConfig, *, adapters: Collection[str], seed_dir: Path, workdir: Path) -> None:
     """Warn about likely misspellings in ``team`` and ``role_model_policy``.
 
     Args:
         config: The validated seed.
         adapters: Every name accepted as an adapter selection.
         seed_dir: Directory of the seed file.
-        workdir: Directory the run works in; the current one if not given.
+        workdir: Directory the run works in.
     """
     for check in (
         lambda: _misspelt_roles(config, seed_dir, workdir),

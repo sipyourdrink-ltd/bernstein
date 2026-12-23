@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 
 def apply_selected_seed(
-    env: dict[str, str], seed_path: Path | None, overrides: SeedOverrides | None = None, *, workdir: Path
+    env: dict[str, str], seed_path: Path | None, overrides: SeedOverrides | None = None
 ) -> SeedConfig | None:
     """Revalidate the selected file before every launch, including recovery."""
     if seed_path is None:
@@ -23,7 +23,7 @@ def apply_selected_seed(
     # The watchdog inherits the scoped launch inputs. A supervisor thread
     # holds its own copy so independent launches never share overrides.
     overrides = overrides or SeedOverrides.for_child(selected, env) or SeedOverrides()
-    seed = parse_launch_seed(selected, from_plan=overrides.from_plan, apply_tuning=False, workdir=workdir)
+    seed = parse_launch_seed(selected, from_plan=overrides.from_plan, apply_tuning=False)
     env["BERNSTEIN_SEED_PATH"] = str(selected)
     overrides.bind(env, selected)
     return overrides.apply(seed)

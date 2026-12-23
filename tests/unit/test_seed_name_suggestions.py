@@ -51,9 +51,9 @@ def _seed(tmp_path: Path, body: str) -> Path:
     return seed
 
 
-def _warnings(tmp_path: Path, caplog: pytest.LogCaptureFixture, body: str) -> list[str]:
+def _warnings(tmp_path: Path, caplog: pytest.LogCaptureFixture, body: str, workdir: Path | None = None) -> list[str]:
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
-        parse_seed(_seed(tmp_path, body))
+        parse_launch_seed(_seed(tmp_path, body), workdir=workdir or tmp_path)
     return [record.getMessage() for record in caplog.records if record.name == _LOGGER]
 
 
@@ -88,7 +88,7 @@ def test_misspelt_name_is_named_with_its_suggestion(
 def test_warning_leaves_the_parsed_values_as_written(tmp_path: Path) -> None:
     seed = tmp_path / "bernstein.yaml"
     seed.write_text("goal: ship it\nteam: [bakcend]\nrole_model_policy:\n  bakcend:\n    cli: clude\n", "utf-8")
-    parsed = parse_seed(seed)
+    parsed = parse_launch_seed(seed, workdir=tmp_path)
     assert parsed.team == ["bakcend"]
     assert list(parsed.role_model_policy or {}) == ["bakcend"]
     assert (parsed.role_model_policy or {})["bakcend"]["cli"] == "clude"
@@ -163,7 +163,7 @@ def test_no_logger_names_an_agent_of_the_agency_catalog(tmp_path: Path, caplog: 
     seed = tmp_path / "bernstein.yaml"
     seed.write_text("goal: ship it\nteam: [bakcend]\n", "utf-8")
     with caplog.at_level(logging.DEBUG):
-        parse_seed(seed)
+        parse_launch_seed(seed, workdir=tmp_path)
     assert "'bakcend'" in caplog.text
     assert "Cedar" not in caplog.text
 
@@ -178,7 +178,8 @@ def test_unreadable_agency_catalog_never_rejects_or_misjudges_a_seed(
     caplog.set_level(logging.DEBUG)
     (agency / locked).chmod(0o000)
     try:
-        parse_seed(_seed(tmp_path, "team: [backends, bakcend]\nrole_model_policy:\n  qa:\n    cli: clude\n"))
+        seed = _seed(tmp_path, "team: [backends, bakcend]\nrole_model_policy:\n  qa:\n    cli: clude\n")
+        parse_launch_seed(seed, workdir=tmp_path)
     finally:
         (agency / locked).chmod(0o755)
     messages = [record.getMessage() for record in caplog.records if record.name == _LOGGER]
@@ -295,30 +296,17 @@ def test_unknown_cli_value_with_no_close_match_gets_no_suggestion() -> None:
 
 
 def test_seed_in_a_subdirectory_sees_the_project_role_templates(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     _role_template(tmp_path, "backends")
     (tmp_path / "configs").mkdir()
-    monkeypatch.chdir(tmp_path)
-    assert _warnings(tmp_path / "configs", caplog, "team: [backends]\n") == []
+    assert _warnings(tmp_path / "configs", caplog, "team: [backends]\n", workdir=tmp_path) == []
 
 
-@pytest.mark.usefixtures("launches")
-@pytest.mark.parametrize(
-    "launch",
-    [
-        pytest.param(bootstrap_from_seed, id="seed"),
-        pytest.param(partial(bootstrap_from_goal, goal="ship it"), id="goal"),
-        pytest.param(supervised_server, id="supervised server"),
-        pytest.param(_start_server, id="server"),
-        pytest.param(_start_spawner, id="spawner"),
-        pytest.param(_start_watchdog, id="watchdog"),
-    ],
-)
-def test_launch_from_another_directory_sees_the_project_role_templates(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, launch: Callable[..., object]
-) -> None:
-    """Each of these parses the seed in the launching process, whose directory can be any."""
+def _launch(
+    launch: Callable[..., object], tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    """Return the warnings of *launch* for a project whose seed is in a subdirectory, started from elsewhere."""
     project = tmp_path / "project"
     _role_template(project, "backends")
     (project / ".sdd" / "runtime").mkdir(parents=True)
@@ -328,9 +316,41 @@ def test_launch_from_another_directory_sees_the_project_role_templates(
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: child)
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
         launch(workdir=project, port=8052, seed_path=seed)
-    assert {record.getMessage() for record in caplog.records if record.name == _LOGGER} == {
+    return [record.getMessage() for record in caplog.records if record.name == _LOGGER]
+
+
+@pytest.mark.usefixtures("launches")
+@pytest.mark.parametrize(
+    "launch",
+    [
+        pytest.param(bootstrap_from_seed, id="seed"),
+        pytest.param(partial(bootstrap_from_goal, goal="ship it"), id="goal"),
+    ],
+)
+def test_run_warns_once_and_knows_the_project_role_templates(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, launch: Callable[..., object]
+) -> None:
+    assert _launch(launch, tmp_path, caplog, monkeypatch) == [
         "Unknown name 'bakcends' in team of the seed file; did you mean 'backends'?"
-    }
+    ]
+
+
+@pytest.mark.usefixtures("launches")
+@pytest.mark.parametrize(
+    "launch",
+    [
+        pytest.param(supervised_server, id="supervised server"),
+        pytest.param(_start_server, id="server"),
+        pytest.param(_start_spawner, id="spawner"),
+        pytest.param(_start_watchdog, id="watchdog"),
+        pytest.param(lambda *, seed_path, **_: parse_seed(seed_path), id="any other reader"),
+    ],
+)
+def test_later_readers_of_the_seed_do_not_warn(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, launch: Callable[..., object]
+) -> None:
+    """They run in other threads and processes, and most do not know the directory of the run."""
+    assert _launch(launch, tmp_path, caplog, monkeypatch) == []
 
 
 @_needs_permissions
@@ -403,7 +423,7 @@ def test_rejected_seed_logs_none_of_its_values(tmp_path: Path, caplog: pytest.Lo
     )
     caplog.set_level(logging.DEBUG)
     with pytest.raises(SeedError):
-        parse_launch_seed(seed)
+        parse_launch_seed(seed, workdir=tmp_path)
     for value in ("private-marker", "bakcend", "clude"):
         assert value not in caplog.text
 
@@ -511,7 +531,7 @@ def test_logged_seed_values_stay_on_one_bounded_line(
     path = tmp_path / "bernstein.yaml"
     path.write_text(yaml.safe_dump(seed), "utf-8")
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
-        parse_seed(path)
+        parse_launch_seed(path, workdir=tmp_path)
     messages = [record.getMessage() for record in caplog.records if record.name == _LOGGER]
     assert len(messages) == 2
     assert all(message.isprintable() and len(message) < 400 for message in messages)

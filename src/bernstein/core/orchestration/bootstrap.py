@@ -940,7 +940,7 @@ def _start_watchdog(
     if seed_path is not None:
         from bernstein.core.server.seed_selection import apply_selected_seed
 
-        apply_selected_seed(env, seed_path, seed_overrides, workdir=workdir)
+        apply_selected_seed(env, seed_path, seed_overrides)
     log_fh = log_path.open("w")
     proc = subprocess.Popen(
         argv,
