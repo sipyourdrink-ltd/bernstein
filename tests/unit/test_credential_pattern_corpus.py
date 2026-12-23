@@ -747,6 +747,20 @@ def test_a_bundle_below_a_named_private_key_header_stays(kind: str, signature: s
         assert _compaction("\n".join(records)).action == "allow"
 
 
+@pytest.mark.parametrize("kind", ["certificates", "revocation list"])
+@pytest.mark.parametrize("signature", _SIGNATURES)
+def test_a_bundle_in_long_lines_between_a_named_header_and_footer_stays(kind: str, signature: str) -> None:
+    """Each line is read alone here, so in shorter ones the start of a file inside can look like a key."""
+    width = credential_patterns._ENOUGH
+    for serial, pad in itertools.product((0, 1), range(1, width * 3 // 4 + 1)):
+        pem = _bundle(kind, signature, serial, pad)
+        _, data, footer = _split(pem, width, wrapped=False)
+        bundle = "\n".join([pem.split("\n")[0], *data, footer])
+        text = f"expected {_header()}, found\n{bundle}\nexpected {_header(edge='END')}"
+        assert bundle in post_tool_enforcement.redact_tool_output(text)
+        assert _compaction(text).action == "allow"
+
+
 @pytest.mark.parametrize("size", credential_patterns._WITH_PUBLIC_KEY)
 @pytest.mark.parametrize("width", [12, 16, 20, 24, 64])
 def test_a_revocation_list_as_long_as_a_key_stays(size: int, width: int) -> None:

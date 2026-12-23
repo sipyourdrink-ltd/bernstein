@@ -39,7 +39,10 @@ parameters of a curve below a header that a message names stay. So does a PKCS #
 bundle of them, if the first 100 characters of each certificate and list in it
 directly follow each other. When the output ends there, or a changed line of a
 diff or a line of another program stands between them, the line where the
-certificate or list starts can look like a key and go.
+certificate or list starts can look like a key and go. When a message below the
+bundle names the footer of a private key too, each line is read alone. A line of
+fewer than 100 characters where a certificate or list starts can then look like
+a key, and all from the header to that footer goes.
 
 When the footer is missing, the header and the lines of the key that directly
 follow each other are removed. Each of them must have the same text before it
