@@ -335,15 +335,17 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
     for key in private_keys(text, PLAIN_PEM_HEADER):
         if key.whole:
             complete_pem_spans.append((key.start, key.end))
-            findings.append(
+            # The text between the lines of the key is no part of it.
+            findings += [
                 GateFinding(
                     rule_id="content.pem-private-key",
-                    span_hash=_span_hash(text, key.start, key.end),
-                    start=key.start,
-                    end=key.end,
+                    span_hash=_span_hash(text, start, end),
+                    start=start,
+                    end=end,
                     delimitable=True,
                 )
-            )
+                for start, end in key.spans
+            ]
         elif key.end > key.header_end:
             headers.append((key.start, key.header_end))
 

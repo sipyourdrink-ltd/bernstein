@@ -19,7 +19,11 @@ if TYPE_CHECKING:
 #: middle of an OpenAI key. Branch names and placeholders have neither. That is
 #: enough to find a key with other text directly before or after it.
 ANTHROPIC_KEY = re.compile(r"sk-ant-[a-z]+[0-9]{2}-[A-Za-z0-9_-]{93}AA")
-OPENAI_PROJECT_KEY = re.compile(r"sk-proj-[A-Za-z0-9_-]{20,100}?T3BlbkFJ[A-Za-z0-9_-]{20,}")
+#: The known lengths come first, so that text directly behind such a key stays.
+OPENAI_PROJECT_KEY = re.compile(
+    r"sk-proj-(?:{0}{{74}}T3BlbkFJ{0}{{74}}|{0}{{58}}T3BlbkFJ{0}{{58}}|{0}{{20}}T3BlbkFJ{0}{{20}}"
+    r"|{0}{{20,100}}?T3BlbkFJ{0}{{20,}})".format("[A-Za-z0-9_-]")
+)
 
 #: A PEM private-key header, with or without a label such as ``RSA``.
 PEM_HEADER = r"-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----"
@@ -32,6 +36,8 @@ _LINE = re.compile(rf"{_B64}+={{0,2}}|={{1,2}}|-----END\s+(?:[A-Z0-9]+\s+)?PRIVA
 
 #: How many characters show whether base64 is a key: 18 bytes.
 _START = 24
+#: How many show how long it is: an OpenSSH key tells that below its public part.
+_HEAD = 8192
 _WHOLE_START = re.compile(f"{_B64}{{{_START}}}")
 #: How the fields of an unencrypted key start: the INTEGER 0 or 1, then a
 #: SEQUENCE, INTEGER or OCTET STRING.
@@ -76,8 +82,8 @@ _LINE_BREAK = re.compile(rf"[ \t]*{_BREAK}")
 #: What follows a whole line: its end, that of a string or that of the output.
 _LINE_END = re.compile(rf"[ \t]*(?:{_BREAK}|\\*[\"']|\.\.\.|…|[\[<]|\Z)|-----")
 _NUMBER = re.compile(r"((?<! ) *[0-9]+)")
-#: Text without letters or digits, other than those of ``\n`` and the like.
-_PUNCTUATION = re.compile(r"(?:\\++[abefnrtv0]?|[^\w\\]|_)*+")
+#: White space, real or written as text.
+_SPACE = re.compile(rf"(?:\s|{_BREAK})*+")
 
 _DIGEST = re.compile(r"(?=[A-Fa-f]*[0-9])(?:[0-9a-f]+|[0-9A-F]+)")
 #: What random text has and a name rarely does: a change between lower case, upper
@@ -107,6 +113,30 @@ def _is_key(data: str) -> bool:
     return raw.startswith(b"openssh-key-v1") or fields.startswith(_FIELDS) or fields.startswith(_ENCRYPTION, 2)
 
 
+def _key_size(data: str) -> int:
+    """Return how many bits the key that starts with base64 *data* has, 0 if *data* does not tell."""
+    if not _is_key(data):
+        return 0
+    raw = base64.b64decode(data[: len(data) // 4 * 4])
+    if raw[0] == 0x30:
+        extra = max(raw[1] - 0x80, 0)
+        return 8 * (2 + extra + (int.from_bytes(raw[2 : 2 + extra]) if extra else raw[1]))
+    end = len(b"openssh-key-v1\0")
+    # The cipher, how its key is made and with what, the public key below the number
+    # of keys, and the private key. The length stands before each of them.
+    for skip in (0, 0, 0, 4, 0):
+        length = raw[end + skip : end + skip + 4]
+        if len(length) < 4:
+            return 0
+        end += skip + 4 + int.from_bytes(length)
+    return 8 * end
+
+
+def _bits(line: str) -> int:
+    """Return how many bits a line of base64 adds: six for each character, and two less for each ``=``."""
+    return 6 * len(line) - 8 * line.count("=")
+
+
 def _is_random(line: str, width: int) -> bool:
     """Tell a line of a key, whose lines have *width* characters, from other text.
 
@@ -114,7 +144,7 @@ def _is_random(line: str, width: int) -> bool:
     ``DocumentationReference2026``. A shorter line needs a clearer difference.
     """
     size = len(line)
-    if size > width or size < min(width, 16) or _DIGEST.fullmatch(line):
+    if size > width or size < min(width, _START) or _DIGEST.fullmatch(line):
         return False
     usual = len(_USUAL.findall(line)) + sum(map(len, _WORDS.findall(line)))
     limit = min(size / 15 - 4.5, -0.25)
@@ -209,10 +239,27 @@ def _first_line(text: str, pos: int, stop: int) -> tuple[int, _Around] | None:
     return None
 
 
+def _without_rest(lines: list[re.Match[str]]) -> list[re.Match[str]]:
+    """Return *lines*, all that is above a footer, up to the last one of the key."""
+    head = "".join(line[0] for line in islice(lines, _HEAD))[:_HEAD]
+    total = _key_size(head)
+    # The older encrypted format does not tell its length, but it has whole blocks of 8 bytes.
+    blocks = not _is_key(head)
+    size, end = 0, len(lines)
+    for count, line in enumerate(lines, 1):
+        size += _bits(line[0])
+        if size == total:
+            return lines[:count]
+        if blocks and size % 64 == 0:
+            end = count
+    return lines[:end]
+
+
 def _cut_off(text: str, start: int, around: _Around, stop: int) -> list[re.Match[str]]:
-    """Return the lines from *start* on that look like a key, when no footer shows where it ends."""
+    """Return the lines from *start* on that look like a key, when other text or the end comes before the footer."""
     kept: list[re.Match[str]] = []
-    size = width = 0
+    head = ""
+    size = total = width = 0
 
     def expected(line: re.Match[str]) -> int:
         """Return the length of a line in the place of *line*: right above the footer it is the last, of any length."""
@@ -221,17 +268,27 @@ def _cut_off(text: str, start: int, around: _Around, stop: int) -> list[re.Match
 
     while True:
         doubtful: list[re.Match[str]] = []
+        seen = size
         for index, line in enumerate(_lines(text, start, around)):
+            if line[0].startswith("-"):
+                return [*kept, *doubtful, line]
+            if kept and size == total:
+                return kept
             width = width or len(line[0])
+            seen += _bits(line[0])
+            doubtful.append(line)
             # Every key of a kind starts the same way, so its first lines need not look random.
-            if index == 0 or size < _START or _is_random(line[0], expected(line)):
-                kept += [*doubtful, line]
+            known = index == 0 or size < 6 * _START or seen == total
+            if known or _is_random(line[0], expected(line)):
+                kept += doubtful
+                head = (head + "".join(part[0] for part in doubtful))[:_HEAD]
                 doubtful = []
-                size += len(line[0])
-            elif len(line[0]) == width:
-                doubtful.append(line)
-            else:
+                size = seen
+                total = total or _key_size(head)
+            elif len(line[0]) != width:
                 break
+        if size == total:
+            return kept
         # Other text can stand between two lines, for example in the log of several services.
         for line in _TOKEN.finditer(text, kept[-1].end(), stop):
             if line.start() > kept[-1].end() + _REACH:
@@ -252,8 +309,8 @@ class PrivateKey(NamedTuple):
     end: int
     #: Whether its lines reach the footer.
     whole: bool
-    #: The header, the lines of the key and the footer, joined where only
-    #: punctuation stands between them.
+    #: The header, the lines of the key and the footer, joined where only white
+    #: space stands between them.
     spans: list[tuple[int, int]]
 
 
@@ -265,11 +322,13 @@ def private_keys(text: str, header: str = PEM_HEADER) -> Iterator[PrivateKey]:
         first = _first_line(text, match.end(), stop)
         lines = list(_lines(text, *first)) if first else []
         whole = bool(lines) and lines[-1][0].split()[1:] == match[0].split()[1:]
-        if first and not whole:
+        if whole:
+            lines = [*_without_rest(lines[:-1]), lines[-1]]
+        elif first:
             lines = _cut_off(text, *first, stop)
         spans = [match.span()]
         for line in lines:
-            if _PUNCTUATION.fullmatch(text, spans[-1][1], line.start()):
+            if _SPACE.fullmatch(text, spans[-1][1], line.start()):
                 spans[-1] = (spans[-1][0], line.end())
             else:
                 spans.append(line.span())

@@ -315,8 +315,8 @@ def _shown(line: str, lines: list[str], rest: str) -> tuple[str, str]:
     # The fields of an encrypted key, and the empty line below them, are no secret.
     marked = [part if ": " in part or not part else "[REDACTED]" for part in lines]
     text, want = ("".join(line.format(part, n=n) for n, part in enumerate(shown, 10)) for shown in (lines, marked))
-    # Lines with only punctuation between them are removed as one.
-    return text + rest, re.sub(r"\[REDACTED\](?:[^\w\[]*\[REDACTED\])+", "[REDACTED]", want) + rest
+    # Lines with only white space between them are removed as one.
+    return text + rest, re.sub(r"\[REDACTED\](?:\s*\[REDACTED\])+", "[REDACTED]", want) + rest
 
 
 @pytest.mark.parametrize("name", _ENCODINGS)
@@ -366,6 +366,7 @@ def test_hook_redactor_removes_a_key_from_log_lines_with_much_metadata(name: str
         "DocumentationReference" + "A" * 42 + ".py",
         "DocumentationReferenceForCustomerAccountSettingsAndBillingStatus",
         "UpdateV3SchemaV4AndMigrateV5SigningKeys",
+        "Q4FY2026APIv3Status",
         "Done",
         "",
     ],
@@ -373,6 +374,41 @@ def test_hook_redactor_removes_a_key_from_log_lines_with_much_metadata(name: str
 def test_hook_redactor_keeps_the_text_below_a_cut_off_key(follower: str) -> None:
     text = "\n".join([_header(), *_body(random.Random(_SEED)), follower])
     assert post_tool_enforcement.redact_tool_output(text) == f"[REDACTED]\n{follower}"
+
+
+@pytest.mark.parametrize("name", _ENCODINGS)
+@pytest.mark.parametrize("line", _LAYOUTS)
+def test_a_word_below_the_last_line_of_a_key_stays(name: str, line: str) -> None:
+    """The key tells how long it is, so a word that could be base64 is no part of it, with a footer or without."""
+    above, data, footer = _split(_generated(name), 64, wrapped=False)
+    for word in ("SUCCESS", "Done", "Q4FY2026APIv3Status"):
+        text, want = _shown(line, [*above, *data], line.format(word, n=59))
+        below, hidden = line.format(footer, n=59), line.format("[REDACTED]", n=59)
+        assert post_tool_enforcement.redact_tool_output(text + below) == want + hidden
+        if "Proc-Type" not in text:
+            assert post_tool_enforcement.redact_tool_output(text) == want
+
+
+@pytest.mark.parametrize("name", _ENCODINGS)
+def test_a_word_below_a_key_stays_when_the_padding_has_its_own_line(name: str) -> None:
+    pem = _generated(name)
+    width = len("".join(_split(pem, 64, wrapped=False)[1])) - 1
+    above, data, footer = _split(pem, width, wrapped=False)
+    text, want = _shown("{0}\n", [*above, *data], "Done\n")
+    assert post_tool_enforcement.redact_tool_output(text + footer) == want + "[REDACTED]"
+
+
+@pytest.mark.parametrize(
+    "between", ["\u2705", "\u2705 loaded", "\u0301", "---", "Следующий раздел. עברית \u2014 next section e\u0301."]
+)
+def test_text_between_a_header_and_its_key_stays(between: str) -> None:
+    header, *rest = _generated("p256-pkcs8").split("\n")
+    text = "\n".join([header, between, *rest])
+    assert post_tool_enforcement.redact_tool_output(text) == f"[REDACTED]\n{between}\n[REDACTED]"
+    if between != "---":
+        decision = _compaction(text)
+        assert decision.action == "redacted"
+        assert re.sub(r"\[REDACTED:[^\]]*\]", "[REDACTED]", decision.text) == f"[REDACTED]\n{between}\n[REDACTED]"
 
 
 @pytest.mark.parametrize("label", ["", "RSA "])
@@ -421,7 +457,7 @@ def test_other_base64_below_a_header_stays(data: str) -> None:
     assert _compaction(text).action == "allow"
 
 
-@pytest.mark.parametrize("cut", [16, 40, 63])
+@pytest.mark.parametrize("cut", [24, 40, 63])
 def test_hook_redactor_removes_the_last_line_that_is_cut_off_too(cut: int) -> None:
     text = "\n".join([_header(), *_body(random.Random(_SEED))])[: cut - 64]
     assert post_tool_enforcement.redact_tool_output(f"{text}... [truncated]") == "[REDACTED]... [truncated]"
@@ -477,6 +513,20 @@ def test_exactly_the_key_is_removed_from_a_sentence(family: str) -> None:
     assert post_tool_enforcement.redact_tool_output(f"use {key} for now") == "use [REDACTED] for now"
     before, after = _compaction(f"use {key} for now").text.split("[REDACTED")
     assert (before, after.partition("]")[2]) == ("use ", " for now")
+
+
+@pytest.mark.parametrize("family", ["anthropic", "openai_project"])
+@pytest.mark.parametrize("suffix", ["_v2", "-old", "abc"])
+def test_text_directly_behind_a_key_stays(family: str, suffix: str) -> None:
+    key = _FAMILIES[family](random.Random(_SEED))
+    assert post_tool_enforcement.redact_tool_output(f"slot {key}{suffix} is free") == f"slot [REDACTED]{suffix} is free"
+
+
+@pytest.mark.parametrize(("before", "after"), [(20, 20), (58, 58), (74, 74), (40, 90)])
+def test_openai_project_key_of_every_length_is_removed_whole(before: int, after: int) -> None:
+    rng = random.Random(_SEED)
+    key = "sk-" + "proj-" + _rand(rng, _URL, before) + "T3Blb" + "kFJ" + _rand(rng, _URL, after)
+    assert post_tool_enforcement.redact_tool_output(f"use {key} for now") == "use [REDACTED] for now"
 
 
 @pytest.mark.parametrize("separator", [" ", ",", "|", '", "', "\t", " or "])
