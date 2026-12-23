@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
-from functools import partial
+from functools import cached_property, partial
 from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any
@@ -522,6 +522,54 @@ def test_a_plugin_with_unusable_aliases_does_not_break_the_hint(provides: object
     registry.register_adapter("in-house", type("_InHouseAdapter", (ClaudeCodeAdapter,), {"provides": provides}))
     assert registry.closest_adapter_name("clude") == "claude"
     assert registry.closest_adapter_name("openai") is None
+
+
+@pytest.mark.usefixtures("fresh_registry")
+@pytest.mark.parametrize("computed", [property, cached_property])
+def test_a_refusal_does_not_compute_the_aliases_of_an_adapter(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], computed: Callable[..., Any]
+) -> None:
+    aliases: list[str] = []
+
+    def provides(_: object) -> tuple[str, ...]:
+        if not aliases:
+            raise FileNotFoundError("aliases.txt")
+        return tuple(aliases)
+
+    adapter = type("_InHouseAdapter", (ClaudeCodeAdapter,), {"provides": computed(provides)})()
+    registry.register_adapter("in-house", adapter)
+    monkeypatch.setattr(preflight.shutil, "which", lambda name, **_: None)
+    for configured in ([], ["claude-old"]):
+        aliases[:] = configured
+        with pytest.raises(SystemExit):
+            preflight.ensure_cli_adapter_available("clude")
+        captured = capsys.readouterr()
+        assert "Did you mean 'claude'?" in captured.out + captured.err
+    aliases[:] = ["claude-new"]
+    assert registry.closest_adapter_name("claude-new") == "claude"
+    assert registry.adapter_name_for_provider("claude-new", "") == "in-house"
+    # The lookup has computed the aliases, so it is known now that this is one.
+    assert registry.closest_adapter_name("claude-new") is None
+
+
+@pytest.mark.usefixtures("fresh_registry")
+def test_an_option_suggests_only_the_adapters_it_accepts() -> None:
+    """An option keeps the names it was built with; an adapter can be registered later."""
+
+    def refusal(option: click.Choice[str], value: str) -> str:
+        result = CliRunner().invoke(
+            click.Command("probe", params=[click.Option(["--cli"], type=option)]), ["--cli", value]
+        )
+        assert result.exit_code == 2
+        return result.output
+
+    earlier = adapter_cli_choice()
+    registry.register_adapter("company-agent", ClaudeCodeAdapter)
+    registry.register_adapter("clude", ClaudeCodeAdapter)
+    assert "Did you mean" not in refusal(earlier, "company-agnt")
+    assert "Did you mean 'claude'?" in refusal(earlier, "cludee")
+    assert "Did you mean 'company-agent'?" in refusal(adapter_cli_choice(), "company-agnt")
+    assert "Did you mean 'clude'?" in refusal(adapter_cli_choice(), "cludee")
 
 
 @pytest.mark.usefixtures("fresh_registry")
