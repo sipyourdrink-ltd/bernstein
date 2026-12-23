@@ -88,6 +88,38 @@ class TestParseStreamJsonUsage:
         assert tokens_out == 880
         assert model == "cohere/north-mini-code:free"
 
+    @pytest.mark.parametrize("field", ["stats", "metrics"])
+    def test_only_a_model_with_nonzero_usage_can_supply_the_label(self, field: str) -> None:
+        models = {
+            "idle": {"tokens": {"prompt": 0, "completion": 0}},
+            "unavailable": {"error": "skipped"},
+            "active": {"tokens": {"completion": 8}},
+        }
+        blob = json.dumps({"type": "result", "model": "idle", field: {"models": models}})
+        assert parse_stream_json_usage(blob) == (0, 8, "active")
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_mixed_model_totals_have_no_single_model_even_with_a_header(self, reverse: bool) -> None:
+        entries = [("alpha", {"tokens": {"prompt": 8}}), ("beta", {"tokens": {"completion": 5}})]
+        if reverse:
+            entries.reverse()
+        blob = json.dumps({"model": "alpha", "stats": {"models": dict(entries)}})
+        assert parse_stream_json_usage(blob) == (8, 5, "")
+
+    def test_assistant_usage_ignores_an_idle_model(self) -> None:
+        records = [
+            {"type": "assistant", "model": "idle", "usage": {"input_tokens": 0}},
+            {"type": "assistant", "message": {"model": "chosen", "usage": {"input_tokens": 11}}},
+        ]
+        assert parse_stream_json_usage(json.dumps(records)) == (11, 0, "chosen")
+
+    def test_anonymous_assistant_usage_can_still_use_the_header(self) -> None:
+        records = [
+            {"type": "system", "model": "session-model"},
+            {"type": "assistant", "usage": {"input_tokens": 7}},
+        ]
+        assert parse_stream_json_usage(json.dumps(records)) == (7, 0, "session-model")
+
     def test_falls_back_to_result_usage_without_stats(self) -> None:
         log = "\n".join(
             [
@@ -201,6 +233,20 @@ class TestCaptureCliAdapterUsage:
         assert capture_cli_adapter_usage(tmp_path, "codex-first") == (40, 12, "")
         assert capture_cli_adapter_usage(tmp_path, "codex-first") == (0, 0, "")
         assert read_tokens_sidecar_totals(path.with_suffix(".tokens")) == (40, 12)
+
+    def test_mixed_assistant_usage_keeps_totals_without_misattribution(self, tmp_path: Path) -> None:
+        from bernstein.core.cost.cost import read_tokens_sidecar_totals
+
+        records = [
+            {"type": "system", "model": "alpha"},
+            {"type": "assistant", "model": "alpha", "usage": {"input_tokens": 4, "output_tokens": 1}},
+            {"type": "assistant", "message": {"model": "beta", "usage": {"input_tokens": 6, "output_tokens": 2}}},
+            {"type": "assistant", "model": "alpha", "usage": {"input_tokens": 5, "output_tokens": 3}},
+        ]
+        path = self._write_log(tmp_path, "mixed", "\n".join(json.dumps(row) for row in records))
+        assert capture_cli_adapter_usage(tmp_path, "mixed") == (15, 6, "")
+        assert capture_cli_adapter_usage(tmp_path, "mixed") == (0, 0, "")
+        assert read_tokens_sidecar_totals(path.with_suffix(".tokens")) == (15, 6)
 
     def test_writes_sidecar_from_qwen_log(self, tmp_path: Path) -> None:
         self._write_log(tmp_path, "s1", _QWEN_STREAM_JSON_LOG)
