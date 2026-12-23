@@ -56,6 +56,8 @@ def _may_be_file(path: Path) -> bool:
         return stat.S_ISREG(path.stat().st_mode)
     except OSError as exc:
         return not isinstance(exc, (FileNotFoundError, NotADirectoryError))
+    except ValueError:  # no file can have this name, for example one with a null character
+        return False
 
 
 def _directories_with(file: str, directory: Path) -> set[str]:
@@ -103,7 +105,7 @@ def _known_roles(team: Iterable[str], seed_dir: Path) -> set[str]:
     for templates in {_templates_dir(seed_dir), _templates_dir(Path.cwd())}:
         known |= _directories_with("SKILL.md", templates / "skills")
         known |= _directories_with("system_prompt.md", templates / "roles")
-        known.update(name for name in team if os.path.isfile(templates / "roles" / name / "system_prompt.md"))
+        known.update(name for name in team if _may_be_file(templates / "roles" / name / "system_prompt.md"))
     return known
 
 
@@ -143,7 +145,9 @@ def _misspelt_roles(config: SeedConfig, seed_dir: Path) -> list[_Finding]:
 def _misspelt_adapters(config: SeedConfig, adapters: Collection[str]) -> list[_Finding]:
     from bernstein.adapters.registry import provider_aliases, provider_name_resolves, removed_adapter_message
 
-    known = sorted({*adapters, *provider_aliases()})
+    # A spawn looks a name up in lower case, so it would refuse a custom adapter registered with capitals.
+    accepted = {*adapters, *provider_aliases()}
+    known = sorted(name for name in accepted if name == "auto" or provider_name_resolves(name))
     found: list[_Finding] = []
     for role, settings in (config.role_model_policy or {}).items():
         cli = settings.get("cli")

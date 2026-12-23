@@ -189,6 +189,27 @@ def test_role_the_file_system_finds_is_silent(tmp_path: Path, caplog: pytest.Log
     assert len(messages) == (0 if found else 2)
 
 
+@_needs_permissions
+def test_role_the_file_system_finds_is_silent_when_its_directory_is_locked(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _role_template(tmp_path, "backends")
+    role = tmp_path / "templates" / "roles" / "backends"
+    found = (role.parent / "Backends").is_dir()
+    role.chmod(0o000)
+    try:
+        messages = _warnings(tmp_path, caplog, "team: [Backends]\n")
+    finally:
+        role.chmod(0o755)
+    assert len(messages) == (0 if found else 1)
+
+
+def test_name_that_no_file_can_have_does_not_stop_the_check(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    assert _warnings(tmp_path, caplog, 'team: ["ui\\0ux", bakcend]\n') == [
+        "Unknown name 'bakcend' in team of the seed file; did you mean 'backend'?"
+    ]
+
+
 def test_policy_entry_is_compared_exactly_on_every_file_system(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -410,6 +431,19 @@ def test_adapter_with_malformed_aliases_never_rejects_a_seed(tmp_path: Path, cap
 
     registry.register_adapter("malformed", _MalformedAdapter)
     assert _warnings(tmp_path, caplog, "role_model_policy:\n  backend:\n    cli: clude\n") == []
+
+
+@pytest.mark.usefixtures("fresh_registry")
+def test_adapter_that_a_spawn_would_refuse_is_not_suggested(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """A spawn looks names up in lower case, so it never finds one registered with a capital."""
+
+    class _InHouseAdapter(ClaudeCodeAdapter):
+        provides = ()
+
+    registry.register_adapter("In-house-agent", _InHouseAdapter)
+    assert not registry.provider_name_resolves("In-house-agent")
+    assert name_suggestions.closest_name("in-house-agen", ["In-house-agent"]) == "In-house-agent"
+    assert _warnings(tmp_path, caplog, "role_model_policy:\n  backend:\n    cli: in-house-agen\n") == []
 
 
 @pytest.mark.usefixtures("fresh_registry")
