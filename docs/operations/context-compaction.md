@@ -100,12 +100,18 @@ compaction:
 |-----|---------|---------|
 | `sensitive_gate_enabled` | `true` | Master switch for the gate. |
 | `sensitive_gate_extra_deny` | `[]` | Extra operator-supplied deny regexes; hits are redacted with a typed placeholder. |
-| `sensitive_gate_allow` | `[]` | Allowlist entries (`rule-id` or `rule-id:hash8`). Suppressions are audit-logged. An allowed hit also lets pass what other rules find inside it, except for a private key: a log can have put another secret between its lines. |
+| `sensitive_gate_allow` | `[]` | Allowlist entries (`rule-id` or `rule-id:hash8`). Suppressions are audit-logged. |
 
 An allowlist entry is either a rule id (`content.aws-access-key`) or a rule
 id plus the first 8 hex chars of the span hash
-(`content.aws-access-key:1a2b3c4d`). It lets only that finding pass: another
-secret inside the allowed span is still redacted.
+(`content.aws-access-key:1a2b3c4d`). An allowed finding passes together with
+what other rules would redact inside its span. A private key is the exception:
+a log can have put another secret between its lines, and that one is still
+redacted. A finding that refuses the whole input still does so.
+
+A suppression in the audit log says that an entry matched the finding of that
+rule. When a finding of another rule reaches beyond the allowed span, the same
+characters are still redacted.
 
 ## `bernstein compaction log`
 
