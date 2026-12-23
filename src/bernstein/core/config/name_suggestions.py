@@ -75,11 +75,13 @@ def _directories_with(file: str, directory: Path) -> set[str]:
 def _templates_dir(directory: Path) -> Path:
     """Return the templates a run in *directory* reads.
 
-    One that must not be entered raises ``OSError``: on Python 3.14
-    ``get_templates_dir`` would take it for missing and return the bundled ones.
+    Ones that must not be entered raise ``OSError``: on Python 3.14
+    ``get_templates_dir`` would take them for missing and go on to the next place.
     """
-    with suppress(FileNotFoundError, NotADirectoryError):
-        (directory / ".bernstein" / "templates").stat()
+    for place in (directory / ".bernstein" / "templates", directory / "templates"):
+        with suppress(FileNotFoundError, NotADirectoryError):
+            if stat.S_ISDIR(place.stat().st_mode):
+                return place
     return get_templates_dir(directory)
 
 
@@ -168,8 +170,9 @@ def warn_misspelt_names(config: SeedConfig, *, adapters: Collection[str], seed_d
             found = check()
         except Exception as exc:
             # Unreadable templates, broken metadata of an installed package or an
-            # adapter with malformed aliases. Whatever needs those reports them.
-            logger.debug("Names in the seed file not checked: %s", _shown(exc))
+            # adapter with malformed aliases. Whatever needs those reports them. The
+            # text of the error can name a directory of the user, so only its type is logged.
+            logger.debug("Names in the seed file not checked: %s", type(exc).__name__)
             continue
         for field, name, suggestion in found:
             logger.warning(

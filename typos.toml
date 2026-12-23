@@ -162,7 +162,7 @@ extend-exclude = [
 # with. Scoped to these two files; the words stay errors everywhere else.
 [type.seed_names]
 extend-glob = ["test_seed_name_suggestions.py", "warn-misspelt-seed-names.md"]
-extend-words = { bakcend = "bakcend", bakcends = "bakcends", clude = "clude" }
+extend-words = { bakcend = "bakcend", bakcends = "bakcends", clude = "clude", finace = "finace" }
 
 [type.md]
 extend-words = { PN = "PN" }  # "PNGs" in markdown docs

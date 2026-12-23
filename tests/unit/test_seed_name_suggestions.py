@@ -36,11 +36,15 @@ def _nothing_installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(name_suggestions, "entry_points", lambda *, group: [])
 
 
-def _warnings(tmp_path: Path, caplog: pytest.LogCaptureFixture, body: str) -> list[str]:
+def _seed(tmp_path: Path, body: str) -> Path:
     seed = tmp_path / "bernstein.yaml"
     seed.write_text("goal: ship it\n" + body, encoding="utf-8")
+    return seed
+
+
+def _warnings(tmp_path: Path, caplog: pytest.LogCaptureFixture, body: str) -> list[str]:
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
-        parse_seed(seed)
+        parse_seed(_seed(tmp_path, body))
     return [record.getMessage() for record in caplog.records if record.name == _LOGGER]
 
 
@@ -162,12 +166,18 @@ def test_no_logger_names_an_agent_of_the_agency_catalog(tmp_path: Path, caplog: 
 def test_unreadable_agency_catalog_never_rejects_or_misjudges_a_seed(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, agency: Path, locked: str, checked: bool
 ) -> None:
+    caplog.set_level(logging.DEBUG)
     (agency / locked).chmod(0o000)
     try:
-        messages = _warnings(tmp_path, caplog, "team: [backends, bakcend]\nrole_model_policy:\n  qa:\n    cli: clude\n")
+        parse_seed(_seed(tmp_path, "team: [backends, bakcend]\nrole_model_policy:\n  qa:\n    cli: clude\n"))
     finally:
         (agency / locked).chmod(0o755)
-    assert [message.split("'")[1] for message in messages] == (["bakcend", "clude"] if checked else ["clude"])
+    messages = [record.getMessage() for record in caplog.records if record.name == _LOGGER]
+    # The error names a directory of the user, the log does not.
+    skipped = [] if checked else ["Names in the seed file not checked: PermissionError"]
+    assert messages[: len(skipped)] == skipped
+    named = [message.split("'")[1] for message in messages[len(skipped) :]]
+    assert named == (["bakcend", "clude"] if checked else ["clude"])
 
 
 @pytest.mark.parametrize("written", ["backend-e\u0301quipe", "Backend-\u00e9quipe"])
@@ -297,19 +307,21 @@ def test_unreadable_templates_never_reject_or_misjudge_a_seed(
 
 
 @_needs_permissions
-def test_project_directory_that_must_not_be_entered_does_not_count_as_missing(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("holder", [".bernstein", "shared"])
+def test_templates_that_must_not_be_entered_do_not_count_as_missing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, holder: str
 ) -> None:
     # Python 3.14 behaviour on every version, as above.
     monkeypatch.setattr(Path, "is_dir", lambda self, **_: os.path.isdir(self))
-    project = tmp_path / ".bernstein"
-    _role_template(project, "backends")
+    _role_template(tmp_path / holder, "backends")
+    if holder == "shared":
+        (tmp_path / "templates").symlink_to(tmp_path / holder / "templates")
     assert _warnings(tmp_path, caplog, "team: [backends]\n") == []
-    project.chmod(0o000)
+    (tmp_path / holder).chmod(0o000)
     try:
         assert _warnings(tmp_path, caplog, "team: [backends]\n") == []
     finally:
-        project.chmod(0o755)
+        (tmp_path / holder).chmod(0o755)
 
 
 @pytest.mark.parametrize(
