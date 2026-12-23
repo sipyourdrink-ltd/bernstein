@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from importlib.metadata import EntryPoint
 
 from bernstein.adapters.agy import AgyAdapter
 from bernstein.adapters.aichat import AIChatAdapter
@@ -188,9 +187,6 @@ _REMOVED_ADAPTERS: dict[str, str] = {
 }
 
 _entrypoints_loaded = False
-#: The plugins that registered their adapter. The flag above is set before the
-#: first one is loaded, and a broken one never gets here.
-_loaded_plugins: set[EntryPoint] = set()
 
 #: provider-alias (lower-cased) -> adapter registry name. Built lazily from
 #: each adapter's ``provides`` class attribute the first time
@@ -227,7 +223,6 @@ def _load_entrypoint_adapters() -> None:
             name = ep.name
             if (inspect.isclass(loaded) and issubclass(loaded, CLIAdapter)) or isinstance(loaded, CLIAdapter):
                 _ADAPTERS[name] = loaded
-                _loaded_plugins.add(ep)
             else:
                 logger.warning(
                     "Ignoring entry-point adapter %r: expected CLIAdapter subclass or instance, got %r",
@@ -443,8 +438,12 @@ def _register_provider_alias(alias: str, adapter_name: str) -> None:
     logger.debug("registry: registered provider alias %r -> adapter %r", alias, adapter_name)
 
 
-def _declared_aliases() -> Iterator[tuple[str, str]]:
-    """Yield every alias that a registered adapter declares, with the adapter's name.
+def _build_provider_alias_table() -> None:
+    """Populate :data:`_PROVIDER_ALIAS_TABLE` from every adapter's ``provides``.
+
+    Idempotent: runs once, guarded by :data:`_provider_aliases_built`.
+    Entry-point adapters are discovered first so third-party adapters'
+    ``provides`` declarations participate in collision detection too.
 
     Some adapters are registered under more than one ``_ADAPTERS`` key for
     the *same* underlying class (for example ``AgyAdapter`` is keyed as
@@ -459,9 +458,15 @@ def _declared_aliases() -> Iterator[tuple[str, str]]:
     preferred, matching what the old hardcoded substring branch used to
     return literally.
     """
+    global _provider_aliases_built
+    if _provider_aliases_built:
+        return
+    logger.info("registry: building provider alias table from %d registered adapters", len(_ADAPTERS))
+    _load_entrypoint_adapters()
+
     names_by_entry_id: dict[int, list[str]] = {}
     entry_by_id: dict[int, type[CLIAdapter] | CLIAdapter] = {}
-    for name, entry in list(_ADAPTERS.items()):
+    for name, entry in _ADAPTERS.items():
         eid = id(entry)
         names_by_entry_id.setdefault(eid, []).append(name)
         entry_by_id[eid] = entry
@@ -480,23 +485,7 @@ def _declared_aliases() -> Iterator[tuple[str, str]]:
                 provides,
             )
         for alias in provides:
-            yield alias.strip().lower(), canonical
-
-
-def _build_provider_alias_table() -> None:
-    """Populate :data:`_PROVIDER_ALIAS_TABLE` from every adapter's ``provides``.
-
-    Idempotent: runs once, guarded by :data:`_provider_aliases_built`.
-    Entry-point adapters are discovered first so third-party adapters'
-    ``provides`` declarations participate in collision detection too.
-    """
-    global _provider_aliases_built
-    if _provider_aliases_built:
-        return
-    logger.info("registry: building provider alias table from %d registered adapters", len(_ADAPTERS))
-    _load_entrypoint_adapters()
-    for alias, adapter_name in _declared_aliases():
-        _register_provider_alias(alias, adapter_name)
+            _register_provider_alias(alias.strip().lower(), canonical)
     _provider_aliases_built = True
     logger.info(
         "registry: provider alias table built -- %d aliases across %d adapters: %s",
@@ -529,51 +518,21 @@ def _registered_adapter_name(name: str) -> str | None:
     return None
 
 
-def _aliases_in_use() -> set[tuple[str, str]]:
-    """Return the aliases that a lookup finds, each with its adapter. For messages.
-
-    The first lookup builds the alias table, and it is then kept, whatever is
-    registered later. A message must not build it: that would lose the aliases of
-    the adapters still to come. Before that, these are the aliases it would get.
-    """
-    return set(_PROVIDER_ALIAS_TABLE.items() if _provider_aliases_built else _declared_aliases())
-
-
-def is_unknown_adapter_name(cli_name: str) -> bool:
-    """Return whether *cli_name* is certainly neither the name nor an alias of an adapter.
-
-    For messages: it loads and registers nothing and raises no error. The aliases
-    of a plugin that is broken or not loaded yet are not known, so the answer is
-    then ``False``.
-    """
-    try:
-        # First, as another thread can load a plugin meanwhile.
-        if not _loaded_plugins.issuperset(entry_points(group="bernstein.adapters")):
-            return False
-        known = {"generic", *_ADAPTERS, *(alias for alias, _ in _aliases_in_use())}
-        return cli_name not in known and cli_name.strip().lower() not in known
-    except Exception as exc:  # damaged metadata of any installed package, for example
-        logger.debug("registry: cannot tell whether %r is an adapter: %s", cli_name, exc)
-        return False
-
-
 def closest_adapter_name(cli_name: str) -> str | None:
-    """Return the adapter name or alias that *cli_name* resembles, else ``None``.
+    """Return the adapter name that *cli_name* resembles, else ``None``.
 
-    For the message about a name that :func:`adapter_name_for_provider` does not
-    know. Whatever is returned works in its place: that lookup compares in lower
-    case, so an adapter registered with a capital letter is left out.
+    For a hint in a message about a name that was not found. It only reads what is
+    registered at that moment, so the hint must be a question: *cli_name* can be the
+    name or an alias of an adapter whose plugin is not loaded.
     """
-    aliases = _aliases_in_use()
-    adapters = dict(aliases)
-    if len(adapters) < len(aliases):
-        return None  # two adapters claim one alias, so every lookup raises an error
-    names = {
-        name
-        for name in {*_ADAPTERS, *adapters}
-        if name == name.lower() and adapters.get(name, name) not in _NON_AGENT_STUBS
-    }
-    matches = difflib.get_close_matches(cli_name.strip().lower(), sorted(names | {"auto"}), n=1)
+    given = cli_name.strip().lower()
+    adapters = dict(_ADAPTERS)
+    aliases = {alias.strip().lower() for entry in adapters.values() for alias in getattr(entry, "provides", ()) or ()}
+    if given in {"generic", *adapters, *aliases}:
+        return None
+    # A lookup compares in lower case, so it does not find a name with a capital letter.
+    names = {name for name in adapters if name == name.lower() and name not in _NON_AGENT_STUBS}
+    matches = difflib.get_close_matches(given, sorted(names | {"auto"}), n=1)
     return matches[0] if matches else None
 
 

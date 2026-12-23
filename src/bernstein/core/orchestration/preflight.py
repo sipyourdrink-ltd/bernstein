@@ -105,6 +105,7 @@ def _check_binary(cli: str, *, env: Mapping[str, str] | None = None) -> None:
     Raises:
         SystemExit: If the binary is not found.
     """
+    from bernstein.adapters.registry import closest_adapter_name
     from bernstein.cli.errors import BernsteinError
 
     binary = _resolve_cli_binary(cli)
@@ -112,34 +113,14 @@ def _check_binary(cli: str, *, env: Mapping[str, str] | None = None) -> None:
         return
     path_val = env.get("PATH") if env is not None else None
     if shutil.which(binary, path=path_val) is None:
-        _abort_if_unknown_adapter(cli)
         hint = _CLI_INSTALL_HINT.get(cli, f"See documentation for {binary!r}")
+        closest = closest_adapter_name(cli)
         BernsteinError(
             what=f"{binary!r} not found in PATH",
             why=f"The {cli} CLI adapter is required but not installed",
-            fix=f"Install: {hint}",
+            fix=f"Did you mean {closest!r}? If not, install: {hint}" if closest else f"Install: {hint}",
         ).print()
         raise SystemExit(1)
-
-
-def _abort_if_unknown_adapter(cli: str) -> None:
-    """Exit when *cli* names no adapter, with the name that was probably meant.
-
-    There is nothing to install for a misspelt ``role_model_policy.<role>.cli``.
-    """
-    from bernstein.adapters.registry import closest_adapter_name, is_unknown_adapter_name, removed_adapter_message
-    from bernstein.cli.errors import BernsteinError
-
-    if not is_unknown_adapter_name(cli):
-        return
-    closest = closest_adapter_name(cli)
-    BernsteinError(
-        what=f"Unknown adapter {cli!r}",
-        why="No CLI adapter has this name or alias",
-        fix=removed_adapter_message(cli)
-        or (f"Did you mean {closest!r}? " if closest else "") + "Run 'bernstein adapters list' to see every adapter",
-    ).print()
-    raise SystemExit(1)
 
 
 def _claude_has_oauth_session(*, env: Mapping[str, str] | None = None) -> bool:

@@ -115,7 +115,8 @@ def _has_unlisted_roles(config: SeedConfig) -> bool:
     """Return whether a run may know roles that only loading them would tell.
 
     An agent catalog with roles of its own and an installed skill plugin add
-    such roles.
+    such roles. A plugin that Python passes over, because its metadata may not be
+    read, counts as not installed here and in a run.
     """
     from bernstein.core.skills.sources.plugin import PLUGIN_ENTRY_POINT_GROUP
 
