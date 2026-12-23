@@ -34,9 +34,10 @@ _MARKER = re.compile(r"-----(BEGIN|END)\s+(?:([A-Z0-9]+)\s+)?PRIVATE\s+KEY-----"
 #: Where a key can start: a SEQUENCE or "openssh-key" in base64. Not directly below
 #: the first bytes of a longer SEQUENCE: that is a part of a certificate, a request
 #: for one or a revocation list, and it can start like a key.
-_KEY_START = re.compile(r"(?=((?:M[A-I]|b3)[A-Za-z0-9+/]{10,38}))(?<!MI[GH][A-Za-z0-9+/])")
-#: How many characters of a key tell it from other data of the same form.
-_ENOUGH = 40
+_KEY_START = re.compile(r"(?=((?:M[A-I]|b3)[A-Za-z0-9+/]{10,98}))(?<!MI[GH][A-Za-z0-9+/])")
+#: How many characters of a key tell it from other data of the same form. That of
+#: RSA-PSS shows only behind the 63 bytes that name the algorithm.
+_ENOUGH = 100
 #: How the fields of an unencrypted key start: the INTEGER 0 or 1, then a
 #: SEQUENCE, INTEGER or OCTET STRING. And the labels of such keys.
 _FIELDS: dict[bytes, tuple[str | None, ...]] = {
@@ -61,6 +62,8 @@ _LINE_BREAK = re.compile(_BREAK)
 #: White space, real or written as text.
 _SPACE = re.compile(rf"(?:\s|{_BREAK})*+")
 _NUMBER = re.compile(r"( *[0-9]+)")
+#: A word in the text before a line. One with a number in it can be an ID.
+_WORD = re.compile(r"( *[\w-]+)")
 #: How far apart a header and a footer can be in one sentence that names both.
 _SENTENCE = 1000
 #: What is taken for more of a key: base64 with a number in it that is no checksum,
@@ -226,14 +229,24 @@ def _line_start(text: str, pos: int, start: int) -> int:
     return left
 
 
+def _before(part: str) -> str:
+    """Return a pattern for a *part* of the text before a line, a word or what is between two."""
+    numbers = _NUMBER.split(part)
+    same = "".join(" *+[0-9]++" if index % 2 else re.escape(other) for index, other in enumerate(numbers))
+    word = part.lstrip(" ")
+    if len(numbers) == 1 or word.isdecimal():
+        return same
+    return rf"(?>{' ' * (len(part) - len(word))}[\w-]{{{len(word)}}}(?![\w-])|{same})"
+
+
 def _next_line(text: str, pos: int, start: int, breaks: str = "", data: str = _DATA) -> re.Pattern[str]:
     """Return a pattern for the line below one that has its own text at *start*.
 
-    A diff or a log puts the same before each line, except for the numbers in it.
-    *pos* is where the header ends, *data* what the line must have.
+    A diff or a log puts the same before each line, except for the numbers and the
+    IDs in it, which are as long. *pos* is where the header ends, *data* what the
+    line must have.
     """
-    parts = _NUMBER.split(text[_line_start(text, pos, start) : start])
-    prefix = "".join(" *+[0-9]++" if index % 2 else re.escape(part) for index, part in enumerate(parts))
+    prefix = "".join(map(_before, _WORD.split(text[_line_start(text, pos, start) : start])))
     return re.compile(rf"(?:(?:[ \t]*{_BREAK}|[^\n]*+\n){prefix}){breaks}{data}")
 
 

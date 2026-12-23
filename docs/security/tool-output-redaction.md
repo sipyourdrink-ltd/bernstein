@@ -36,16 +36,16 @@ header or footer, ordinary lines between the two can go with the key.
 
 A certificate, a certificate request, a revocation list, a public key or the
 parameters of a curve below a header that a message names stay. So does a PKCS #7
-bundle of them. One line of an X.509 version 1 certificate in it can go if the
-line is shorter than 32 characters, or if the certificate has the serial number 0
-and an RSA-PSS signature.
+bundle of them, unless the output ends within 100 characters of the start of a
+certificate or list in it: then that line can look like a key and go.
 
 When the footer is missing, the header and the lines of the key that directly
-follow each other are removed. Each of them must have the same text before it as
-the first one, except for numbers, and be as long. A shorter one of 16 or more
-characters counts as the last. So lines of fewer characters stay, and so does all
-below a line of other text; a single long word directly below the key is removed
-with it. A header that no key follows is replaced alone.
+follow each other are removed. Each of them must have the same text before it
+as the first one, except for numbers and for IDs of the same length, and be as
+long. A shorter one of 16 or more characters counts as the last. So lines of
+fewer characters stay, and so does all below a line of other text; a single
+long word directly below the key is removed with it. A header that no key
+follows is replaced alone.
 
 A key is recognised by its first line. When that line is missing, or shows fewer
 than 12 characters of the key, only the header is replaced, with a footer or

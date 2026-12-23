@@ -18,6 +18,7 @@ import re
 import string
 import textwrap
 import time
+import uuid
 from typing import TYPE_CHECKING
 
 import pytest
@@ -652,11 +653,12 @@ _SIGNATURES = {
 }
 
 
-def _bundle(kind: str, signature: str, serial: int, pad: int) -> str:
-    """Return PKCS #7 data with two old certificates, or a revocation list and one of them.
+def _bundle(kind: str, signature: str, serial: int, pad: int, *, version: int = 1, named: int = 24) -> str:
+    """Return PKCS #7 data with two certificates, or a revocation list and one of them.
 
     A certificate of version 1 does not say so: its body starts with the serial
-    number and an algorithm. *pad* moves the second file by that many bytes.
+    number and an algorithm. *pad* moves the second file by that many bytes, and
+    *named* is how long the name of the issuer of the list is.
     """
     keys = {
         "ed25519": ed25519.Ed25519PrivateKey.from_private_bytes(bytes(32)),
@@ -664,8 +666,10 @@ def _bundle(kind: str, signature: str, serial: int, pad: int) -> str:
     }
     public = keys.get(signature, _rsa_key(2048)).public_key()
     algorithm, number = _SIGNATURES[signature], bytes([2, 1, serial])
+    if version == 3:
+        number = b"\xa0\3\2\1\2" + number
     issuer, subject = (
-        _der(0x30, _der(0x31, _der(0x30, bytes.fromhex("0603550403") + _der(12, b"a" * size)))) for size in (pad, 24)
+        _der(0x30, _der(0x31, _der(0x30, bytes.fromhex("0603550403") + _der(12, b"a" * size)))) for size in (pad, named)
     )
     dates = [_der(23, day) for day in (b"261222000000Z", b"261223000000Z")]
     signed = algorithm + _der(3, bytes(65))
@@ -685,9 +689,7 @@ def _bundle(kind: str, signature: str, serial: int, pad: int) -> str:
 def test_a_bundle_below_a_named_private_key_header_stays(kind: str, signature: str, width: int) -> None:
     """A file inside can start anywhere in a line, and what the line shows of it can look like a key."""
     rng = random.Random(_SEED)
-    # Too little of the serial number 0 and the algorithm is shown in a short line.
-    serials = (0, 1) if width >= 32 and signature != "rsa-pss" else (1,)
-    for serial, pad in itertools.product(serials, range(1, width * 3 // 4 + 1)):
+    for serial, pad in itertools.product((0, 1), range(1, width * 3 // 4 + 1)):
         pem = _bundle(kind, signature, serial, pad)
         _, data, footer = _split(pem, width, wrapped=False)
         lines = [f"expected {_header()}, found", pem.split("\n")[0], *data, footer]
@@ -695,6 +697,24 @@ def test_a_bundle_below_a_named_private_key_header_stays(kind: str, signature: s
         for text in ("\n".join(lines), "\n".join(records)):
             assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(), "[REDACTED]")
         assert _compaction("\n".join(records)).action == "allow"
+
+
+@pytest.mark.parametrize("size", credential_patterns._WITH_PUBLIC_KEY)
+@pytest.mark.parametrize("width", [12, 16, 20, 24, 64])
+def test_a_revocation_list_as_long_as_a_key_stays(size: int, width: int) -> None:
+    """Its first line can be the same as that of a key, so the lines below it count, whatever ID each has."""
+    rng = random.Random(_SEED)
+    for pad in range(1, width * 3 // 4 + 1):
+        pem = _bundle("revocation list", "ed25519", 3, pad, version=3, named=size - 53)
+        assert bytes([0x30, *([size] if size < 0x80 else [0x81, size]), 2, 1, 1, 0x30, 5]) in base64.b64decode(
+            "".join(pem.split("\n")[1:-1])
+        )
+        _, data, footer = _split(pem, width, wrapped=False)
+        lines = [f"expected {_header()}, found", pem.split("\n")[0], *data, footer]
+        ids = [str(uuid.UUID(int=rng.getrandbits(128), version=4)) for _ in lines]
+        text = "\n".join(json.dumps({"id": own, "message": line}) for own, line in zip(ids, lines, strict=True))
+        assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(), "[REDACTED]")
+        assert _compaction(text).action == "allow"
 
 
 @pytest.mark.parametrize(("name", "size"), [("6e", 32), ("70", 32), ("6f", 56), ("71", 57)])
