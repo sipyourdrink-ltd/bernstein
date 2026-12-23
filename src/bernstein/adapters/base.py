@@ -382,6 +382,9 @@ class SpawnResult:
         acp_result: ACP turn result when available.
         post_exit_bookkeeping_only: True only for callbacks that cannot
             change whether the adapter call succeeded.
+        post_exit_outcome_checked: False while a required check has no result,
+            True when it published one. None means no check was declared.
+            A non-bookkeeping thread still needs explicit confirmation.
     """
 
     pid: int
@@ -397,6 +400,7 @@ class SpawnResult:
     finish_reason: str = ""
     acp_result: object | None = None
     post_exit_bookkeeping_only: bool = False
+    post_exit_outcome_checked: bool | None = None
 
 
 class WaitableProcess(Protocol):

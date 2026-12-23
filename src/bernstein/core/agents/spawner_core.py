@@ -228,11 +228,15 @@ class _SessionExecution:
 def _post_exit_incomplete(result: SpawnResult) -> bool:
     """Only explicitly optional bookkeeping may run past finalization."""
     thread = result.post_exit_thread
-    if thread is None or getattr(result, "post_exit_bookkeeping_only", False) is True:
+    checked = getattr(result, "post_exit_outcome_checked", None)
+    if checked is None and getattr(result, "post_exit_bookkeeping_only", False) is True:
         return False
+    if thread is None:
+        return checked is not None and checked is not True
     try:
         thread.join(timeout=_POST_EXIT_TIMEOUT_S)
-        return thread.is_alive()
+        # Read after joining. A terminated callback can also have failed to check.
+        return thread.is_alive() or getattr(result, "post_exit_outcome_checked", None) is not True
     except RuntimeError:
         # An unstarted thread or a self-join cannot confirm completion.
         return True

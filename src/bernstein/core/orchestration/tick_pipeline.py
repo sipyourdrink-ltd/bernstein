@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import time
 from collections import defaultdict
 from contextlib import suppress
@@ -166,9 +167,16 @@ class CompletionData(TypedDict, total=False):
 # ---------------------------------------------------------------------------
 
 
-def _task_from_dict(raw: dict[str, Any]) -> Task:  # type: ignore[reportUnusedFunction]
-    """Deserialise a server JSON response into a domain Task (delegates to Task.from_dict)."""
-    return Task.from_dict(raw)
+def known_task_epoch(value: object) -> float:
+    """Keep positive finite clocks. Zero means that elapsed time cannot be measured."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= sys.float_info.max:
+        return 0.0
+    return float(value)
+
+
+def _task_from_dict(raw: dict[str, Any]) -> Task:
+    """Keep the server's unknown creation marker instead of assigning the fetch time."""
+    return Task.from_dict({**raw, "created_at": known_task_epoch(raw.get("created_at"))})
 
 
 _FETCH_PAGE_SIZE = 500
@@ -227,7 +235,7 @@ def fetch_all_tasks(
             total = len(tasks_raw)
 
         for raw in tasks_raw:
-            task = Task.from_dict(raw)
+            task = _task_from_dict(raw)
             key = task.status.value
             if key not in by_status:
                 by_status[key] = []
@@ -618,8 +626,9 @@ def group_by_role(
 
         # Fair scheduling: boost priority of tasks that have been waiting too long
         age_boost = 0
-        if current_time is not None and task_created_at and t.id in task_created_at:
-            age_seconds = current_time - task_created_at[t.id]
+        created_at = known_task_epoch(task_created_at.get(t.id)) if task_created_at else 0.0
+        if current_time is not None and created_at > 0:
+            age_seconds = current_time - created_at
             if effective_threshold > 0 and age_seconds > effective_threshold:
                 # Boost priority by boost_amount for each threshold period exceeded, capped at max_age_boost
                 raw_boost = int(age_seconds / effective_threshold) * effective_boost_amount

@@ -140,6 +140,7 @@ from bernstein.core.orchestration.tick_pipeline import (
     fetch_active_holds,
     fetch_all_tasks,
     group_by_role,
+    known_task_epoch,
     parse_backlog_file,
 )
 from bernstein.core.orchestration.tick_pipeline import (
@@ -2059,7 +2060,7 @@ class Orchestrator:
             task.id: max(1, task.priority - 1) for task in ready_tasks if task.id in critical_path_ids
         }
         # Build task creation timestamp map for fair scheduling
-        task_created_at = {task.id: task.created_at for task in ready_tasks}
+        task_created_at = {task.id: task.created_at for task in ready_tasks if task.created_at > 0}
         batches = group_by_role(
             ready_tasks,
             self._config.max_tasks_per_agent,
@@ -5159,7 +5160,10 @@ class Orchestrator:
             # the end of the agent's budget: this check runs before the reaper in
             # the tick, and the reaper may still extend that budget.
             if agent is not None:
-                claim_epoch = task.claimed_at if task.claimed_at is not None else task.created_at
+                claim_epoch = known_task_epoch(task.claimed_at if task.claimed_at is not None else task.created_at)
+                if not claim_epoch:
+                    # No measured age. The reaper still enforces the live agent's runtime budget.
+                    continue
                 age_s = now - claim_epoch
                 budget_s = agent.timeout_s if agent.timeout_s is not None else self._config.max_agent_runtime_s
                 if min(age_s, now - agent.spawn_ts - budget_s) < timeout:
