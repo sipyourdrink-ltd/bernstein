@@ -887,6 +887,7 @@ def sweep_cmd(
 
 def _worktree_removal_veto(workdir: Path, row: ClassifiedWorktree) -> str | None:
     """Read live PID and content state, including for corrupt directories."""
+    from bernstein.core.git.worktree import session_in_use
     from bernstein.core.worktrees.classifier import (
         _coerce_pid,
         _corrupt_dir_has_content,
@@ -897,7 +898,7 @@ def _worktree_removal_veto(workdir: Path, row: ClassifiedWorktree) -> str | None
 
     # CORRUPT rows omit PID metadata, so always read the record.
     pid = _coerce_pid(_read_pid_record(workdir, row.session_id))
-    if pid is not None and _process_alive(pid):
+    if (pid is not None and _process_alive(pid)) or session_in_use(workdir, row.session_id):
         return "worker PID is alive"
     unsaved = (
         _corrupt_dir_has_content(row.path)

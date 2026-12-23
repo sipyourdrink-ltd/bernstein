@@ -402,5 +402,7 @@ def test_drain_does_not_save_the_operators_own_edits(repo: Path) -> None:
 
     assert not stale.exists()
     assert _kept_logs(repo, "stale") == ["stale.log", "stale.manifest.json"]
-    assert not (repo / ".sdd" / "runtime" / "salvage").exists()
+    saved = [p for p in (repo / ".sdd" / "runtime" / "salvage").rglob("*") if p.is_file()]
+    assert sorted(p.name for p in saved) == ["stale.log", "stale.manifest.json"]
+    assert _git(repo, "branch", "--list", "salvage/*") == ""
     assert (repo / "README.md").read_text(encoding="utf-8") == "seed\noperator edit\n"

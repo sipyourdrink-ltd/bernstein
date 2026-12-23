@@ -601,6 +601,8 @@ class DrainCoordinator:
         Returns:
             Number of worktrees successfully removed.
         """
+        from bernstein.core.git.worktree import remove_worktree_lock
+
         wt_dirs = [
             self._workdir / ".sdd" / "worktrees",
             self._workdir / ".claude" / "worktrees",
@@ -610,13 +612,15 @@ class DrainCoordinator:
             if not wt_dir.is_dir():
                 continue
             for entry in sorted(wt_dir.iterdir()):
-                if not entry.is_dir():
+                if not entry.is_dir() or entry.name == ".locks":
                     continue
                 if not self._save_before_removal(entry):
                     self._left_in_place.append(entry.relative_to(self._workdir).as_posix())
                     continue
                 if await self._try_remove_worktree(entry):
                     count += 1
+                    if wt_dir.parent.name == ".sdd":
+                        remove_worktree_lock(self._workdir, entry.name)
         return count
 
     def _save_before_removal(self, entry: Path) -> bool:
@@ -1005,18 +1009,20 @@ class DrainCoordinator:
         if not runtime_dir.exists():
             return
 
-        from bernstein.core.git.git_hygiene import tracked_runtime_files
+        from bernstein.core.git.git_hygiene import is_tracked, tracked_runtime_files
 
         tracked = tracked_runtime_files(self._workdir)
         if tracked is None:
             return
 
         signals_dir = runtime_dir / "signals"
-        if signals_dir.exists() and not any(path.is_relative_to(signals_dir) for path in tracked):
+        if signals_dir.exists() and not (
+            is_tracked(signals_dir, tracked) or any(path.is_relative_to(signals_dir) for path in tracked)
+        ):
             shutil.rmtree(signals_dir, ignore_errors=True)
 
         # agents.json, PID files and the shutdown coordination files of the finished run.
         names = ("agents.json", "draining", "supervisor_state.json")
         for stale in [*runtime_dir.glob("*.pid"), *(runtime_dir / name for name in names)]:
-            if stale not in tracked:
+            if not is_tracked(stale, tracked):
                 stale.unlink(missing_ok=True)

@@ -171,10 +171,10 @@ def test_salvage_logs_each_branch_step(
 
     branch = f"salvage/{session_id}"
     should_push = options.get("push", True)
-    assert [cmd[0] for cmd in commands[:3]] == ["diff", "rev-parse", "add"]
-    assert "commit" in commands[3]
-    assert commands[4] == ["branch", "-M", branch]
-    assert commands[5:] == ([["push", "--set-upstream", "origin", branch]] if should_push else [])
+    assert [cmd[0] for cmd in commands[:4]] == ["diff", "diff", "rev-parse", "add"]
+    assert "commit" in commands[4]
+    assert commands[5] == ["branch", "-M", branch]
+    assert commands[6:] == ([["push", "--set-upstream", "origin", branch]] if should_push else [])
     assert result.salvaged is True
     assert result.branch == branch
     assert result.branch_pushed is (should_push and push_result.ok)
@@ -350,7 +350,8 @@ def test_salvage_refuses_a_plain_directory_that_resolves_to_the_operator_branch(
 
     # No branch was created, and the reason is recorded.
     assert result.branch is None
-    assert any("non-agent branch" in e for e in result.errors), result.errors
+    assert not result.salvaged
+    assert result.errors
 
     # The operator's branch is untouched: same name, same commit, no rename.
     head_after = subprocess.run(

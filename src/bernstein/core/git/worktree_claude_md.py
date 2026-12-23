@@ -233,8 +233,10 @@ def claude_md_origin(path: Path) -> ClaudeMdOrigin:
         logger.debug("Cannot read %s: %s", path, exc)
         return "foreign"
     # The hash line may have been edited as well, line ending included.
-    seal = _SEAL_RE.search(raw)
-    if seal is not None:
+    # The instructions may quote an earlier sealed file, so ours is the last one.
+    seals = list(_SEAL_RE.finditer(raw))
+    if seals:
+        seal = seals[-1]
         body = raw[: seal.start()]
         intact = raw[seal.end() :] == b"\n" and hashlib.sha256(body).hexdigest().encode() == seal.group(1)
         return "generated" if intact else "edited"
@@ -297,6 +299,15 @@ def _keep_copy(worktree_path: Path, copies_root: Path) -> bool:
             content = path.read_bytes()
         else:
             return True
+        # A link and a file can have the same bytes, so compare the kind as well.
+        entry = subprocess.run(
+            ["git", "ls-tree", "HEAD", "--", "CLAUDE.md"],
+            cwd=worktree_path,
+            capture_output=True,
+            timeout=_GIT_COMMAND_TIMEOUT_S,
+            check=False,
+        )
+        same_kind = entry.stdout.startswith(b"120000 ") == path.is_symlink()
         committed = subprocess.run(
             ["git", "cat-file", "blob", "HEAD:./CLAUDE.md"],
             cwd=worktree_path,
@@ -304,7 +315,7 @@ def _keep_copy(worktree_path: Path, copies_root: Path) -> bool:
             timeout=_GIT_COMMAND_TIMEOUT_S,
             check=False,
         )
-        if committed.returncode == 0 and committed.stdout == content:
+        if same_kind and committed.returncode == 0 and committed.stdout == content:
             return True
         copy = _write_new_copy(copies_root / ".sdd" / "runtime" / "salvage", content, link=path.is_symlink())
     except (subprocess.TimeoutExpired, OSError) as exc:
@@ -333,7 +344,7 @@ def _write_new_copy(directory: Path, content: bytes, *, link: bool) -> Path:
 
 
 def restore_claude_md(worktree_path: Path, *, copies_root: Path | None = None) -> bool:
-    """Clear the skip-worktree bit on CLAUDE.md and restore it from HEAD.
+    """Clear the bits that hide changes to CLAUDE.md and restore it from HEAD.
 
     Text that is not provably ours is copied to ``.sdd/runtime/salvage/`` first.
     When that fails, the file stays as it is.
@@ -351,16 +362,18 @@ def restore_claude_md(worktree_path: Path, *, copies_root: Path | None = None) -
     ):
         return False
     try:
-        subprocess.run(
-            ["git", "update-index", "--no-skip-worktree", "CLAUDE.md"],
-            cwd=worktree_path,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=_GIT_COMMAND_TIMEOUT_S,
-            check=False,
-        )
+        # One call clears one bit only, so each needs its own.
+        for bit in ("--no-skip-worktree", "--no-assume-unchanged"):
+            subprocess.run(
+                ["git", "update-index", bit, "CLAUDE.md"],
+                cwd=worktree_path,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_GIT_COMMAND_TIMEOUT_S,
+                check=False,
+            )
         res = subprocess.run(
             ["git", "checkout", "HEAD", "--", "CLAUDE.md"],
             cwd=worktree_path,

@@ -275,15 +275,21 @@ that a killed run left in the checkout is replaced with the committed one, unles
 it was edited after Bernstein wrote it.
 
 A directory under `.sdd/worktrees` that git no longer lists is removed only when it
-holds nothing but `.sdd/runtime` and `.sdd/logs`. Runner logs go to
-`.sdd/runtime/agent_logs/`, and anything else in there moves to
-`.sdd/runtime/salvage/`. With other files in it the directory stays, and the log
-names it. Delete it yourself once you have moved out what you need.
+holds nothing but `.sdd/runtime` and `.sdd/logs`. Those move to
+`.sdd/runtime/salvage/`, which nothing cleans up on its own, and runner logs are also
+copied to `.sdd/runtime/agent_logs/`. With other files in it the directory stays, and
+the log names it. Delete it yourself once you have moved out what you need.
 
 A worktree with uncommitted changes, including changes hidden by `skip-worktree` or
-`assume-unchanged`, is saved to a `salvage/<session>` branch or to
-`.sdd/runtime/salvage/` before removal. It stays when neither copy is complete, when
-git cannot tell what changed, or when it contains a separate repository.
+`assume-unchanged`, is saved to `.sdd/runtime/salvage/` before removal, and to a
+`salvage/<session>` branch when it was on an agent branch. It stays when that copy is
+not complete, when git cannot tell what changed, or when it contains a separate
+repository. It also stays when a submodule in it has changes or commits that are on no
+remote.
+
+Background cleanup and `bernstein worktrees gc` leave a worktree alone while another
+live process holds its lock. The orchestrator holds the locks of all worktrees it
+created, so `gc` removes those only after it has stopped.
 
 What counts as a change is git's decision. Files that `.gitignore` matches are
 removed with the worktree and are not saved, as with `git worktree remove`. A file

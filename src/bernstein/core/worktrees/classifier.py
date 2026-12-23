@@ -32,6 +32,7 @@ from enum import StrEnum
 from pathlib import Path
 
 from bernstein.core.git.salvage import hidden_edits, prepare_removal, registered_worktrees
+from bernstein.core.git.worktree import session_in_use
 
 logger = logging.getLogger(__name__)
 
@@ -287,6 +288,23 @@ def _classify_one(
     session_id = path.name
     size_bytes = _dir_size(path) if measure_size else None
     age_seconds = _dir_age(path, now=now)
+
+    # 0. In use - a live process holds the lock. An orchestrator takes it
+    # before there is a task record, and even before there is a ``.git``.
+    if session_in_use(repo_root, session_id):
+        record = _read_pid_record(repo_root, session_id)
+        task_id = record.get("task_id") if record else None
+        return ClassifiedWorktree(
+            path=path,
+            session_id=session_id,
+            task_id=task_id if isinstance(task_id, str) else None,
+            state=WorktreeState.ACTIVE,
+            age_seconds=age_seconds,
+            size_bytes=size_bytes,
+            pid=_coerce_pid(record),
+            pid_alive=True,
+            last_trace_mtime=_last_trace_mtime(repo_root, session_id),
+        )
 
     # 1. Corrupt - directory exists but git can't see a .git anchor.
     # Without a ``.git`` anchor we cannot run any git probe, so we fall back

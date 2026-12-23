@@ -788,7 +788,7 @@ def _cleanup_runtime_artifacts() -> None:
 
     Files that the repository tracks stay: someone committed those.
     """
-    from bernstein.core.git.git_hygiene import tracked_runtime_files
+    from bernstein.core.git.git_hygiene import is_tracked, tracked_runtime_files
 
     tracked = tracked_runtime_files(Path())
     if tracked is None:
@@ -807,9 +807,9 @@ def _cleanup_runtime_artifacts() -> None:
         *(runtime / "pids").glob("*.json"),
         *signals,
     ):
-        if path not in tracked:
+        if not is_tracked(path, tracked):
             path.unlink(missing_ok=True)
-    if not any(path in tracked for path in signals):
+    if not any(is_tracked(path, tracked) for path in signals):
         shutil.rmtree(runtime / "signals", ignore_errors=True)
 
 

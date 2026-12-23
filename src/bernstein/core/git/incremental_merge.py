@@ -38,12 +38,15 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
+import posixpath
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from bernstein.core.git.git_basic import run_git
+from bernstein.core.git.git_basic import run_git, run_git_z
 from bernstein.core.git.read_set_admission import ReadSetAdmissionRefused, check_read_set_changed
 from bernstein.core.git.read_set_receipt import refuse_read_set
 from bernstein.core.git.salvage import hidden_edits
@@ -254,7 +257,8 @@ def _checkout_files_from_branch(workdir: Path, branch: str, files: list[str]) ->
     Returns:
         List of files that could not be checked out.
     """
-    result = run_git(["checkout", branch, "--", *files], workdir)
+    # Without the option a name with ``*`` or ``[`` would match other files too.
+    result = run_git(["--literal-pathspecs", "checkout", branch, "--", *files], workdir)
     if result.ok:
         return []
     # On failure, report all requested files as failed
@@ -263,61 +267,48 @@ def _checkout_files_from_branch(workdir: Path, branch: str, files: list[str]) ->
 
 
 def _dirty_target_files(workdir: Path, files: list[str]) -> list[str]:
-    """Return which of *files* have uncommitted changes (staged or unstaged) in *workdir*.
+    """Return which of *files* the checkout would overwrite although only *workdir* has them.
 
-    ``git checkout <branch> -- <files>`` unconditionally overwrites the working
-    tree, so if an operator has local edits to any of the target files the
-    incremental merge would silently clobber them.  We must refuse the merge
-    in that case.
+    ``git checkout <branch> -- <files>`` replaces whatever is in the way: local
+    edits, staged versions, files that git does not track or ignores, and even
+    a directory. We must refuse the merge in that case.
 
     Args:
         workdir: Main repository root.
         files: Repo-relative paths the merge wants to overwrite.
 
     Returns:
-        Subset of *files* that appear as modified/added/staged in
-        ``git status --porcelain``.  An empty list means it is safe to proceed.
+        Subset of *files*, in the same order. An empty list means it is safe to
+        proceed. All of them when git could not tell.
     """
     if not files:
         return []
-    # Use path-scoped porcelain status so we only see entries for *files*.
-    result = run_git(["status", "--porcelain", "--", *files], workdir)
-    if not result.ok:
-        # Conservative fallback: if we cannot inspect the status, treat every
-        # requested file as dirty so we do not silently overwrite operator work.
-        logger.warning(
-            "git status --porcelain failed for %s; refusing incremental merge: %s",
-            workdir,
-            result.stderr.strip(),
-        )
-        return files.copy()
-    requested = set(files)
+    names = {name: posixpath.normpath(name) for name in files}
+    # Not limited to *files*: git would read a name with ``*`` or ``[`` as a pattern.
+    status, stderr = run_git_z(["status", "--porcelain", "-z", "--no-renames", "--untracked-files=no"], workdir)
+    tracked, list_stderr = run_git_z(["ls-files", "-z"], workdir)
+    # Status names start at the top of the repository, *files* at *workdir*.
+    prefix, _ = run_git_z(["rev-parse", "--show-prefix"], workdir)
     # ``git checkout`` also overwrites changes that ``git status`` does not show.
     hidden = hidden_edits(workdir)
-    if hidden is None:
-        logger.warning("Cannot tell which files of %s are changed; refusing incremental merge", workdir)
+    if status is None or tracked is None or hidden is None or not prefix:
+        logger.warning(
+            "Cannot tell which files of %s are changed; refusing incremental merge: %s", workdir, stderr or list_stderr
+        )
         return files.copy()
-    dirty = [name for name in hidden if name in requested]
-    for line in result.stdout.splitlines():
-        # Porcelain v1 format: "XY <path>" where XY are two status codes and the
-        # path starts at column 3.  Untracked entries ("??") are not a conflict
-        # with checkout, so we skip them.
-        if len(line) < 4:
-            continue
-        xy = line[:2]
-        path = line[3:].strip()
-        # Strip renames: "XY old -> new" - we care about the destination path.
-        if " -> " in path:
-            path = path.split(" -> ", 1)[1].strip()
-        # Remove surrounding quotes that git adds for paths with special chars.
-        if path.startswith('"') and path.endswith('"'):
-            path = path[1:-1]
-        if xy == "??":
-            continue
-        if path in requested:
-            dirty.append(path)
-    # Preserve the caller's input order so error messages are deterministic.
-    return [f for f in files if f in set(dirty)]
+    top = prefix[0].removesuffix("\n")
+    changed = {record[3:].removeprefix(top) for record in status if record[3:].startswith(top)} | set(hidden)
+    known = set(tracked)
+    return [
+        name
+        for name, path in names.items()
+        if path in changed
+        or (path not in known and os.path.lexists(workdir / path))
+        or any(
+            os.path.lexists(workdir / parent) and ((workdir / parent).is_symlink() or not (workdir / parent).is_dir())
+            for parent in list(PurePosixPath(path).parents)[:-1]
+        )
+    ]
 
 
 def _rev_parse(workdir: Path, ref: str) -> str:

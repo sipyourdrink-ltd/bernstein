@@ -145,9 +145,9 @@ def run_hygiene(
               If False, only quick checks (periodic mode).
         target_branch: Branch that agent work must be merged into before a
             local agent/* branch can be safely deleted. Defaults to ``main``.
-        active_session_ids: Session identifiers whose branches must be
-            preserved regardless of merge status (branches currently being
-            committed to by live agents).
+        active_session_ids: Session identifiers whose directories and
+            branches must be preserved regardless of merge status (branches
+            currently being committed to by live agents).
         force_unmerged: **Dangerous.** When True, delete agent branches even
             if they are not merged into ``target_branch``. This is a
             privileged opt-in - automated periodic/bootstrap/shutdown
@@ -167,7 +167,7 @@ def run_hygiene(
     }
 
     # 1. Clean stale worktrees
-    stats["worktrees_cleaned"] = _clean_stale_worktrees(workdir)
+    stats["worktrees_cleaned"] = _clean_stale_worktrees(workdir, active_session_ids or frozenset())
 
     # 2. Delete merged agent branches (preserves unmerged work by default)
     deleted, skipped = _delete_merged_agent_branches(
@@ -203,8 +203,10 @@ def run_hygiene(
     return stats
 
 
-def _clean_stale_worktrees(workdir: Path) -> int:
-    """Remove worktree directories git no longer lists, unless they hold files we did not write."""
+def _clean_stale_worktrees(workdir: Path, active_session_ids: frozenset[str] | set[str] = frozenset()) -> int:
+    """Remove worktree directories git no longer lists, unless in use or with files we did not write."""
+    from bernstein.core.git.worktree import session_in_use
+
     worktree_dir = workdir / ".sdd" / "worktrees"
     if not worktree_dir.exists():
         return 0
@@ -217,6 +219,8 @@ def _clean_stale_worktrees(workdir: Path) -> int:
     cleaned = 0
     for entry in worktree_dir.iterdir():
         if not entry.is_dir() or entry.name == ".locks" or entry.resolve() in registered:
+            continue
+        if entry.name in active_session_ids or session_in_use(workdir, entry.name, ignore_own_lock=True):
             continue
         if prepare_removal(workdir, entry, entry.name) is not None and _rmtree_windows_safe(entry):
             cleaned += 1
@@ -443,6 +447,11 @@ def tracked_runtime_files(workdir: Path) -> set[Path] | None:
     return set() if "not a git repository" in stderr else None
 
 
+def is_tracked(path: Path, tracked: set[Path]) -> bool:
+    """Return True when *path*, or a file that a directory above it replaced, is in *tracked*."""
+    return not tracked.isdisjoint((path, *path.parents))
+
+
 def _clean_stale_runtime(workdir: Path) -> None:
     """Remove stale PID files and agent state from prior crashed runs."""
     runtime = workdir / ".sdd" / "runtime"
@@ -455,7 +464,7 @@ def _clean_stale_runtime(workdir: Path) -> None:
 
     # Stale PID files, and agents.json, which the next run writes again.
     for stale in [*(runtime / "pids").glob("*.pid"), runtime / "agents.json"]:
-        if stale not in tracked:
+        if not is_tracked(stale, tracked):
             with contextlib.suppress(OSError):
                 stale.unlink(missing_ok=True)
 

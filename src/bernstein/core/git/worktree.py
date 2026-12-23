@@ -1590,31 +1590,14 @@ class WorktreeManager:
     def is_held_by_another_process(self, session_id: str) -> bool:
         """Return True when a live worker, or another live orchestrator, uses the worktree.
 
-        This process writes its own PID into the lock of every worktree it
-        creates, so its own lock says nothing about the session.
+        See :func:`session_in_use`.
         """
-        if self._session_has_live_pid(session_id):
-            return True
-        lock = self.repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock"
-        try:
-            pid = int(json.loads(lock.read_text(encoding="utf-8")).get("pid", 0))
-        except (OSError, ValueError):
-            return False
-        return pid > 0 and pid != os.getpid() and bool(process_alive(pid))
+        return session_in_use(self.repo_root, session_id, ignore_own_lock=True)
 
     def _session_has_live_pid(self, session_id: str) -> bool:
         """Return True when the session has a live recorded worker process."""
-        pid_file = self.repo_root / ".sdd" / "runtime" / "pids" / f"{session_id}.json"
-        if not pid_file.exists():
-            return False
-        try:
-            data = json.loads(pid_file.read_text(encoding="utf-8"))
-            worker_pid = int(data.get("worker_pid", 0) or 0)
-        except (OSError, ValueError):
-            return False
-        if worker_pid <= 0:
-            return False
-        return process_alive(worker_pid)
+        worker_pid = _recorded_pid(self.repo_root / ".sdd" / "runtime" / "pids" / f"{session_id}.json", "worker_pid")
+        return worker_pid > 0 and process_alive(worker_pid)
 
     def list_active(self) -> list[str]:
         """Return session IDs that currently have active worktrees.
@@ -1762,17 +1745,34 @@ def is_worktree_lock_stale(repo_root: Path, session_id: str) -> bool:
     Returns:
         True if the lock file is absent or the recorded PID is dead.
     """
-    lock_path = repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock"
-    if not lock_path.exists():
+    pid = _recorded_pid(repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock", "pid")
+    return pid <= 0 or not process_alive(pid)
+
+
+def session_in_use(repo_root: Path, session_id: str, *, ignore_own_lock: bool = False) -> bool:
+    """Return True when a live worker or a live orchestrator uses the worktree of *session_id*.
+
+    Args:
+        repo_root: Repository root directory.
+        session_id: Agent session identifier.
+        ignore_own_lock: Do not count a lock of this process. It writes its PID
+            into the lock of every worktree it creates, so for a caller that
+            knows its active sessions the lock says nothing more.
+    """
+    worker = _recorded_pid(repo_root / ".sdd" / "runtime" / "pids" / f"{session_id}.json", "worker_pid")
+    if worker > 0 and process_alive(worker):
         return True
+    holder = _recorded_pid(repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock", "pid")
+    return holder > 0 and not (ignore_own_lock and holder == os.getpid()) and bool(process_alive(holder))
+
+
+def _recorded_pid(path: Path, key: str) -> int:
+    """Return the PID that the JSON file at *path* names under *key*, or 0 when there is none."""
     try:
-        data = json.loads(lock_path.read_text(encoding="utf-8"))
-        pid = int(data.get("pid", 0))
-    except (OSError, ValueError):
-        return True
-    if pid <= 0:
-        return True
-    return not process_alive(pid)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return int(data.get(key) or 0) if isinstance(data, dict) else 0
+    except (OSError, TypeError, ValueError):
+        return 0
 
 
 # ---------------------------------------------------------------------------
