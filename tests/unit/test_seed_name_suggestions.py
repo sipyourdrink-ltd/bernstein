@@ -8,7 +8,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from functools import partial
-from importlib.metadata import entry_points
+from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -44,8 +44,10 @@ _needs_permissions = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _nothing_installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Hide the Agency catalog and the skill plugins of the machine that runs the tests."""
+    """Hide the Agency catalog and the plugins of the machine that runs the tests."""
     monkeypatch.setattr(AgencyProvider, "default_cache_path", lambda: tmp_path / "agency")
+    registry.selectable_adapter_names()  # adapter plugins are loaded once, so not without the real entry points
+    monkeypatch.setattr(registry, "entry_points", lambda *, group: [])
     monkeypatch.setattr(name_suggestions, "entry_points", lambda *, group: [])
 
 
@@ -485,7 +487,6 @@ def test_run_suggests_an_adapter_for_a_misspelt_plan_step(
 @pytest.fixture
 def fresh_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     """A registry of its own for the test, before any lookup was made."""
-    registry.selectable_adapter_names()  # entry-point adapters are discovered once
     monkeypatch.setattr(registry, "_ADAPTERS", dict(registry._ADAPTERS))
     monkeypatch.setattr(registry, "_PROVIDER_ALIAS_TABLE", {})
     monkeypatch.setattr(registry, "_provider_aliases_built", False)
@@ -499,6 +500,7 @@ def test_every_suggested_adapter_is_one_that_a_spawn_accepts() -> None:
     # A lookup compares in lower case, so it never finds a name with a capital.
     registry.register_adapter("Zz-inhouse-agent", _InHouseAdapter)
     assert registry.closest_adapter_name("in-house-alas") == "in-house-alias"
+    registry._build_provider_alias_table()
     names = {*registry._PROVIDER_ALIAS_TABLE, *registry._ADAPTERS, "auto", ""}
     for misspelt in {name[:-1] for name in names} | {name + "x" for name in names}:
         meant = registry.closest_adapter_name(misspelt)
@@ -506,8 +508,17 @@ def test_every_suggested_adapter_is_one_that_a_spawn_accepts() -> None:
         assert meant != "mock", misspelt
 
 
+def _refusal(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cli: str) -> str:
+    """Return what a run prints when it is told to use *cli* and no program is installed."""
+    monkeypatch.setattr(preflight.shutil, "which", lambda name, **_: None)
+    with pytest.raises(SystemExit):
+        preflight.ensure_cli_adapter_available(cli)
+    captured = capsys.readouterr()
+    return " ".join((captured.out + captured.err).split())
+
+
 @pytest.mark.usefixtures("fresh_registry")
-def test_conflicting_aliases_do_not_hide_that_a_program_is_missing(
+def test_a_refusal_survives_two_adapters_with_one_alias(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A subclass inherits the aliases of its parent, and then every lookup by alias raises an error."""
@@ -518,8 +529,34 @@ def test_conflicting_aliases_do_not_hide_that_a_program_is_missing(
     registry.register_adapter("in-house", _InHouseAdapter)
     with pytest.raises(ValueError, match="claimed by both"):
         registry.adapter_name_for_provider("claude", "")
-    monkeypatch.setattr(preflight.shutil, "which", lambda name, **_: None)
-    with pytest.raises(SystemExit):
-        preflight.ensure_cli_adapter_available("codex")
-    captured = capsys.readouterr()
-    assert "'codex' not found in PATH" in captured.out + captured.err
+    assert "'codex' not found in PATH" in _refusal(monkeypatch, capsys, "codex")
+    assert "Did you mean 'claude'?" in _refusal(monkeypatch, capsys, "clude")
+
+
+@pytest.mark.usefixtures("fresh_registry")
+@pytest.mark.parametrize("cli", ["codex", "clude"])
+def test_a_refusal_survives_damaged_package_metadata(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cli: str
+) -> None:
+    damaged = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    monkeypatch.setattr(registry, "entry_points", MagicMock(side_effect=damaged))
+    monkeypatch.setattr(registry, "_entrypoints_loaded", False)
+    assert f"{cli!r} not found in PATH" in _refusal(monkeypatch, capsys, cli)
+
+
+@pytest.mark.usefixtures("fresh_registry")
+def test_an_alias_is_not_called_unknown_before_its_plugin_is_loaded(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The refusal comes while another thread loads the plugin, and must not affect later lookups."""
+
+    class _InHouseAdapter(ClaudeCodeAdapter):
+        provides = ("in-house-alias",)
+
+    plugin = EntryPoint("in-house", "in_house:Adapter", "bernstein.adapters")
+    monkeypatch.setattr(registry, "entry_points", lambda *, group: [plugin])
+    assert "'in-house-alias' not found in PATH" in _refusal(monkeypatch, capsys, "in-house-alias")
+    registry.register_adapter("in-house", _InHouseAdapter)
+    assert "'in-house-alias' not found in PATH" in _refusal(monkeypatch, capsys, "in-house-alias")
+    assert "Did you mean 'in-house-alias'?" in _refusal(monkeypatch, capsys, "in-house-alas")
+    assert registry.adapter_name_for_provider("in-house-alias", "") == "in-house"

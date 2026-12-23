@@ -518,6 +518,38 @@ def _registered_adapter_name(name: str) -> str | None:
     return None
 
 
+def _names_and_aliases() -> dict[str, str]:
+    """Return the adapter names and aliases registered now, each with its adapter.
+
+    For messages. The alias table is not used: once built it is kept, so building
+    it before every adapter is registered would lose the aliases of the rest, and
+    it raises ``ValueError`` when two adapters claim one alias.
+    """
+    adapters = list(_ADAPTERS.items())
+    known = {name: name for name, _ in adapters}
+    for name, entry in adapters:
+        for alias in getattr(entry, "provides", ()) or ():
+            known.setdefault(alias.strip().lower(), name)
+    return known
+
+
+def is_unknown_adapter_name(cli_name: str) -> bool:
+    """Return whether *cli_name* is certainly neither the name nor an alias of an adapter.
+
+    For messages: it loads and registers nothing and raises no error. The aliases
+    of a plugin that is broken or not loaded yet are not known, so the answer is
+    then ``False``.
+    """
+    try:
+        known = _names_and_aliases().keys() | {"generic"}
+        if cli_name in known or cli_name.strip().lower() in known:
+            return False
+        return {plugin.name for plugin in entry_points(group="bernstein.adapters")} <= known
+    except Exception as exc:  # damaged metadata of any installed package, for example
+        logger.debug("registry: cannot tell whether %r is an adapter: %s", cli_name, exc)
+        return False
+
+
 def closest_adapter_name(cli_name: str) -> str | None:
     """Return the adapter name or alias that *cli_name* resembles, else ``None``.
 
@@ -525,11 +557,10 @@ def closest_adapter_name(cli_name: str) -> str | None:
     know. Whatever is returned works in its place: that lookup compares in lower
     case, so an adapter registered with a capital letter is left out.
     """
-    _build_provider_alias_table()
-    selectable = selectable_adapter_names()
-    names = {name for name in selectable if name == name.lower()} | {"auto"}
-    names.update(alias for alias, name in _PROVIDER_ALIAS_TABLE.items() if name in selectable)
-    matches = difflib.get_close_matches(cli_name.strip().lower(), sorted(names), n=1)
+    names = {
+        known for known, name in _names_and_aliases().items() if known == known.lower() and name not in _NON_AGENT_STUBS
+    }
+    matches = difflib.get_close_matches(cli_name.strip().lower(), sorted(names | {"auto"}), n=1)
     return matches[0] if matches else None
 
 

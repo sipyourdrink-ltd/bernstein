@@ -127,15 +127,10 @@ def _abort_if_unknown_adapter(cli: str) -> None:
 
     There is nothing to install for a misspelt ``role_model_policy.<role>.cli``.
     """
-    from bernstein.adapters.registry import (
-        adapter_name_for_provider,
-        closest_adapter_name,
-        removed_adapter_message,
-        selectable_adapter_names,
-    )
+    from bernstein.adapters.registry import closest_adapter_name, is_unknown_adapter_name, removed_adapter_message
     from bernstein.cli.errors import BernsteinError
 
-    if cli in selectable_adapter_names() or adapter_name_for_provider(cli, "") is not None:
+    if not is_unknown_adapter_name(cli):
         return
     closest = closest_adapter_name(cli)
     BernsteinError(

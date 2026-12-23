@@ -65,7 +65,7 @@ def _may_be_file(path: Path) -> bool:
 def _directories_with(file: str, directory: Path) -> set[str]:
     """Return the names of the directories in *directory* that hold *file*.
 
-    None if *directory* is missing. One that cannot be read raises ``OSError``;
+    There are none if *directory* is missing. One that cannot be read raises ``OSError``;
     ``Path.is_dir`` would report it as missing on Python 3.14.
     """
     try:
