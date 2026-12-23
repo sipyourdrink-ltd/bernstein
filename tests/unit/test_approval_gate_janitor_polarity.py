@@ -36,7 +36,11 @@ def _session(task_id: str = "t-1") -> AgentSession:
 
 
 def _orch_with_gate(gate: Any) -> Any:
-    return SimpleNamespace(_approval_gate=gate, _config=SimpleNamespace(approval_workflow=None))
+    return SimpleNamespace(
+        _approval_gate=gate,
+        _config=SimpleNamespace(approval_workflow=None),
+        _spawner=SimpleNamespace(review_protected_change=lambda _session, *, for_push: None),
+    )
 
 
 def test_failed_janitor_skips_merge_with_no_approval_gate_configured() -> None:

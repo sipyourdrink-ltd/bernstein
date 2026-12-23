@@ -70,7 +70,7 @@ leaves the prefixes on.
 
 from __future__ import annotations
 
-__all__ = ["extract_paths_from_unified_diff"]
+__all__ = ["extract_paths_from_unified_diff", "git_diff_paths"]
 
 #: Header prefixes that announce a file pair, mapped to how many sides they
 #: carry.  ``rename``/``copy`` lines are one path each and appear in pairs.
@@ -152,6 +152,26 @@ def extract_paths_from_unified_diff(diff: str) -> tuple[str, ...]:
                 break
 
     return tuple(collected)
+
+
+def git_diff_paths(diff: str) -> list[str]:
+    """Return every path a ``git diff`` changes; a renamed file counts under both names.
+
+    Reads the header lines only. A changed line can look like a header
+    (removing ``-- note`` prints ``--- note``), and a check that judges each
+    path must not be handed a file that does not exist.
+    """
+    headers: list[str] = []
+    in_header = False
+    # Not splitlines(): it also breaks lines at characters a file name may hold.
+    for line in diff.split("\n"):
+        if line.startswith(_DIFF_GIT_PREFIX):
+            in_header = True
+        elif line.startswith("@@"):
+            in_header = False
+        if in_header:
+            headers.append(line)
+    return list(extract_paths_from_unified_diff("\n".join(headers)))
 
 
 def _side_path(rest: str) -> str:

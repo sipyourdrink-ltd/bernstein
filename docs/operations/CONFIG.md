@@ -771,7 +771,8 @@ on the branch while the flag was set, not just the new one.
 
 `BERNSTEIN_LOCAL_ONLY` leaves evolve mode's push to `main` and worktree
 salvage unchanged. By default, cleanup tries to push a dirty worktree's
-`salvage/<id>` branch to `origin`. Python callers can pass
+`salvage/<id>` branch to `origin`, unless the branch changes
+[protected files](security-and-identity.md#protected-files). Python callers can pass
 `salvage_push=False` to `WorktreeManager` or `push=False` to `salvage_worktree`
 to skip that push while retaining the local recovery branch and filesystem
 patch.

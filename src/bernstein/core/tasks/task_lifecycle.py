@@ -57,6 +57,7 @@ from bernstein.core.replay.review_board import (
 from bernstein.core.router import RouterError
 from bernstein.core.rule_enforcer import RulesConfig, load_rules_config, run_rule_enforcement
 from bernstein.core.security.quarantine import is_transient_host_failure
+from bernstein.core.security.sanitize import sanitize_log
 from bernstein.core.spawn_analyzer import SpawnAnalyzer, SpawnFailureAnalysis
 from bernstein.core.tasks.artifact_completion import is_artifact_mode, verify_task_completion
 from bernstein.core.tasks.auto_spawn_guard import AutoSpawnGuard, meta_task_kind
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
     from pathlib import Path
 
+    from bernstein.core.git.protected_changes import ProtectedChange
     from bernstein.core.git_ops import MergeResult
     from bernstein.core.traces import AgentTrace
     from bernstein.core.wal import WALWriter
@@ -3933,12 +3935,23 @@ def _evaluate_approval_gate(
             session.id,
         )
         return True
-    if orch._approval_gate is None:
-        return False
-
+    gate = orch._approval_gate
     try:
-        override_mode, timeout_s = _resolve_approval_workflow(orch, task)
-        approval_result = orch._approval_gate.evaluate(
+        override_mode, timeout_s = (None, None) if gate is None else _resolve_approval_workflow(orch, task)
+        mode = None if gate is None else override_mode or gate.mode
+        # Asked in every mode, and before a pull request publishes the branch.
+        answer = orch._spawner.review_protected_change(session, for_push=mode == "pr")
+        if answer is False:
+            logger.warning(
+                "approval_decision: task=%s session=%s decision=held -- a change to protected files was not approved, "
+                "skipping merge",
+                task.id,
+                session.id,
+            )
+            return True
+        if gate is None or (answer is True and mode == "review"):
+            return False
+        approval_result = gate.evaluate(
             task,
             session_id=session.id,
             override_mode=override_mode,
@@ -3960,7 +3973,8 @@ def _evaluate_approval_gate(
                 )
             return True
         if not approval_result.approved:
-            _create_approval_pr(orch, task, session, completion_data)
+            commit = orch._spawner.commit_to_push(session.id)
+            _create_approval_pr(orch, task, session, completion_data, commit=commit)
             return True
     except Exception:
         logger.exception(
@@ -3972,6 +3986,47 @@ def _evaluate_approval_gate(
         )
         return True
     return False
+
+
+def ask_about_protected_change(orch: Any, change: ProtectedChange) -> bool:
+    """Put a change to protected files to a person and wait for the answer.
+
+    The question joins the review queue (``bernstein pending``, ``approve``,
+    ``reject``) whatever approval mode the run uses. No answer in time is a
+    refusal.
+    """
+    from bernstein.core.approval import ApprovalGate, ApprovalMode
+
+    task = _task_of_change(orch, change)
+    names = ", ".join(sanitize_log(name) for name in change.files)
+    question = f"Commit {change.commit[:12]} changes protected files: {names}"
+    orch._notify(
+        event="task.approval_needed",
+        title=f"Approval required: {task.title}",
+        body=f"Task {task.id} waits for a decision. {question}.",
+        task_id=task.id,
+    )
+    workflow = getattr(orch._config, "approval_workflow", None)
+    gate = orch._approval_gate or ApprovalGate(mode=ApprovalMode.REVIEW, workdir=orch._workdir)
+    result = gate.evaluate(
+        task,
+        session_id=change.session_id,
+        diff=change.diff,
+        prompt=question,
+        override_mode=ApprovalMode.REVIEW,
+        timeout_s=float(workflow.timeout_hours * 3600) if workflow is not None and workflow.enabled else None,
+    )
+    return result.approved
+
+
+def _task_of_change(orch: Any, change: ProtectedChange) -> Task:
+    try:
+        resp = orch._client.get(f"{orch._config.server_url}/tasks/{change.task_id}")
+        resp.raise_for_status()
+        return Task.from_dict(resp.json())
+    except Exception as exc:
+        logger.warning("Asking about task %s without its title: %s", change.task_id, exc)
+        return Task(id=change.task_id, title=change.task_id, description="", role="")
 
 
 def _resolve_approval_workflow(orch: Any, task: Task) -> tuple[Any, float | None]:
@@ -4011,6 +4066,8 @@ def _create_approval_pr(
     task: Task,
     session: AgentSession,
     completion_data: CompletionData | None,
+    *,
+    commit: str = "",
 ) -> None:
     """Create a PR for approval-gate PR mode.
 
@@ -4041,6 +4098,7 @@ def _create_approval_pr(
         model=session.model_config.model,
         cost_usd=cost_usd,
         test_summary=test_summary,
+        commit=commit,
     )
     if pr_url:
         logger.info("Approval gate: PR created for task %s: %s", task.id, pr_url)

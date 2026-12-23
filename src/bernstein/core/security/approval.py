@@ -29,8 +29,10 @@ import logging
 import time
 import traceback
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core.defaults import APPROVAL
@@ -272,6 +274,11 @@ class ApprovalGate:
     # Public API
     # ------------------------------------------------------------------
 
+    @property
+    def mode(self) -> ApprovalMode:
+        """The mode used when a call does not override it."""
+        return self._mode
+
     def evaluate(
         self,
         task: Task,
@@ -279,6 +286,7 @@ class ApprovalGate:
         session_id: str,
         diff: str = "",
         test_summary: str = "",
+        prompt: str = "",
         override_mode: ApprovalMode | None = None,
         timeout_s: float | None = None,
         approve_on_timeout: bool = False,
@@ -304,6 +312,7 @@ class ApprovalGate:
             session_id: Agent session ID (used for logging).
             diff: Optional unified diff string to include in the pending file.
             test_summary: Optional one-line test-results summary.
+            prompt: Optional line that tells the person why they are asked.
             override_mode: Optional mode to override the global configuration.
             timeout_s: Optional overriding timeout for review mode.
             approve_on_timeout: Named opt-out of the fail-closed default. When
@@ -348,6 +357,7 @@ class ApprovalGate:
                 session_id=session_id,
                 diff=diff,
                 test_summary=test_summary,
+                prompt=prompt,
                 timeout_s=timeout_s,
                 approve_on_timeout=approve_on_timeout,
             )
@@ -387,6 +397,7 @@ class ApprovalGate:
         model: str = "",
         cost_usd: float = 0.0,
         test_summary: str = "",
+        commit: str = "",
     ) -> str:
         """Push the agent branch and open a GitHub PR.
 
@@ -417,6 +428,7 @@ class ApprovalGate:
             model: Model name (part of interface).
             cost_usd: Cost in USD (part of interface).
             test_summary: One-line test result summary (e.g. ``"12 passed, 0 failed"``).
+            commit: The commit to publish. Without one, the worktree's HEAD.
 
         Returns:
             PR URL on success, empty string on failure (failure -- including
@@ -434,6 +446,7 @@ class ApprovalGate:
                 model=model,
                 cost_usd=cost_usd,
                 test_summary=test_summary,
+                commit=commit,
             )
         except Exception:
             logger.error(
@@ -463,6 +476,7 @@ class ApprovalGate:
         model: str,
         cost_usd: float,
         test_summary: str,
+        commit: str = "",
     ) -> str:
         """Do the actual push+PR-creation work. Exceptions propagate to create_pr()."""
         _ = session_id  # Part of interface (logging/metadata parity)
@@ -476,7 +490,7 @@ class ApprovalGate:
 
         # Use push_head_as so the local branch name (agent/{session_id}) does
         # not matter - we publish the worktree HEAD as bernstein/task-{id}.
-        push_fn: _PushBranchFn = self._push_branch_fn or push_head_as
+        push_fn: _PushBranchFn = self._push_branch_fn or partial(push_head_as, commit=commit or "HEAD")
         create_fn = self._create_pr_fn or create_github_pr
 
         if _has_no_diff(worktree_path, base_branch):
@@ -532,6 +546,7 @@ class ApprovalGate:
         session_id: str,
         diff: str,
         test_summary: str,
+        prompt: str = "",
         timeout_s: float | None = None,
         approve_on_timeout: bool = False,
     ) -> ApprovalResult:
@@ -579,6 +594,8 @@ class ApprovalGate:
             "test_summary": test_summary,
             "nonce": nonce,
         }
+        if prompt:
+            payload["prompt"] = prompt
         pending_file.write_text(json.dumps(payload, indent=2))
         logger.info(
             "Approval gate: task %s pending review - run `bernstein approve %s` or `bernstein reject %s`",
@@ -608,6 +625,11 @@ class ApprovalGate:
             if timeout_s is not None:
                 kwargs["max_wait_s"] = timeout_s
             decision = self._poll_decision(task.id, approvals_dir, **kwargs)
+        if file_based:
+            # The request is over: an answer given from now on would change nothing.
+            # Windows cannot remove a file that someone is reading.
+            with suppress(OSError):
+                pending_file.unlink()
 
         if check is not None:
             emit_approval_audit(

@@ -34,7 +34,7 @@ Bernstein ships a large surface of CLI commands registered in `cli/main.py`. Thi
 | `--plan-only` | off | Show the execution plan without running agents. |
 | `--from-plan FILE` | none | Execute a saved plan file (skips interactive planning). |
 | `--auto-approve` | off | Skip confirmation prompt before execution. |
-| `--approval {auto\|review\|pr}` | auto | Approval gate: merge immediately / pause for review / open GitHub PR. |
+| `--approval {auto\|review\|pr}` | auto | Approval gate: merge immediately / pause for review / open GitHub PR. A change to [protected files](../operations/security-and-identity.md#protected-files) waits for you in every mode. |
 | `--merge {pr\|direct}` | pr | Merge strategy: open a PR, or push directly to main. |
 | `--cli NAME` | none | Force a specific agent: any adapter from `bernstein adapters list`, or `auto` (overrides auto-detection). |
 | `--model NAME` | none | Force a specific model (e.g. `opus`, `sonnet`, `o3`). |
