@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import logging
 import os
+import subprocess
 import sys
+from collections.abc import Callable
+from functools import partial
 from importlib.metadata import entry_points
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import click
 import pytest
@@ -21,6 +25,11 @@ from bernstein.cli.helpers import SuggestingChoice, adapter_cli_choice
 from bernstein.core.config import name_suggestions
 from bernstein.core.config.seed import SeedError
 from bernstein.core.config.seed_parser import parse_launch_seed, parse_seed
+from bernstein.core.orchestration.bootstrap import _start_watchdog, bootstrap_from_goal, bootstrap_from_seed
+from bernstein.core.server.server_launch import _start_server, _start_spawner
+from bernstein.core.server.server_supervisor import supervised_server
+from tests.unit.test_seed_launch_policy import launches as launches
+from tests.unit.test_server_seed_selection import launch_harness as launch_harness
 
 _LOGGER = "bernstein.core.config.name_suggestions"
 
@@ -292,6 +301,36 @@ def test_seed_in_a_subdirectory_sees_the_project_role_templates(
     (tmp_path / "configs").mkdir()
     monkeypatch.chdir(tmp_path)
     assert _warnings(tmp_path / "configs", caplog, "team: [backends]\n") == []
+
+
+@pytest.mark.usefixtures("launches")
+@pytest.mark.parametrize(
+    "launch",
+    [
+        pytest.param(bootstrap_from_seed, id="seed"),
+        pytest.param(partial(bootstrap_from_goal, goal="ship it"), id="goal"),
+        pytest.param(supervised_server, id="supervised server"),
+        pytest.param(_start_server, id="server"),
+        pytest.param(_start_spawner, id="spawner"),
+        pytest.param(_start_watchdog, id="watchdog"),
+    ],
+)
+def test_launch_from_another_directory_sees_the_project_role_templates(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, launch: Callable[..., object]
+) -> None:
+    """Each of these parses the seed in the launching process, whose directory can be any."""
+    project = tmp_path / "project"
+    _role_template(project, "backends")
+    (project / ".sdd" / "runtime").mkdir(parents=True)
+    (project / "configs").mkdir()
+    seed = _seed(project / "configs", "team: [backends, bakcends]\n")
+    child = MagicMock(pid=1, **{"wait.side_effect": subprocess.TimeoutExpired("child", 1)})
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: child)
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        launch(workdir=project, port=8052, seed_path=seed)
+    assert {record.getMessage() for record in caplog.records if record.name == _LOGGER} == {
+        "Unknown name 'bakcends' in team of the seed file; did you mean 'backends'?"
+    }
 
 
 @_needs_permissions

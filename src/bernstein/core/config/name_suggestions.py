@@ -87,7 +87,7 @@ def _templates_dir(directory: Path) -> Path:
     return get_templates_dir(directory)
 
 
-def _known_roles(team: Iterable[str], seed_dir: Path) -> set[str]:
+def _known_roles(team: Iterable[str], seed_dir: Path, workdir: Path) -> set[str]:
     """Return the built-in roles, those of the Agency catalog and those with a prompt in the templates.
 
     A run starts a role from the skill of that name, else from its prompt in
@@ -102,7 +102,7 @@ def _known_roles(team: Iterable[str], seed_dir: Path) -> set[str]:
     from bernstein.agents.agency_provider import AgencyProvider
 
     known = {*KNOWN_ROLES, *AgencyProvider(AgencyProvider.default_cache_path()).division_roles()}
-    for templates in {_templates_dir(seed_dir), _templates_dir(Path.cwd())}:
+    for templates in {_templates_dir(seed_dir), _templates_dir(workdir)}:
         known |= _directories_with("SKILL.md", templates / "skills")
         known |= _directories_with("system_prompt.md", templates / "roles")
         known.update(name for name in team if _may_be_file(templates / "roles" / name / "system_prompt.md"))
@@ -125,13 +125,13 @@ def _has_unlisted_roles(config: SeedConfig) -> bool:
     )
 
 
-def _misspelt_roles(config: SeedConfig, seed_dir: Path) -> list[_Finding]:
+def _misspelt_roles(config: SeedConfig, seed_dir: Path, workdir: Path | None) -> list[_Finding]:
     team = config.team if isinstance(config.team, list) else []
     # "default" is the policy entry for roles that have none of their own.
     policy = [role for role in config.role_model_policy or {} if role != "default"]
     if not team and not policy:
         return []
-    known = _known_roles(team, seed_dir)
+    known = _known_roles(team, seed_dir, workdir or Path.cwd())
     found = [
         (field, name, meant)
         for field, names in (("team", team), ("role_model_policy", policy))
@@ -161,15 +161,21 @@ def _misspelt_adapters(config: SeedConfig, adapters: Collection[str]) -> list[_F
     return found
 
 
-def warn_misspelt_names(config: SeedConfig, *, adapters: Collection[str], seed_dir: Path) -> None:
+def warn_misspelt_names(
+    config: SeedConfig, *, adapters: Collection[str], seed_dir: Path, workdir: Path | None = None
+) -> None:
     """Warn about likely misspellings in ``team`` and ``role_model_policy``.
 
     Args:
         config: The validated seed.
         adapters: Every name accepted as an adapter selection.
         seed_dir: Directory of the seed file.
+        workdir: Directory the run works in; the current one if not given.
     """
-    for check in (lambda: _misspelt_roles(config, seed_dir), lambda: _misspelt_adapters(config, adapters)):
+    for check in (
+        lambda: _misspelt_roles(config, seed_dir, workdir),
+        lambda: _misspelt_adapters(config, adapters),
+    ):
         try:
             found = check()
         except Exception as exc:

@@ -158,7 +158,7 @@ def _launch_server(state: _SupervisorState) -> int:
     from bernstein.core.server.dashboard_tokens import is_loopback_host
 
     env = os.environ.copy()
-    apply_selected_seed(env, state.seed_path, state.seed_overrides)
+    apply_selected_seed(env, state.seed_path, state.seed_overrides, workdir=workdir)
     if state.cluster_enabled:
         env["BERNSTEIN_CLUSTER_ENABLED"] = "1"
     env["BERNSTEIN_BIND_HOST"] = bind_host

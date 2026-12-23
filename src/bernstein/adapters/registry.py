@@ -524,7 +524,8 @@ def provider_aliases() -> frozenset[str]:
     built, so an adapter registered later still contributes its aliases. Two
     adapters that claim one alias are not an error here; the first spawn reports
     them. Once a spawn has built the table, it alone decides, whatever was
-    registered since.
+    registered since. Only the discovery of third-party adapters happens here as
+    in every lookup, once per process, and logs the ones that fail to load.
     """
     if _provider_aliases_built:
         return frozenset(_PROVIDER_ALIAS_TABLE)

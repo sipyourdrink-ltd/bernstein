@@ -2562,12 +2562,18 @@ def parse_seed(path: Path) -> SeedConfig:
     return _parse_seed(path, apply_tuning=True)
 
 
-def parse_launch_seed(path: Path, *, from_plan: bool = False, apply_tuning: bool = True) -> SeedConfig:
-    """Validate the underlying policy before overrides, with value-free errors."""
+def parse_launch_seed(
+    path: Path, *, from_plan: bool = False, apply_tuning: bool = True, workdir: Path | None = None
+) -> SeedConfig:
+    """Validate the underlying policy before overrides, with value-free errors.
+
+    *workdir* is the directory of the run, where its role templates are. Without
+    it, the current directory is taken for it.
+    """
     try:
         if not path.is_file():
             raise OSError
-        return _parse_seed(path, apply_tuning=apply_tuning, from_plan=from_plan)
+        return _parse_seed(path, apply_tuning=apply_tuning, from_plan=from_plan, workdir=workdir)
     except (SeedError, OSError, UnicodeError) as exc:
         # YAML errors include source lines. Never echo them, values from parser
         # messages or arbitrary user-controlled keys in CLI or restart logs.
@@ -2653,7 +2659,12 @@ def _load_seed_mapping(path: Path, *, validate_layers: bool = True) -> dict[str,
 
 
 def _parse_seed(
-    path: Path, *, apply_tuning: bool, mapping: dict[str, object] | None = None, from_plan: bool = False
+    path: Path,
+    *,
+    apply_tuning: bool,
+    mapping: dict[str, object] | None = None,
+    from_plan: bool = False,
+    workdir: Path | None = None,
 ) -> SeedConfig:
     """Share parsing with launch validation without rebinding parent tuning."""
     data = _load_seed_mapping(path) if mapping is None else mapping
@@ -2856,5 +2867,5 @@ def _parse_seed(
         data_class=data_class,
     )
     # Last, so that no seed value is logged for a seed that is then rejected.
-    warn_misspelt_names(config, adapters=valid_cli_selections(), seed_dir=path.parent)
+    warn_misspelt_names(config, adapters=valid_cli_selections(), seed_dir=path.parent, workdir=workdir)
     return config

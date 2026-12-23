@@ -305,13 +305,16 @@ class AgencyProvider:
                 names = [entry.name for entry in entries if entry.is_dir()]
         except (FileNotFoundError, NotADirectoryError):
             return set()
-        return {
-            _division_to_role(name)
-            for name in names
-            if not name.startswith(".")
-            and name.lower() not in _NON_SOFTWARE_DIVISIONS
-            and any(file.endswith(".md") for file in os.listdir(self._local_path / name))
-        }
+        roles: set[str] = set()
+        for name in names:
+            if name.startswith(".") or name.lower() in _NON_SOFTWARE_DIVISIONS:
+                continue
+            division = self._local_path / name
+            os.listdir(division)  # raises for a division that glob would report as empty
+            # The pattern of fetch_agents: on Windows it matches ``.MD`` as well.
+            if any(division.glob("*.md")):
+                roles.add(_division_to_role(name))
+        return roles
 
     # ------------------------------------------------------------------
     # Parsing helpers

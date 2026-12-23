@@ -4,15 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import textwrap
-from typing import TYPE_CHECKING
+from pathlib import Path
+
+import pytest
 
 from bernstein.agents.agency_provider import AgencyProvider
 from bernstein.agents.catalog import CatalogAgent
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
-    import pytest
 
 # ---------------------------------------------------------------------------
 # Sample Agency markdown files
@@ -334,6 +331,20 @@ class TestDivisionRoles:
         provider = AgencyProvider(local_path=tmp_path)
         assert provider.division_roles() == {"gis", "backend"}
         assert {agent.role for agent in asyncio.run(provider.fetch_agents())} == {"gis", "backend"}
+
+    @pytest.mark.parametrize(("windows", "roles"), [(True, {"gis"}), (False, set())])
+    def test_lists_the_files_that_a_run_would_load(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool, roles: set[str]
+    ) -> None:
+        """On Windows ``*.md`` matches ``AGENT.MD``, elsewhere it does not."""
+        glob = Path.glob
+        monkeypatch.setattr(Path, "glob", lambda path, pattern: glob(path, pattern, case_sensitive=not windows))
+        (tmp_path / "gis").mkdir()
+        (tmp_path / "gis" / "AGENT.MD").write_text(MINIMAL_AGENT_MD, encoding="utf-8")
+
+        provider = AgencyProvider(local_path=tmp_path)
+        assert provider.division_roles() == roles
+        assert {agent.role for agent in asyncio.run(provider.fetch_agents())} == roles
 
     def test_missing_catalog_has_none(self, tmp_path: Path) -> None:
         assert AgencyProvider(local_path=tmp_path / "absent").division_roles() == set()
