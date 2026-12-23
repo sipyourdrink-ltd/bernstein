@@ -41,8 +41,8 @@ keywords:
   - aider
   - air-gap
   - software-engineering
-version: "4.1.2"
-date-released: "2026-12-19"
+version: "4.1.3"
+date-released: "2026-12-23"
 preferred-citation:
   type: software
   title: "Bernstein: an open-source governance layer for AI agents"
