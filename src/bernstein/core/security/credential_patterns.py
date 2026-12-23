@@ -61,9 +61,9 @@ _BREAK = r"(?:\r?\n|\\+r\\+n|\\+[nr])"
 _LINE_BREAK = re.compile(_BREAK)
 #: White space, real or written as text.
 _SPACE = re.compile(rf"(?:\s|{_BREAK})*+")
-_NUMBER = re.compile(r"( *[0-9]+)")
+_NUMBER = re.compile(r"((?<! ) *+[0-9]+)")
 #: A word in the text before a line. One with a number in it can be an ID.
-_WORD = re.compile(r"( *[\w-]+)")
+_WORD = re.compile(r"((?<! ) *+[\w-]+)")
 #: How far apart a header and a footer can be in one sentence that names both.
 _SENTENCE = 1000
 #: What is taken for more of a key: base64 with a number in it that is no checksum,
@@ -209,7 +209,7 @@ def _footers(text: str, markers: list[re.Match[str]], starts: list[int]) -> dict
         if header >= 0:
             last = waiting.pop(header)
             del free[start]
-        elif last is None or not _MORE.search(text, done, right):
+        elif last is None or not _goes_on(text, done, marker):
             done = max(done, right)
             continue
         found[last.start()] = marker
@@ -230,13 +230,37 @@ def _line_start(text: str, pos: int, start: int) -> int:
 
 
 def _before(part: str) -> str:
-    """Return a pattern for a *part* of the text before a line, a word or what is between two."""
+    """Return a pattern for a *part* of the text before a line, a word or what is between two.
+
+    A word of digits only can be a number or an ID, so what either can become matches.
+    """
     numbers = _NUMBER.split(part)
     same = "".join(" *+[0-9]++" if index % 2 else re.escape(other) for index, other in enumerate(numbers))
     word = part.lstrip(" ")
-    if len(numbers) == 1 or word.isdecimal():
+    if len(numbers) == 1:
         return same
     return rf"(?>{' ' * (len(part) - len(word))}[\w-]{{{len(word)}}}(?![\w-])|{same})"
+
+
+def _prefix(text: str, pos: int, start: int) -> str:
+    """Return a pattern for the text before *start* on its line, but not above *pos*, on another line."""
+    return "".join(map(_before, _WORD.split(text[_line_start(text, pos, start) : start])))
+
+
+def _goes_on(text: str, pos: int, footer: re.Match[str]) -> bool:
+    """Tell whether more of a key stands between *pos* and a *footer*.
+
+    The last line of a key can be short and have neither a number nor padding. So a
+    line with one word of base64 counts too, when what is around it is the same as
+    around the footer.
+    """
+    right = footer.start()
+    if _MORE.search(text, pos, right):
+        return True
+    behind = re.escape(text[footer.end() : footer.end() + 1].strip())
+    ending = rf"[ \t]*{_BREAK}|{behind}" if behind else rf"[ \t]*{_BREAK}"
+    line = re.compile(rf"{_BREAK}{_prefix(text, pos, right)}[A-Za-z0-9+/]+={{0,2}}(?={ending})")
+    return line.search(text, pos, right) is not None
 
 
 def _next_line(text: str, pos: int, start: int, breaks: str = "", data: str = _DATA) -> re.Pattern[str]:
@@ -246,8 +270,7 @@ def _next_line(text: str, pos: int, start: int, breaks: str = "", data: str = _D
     IDs in it, which are as long. *pos* is where the header ends, *data* what the
     line must have.
     """
-    prefix = "".join(map(_before, _WORD.split(text[_line_start(text, pos, start) : start])))
-    return re.compile(rf"(?:(?:[ \t]*{_BREAK}|[^\n]*+\n){prefix}){breaks}{data}")
+    return re.compile(rf"(?:(?:[ \t]*{_BREAK}|[^\n]*+\n){_prefix(text, pos, start)}){breaks}{data}")
 
 
 def _cut_off(text: str, pos: int, stop: int, start: re.Match[str], cipher: bool) -> list[tuple[int, int]]:
@@ -281,6 +304,7 @@ def _is_key_below(text: str, pos: int, start: re.Match[str], encrypted: bool) ->
     Short lines are read together, which is safe only where no footer is missing a key.
     A key is longer than that, so a line of another length is no part of it. What
     seems to start within a line can be the public key in a request for a certificate.
+    Other text between the lines ends the reading: behind it can be a line of another key.
     """
     data = start[1]
     if len(data) < _ENOUGH:

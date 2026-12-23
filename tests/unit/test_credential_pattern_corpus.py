@@ -366,6 +366,20 @@ def test_short_lines_of_a_cut_off_key_are_removed(name: str, width: int, line: s
 
 
 @pytest.mark.parametrize("name", _ENCODINGS)
+@pytest.mark.parametrize("record", ["request_id={} msg={}", '{{"id": "{}", "message": "{}"}}', "10:15:59 [{}] {}"])
+@pytest.mark.parametrize("digits", [0, 1, 2, 8])
+def test_a_cut_off_key_in_records_with_their_own_ids_is_removed(name: str, record: str, digits: int) -> None:
+    """The first *digits* IDs have digits only, as one in 40 random ones of 8 characters has."""
+    rng = random.Random(_SEED)
+    above, data, _ = _split(_generated(name), 64, wrapped=False)
+    lines = [*above, *data[:8]]
+    first = len(above)
+    ids = [f"{rng.randrange(10**7, 10**8)}" if first <= n < first + digits else f"a{n:07x}" for n in range(len(lines))]
+    left = post_tool_enforcement.redact_tool_output("\n".join(map(record.format, ids, lines)))
+    assert not [line for line in data[:8] if len(line) >= 16 and line in left]
+
+
+@pytest.mark.parametrize("name", _ENCODINGS)
 @pytest.mark.parametrize("width", [24, 64])
 @pytest.mark.parametrize("whole", [True, False])
 def test_hook_redactor_removes_a_key_from_log_lines_with_much_metadata(name: str, width: int, whole: bool) -> None:
@@ -454,6 +468,40 @@ def test_a_message_in_a_key_that_names_its_header_or_footer_leaves_nothing(name:
             # Above the key, the message can stay.
             assert _removed("\n".join(line for line in lines if ": " not in line), out)
             assert _compaction_stops(text, _generated(name))
+
+
+@pytest.mark.parametrize(
+    "record", ["{line}", "+{line}", "10:15:{n} INFO {line}", '{{"id": "{id}", "message": "{line}"}}']
+)
+@pytest.mark.parametrize("escaped", [False, True])
+@pytest.mark.parametrize("other", [[], ["GET /health 200"]])
+def test_the_last_line_of_a_key_below_a_named_footer_goes_with_it(record: str, escaped: bool, other: list[str]) -> None:
+    """It can have any length, and neither a number nor padding tells it from a word."""
+    rng = random.Random(_SEED)
+    for size, alphabet in itertools.product(range(1, 65), (string.ascii_letters, string.ascii_letters + string.digits)):
+        last = "".join(rng.choices(alphabet, k=size))
+        lines = [_header(), *_body(rng), f"no {_header('', 'END')} found", last, *other, _header("", "END")]
+        shown = [
+            record.format(line=line, n=n, id=uuid.UUID(int=rng.getrandbits(128), version=4))
+            for n, line in enumerate(["before", *lines, "after"], 10)
+        ]
+        text = "\n".join(shown)
+        if escaped:
+            text = json.dumps(text)
+        want = (
+            text[: text.index(_header())]
+            + "[REDACTED]"
+            + text[text.rindex(_header("", "END")) + len(_header("", "END")) :]
+        )
+        assert post_tool_enforcement.redact_tool_output(text) == want
+        assert _compaction(text).action == "redacted"
+
+
+def test_a_word_between_a_key_and_a_message_that_names_a_footer_stays() -> None:
+    """Only a line that looks like the footer, with one word in it, is taken for the end of a key."""
+    key = "\n".join([_header(), *_body(random.Random(_SEED)), _header("", "END")])
+    text = f"{key}\nSUCCESS\ntwo words\nno {_header('', 'END')} found"
+    assert post_tool_enforcement.redact_tool_output(text) == text.replace(key, "[REDACTED]")
 
 
 @pytest.mark.parametrize("name", _ENCODINGS)
@@ -712,9 +760,14 @@ def test_a_revocation_list_as_long_as_a_key_stays(size: int, width: int) -> None
         _, data, footer = _split(pem, width, wrapped=False)
         lines = [f"expected {_header()}, found", pem.split("\n")[0], *data, footer]
         ids = [str(uuid.UUID(int=rng.getrandbits(128), version=4)) for _ in lines]
-        text = "\n".join(json.dumps({"id": own, "message": line}) for own, line in zip(ids, lines, strict=True))
-        assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(), "[REDACTED]")
-        assert _compaction(text).action == "allow"
+        short = [f"{rng.getrandbits(32):08x}" for _ in lines]
+        # An ID can have digits only, here where something in the bundle can start.
+        starts = map(credential_patterns._KEY_START.search, lines)
+        digits = ["48213907" if start else own for own, start in zip(short, starts, strict=True)]
+        for own in (ids, short, digits):
+            text = "\n".join(json.dumps({"id": one, "message": line}) for one, line in zip(own, lines, strict=True))
+            assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(), "[REDACTED]")
+            assert _compaction(text).action == "allow"
 
 
 @pytest.mark.parametrize(("name", "size"), [("6e", 32), ("70", 32), ("6f", 56), ("71", 57)])
@@ -841,6 +894,13 @@ def test_a_line_prefix_of_many_numbers_does_not_stall_the_redactor(fields: str) 
     below = f"{'1' * 80} {key}"
     text = f"{_header()}\n{'1 ' * 38}{fields}{below if fields else key}\n{below}"
     assert post_tool_enforcement.redact_tool_output(text).startswith("[REDACTED]")
+
+
+@pytest.mark.timeout(20)
+def test_many_spaces_before_a_key_do_not_stall_the_redactor() -> None:
+    lines = _pem(random.Random(_SEED)).split("\n")
+    text = "\n".join([lines[0], *(" " * 20_000 + line for line in lines[1:-1])])
+    assert not [line for line in lines[1:-1] if line in post_tool_enforcement.redact_tool_output(text)]
 
 
 @pytest.mark.timeout(20)
