@@ -54,12 +54,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from bernstein.core.security.credential_patterns import (
-    ANTHROPIC_KEY,
-    OPENAI_PROJECT_KEY,
-    PLAIN_PEM_HEADER,
-    private_keys,
-)
+from bernstein.core.security.credential_patterns import ANTHROPIC_KEY, OPENAI_PROJECT_KEY, private_keys
 from bernstein.core.security.sanitize import sanitize_log
 
 if TYPE_CHECKING:
@@ -330,24 +325,25 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
                 complete_pem_spans.append((start, end))
 
     headers = [match.span() for match in _PEM_UNTERMINATED_RULE.pattern.finditer(text)]
-    # A header without a label counts only when a key follows it: without a footer
-    # it refuses the whole input, and text often just names the header.
-    for key in private_keys(text, PLAIN_PEM_HEADER):
-        if key.whole:
-            complete_pem_spans.append((key.start, key.end))
-            # The text between the lines of the key is no part of it.
-            findings += [
-                GateFinding(
-                    rule_id="content.pem-private-key",
-                    span_hash=_span_hash(text, start, end),
-                    start=start,
-                    end=end,
-                    delimitable=True,
-                )
-                for start, end in key.spans
-            ]
-        elif key.end > key.header_end:
-            headers.append((key.start, key.header_end))
+    # The rules above cover a header with a label. One without counts only when a key
+    # follows it: text often just names it, and without a footer it refuses the input.
+    for key in private_keys(text):
+        if key.label or not key.found:
+            continue
+        if not key.whole:
+            headers.append(key.header)
+            continue
+        start, end = key.spans[0]
+        complete_pem_spans.append((start, end))
+        findings.append(
+            GateFinding(
+                rule_id="content.pem-private-key",
+                span_hash=_span_hash(text, start, end),
+                start=start,
+                end=end,
+                delimitable=True,
+            )
+        )
 
     # PEM headers not inside a complete block are unterminated -> refuse.
     for start, end in headers:

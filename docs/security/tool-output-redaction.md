@@ -28,17 +28,18 @@ AWS access keys, GitHub tokens, Anthropic (`sk-ant-`) and OpenAI project
 `password`/`secret`/`api_key`/`access_token` assignments, SSNs, credit-card
 numbers.
 
-Of a PEM private key, the header, every line of the key and the footer are
-removed. Lines with only white space between them become one `[REDACTED]`. What a
-diff or a log adds to each line stays, and so does other text between the lines.
-Most keys state their own length, so a word directly below the last line stays
-too.
+A PEM private key becomes one `[REDACTED]` from its header to its footer. That
+includes what a diff, a log or another program put between its lines.
 
-When the output is cut off inside the key, the lines that are as long as its first
-line and look random are removed, and the text below them is kept. A shorter last
-line is removed when it has 24 or more characters and looks random. A last line
-with fewer characters, or one that reads like a name, can stay. A header that no
-key follows is replaced alone.
+When the footer is missing, the header and the lines of the key that directly
+follow each other are removed. Each of them must have the same text before it as
+the first one, except for numbers, and be as long. A shorter one of 16 or more
+characters counts as the last. So lines of fewer characters stay, and so does all
+below a line of other text; a single long word directly below the key is removed
+with it. A header that no key follows is replaced alone.
+
+A key in lines of fewer than 12 characters is not recognised, with a footer or
+without: only its header is replaced.
 
 **Blocking** (execution is refused): output that looks like credential
 exfiltration — `curl`/`wget`/`scp`/`rsync` aimed at a paste or tunnelling host.
