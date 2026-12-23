@@ -58,8 +58,10 @@ A text can also show the fields of an encrypted key, such as `DEK-Info`, between
 a header and a footer that it names. It stays when no data stands below the
 fields, other than a key with a header of its own. As data count 12 or more
 characters of base64 (letters, digits, `+` and `/`) with a digit, a small and a
-capital letter, so a file path or a URL can look like it. Then all from the header
-to the next footer below the data goes.
+capital letter, unless most of them are in words, as in a file path or a URL. A
+checksum in base64 or a random identifier looks like data. Then all from the header
+to the next footer below the data goes. Without a footer, a line of a key that
+consists mostly of words stays when it is the only one shown.
 
 A key is recognised by its first line. When that line is missing, or shows fewer
 than 12 characters of the key, only the header is replaced, with a footer or

@@ -408,7 +408,7 @@ def test_one_message_in_a_key_on_one_line_leaves_none_of_it(joint: str, fields: 
         assert out.endswith("done")
 
 
-@pytest.mark.parametrize("start", ["MIIEvQIBADANBg", "MIGHAgEAMBMGByqG"])
+@pytest.mark.parametrize("start", ["MIIEvQIBADANBg", "MIG2AgEAMBAGByqG"])
 @pytest.mark.parametrize("below", [" ", "\n\nLoading\n\nCall load(path) with the path of the file.\n\n"])
 def test_a_sentence_that_shows_how_a_key_starts_hides_no_text(start: str, below: str) -> None:
     rest = f" and `{_header('', 'END')}`, and its base64 starts with `{start}`.{below}Is `{_header('', 'END')}` there?"
@@ -424,6 +424,52 @@ def test_data_far_below_shown_encryption_fields_does_not_count(label: str, joint
     sample = joint.join([_header(label), f"DEK-Info: AES-256-CBC,{'0A' * 16}", _header(label, "END")])
     text = f"{sample}\nThe next part.\nintegrity sha512-{_rand(random.Random(_SEED), _B64, 86)}==\nThe end."
     assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(label), "[REDACTED]")
+
+
+@pytest.mark.parametrize("label", ["", "RSA "])
+@pytest.mark.parametrize("ending", ["", "The footer is {footer}."])
+@pytest.mark.parametrize(
+    "shown",
+    [
+        "Internationalization",
+        "InternationalizationV2",
+        "See https://example.test/v2/EncryptionGuide",
+        "See docs/v2/EncryptionGuideForOperators, then call loadEncryptedKeyV2.",
+    ],
+)
+def test_names_and_paths_below_shown_encryption_fields_are_no_key(label: str, ending: str, shown: str) -> None:
+    above = f"{_header(label)}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,{'0A' * 16}"
+    text = f"{above}\n\n{shown}\n\nMore text.\n{ending.format(footer=_header(label, 'END'))}"
+    assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(label), "[REDACTED]")
+    if not label:
+        assert _compaction(text).text == text
+
+
+@pytest.mark.parametrize("fields", [False, True])
+def test_a_path_between_a_key_and_a_named_footer_stays(fields: bool) -> None:
+    rng = random.Random(_SEED)
+    above = [f"DEK-Info: AES-256-CBC,{_rand(rng, _HEX, 32).upper()}", ""] if fields else []
+    key = "\n".join([_header("RSA "), *above, *_body(rng, "RSA "), _header("RSA ", "END")])
+    rest = f"\nSee https://example.test/v2/EncryptionGuideForOperators.\nA key ends with {_header('RSA ', 'END')}."
+    assert post_tool_enforcement.redact_tool_output(key + rest) == "[REDACTED]" + rest
+
+
+@pytest.mark.parametrize("footer", [False, True])
+def test_an_encrypted_key_whose_first_line_looks_like_words_is_removed(footer: bool) -> None:
+    rng = random.Random(_SEED)
+    body = ["Encryption" * 6 + "V2/a", *(_rand(rng, _B64, 64) for _ in range(5))]
+    above = [_header("RSA "), "Proc-Type: 4,ENCRYPTED", f"DEK-Info: AES-256-CBC,{_rand(rng, _HEX, 32).upper()}", ""]
+    out = post_tool_enforcement.redact_tool_output("\n".join([*above, *body, *[_header("RSA ", "END")][: int(footer)]]))
+    assert not [line for line in body if line in out]
+
+
+@pytest.mark.parametrize("joint", ["\n", " "])
+def test_other_base64_that_starts_like_an_openssh_key_is_no_key(joint: str) -> None:
+    name = base64.b64encode(b"openssh-key-format.txt").decode()
+    text = joint.join([_header("OPENSSH "), "Expected", name, "and then", _header("OPENSSH ", "END"), "at the end."])
+    assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header("OPENSSH "), "[REDACTED]")
+    plain = text.replace("OPENSSH ", "")
+    assert _compaction(plain).text == plain
 
 
 def test_hook_redactor_keeps_the_text_around_a_key() -> None:
@@ -599,7 +645,16 @@ def test_hook_redactor_keeps_the_text_below_a_cut_off_key(follower: str) -> None
 
 def test_a_short_line_of_hexadecimal_digits_is_part_of_a_cut_off_key() -> None:
     """Zero bytes are ``A`` in base64, and an OpenSSH key has many."""
-    text = "\n".join([_header("OPENSSH "), "b3BlbnNzaC1rZXkt", "7A16AAAAEAAAAAEA", "AAAzAAAAC3NzaC1l", "exit status 0"])
+    text = "\n".join(
+        [
+            _header("OPENSSH "),
+            "b3BlbnNzaC1rZXkt",
+            "djEAAAAABG5vbmUA",
+            "7A16AAAAEAAAAAEA",
+            "AAAzAAAAC3NzaC1l",
+            "exit status 0",
+        ]
+    )
     assert post_tool_enforcement.redact_tool_output(text) == "[REDACTED]\nexit status 0"
 
 
@@ -1170,7 +1225,7 @@ def test_text_directly_behind_a_key_stays(family: str, suffix: str) -> None:
 
 
 @pytest.mark.parametrize(("before", "after"), [(20, 20), (58, 58), (74, 74), (40, 90)])
-def test_openai_project_key_of_every_length_is_removed_whole(before: int, after: int) -> None:
+def test_openai_project_key_is_removed_whole(before: int, after: int) -> None:
     rng = random.Random(_SEED)
     key = "sk-" + "proj-" + _rand(rng, _URL, before) + "T3Blb" + "kFJ" + _rand(rng, _URL, after)
     assert post_tool_enforcement.redact_tool_output(f"use {key} for now") == "use [REDACTED] for now"

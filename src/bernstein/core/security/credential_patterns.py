@@ -51,6 +51,8 @@ _NO_KEY = (bytes.fromhex("06072a8648ce3d01"), bytes.fromhex("06092a864886f70d010
 #: How long the content of a key of version 1 is: that of X25519, Ed25519, X448 or
 #: Ed448 with its public key, which has one of two forms.
 _WITH_PUBLIC_KEY = (81, 83, 129, 131, 133)
+#: What a key in the format of OpenSSH starts with.
+_OPENSSH = b"openssh-key-v1\0"
 #: Password-based encryption in PKCS #5 and PKCS #12, as object identifiers.
 _ENCRYPTION = (bytes.fromhex("06092a864886f70d0105"), bytes.fromhex("060a2a864886f70d010c"))
 #: The last field above a key encrypted in the older format, whose base64 is
@@ -60,6 +62,11 @@ _CIPHER = re.compile(r"DEK-Info: ?[A-Z0-9-]+,[0-9A-Fa-f]{16,32}")
 _SHORTEST = 12
 _RUN = re.compile(rf"[A-Za-z0-9+/]{{{_SHORTEST},}}")
 _KINDS = (string.digits, string.ascii_lowercase, string.ascii_uppercase)
+#: A word in a name or a path, such as those of ``docs/v2/EncryptionGuide``.
+_NAME_WORD = re.compile(r"[A-Z]?[a-z]{3,}")
+#: How much of base64 such words are at most. Of random lines of 64 characters, about
+#: one in 20,000 has more, and of those of 16, one in 50.
+_MOST_WORDS = 0.6
 #: More of a key than a sentence shows of its start. A space can stand where a line ended.
 _BODY = re.compile(rf"{_RUN.pattern} ?{_RUN.pattern}")
 
@@ -106,6 +113,16 @@ class PrivateKey(NamedTuple):
     spans: list[tuple[int, int]]
 
 
+def _is_words(data: str) -> bool:
+    """Tell whether *data*, which could be base64, is a name or a path instead."""
+    return sum(map(len, _NAME_WORD.findall(data))) >= _MOST_WORDS * len(data)
+
+
+def _has_more(text: str, left: int, right: int) -> bool:
+    """Tell whether ``_MORE`` of a key is between *left* and *right*."""
+    return any(found[0].endswith("=") or not _is_words(found[0]) for found in _MORE.finditer(text, left, right))
+
+
 def _content(raw: bytes) -> bytes:
     """Return what *raw* shows of the content of the SEQUENCE it starts with, if any."""
     if len(raw) < 2 or raw[0] != 0x30 or raw[1] > 0x83:
@@ -141,7 +158,7 @@ def _is_key(data: str, encrypted: bool, inside: bool = False) -> bool:
     as that of a key, but not *inside* a line, where other data has parts like that.
     """
     raw = base64.b64decode(data[: len(data) // 4 * 4])
-    if raw.startswith(b"openssh-k"):
+    if raw.startswith(_OPENSSH) or _OPENSSH.startswith(raw):
         return not encrypted
     fields = _content(raw)
     if encrypted:
@@ -181,12 +198,16 @@ def _data_below(text: str, ciphers: list[re.Match[str]]) -> dict[int, tuple[int,
     """Return the first data below each of the *ciphers*, by the place of the field.
 
     A text can show the field without a key. Data is base64 with a digit, a small and
-    a capital letter, which a checksum and most paths do not have. It directly follows
-    the field when all line breaks are lost.
+    a capital letter, which a checksum does not have, and is not mostly words, as names
+    and paths are. It directly follows the field when all line breaks are lost.
     """
     if not ciphers:
         return {}
-    runs = [run.span() for run in _RUN.finditer(text) if all(any(char in run[0] for char in kind) for kind in _KINDS)]
+    runs = [
+        run.span()
+        for run in _RUN.finditer(text)
+        if all(any(char in run[0] for char in kind) for kind in _KINDS) and not _is_words(run[0])
+    ]
     found: dict[int, tuple[int, int]] = {}
     for cipher in ciphers:
         index = bisect_left(runs, cipher.end() + _SHORTEST, key=lambda run: run[1])
@@ -246,7 +267,7 @@ def _footers(text: str, markers: list[re.Match[str]], starts: list[int], fields:
             if empty and above <= left and _in_one_line(text, left, right):
                 # It can be the end of a key on one line instead: one that is open, or one that a message
                 # in it seemed to end. But then no other footer follows on that line.
-                data = _MORE.search(text, left, right) is not None
+                data = _has_more(text, left, right)
                 ends = data or not text[left:right].strip() if header >= 0 else data and last is not None
                 ends = ends and (header >= 0 or _in_one_line(text, above, left))
                 after = markers[index + 1] if index + 1 < len(markers) else None
@@ -318,7 +339,7 @@ def _goes_on(text: str, pos: int, footer: re.Match[str]) -> bool:
     around the footer.
     """
     right = footer.start()
-    if _MORE.search(text, pos, right):
+    if _has_more(text, pos, right):
         return True
     behind = re.escape(text[footer.end() : footer.end() + 1].strip())
     ending = rf"[ \t]*{_BREAK}|{behind}" if behind else rf"[ \t]*{_BREAK}"
@@ -340,7 +361,8 @@ def _cut_off(text: str, pos: int, stop: int, start: re.Match[str], cipher: bool)
     """Return the lines of a key without a footer, between its header and *stop*.
 
     They follow each other and are as long as the first one. A shorter one is the last.
-    The first is at *start*, or below it when that is the *cipher* field.
+    The first is at *start*, or below it when that is the *cipher* field. A page can
+    show that field with a word or a path below it, which is no key.
     """
     below = _next_line(text, pos, start.start())
     if cipher:
@@ -358,7 +380,7 @@ def _cut_off(text: str, pos: int, stop: int, start: re.Match[str], cipher: bool)
         lines.append(line.span(1))
         if len(line[1]) < width:
             break
-    return lines
+    return [] if cipher and _is_words("".join(text[left:right] for left, right in lines)) else lines
 
 
 def _is_key_below(text: str, pos: int, start: re.Match[str], encrypted: bool) -> bool:
