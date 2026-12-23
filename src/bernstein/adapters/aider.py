@@ -54,8 +54,11 @@ def _declared_files(workdir: Path, declared: list[str]) -> list[str]:
         ):
             continue
         try:
-            target = (root / name).resolve(strict=True)
-            links = target.stat().st_nlink
+            # Check the spelling Aider will open. Python 3.12 can resolve a
+            # symlink containing "file/.." even when that path cannot be opened.
+            candidate = root / name
+            links = candidate.stat().st_nlink
+            target = candidate.resolve(strict=True)
         except (OSError, RuntimeError):  # missing, too long, a symlink loop or a link that leads nowhere
             continue
         # Lower-cased: the filesystem may be case-insensitive.

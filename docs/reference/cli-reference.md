@@ -185,6 +185,8 @@ See [`cli/task-lifecycle.md#bernstein-cancel`](cli/task-lifecycle.md#bernstein-c
 
 #### `bernstein cleanup`
 
+Git stashes are preserved, including when `--force` is supplied.
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `--workdir` | `.` | Project root. |

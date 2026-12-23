@@ -57,6 +57,7 @@ class _ThreadResult:
     exit_code: int | None = None
     error_detail: str = ""
     stop_requested: bool = False
+    spawn_result: SpawnResult | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +320,7 @@ class InProcessAgent:
                 mcp_config=mcp_config,
                 timeout_seconds=timeout_seconds,
             )
+            session.spawn_result = result
             log_path = result.log_path
 
             # Wait for the spawned process so the thread reports its actual exit.

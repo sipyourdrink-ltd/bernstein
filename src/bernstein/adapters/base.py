@@ -380,6 +380,8 @@ class SpawnResult:
         abort_detail: Human-readable details accompanying an abort.
         finish_reason: Adapter-reported reason a turn finished, if known.
         acp_result: ACP turn result when available.
+        post_exit_bookkeeping_only: True only for callbacks that cannot
+            change whether the adapter call succeeded.
     """
 
     pid: int
@@ -394,6 +396,7 @@ class SpawnResult:
     abort_detail: str = ""
     finish_reason: str = ""
     acp_result: object | None = None
+    post_exit_bookkeeping_only: bool = False
 
 
 class WaitableProcess(Protocol):

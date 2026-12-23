@@ -214,8 +214,7 @@ def cleanup_cmd(workdir: Path, yes: bool, force: bool) -> None:
         "[green]Cleanup complete.[/green] "
         f"Removed {len(candidates)} inactive worktree(s); "
         f"pruned {hygiene['branches_deleted']} branch(es), "
-        f"preserved {skipped} unmerged branch(es), "
-        f"dropped {hygiene['stash_dropped']} stash(es)."
+        f"preserved {skipped} unmerged branch(es). Git stashes left intact."
     )
 
 
