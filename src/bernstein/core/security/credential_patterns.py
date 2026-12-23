@@ -35,10 +35,11 @@ _MARKER = re.compile(r"-----(BEGIN|END)\s+(?:([A-Z0-9]+)\s+)?PRIVATE\s+KEY-----"
 #: Where a key can start: a SEQUENCE or "openssh-key" in base64. Not directly below
 #: the first bytes of a longer SEQUENCE: that is a part of a certificate, a request
 #: for one or a revocation list, and it can start like a key.
-_KEY_START = re.compile(r"(?=((?:M[A-I]|b3)[A-Za-z0-9+/]{10,98}))(?<!MI[GH][A-Za-z0-9+/])")
+_KEY_START = re.compile(r"(?=((?:M[A-I]|b3)[A-Za-z0-9+/]{10,106}))(?<!MI[GH][A-Za-z0-9+/])")
 #: How many characters of a key tell it from other data of the same form. That of
-#: RSA-PSS shows only behind the 63 bytes that name the algorithm.
-_ENOUGH = 100
+#: RSA-PSS shows only behind the 63 bytes that name the algorithm, and a name there
+#: has up to 5 bytes before its first part.
+_ENOUGH = 108
 #: How the fields of an unencrypted key start: the INTEGER 0 or 1, then a
 #: SEQUENCE, INTEGER or OCTET STRING. And the labels of such keys.
 _FIELDS: dict[bytes, tuple[str | None, ...]] = {
@@ -51,22 +52,29 @@ _NO_KEY = (bytes.fromhex("06072a8648ce3d01"), bytes.fromhex("06092a864886f70d010
 #: How long the content of a key of version 1 is: that of X25519, Ed25519, X448 or
 #: Ed448 with its public key, which has one of two forms.
 _WITH_PUBLIC_KEY = (81, 83, 129, 131, 133)
-#: What a key in the format of OpenSSH starts with.
-_OPENSSH = b"openssh-key-v1\0"
+#: The name of an issuer or a subject: a SEQUENCE that opens with a SET. Requests,
+#: certificates and revocation lists have it where a key has an OCTET STRING.
+_NAME = re.compile(rb"\x30(?:[\0-\x7f]|\x81.|\x82..)\x31", re.DOTALL)
+#: What every key in the format of OpenSSH starts with, in base64: "openssh-key-v1", a
+#: zero byte and the first three bytes of a length, which are zero too.
+_OPENSSH = "b3BlbnNzaC1rZXktdjEAAAAA"
 #: Password-based encryption in PKCS #5 and PKCS #12, as object identifiers.
 _ENCRYPTION = (bytes.fromhex("06092a864886f70d0105"), bytes.fromhex("060a2a864886f70d010c"))
 #: The last field above a key encrypted in the older format, whose base64 is
 #: random from its first character.
 _CIPHER = re.compile(r"DEK-Info: ?[A-Z0-9-]+,[0-9A-Fa-f]{16,32}")
-#: How much base64 a line of a key has at least.
+#: How much base64 a line must show to count as data of a key.
 _SHORTEST = 12
 _RUN = re.compile(rf"[A-Za-z0-9+/]{{{_SHORTEST},}}")
 _KINDS = (string.digits, string.ascii_lowercase, string.ascii_uppercase)
 #: A word in a name or a path, such as those of ``docs/v2/EncryptionGuide``.
 _NAME_WORD = re.compile(r"[A-Z]?[a-z]{3,}")
 #: How much of base64 such words are at most. Of random lines of 64 characters, about
-#: one in 20,000 has more, and of those of 16, one in 50.
+#: one in 30,000 has more, and of those of 16, one in 50.
 _MOST_WORDS = 0.6
+#: The same for a line above a footer, where a part of a key would stay alone: of random
+#: lines of 24 characters, about one in 9,000 has more.
+_MOST_WORDS_ABOVE_FOOTER = 0.8
 #: More of a key than a sentence shows of its start. A space can stand where a line ended.
 _BODY = re.compile(rf"{_RUN.pattern} ?{_RUN.pattern}")
 
@@ -113,14 +121,17 @@ class PrivateKey(NamedTuple):
     spans: list[tuple[int, int]]
 
 
-def _is_words(data: str) -> bool:
+def _is_words(data: str, most: float = _MOST_WORDS) -> bool:
     """Tell whether *data*, which could be base64, is a name or a path instead."""
-    return sum(map(len, _NAME_WORD.findall(data))) >= _MOST_WORDS * len(data)
+    return sum(map(len, _NAME_WORD.findall(data))) >= most * len(data)
 
 
 def _has_more(text: str, left: int, right: int) -> bool:
     """Tell whether ``_MORE`` of a key is between *left* and *right*."""
-    return any(found[0].endswith("=") or not _is_words(found[0]) for found in _MORE.finditer(text, left, right))
+    return any(
+        found[0].endswith("=") or not _is_words(found[0], _MOST_WORDS_ABOVE_FOOTER)
+        for found in _MORE.finditer(text, left, right)
+    )
 
 
 def _content(raw: bytes) -> bytes:
@@ -157,9 +168,9 @@ def _is_key(data: str, encrypted: bool, inside: bool = False) -> bool:
     says ``ENCRYPTED``, and look at what else is different. What is not shown counts
     as that of a key, but not *inside* a line, where other data has parts like that.
     """
-    raw = base64.b64decode(data[: len(data) // 4 * 4])
-    if raw.startswith(_OPENSSH) or _OPENSSH.startswith(raw):
+    if data.startswith(_OPENSSH) or _OPENSSH.startswith(data):
         return not encrypted
+    raw = base64.b64decode(data[: len(data) // 4 * 4])
     fields = _content(raw)
     if encrypted:
         if len(fields) < 2 or fields[0] != 0x30:
@@ -199,20 +210,25 @@ def _data_below(text: str, ciphers: list[re.Match[str]]) -> dict[int, tuple[int,
 
     A text can show the field without a key. Data is base64 with a digit, a small and
     a capital letter, which a checksum does not have, and is not mostly words, as names
-    and paths are. It directly follows the field when all line breaks are lost.
+    and paths are. It directly follows the field when all line breaks are lost. A line of
+    a key can look like words by chance, so the data starts at the first line that is at
+    least as long.
     """
     if not ciphers:
         return {}
-    runs = [
-        run.span()
-        for run in _RUN.finditer(text)
-        if all(any(char in run[0] for char in kind) for kind in _KINDS) and not _is_words(run[0])
-    ]
+    runs: list[tuple[int, int]] = []
+    places: dict[int, list[int]] = {}
+    for run in _RUN.finditer(text):
+        places.setdefault(len(run[0]), []).append(run.start())
+        if all(any(char in run[0] for char in kind) for kind in _KINDS) and not _is_words(run[0]):
+            runs.append(run.span())
     found: dict[int, tuple[int, int]] = {}
     for cipher in ciphers:
         index = bisect_left(runs, cipher.end() + _SHORTEST, key=lambda run: run[1])
         if index < len(runs):
-            found[cipher.start()] = (max(cipher.end(), runs[index][0]), runs[index][1])
+            left, right = runs[index]
+            first = min(_next(starts, cipher.end()) for size, starts in places.items() if size >= right - left)
+            found[cipher.start()] = (max(cipher.end(), min(left, first)), right)
     return found
 
 
@@ -383,13 +399,11 @@ def _cut_off(text: str, pos: int, stop: int, start: re.Match[str], cipher: bool)
     return [] if cipher and _is_words("".join(text[left:right] for left, right in lines)) else lines
 
 
-def _is_key_below(text: str, pos: int, start: re.Match[str], encrypted: bool) -> bool:
-    """Tell whether the base64 at *start*, below a header that ends at *pos*, is a private key.
+def _read_on(text: str, pos: int, start: re.Match[str]) -> str:
+    """Return the base64 at *start*, below a marker that ends at *pos*, with that of the lines below.
 
-    Short lines are read together, which is safe only where no footer is missing a key.
-    A key is longer than that, so a line of another length is no part of it. What
-    seems to start within a line can be the public key in a request for a certificate.
-    Other text between the lines ends the reading: behind it can be a line of another key.
+    A line of another length ends the reading: it is the last one of a key or no part of it.
+    So does other text between the lines: behind it can be a line of another key.
     """
     data = start[1]
     if len(data) < _ENOUGH:
@@ -401,7 +415,56 @@ def _is_key_below(text: str, pos: int, start: re.Match[str], encrypted: bool) ->
                 data, end = data + line[1], line.end()
             if data != start[1]:
                 break
-    return _is_key(data, encrypted, _is_inside(text, start.start()))
+    return data
+
+
+def _is_key_below(text: str, pos: int, start: re.Match[str], encrypted: bool) -> bool:
+    """Tell whether the base64 at *start*, below a header that ends at *pos*, is a private key.
+
+    Short lines are read together, which is safe only where no footer is missing a key.
+    What seems to start within a line can be the public key in a request for a certificate.
+    """
+    return _is_key(_read_on(text, pos, start), encrypted, _is_inside(text, start.start()))
+
+
+def _is_public_below(text: str, pos: int, start: re.Match[str]) -> bool:
+    """Tell whether the short line at *start*, below a marker that ends at *pos*, is of a public file.
+
+    Its first line can be the same as that of a key. A footer below would then take all
+    with it, so read on, but ask for what no key has: a name below the algorithm, or an
+    algorithm of ``_NO_KEY``. The lines of two keys that are mixed show neither.
+    """
+    if len(start[1]) >= _ENOUGH:
+        return False
+    fields = _content(base64.b64decode(start[1][: len(start[1]) // 4 * 4]))
+    if fields[:4] not in _FIELDS or fields[3] != 0x30:
+        return False
+    data = _read_on(text, pos, start)
+    fields = _content(base64.b64decode(data[: len(data) // 4 * 4]))
+    if len(fields) < 5 or fields[4] >= 0x80:
+        return False
+    return fields[5:].startswith(_NO_KEY) or _NAME.match(fields, 5 + fields[4]) is not None
+
+
+def _named_only(text: str, starts: list[re.Match[str]]) -> set[int]:
+    """Return the places of those *starts* that show a part of ``_OPENSSH`` with the rest nowhere below.
+
+    That part is in every key of this format, so it is no secret, and a page about the
+    format can show it. The next line of a key has the rest.
+    """
+    alone: set[int] = set()
+    rests: dict[str, list[int]] = {}
+    for start in starts:
+        shown = start[1]
+        if len(shown) < len(_OPENSSH) and _OPENSSH.startswith(shown):
+            rest = _OPENSSH[len(shown) :]
+            if len(rest) < _SHORTEST:  # the length goes on, with a small number, on the same line
+                rest += rf"[A-H][A-Za-z0-9+/]{{{_SHORTEST - 1 - len(rest)}}}"
+            if shown not in rests:
+                rests[shown] = [found.start() for found in re.finditer(f"(?<!{shown}){rest}", text)]
+            if _next(rests[shown], start.end(1)) == sys.maxsize:
+                alone.add(start.start())
+    return alone
 
 
 def private_keys(text: str) -> Iterator[PrivateKey]:
@@ -417,10 +480,22 @@ def private_keys(text: str) -> Iterator[PrivateKey]:
     # The text is read once, not again below each header.
     ciphers = list(_CIPHER.finditer(text))
     candidates = list(_KEY_START.finditer(text))
+    alone = _named_only(text, candidates)
     keys = {
-        encrypted: [found for found in candidates if _is_key(found[1], encrypted, _is_inside(text, found.start()))]
+        encrypted: [
+            found
+            for found in candidates
+            if found.start() not in alone and _is_key(found[1], encrypted, _is_inside(text, found.start()))
+        ]
         for encrypted in (False, True)
     }
+    if any(marker[1] == "END" for marker in markers):
+        ends = [0, *(marker.end() for marker in markers)]
+        keys[False] = [
+            found
+            for found in keys[False]
+            if not _is_public_below(text, ends[bisect_left(ends, found.start() + 1) - 1], found)
+        ]
     own: dict[str | None, list[re.Match[str]]] = {}
     for marker in markers:
         own.setdefault(marker[2], []).append(marker)

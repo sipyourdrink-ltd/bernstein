@@ -20,13 +20,13 @@ import textwrap
 import time
 import uuid
 from typing import TYPE_CHECKING
+from unittest import mock
 
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa, x25519
 from cryptography.hazmat.primitives.serialization import (
-    BestAvailableEncryption,
     Encoding,
     NoEncryption,
     PrivateFormat,
@@ -454,6 +454,27 @@ def test_a_path_between_a_key_and_a_named_footer_stays(fields: bool) -> None:
     assert post_tool_enforcement.redact_tool_output(key + rest) == "[REDACTED]" + rest
 
 
+@pytest.mark.parametrize("first", ["Encryption" * 6 + "V2/a", "Encryption" * 6 + "+/Xa"])
+@pytest.mark.parametrize("rest", [1, 5])
+def test_the_first_line_of_an_encrypted_key_looks_like_words_above_a_named_header(first: str, rest: int) -> None:
+    rng = random.Random(_SEED)
+    body = [first, *(_rand(rng, _B64, 64 if rest > 1 else 44) for _ in range(rest))]
+    above = [_header("RSA "), "Proc-Type: 4,ENCRYPTED", f"DEK-Info: AES-256-CBC,{_rand(rng, _HEX, 32).upper()}", ""]
+    lines = [*above, first, f"error: no {_header('RSA ')} found", *body[1:], _header("RSA ", "END")]
+    for joint in ("\n", "\\n", " "):
+        assert post_tool_enforcement.redact_tool_output(joint.join([*lines, "done"])) == f"[REDACTED]{joint}done"
+
+
+@pytest.mark.parametrize("tail", ["EncryptionGuide9x/2Qz7+B", "EncryptionGuideBelow9x/2Qz7+"])
+def test_the_end_of_a_key_on_one_line_looks_like_words_below_a_named_footer(tail: str) -> None:
+    rng = random.Random(_SEED)
+    end = _header("", "END")
+    text = " ".join([_header(""), "MIIEvQIBADANBgkqhkiG9w0BAQEF", _rand(rng, _B64, 28), "expected", end, tail, end])
+    for out in (post_tool_enforcement.redact_tool_output(text + " done"), _compaction(text + " done").text):
+        assert tail not in out
+        assert out.endswith("] done")
+
+
 @pytest.mark.parametrize("footer", [False, True])
 def test_an_encrypted_key_whose_first_line_looks_like_words_is_removed(footer: bool) -> None:
     rng = random.Random(_SEED)
@@ -526,15 +547,55 @@ _LAYOUTS = [
 
 @functools.cache
 def _generated(name: str) -> str:
+    """Return a key that is the same in each run, as a few random ones look like words.
+
+    The data of an encrypted one is random, not a key, as nothing here decrypts it.
+    """
     kind, encoding, encrypted = _ENCODINGS[name]
-    encryption = BestAvailableEncryption(b"pass phrase") if encrypted else NoEncryption()
+    rng = random.Random(f"{_SEED} {name}")
+    if encrypted:
+        size = 1232 if kind == "rsa" else 144
+        if encoding is PrivateFormat.TraditionalOpenSSL:
+            lines = [
+                _header("RSA "),
+                "Proc-Type: 4,ENCRYPTED",
+                f"DEK-Info: AES-256-CBC,{rng.randbytes(16).hex().upper()}",
+            ]
+            lines += ["", *textwrap.wrap(base64.b64encode(rng.randbytes(size)).decode(), 64), _header("RSA ", "END")]
+            return "\n".join(lines)
+        # PBES2 with PBKDF2, HMAC-SHA-256 and AES-256-CBC, as OpenSSL writes it.
+        mac = _der(0x30, bytes.fromhex("06082a864886f70d02090500"))
+        kdf = _der(0x30, _der(4, rng.randbytes(8)) + bytes.fromhex("02020800") + mac)
+        cipher = _der(0x30, bytes.fromhex("060960864801650304012a") + _der(4, rng.randbytes(16)))
+        scheme = _der(0x30, _der(0x30, bytes.fromhex("06092a864886f70d01050c") + kdf) + cipher)
+        algorithm = _der(0x30, bytes.fromhex("06092a864886f70d01050d") + scheme)
+        data = base64.b64encode(_der(0x30, algorithm + _der(4, rng.randbytes(size)))).decode()
+        return "\n".join([_header("ENCRYPTED "), *textwrap.wrap(data, 64), _header("ENCRYPTED ", "END")])
     if kind == "rsa":
-        key = rsa.generate_private_key(65537, 2048)
+        key = _fixed_rsa_key()
     elif kind == "p256":
-        key = ec.generate_private_key(ec.SECP256R1())
+        key = ec.derive_private_key(int.from_bytes(rng.randbytes(31)), ec.SECP256R1())
     else:
-        key = ed25519.Ed25519PrivateKey.generate()
-    return key.private_bytes(Encoding.PEM, encoding, encryption).decode().strip()
+        key = ed25519.Ed25519PrivateKey.from_private_bytes(rng.randbytes(32))
+    with mock.patch("os.urandom", rng.randbytes):  # the check number of an OpenSSH key
+        return key.private_bytes(Encoding.PEM, encoding, NoEncryption()).decode().strip()
+
+
+def _prime(rng: random.Random, bits: int) -> int:
+    """Return a prime p of *bits* bits for an RSA key with the exponent 65537."""
+    while True:
+        number = rng.getrandbits(bits) | 3 << bits - 2 | 1
+        if number % 65537 != 1 and all(pow(base, number - 1, number) == 1 for base in (2, 3, 5, 7)):
+            return number
+
+
+@functools.cache
+def _fixed_rsa_key() -> rsa.RSAPrivateKey:
+    rng = random.Random(_SEED)
+    p, q = _prime(rng, 1024), _prime(rng, 1024)
+    d = pow(65537, -1, (p - 1) * (q - 1))
+    public = rsa.RSAPublicNumbers(65537, p * q)
+    return rsa.RSAPrivateNumbers(p, q, d, d % (p - 1), d % (q - 1), pow(q, -1, p), public).private_key()
 
 
 def _split(pem: str, width: int, *, wrapped: bool) -> tuple[list[str], list[str], str]:
@@ -592,11 +653,31 @@ def test_hook_redactor_removes_exactly_the_whole_lines_of_a_cut_off_key(name: st
 @pytest.mark.parametrize("width", [16, 20, 24, 36])
 @pytest.mark.parametrize("line", ["{}\n", "+{}\n", "\x1b[32m{}\x1b[0m\n"], ids=["plain", "diff", "colour"])
 def test_short_lines_of_a_cut_off_key_are_removed(name: str, width: int, line: str) -> None:
-    """One of them is not enough to know the key, and a word below it is no part of it."""
+    """One of them is not enough to know the key, and a word below it is no part of it.
+
+    What every OpenSSH key starts with is no part of a key when nothing else is there.
+    """
     above, data, _ = _split(_generated(name), width, wrapped=False)
     for count, below in itertools.product((1, 2), ("exit status 0", "Done", "SUCCESSFULLY", "+ next")):
         text, want = _shown(line, [*above, *[part for part in data if len(part) == width][:count]])
+        if credential_patterns._OPENSSH.startswith(data[0]) and count == 1 and width < 24:
+            want = text.replace(above[0], "[REDACTED]")
         assert post_tool_enforcement.redact_tool_output(text + below) == want + below
+
+
+@pytest.mark.parametrize("label", ["", "OPENSSH "])
+@pytest.mark.parametrize("size", range(12, 24))
+def test_the_name_of_the_openssh_format_between_a_named_header_and_footer_stays(label: str, size: int) -> None:
+    """The rest of the name is below it in a key, whatever stands between its lines."""
+    name = credential_patterns._OPENSSH[:size]
+    text = f"The format, {_header(label)}\n{name}\nЖди: e\u0301, עברית.\nExpected {_header(label, 'END')} here."
+    assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(label), "[REDACTED]")
+    assert label or _compaction(text).action == "allow"
+    above, data, footer = _split(_generated("ed25519-openssh"), size, wrapped=False)
+    lines = [above[0], *(line for part in data for line in (part, "worker 2 is ready")), footer]
+    for whole in (lines, [json.dumps({"id": f"{n * 7919:x}", "message": line}) for n, line in enumerate(lines)]):
+        out = post_tool_enforcement.redact_tool_output(f"{text}\n" + "\n".join(whole))
+        assert not [part for part in data[1:-1] if part in out]
 
 
 @pytest.mark.parametrize("name", _ENCODINGS)
@@ -992,9 +1073,9 @@ def test_a_bundle_below_a_named_private_key_header_stays(kind: str, signature: s
 
 @pytest.mark.parametrize("kind", ["certificates", "revocation list"])
 @pytest.mark.parametrize("signature", _SIGNATURES)
-def test_a_bundle_in_long_lines_between_a_named_header_and_footer_stays(kind: str, signature: str) -> None:
-    """Each line is read alone here, so in shorter ones the start of a file inside can look like a key."""
-    width = credential_patterns._ENOUGH
+@pytest.mark.parametrize("width", [12, 16, 20, 24, 28, 32, 48, 64, 76, credential_patterns._ENOUGH])
+def test_a_bundle_between_a_named_header_and_footer_stays(kind: str, signature: str, width: int) -> None:
+    """The line where a file inside starts can look like a key, but the lines below it do not."""
     for serial, pad in itertools.product((0, 1), range(1, width * 3 // 4 + 1)):
         pem = _bundle(kind, signature, serial, pad)
         _, data, footer = _split(pem, width, wrapped=False)
