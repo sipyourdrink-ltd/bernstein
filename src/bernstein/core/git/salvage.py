@@ -34,12 +34,9 @@ import logging
 import shutil
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 from bernstein.core.git.git_basic import run_git
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -354,6 +351,47 @@ def _try_salvage_branch(
         logger.info("salvage step 4/4 ok (pushed %s to origin): session=%s", branch, session_id)
 
     return branch, pushed, errors
+
+
+def registered_worktrees(repo_root: Path) -> set[Path] | None:
+    """Return the real paths git lists as worktrees of *repo_root*.
+
+    ``None`` when git could not answer, which is not the same as "none".
+    """
+    result = run_git(["worktree", "list", "--porcelain"], repo_root, timeout=10)
+    if not result.ok:
+        logger.warning("git could not list the worktrees of %s: %s", repo_root, result.stderr.strip())
+        return None
+    # Git prints real paths with forward slashes, whatever link leads to the checkout.
+    return {
+        Path(line.removeprefix("worktree ")).resolve()
+        for line in result.stdout.splitlines()
+        if line.startswith("worktree ")
+    }
+
+
+def holds_unregistered_work(path: Path, registered: set[Path]) -> bool:
+    """Return True when *path* is not a worktree git lists and is not just our leftovers.
+
+    Salvage needs a registered worktree, so whatever else is in such a directory
+    would be lost for good. Only ``.sdd/`` and the ``.git`` pointer file of a
+    former worktree are known to be ours. A link counts as work: its target is
+    somewhere we never created. So does anything that cannot be read.
+    """
+    if path.is_symlink():
+        return True
+    try:
+        if path.resolve() in registered:
+            return False
+        for child in path.iterdir():
+            if child.is_symlink():
+                return True
+            ours = (child.name == ".sdd" and child.is_dir()) or (child.name == ".git" and child.is_file())
+            if not ours:
+                return True
+    except OSError:
+        return True
+    return False
 
 
 def preserve_runner_logs(repo_root: Path, worktree_path: Path, session_id: str) -> Path | None:

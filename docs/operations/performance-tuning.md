@@ -269,7 +269,10 @@ for work you want to keep before either cleanup command; preservation is
 best-effort.
 
 Git hygiene at startup, shutdown, and explicit cleanup leaves the
-repository-wide stash stack intact, including across linked worktrees.
+repository-wide stash stack intact, including across linked worktrees. It also
+keeps local edits in files marked `skip-worktree`, and directories under
+`.sdd/worktrees` that git no longer lists if they hold files. The log names each
+kept directory. Delete it yourself once you have moved out what you need.
 
 ```bash
 bernstein cleanup            # removes inactive worktrees and their branches

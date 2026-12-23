@@ -303,23 +303,21 @@ class TestRecoverFromWALRetriesOrphans:
 
 
 def _make_git_worktree(path: Path, *, dirty: bool = True) -> None:
-    """Initialise a git repo at *path* and optionally leave a dirty file.
+    """Add a linked worktree at *path* and optionally leave a dirty file.
 
-    Checked out on ``agent/<dir-name>``, the branch naming
-    :meth:`WorktreeManager.create` uses for every real worktree
-    (``core/git/worktree.py``), so this fixture matches what the salvage
-    branch guard (``_AGENT_BRANCH_PREFIX`` in ``core/git/salvage.py``) sees
-    for an actual stale worktree instead of the ``git init`` default branch.
+    ``path`` is ``<repo>/.sdd/worktrees/<session>``, on ``agent/<session>``,
+    which is what :meth:`WorktreeManager.create` makes. A repository of its own
+    in that place would not do: cleanup leaves what git does not list alone.
     """
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=path, check=True)
-    subprocess.run(["git", "config", "user.name", "test"], cwd=path, check=True)
-    # Need at least one commit so porcelain makes sense
-    (path / ".gitkeep").write_text("")
-    subprocess.run(["git", "add", ".gitkeep"], cwd=path, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=path, check=True)
-    subprocess.run(["git", "checkout", "-q", "-b", f"agent/{path.name}"], cwd=path, check=True)
+    repo = path.parents[2]
+    if not (repo / ".git").exists():
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "test"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "init"], cwd=repo, check=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "worktree", "add", "-q", "-b", f"agent/{path.name}", str(path)], cwd=repo, check=True)
     if dirty:
         (path / "wip.txt").write_text("unsaved work")
 
@@ -365,12 +363,9 @@ class TestPreservePriorWorktrees:
         assert len(matches) == 1
         salvaged = matches[0]
         # The untracked wip.txt must have been captured (as untracked.json).
-        # ``git worktree remove`` itself may fail in this synthetic test fixture
-        # (the repo is a standalone init, not a linked worktree of a parent
-        # repo) -- that's unrelated to the preservation guarantee, so we only
-        # assert on the salvage artefacts that do reach the filesystem.
         assert (salvaged / "untracked.json").exists()
         assert (salvaged / "diff.patch").exists()
+        assert not worktree.exists()
 
     def test_clean_worktree_is_not_salvaged(self, tmp_path: Path) -> None:
         """A clean worktree leaves no salvage trail."""

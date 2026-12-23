@@ -1,8 +1,9 @@
 """Unit tests for skip-worktree CLAUDE.md hygiene on startup/crash (#4394).
 
 When an agent run is killed mid-flight, the skip-worktree bit and task-specific
-CLAUDE.md survive reset --hard and clean -fd. Pre-startup hygiene sweeps
-git ls-files -v to clear skip-worktree flags and restore files to HEAD.
+CLAUDE.md survive reset --hard and clean -fd. Pre-startup hygiene recognises the
+file by its header, clears the bit and restores HEAD. Other files with the bit
+are the user's: see tests/unit/test_hygiene_keeps_human_work.py.
 """
 
 from __future__ import annotations
@@ -81,27 +82,3 @@ def test_restore_claude_md_helper(tmp_path: Path) -> None:
 
     content = claude_md.read_text(encoding="utf-8")
     assert content == "# Project Documentation\nReal developer guidelines."
-
-
-def test_hygiene_clears_generic_skip_worktree_file(tmp_path: Path) -> None:
-    """Hygiene sweeps and restores any tracked file with skip-worktree set."""
-    _init_git_repo(tmp_path)
-
-    extra_file = tmp_path / "config.txt"
-    extra_file.write_text("production_value", encoding="utf-8")
-    subprocess.run(["git", "add", "config.txt"], cwd=tmp_path, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "Add config"], cwd=tmp_path, check=True, capture_output=True)
-
-    # Overwrite and mark skip-worktree
-    extra_file.write_text("tampered_value", encoding="utf-8")
-    subprocess.run(
-        ["git", "update-index", "--skip-worktree", "config.txt"], cwd=tmp_path, check=True, capture_output=True
-    )
-
-    run_hygiene(tmp_path)
-
-    res = subprocess.run(
-        ["git", "ls-files", "-v", "config.txt"], cwd=tmp_path, capture_output=True, text=True, check=True
-    )
-    assert res.stdout.strip().startswith("H")
-    assert extra_file.read_text(encoding="utf-8") == "production_value"

@@ -26,7 +26,7 @@ def test_clean_stale_worktrees_removes_only_untracked_dirs(tmp_path: Path) -> No
     stale.mkdir(parents=True)
 
     with patch(
-        "bernstein.core.git_hygiene.run_git",
+        "bernstein.core.git.salvage.run_git",
         return_value=GitResult(0, f"worktree {tracked}\n", ""),
     ):
         cleaned = _clean_stale_worktrees(tmp_path)

@@ -30,7 +30,13 @@ from typing import TYPE_CHECKING
 from bernstein.core.git.git_basic import run_git
 from bernstein.core.git.git_ops import branch_delete, worktree_add, worktree_list, worktree_remove
 from bernstein.core.git.git_pr import _MERGE_DENY_EXACT, _MERGE_DENY_PREFIXES
-from bernstein.core.git.salvage import SalvageResult, preserve_runner_logs, salvage_worktree
+from bernstein.core.git.salvage import (
+    SalvageResult,
+    holds_unregistered_work,
+    preserve_runner_logs,
+    registered_worktrees,
+    salvage_worktree,
+)
 from bernstein.core.git.worktree_isolation import validate_worktree_isolation
 from bernstein.core.persistence.file_locks import cross_process_lock
 from bernstein.core.platform_compat import IS_WINDOWS, process_alive, robust_rmtree
@@ -1555,6 +1561,13 @@ class WorktreeManager:
     def _cleanup_if_stale_locked(self, session_id: str) -> bool:
         if self._is_session_live(session_id):
             logger.debug("Keeping live worktree %s during stale cleanup", session_id)
+            return False
+
+        # Git resolves a command in a directory it does not list to the checkout
+        # around it, so salvage would look at the wrong files here.
+        worktree_path = self._base_dir / session_id
+        if holds_unregistered_work(worktree_path, registered_worktrees(self.repo_root) or set()):
+            logger.warning("Keeping %s: git does not list it as a worktree and it holds files", worktree_path)
             return False
 
         # Preserve unmerged commits to the graveyard before we nuke
