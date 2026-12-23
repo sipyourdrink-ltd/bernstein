@@ -171,6 +171,7 @@ def test_salvage_logs_each_branch_step(
 
     branch = f"salvage/{session_id}"
     should_push = options.get("push", True)
+    assert commands.pop(0) == ["ls-files", "-v", "-z"]  # Looks for edits ``git status`` does not show.
     assert [cmd[0] for cmd in commands[:4]] == ["status", "diff", "rev-parse", "add"]
     assert "commit" in commands[4]
     assert commands[5] == ["branch", "-M", branch]

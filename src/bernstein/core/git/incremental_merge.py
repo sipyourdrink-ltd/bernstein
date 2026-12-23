@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Any
 from bernstein.core.git.git_basic import run_git
 from bernstein.core.git.read_set_admission import ReadSetAdmissionRefused, check_read_set_changed
 from bernstein.core.git.read_set_receipt import refuse_read_set
+from bernstein.core.git.salvage import hidden_edits
 from bernstein.core.quality.run_config_gate import check_paths
 
 if TYPE_CHECKING:
@@ -290,8 +291,13 @@ def _dirty_target_files(workdir: Path, files: list[str]) -> list[str]:
             result.stderr.strip(),
         )
         return files.copy()
-    dirty: list[str] = []
     requested = set(files)
+    # ``git checkout`` also overwrites changes that ``git status`` does not show.
+    hidden = hidden_edits(workdir)
+    if hidden is None:
+        logger.warning("Cannot tell which files of %s are changed; refusing incremental merge", workdir)
+        return files.copy()
+    dirty = [name for name in hidden if name in requested]
     for line in result.stdout.splitlines():
         # Porcelain v1 format: "XY <path>" where XY are two status codes and the
         # path starts at column 3.  Untracked entries ("??") are not a conflict

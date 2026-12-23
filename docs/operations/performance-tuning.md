@@ -270,9 +270,16 @@ best-effort.
 
 Git hygiene at startup, shutdown, and explicit cleanup leaves the
 repository-wide stash stack intact, including across linked worktrees. It also
-keeps local edits in files marked `skip-worktree`, and directories under
-`.sdd/worktrees` that git no longer lists if they hold files. The log names each
-kept directory. Delete it yourself once you have moved out what you need.
+leaves alone local edits in tracked files marked `skip-worktree`. A `CLAUDE.md`
+that a killed run left in the checkout is replaced with the committed one, unless
+it was edited after Bernstein wrote it.
+
+A directory under `.sdd/worktrees` that git no longer lists is removed only when
+everything in it is named after its session. Otherwise it stays, and the log names
+it. Delete it yourself once you have moved out what you need. A worktree with
+uncommitted changes, including changes hidden by `skip-worktree` or
+`assume-unchanged`, is saved to a `salvage/<session>` branch or to
+`.sdd/runtime/salvage/` before removal. If neither works, the worktree stays.
 
 ```bash
 bernstein cleanup            # removes inactive worktrees and their branches

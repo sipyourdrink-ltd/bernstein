@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from bernstein.core.git.salvage import preserve_runner_logs
+from bernstein.core.git.salvage import hidden_edits, preserve_runner_logs, registered_worktrees
 
 logger = logging.getLogger(__name__)
 
@@ -597,9 +597,8 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
 
     Args:
         path: Absolute path to the candidate worktree directory.
-        repo_root: Repository root (unused by the probe today; kept so the
-            signature can grow a per-repo integration-branch lookup without
-            churning every call site).
+        repo_root: Repository root. A directory it does not list as a worktree
+            is a separate repository, and its commits exist nowhere else.
         integration_branch: Branch HEAD must be contained in to count as
             merged. Defaults to :data:`DEFAULT_INTEGRATION_BRANCH`.
 
@@ -608,8 +607,7 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
         commits (or could not be probed safely); ``False`` only when both
         probes proved the worktree clean and fully integrated.
     """
-    del repo_root  # reserved for a future per-repo integration-branch lookup
-    if not _is_own_worktree_root(path):
+    if not _is_own_worktree_root(path) or path.resolve() not in (registered_worktrees(repo_root) or set()):
         # Cannot trust git output here without leaking the enclosing repo's
         # state; preserve rather than risk a wrong reap.
         return True
@@ -617,6 +615,9 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
     dirty = _git_is_dirty(path)
     if dirty is None or dirty:
         # ``None`` (undecidable) is treated as dirty: preserve on doubt.
+        return True
+    if hidden_edits(path) != []:
+        # Same rule for changes that ``git status`` does not show.
         return True
 
     unmerged = _git_has_unmerged_commits(path, integration_branch)

@@ -32,6 +32,12 @@ def _fail(stderr: str = "error") -> GitResult:
     return GitResult(returncode=1, stdout="", stderr=stderr)
 
 
+@pytest.fixture(autouse=True)
+def _no_hidden_edits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``tmp_path`` is no repository here; test_hygiene_keeps_human_work.py covers hidden edits in a real one."""
+    monkeypatch.setattr("bernstein.core.git.incremental_merge.hidden_edits", lambda _workdir: [])
+
+
 # ---------------------------------------------------------------------------
 # State persistence
 # ---------------------------------------------------------------------------

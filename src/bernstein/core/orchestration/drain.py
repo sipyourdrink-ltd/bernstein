@@ -627,15 +627,30 @@ class DrainCoordinator:
         and uncommitted work inside. As with branches (#4677), work that
         cannot be saved is not deleted.
         """
-        from bernstein.core.git.salvage import preserve_runner_logs, salvage_worktree
+        from bernstein.core.git.salvage import (
+            hidden_edits,
+            holds_unregistered_work,
+            preserve_runner_logs,
+            registered_worktrees,
+            salvage_worktree,
+        )
 
         try:
             preserve_runner_logs(self._workdir, entry, entry.name)
-            if not (entry / ".git").exists():
-                # Not a worktree: git would answer for the checkout around it.
-                return True
+            registered = registered_worktrees(self._workdir)
+            if registered is None or entry.is_symlink() or entry.resolve() not in registered:
+                # Git would answer for another repository here, so only the files themselves can tell.
+                if not holds_unregistered_work(entry, registered or set()):
+                    return True
+                logger.warning("Not removing %s: git does not list it as a worktree and it holds files", entry)
+                return False
+            hidden = hidden_edits(entry)
             status = _run_git(["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"], cwd=entry)
             changed = [item[3:] for item in status.stdout.split("\0") if item]
+            if hidden is None:
+                logger.warning("Not removing %s: git cannot tell which of its files are changed", entry)
+                return False
+            changed += hidden
             if status.returncode == 0 and not changed:
                 return True
             branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=entry).stdout.strip()
@@ -1021,19 +1036,18 @@ class DrainCoordinator:
         if not runtime_dir.exists():
             return
 
-        # Remove agents.json.
-        agents_file = runtime_dir / "agents.json"
-        agents_file.unlink(missing_ok=True)
+        from bernstein.core.git.git_hygiene import tracked_runtime_files
 
-        # Remove signals directory.
+        tracked = tracked_runtime_files(self._workdir)
+        if tracked is None:
+            return
+
         signals_dir = runtime_dir / "signals"
-        if signals_dir.exists():
+        if signals_dir.exists() and not any(path.is_relative_to(signals_dir) for path in tracked):
             shutil.rmtree(signals_dir, ignore_errors=True)
 
-        # Remove PID files.
-        for pid_file in runtime_dir.glob("*.pid"):
-            pid_file.unlink(missing_ok=True)
-
-        # Remove other shutdown coordination artifacts from the finished run.
-        (runtime_dir / "draining").unlink(missing_ok=True)
-        (runtime_dir / "supervisor_state.json").unlink(missing_ok=True)
+        # agents.json, PID files and the shutdown coordination files of the finished run.
+        names = ("agents.json", "draining", "supervisor_state.json")
+        for stale in [*runtime_dir.glob("*.pid"), *(runtime_dir / name for name in names)]:
+            if stale not in tracked:
+                stale.unlink(missing_ok=True)

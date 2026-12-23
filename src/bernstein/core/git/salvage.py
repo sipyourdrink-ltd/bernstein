@@ -31,12 +31,15 @@ import filecmp
 import glob
 import json
 import logging
+import os
 import shutil
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from bernstein.core.git.git_basic import run_git
+from bernstein.core.git.worktree_claude_md import claude_md_origin
 
 logger = logging.getLogger(__name__)
 
@@ -358,14 +361,19 @@ def registered_worktrees(repo_root: Path) -> set[Path] | None:
 
     ``None`` when git could not answer, which is not the same as "none".
     """
-    result = run_git(["worktree", "list", "--porcelain"], repo_root, timeout=10)
+    # A path may contain a newline, so ask for NUL-ended records. Git before 2.36 has no ``-z``.
+    separator = "\0"
+    result = run_git(["worktree", "list", "--porcelain", "-z"], repo_root, timeout=10)
+    if not result.ok:
+        separator = "\n"
+        result = run_git(["worktree", "list", "--porcelain"], repo_root, timeout=10)
     if not result.ok:
         logger.warning("git could not list the worktrees of %s: %s", repo_root, result.stderr.strip())
         return None
     # Git prints real paths with forward slashes, whatever link leads to the checkout.
     return {
         Path(line.removeprefix("worktree ")).resolve()
-        for line in result.stdout.splitlines()
+        for line in result.stdout.split(separator)
         if line.startswith("worktree ")
     }
 
@@ -374,9 +382,10 @@ def holds_unregistered_work(path: Path, registered: set[Path]) -> bool:
     """Return True when *path* is not a worktree git lists and is not just our leftovers.
 
     Salvage needs a registered worktree, so whatever else is in such a directory
-    would be lost for good. Only ``.sdd/`` and the ``.git`` pointer file of a
-    former worktree are known to be ours. A link counts as work: its target is
-    somewhere we never created. So does anything that cannot be read.
+    would be lost for good. Known to be ours are the ``.git`` pointer file of a
+    former worktree and, under ``.sdd/runtime`` and ``.sdd/logs``, what is named
+    after the session. A link counts as work: its target is somewhere we never
+    created. So does anything that cannot be read.
     """
     if path.is_symlink():
         return True
@@ -386,12 +395,93 @@ def holds_unregistered_work(path: Path, registered: set[Path]) -> bool:
         for child in path.iterdir():
             if child.is_symlink():
                 return True
-            ours = (child.name == ".sdd" and child.is_dir()) or (child.name == ".git" and child.is_file())
-            if not ours:
+            if child.name == ".git" and child.is_file():
+                if not child.read_text(encoding="utf-8", errors="replace").startswith("gitdir:"):
+                    return True
+            elif not (child.name == ".sdd" and child.is_dir()) or _holds_foreign_state(child, path.name):
                 return True
     except OSError:
         return True
     return False
+
+
+def _holds_foreign_state(sdd: Path, session_id: str) -> bool:
+    """Return True when *sdd* holds a file that is not named after *session_id*."""
+
+    def _raise(exc: OSError) -> None:
+        raise exc
+
+    for root, dirs, files in os.walk(sdd, onerror=_raise):
+        here = Path(root)
+        if any((here / name).is_symlink() for name in dirs):
+            return True
+        for name in files:
+            parts = (here / name).relative_to(sdd).parts
+            named_after_session = any(
+                part == session_id
+                or part.startswith(f"{session_id}.")
+                or (part.startswith(session_id) and part.endswith(".log"))
+                for part in parts[1:]
+            )
+            if (here / name).is_symlink() or parts[0] not in {"runtime", "logs"} or not named_after_session:
+                return True
+    return False
+
+
+def hidden_edits(checkout: Path) -> list[str] | None:
+    """Return tracked files whose changes ``git status`` does not show in *checkout*.
+
+    A file with the skip-worktree or assume-unchanged bit looks clean whatever
+    it contains. The comparison runs on a copy of the index without the bits, so
+    *checkout* stays as it is. Files a sparse checkout leaves out are not
+    edits, and neither is the ``CLAUDE.md`` we generated ourselves.
+
+    Returns:
+        Paths relative to *checkout*, or ``None`` when git could not answer.
+    """
+    listing = run_git(["ls-files", "-v", "-z"], checkout, timeout=_SALVAGE_TIMEOUT_S)
+    if not listing.ok:
+        return None
+    flagged = [item[2:] for item in listing.stdout.split("\0") if item and (item[0] == "S" or item[0].islower())]
+    if any("\ufffd" in name for name in flagged):
+        return None  # The name did not survive decoding, so the file cannot be checked.
+    present = [name for name in flagged if os.path.lexists(checkout / name)]
+    if "CLAUDE.md" in present and claude_md_origin(checkout / "CLAUDE.md") == "generated":
+        present.remove("CLAUDE.md")
+    if not present:
+        return []
+    index = run_git(["rev-parse", "--path-format=absolute", "--git-path", "index"], checkout, timeout=10)
+    if not index.ok:
+        return None
+    with tempfile.TemporaryDirectory(prefix="bernstein-index-") as tmp:
+        copy = Path(tmp) / "index"
+        try:
+            shutil.copyfile(index.stdout.rstrip("\n"), copy)
+        except OSError as exc:
+            logger.warning("Could not read the index of %s: %s", checkout, exc)
+            return None
+        env = os.environ | {"GIT_INDEX_FILE": str(copy)}
+        if not _clear_hiding_bits(checkout, present, env=env):
+            return None
+        diff = run_git(["diff", "--name-only", "-z", "--no-ext-diff"], checkout, timeout=_SALVAGE_TIMEOUT_S, env=env)
+    if not diff.ok:
+        return None
+    changed = set(diff.stdout.split("\0"))
+    return [name for name in present if name in changed]
+
+
+def _clear_hiding_bits(checkout: Path, names: list[str], *, env: dict[str, str] | None = None) -> bool:
+    """Make git look at *names* again. Git takes one kind of bit per call."""
+    return all(
+        run_git(
+            ["update-index", flag, "-z", "--stdin"],
+            checkout,
+            timeout=_SALVAGE_TIMEOUT_S,
+            input_data="".join(f"{name}\0" for name in names),
+            env=env,
+        ).ok
+        for flag in ("--no-skip-worktree", "--no-assume-unchanged")
+    )
 
 
 def preserve_runner_logs(repo_root: Path, worktree_path: Path, session_id: str) -> Path | None:
@@ -477,6 +567,11 @@ def salvage_worktree(
     # Quick status probe - if the worktree is clean we exit immediately with no
     # side effects.  This is the common case for successful agent runs.
     try:
+        # The worktree is about to go, so let the steps below see hidden edits too.
+        hidden = hidden_edits(worktree_path)
+        if hidden is None or (hidden and not _clear_hiding_bits(worktree_path, hidden)):
+            logger.error("salvage: cannot tell which files of %s are changed", worktree_path)
+            return SalvageResult(salvaged=False, had_changes=True, errors=["hidden edits could not be read"])
         has_changes, untracked = _collect_status(worktree_path)
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("salvage: status probe failed for %s: %s", session_id, exc)

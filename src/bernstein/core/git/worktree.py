@@ -1392,6 +1392,14 @@ class WorktreeManager:
         worktree_path = self._base_dir / session_id
         branch_name = f"agent/{session_id}"
 
+        # Git resolves a command in a directory it does not list to the checkout
+        # around it, so salvage would look at the wrong files here.
+        if os.path.lexists(worktree_path) and holds_unregistered_work(
+            worktree_path, registered_worktrees(self.repo_root) or set()
+        ):
+            logger.warning("Keeping %s: git does not list it as a worktree and it holds files", worktree_path)
+            return
+
         # 0. Keep the runner logs and salvage uncommitted work BEFORE anything
         #    destructive happens. The logs are copied here, not only by the
         #    callers, so that no path to cleanup can forget them.
@@ -1417,6 +1425,10 @@ class WorktreeManager:
                     session_id,
                     exc,
                 )
+            else:
+                if self._last_salvage.had_changes and not self._last_salvage.salvaged:
+                    logger.warning("Keeping %s: its uncommitted work is not saved anywhere else", worktree_path)
+                    return
 
         # 1. Remove the worktree (--force handles dirty state)
         try:
@@ -1563,8 +1575,6 @@ class WorktreeManager:
             logger.debug("Keeping live worktree %s during stale cleanup", session_id)
             return False
 
-        # Git resolves a command in a directory it does not list to the checkout
-        # around it, so salvage would look at the wrong files here.
         worktree_path = self._base_dir / session_id
         if holds_unregistered_work(worktree_path, registered_worktrees(self.repo_root) or set()):
             logger.warning("Keeping %s: git does not list it as a worktree and it holds files", worktree_path)
@@ -1603,7 +1613,7 @@ class WorktreeManager:
         logger.info("Cleaning stale worktree: %s", session_id)
         self._last_salvage = None
         self._cleanup_locked(session_id)
-        return True
+        return not worktree_path.exists()
 
     def _is_session_live(self, session_id: str) -> bool:
         """Return True if the session still has a live process or lock."""

@@ -17,7 +17,12 @@ import shutil
 import subprocess
 from typing import TYPE_CHECKING
 
-from bernstein.core.git.salvage import preserve_runner_logs
+from bernstein.core.git.salvage import (
+    holds_unregistered_work,
+    preserve_runner_logs,
+    registered_worktrees,
+    salvage_worktree,
+)
 
 if TYPE_CHECKING:
     import threading
@@ -144,10 +149,19 @@ def cleanup_worktree(
             import shutil
 
             preserve_runner_logs(worktree_root, worktree_path, session_id)
-            try:
-                shutil.rmtree(worktree_path)
-            except OSError as exc:
-                logger.warning("Manual worktree removal failed for %s: %s", session_id, exc)
+            registered = registered_worktrees(worktree_root) or set()
+            if worktree_path.resolve() in registered:
+                saved = salvage_worktree(worktree_root, worktree_path, session_id, push=False)
+                unsaved = saved.had_changes and not saved.salvaged
+            else:
+                unsaved = holds_unregistered_work(worktree_path, registered)
+            if unsaved:
+                logger.warning("Keeping %s: it holds files that are not saved anywhere else", worktree_path)
+            else:
+                try:
+                    shutil.rmtree(worktree_path)
+                except OSError as exc:
+                    logger.warning("Manual worktree removal failed for %s: %s", session_id, exc)
     worktree_paths.pop(session_id, None)
     worktree_roots.pop(session_id, None)
     logger.info("Cleaned up worktree for dead agent %s", session_id)
