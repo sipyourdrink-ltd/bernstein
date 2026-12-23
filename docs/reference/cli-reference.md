@@ -112,6 +112,7 @@ The full flag list is large (see `bernstein run --help` and `cli/run_bootstrap.p
 | `PLAN_FILE` | none | A YAML plan to execute. Optional. |
 | `--budget USD` | 0.0 | Cost cap. 0 = unlimited. |
 | `--max-cost-usd N` | unset | Hard cap on cumulative routed model spend; aborts the run when crossed. Sets `BERNSTEIN_MAX_COST_USD`. |
+| `--hard-budget USD` | unset | Kill switch: at this spend no new agent starts and live agents are shut down. Works without `--budget`. Sets `BERNSTEIN_HARD_BUDGET_USD`. |
 | `--cli` | auto | Force agent: any registered adapter name (see `bernstein adapters list`) or `auto`. |
 | `--model` | none | Force a specific model. |
 | `--auto-approve` | off | Skip the interactive plan-approval gate. |
@@ -867,6 +868,7 @@ Exit codes: `0` detected (or named with `--agent`), `2` usage error, `3` run wit
 |---|---|---|
 | `--server URL` | required | Central Bernstein task server URL (e.g. `http://central:8052`). |
 | `--token TOKEN` | none | Bearer token for cluster auth. |
+| `--withhold-agent-token` | off | Remove `BERNSTEIN_AUTH_TOKEN` and `BERNSTEIN_CLUSTER_AUTH_SECRET` from the environment of spawned agents, and fail a task whose agent exits 0 without work on its branch. Agents still get a task-scoped token (and `BERNSTEIN_HOOK_SECRET`, Cloudflare Access headers), so this is not isolation. See [cluster mode](../operations/cluster-mode.md). |
 | `--name NAME` | hostname | Worker node name. |
 | `--slots N` | 6 | Max concurrent agents on this worker. |
 | `--roles LIST` | `backend,qa,security,frontend` | Comma-separated roles this worker accepts. |

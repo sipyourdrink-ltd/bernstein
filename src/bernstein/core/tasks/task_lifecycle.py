@@ -2819,10 +2819,13 @@ def claim_and_spawn_batches(
         # Pre-flight: auto-decompose large tasks before claiming.
         # Creates a lightweight manager task that breaks the large task into
         # 3-5 atomic subtasks; the original stays open until subtasks complete.
-        # Respects auto_decompose config - disabled by default.
+        # Respects auto_decompose config - disabled by default. A task that
+        # resumes a preserved worktree continues work already on its branch,
+        # which splitting it would abandon.
         if (
             getattr(orch._config, "auto_decompose", False)
             and len(batch) == 1
+            and batch[0].id not in orch._preserved_worktrees
             and should_auto_decompose(
                 batch[0],
                 orch._decomposed_task_ids,
@@ -3494,6 +3497,15 @@ _GATE_REPAIR_INSTRUCTION = (
     "Make the existing tests and lint pass. Do not rewrite the feature. Keep the diff as small as possible."
 )
 
+#: Stands between the task's own description and the gate output. The repair
+#: normally resumes the finished branch, but a later attempt of the same task
+#: (or an orchestrator restart, which clears old worktrees) starts from main.
+_GATE_REPAIR_CONTEXT = (
+    "## The previous attempt failed the merge gate\n"
+    "An agent already finished the task above. Continue from its work on this branch. "
+    "If the branch does not contain that work, do the task first."
+)
+
 #: How much of the real gate output the repair goal keeps. The tail is what
 #: a human would scroll to first -- the actual assertion/error, not the
 #: framework preamble above it.
@@ -3546,12 +3558,19 @@ def _maybe_schedule_gate_repair(
     branch before the caller falls through to the existing fail/quarantine
     path (issue #4463).
 
-    Creates exactly one new task whose description is
+    Creates exactly one new task whose description ends with
     :func:`_build_gate_repair_goal` and whose metadata is pre-seeded with
     ``gate_repair_attempted=True`` -- so if *that* task's own quality gate
     also fails, this function sees the flag already set and declines a
     second repair, falling through to the caller's normal reopen/permanent-
-    fail handling exactly as it runs today. The failing worktree is
+    fail handling exactly as it runs today.
+
+    The repair is the next retry of *task*, not a task beside it. It carries
+    the same fields and lineage a retry does, so the retry pass leaves the
+    failed original alone (:func:`note_queued_retries`), the retry budget
+    keeps counting, a success releases the tasks that depend on the
+    original, and an attempt that has to start from main still knows the
+    whole task. The failing worktree is
     preserved (``orch._preserved_worktrees``) so the repair task's next
     claim resumes it via ``spawn_for_resume`` instead of starting a fresh
     branch from main.
@@ -3576,16 +3595,37 @@ def _maybe_schedule_gate_repair(
         logger.warning("gate_repair: task=%s action=skip reason=no_server_url", task.id)
         return None
 
-    goal = _build_gate_repair_goal(qg_result)
     body: dict[str, Any] = {
-        "title": f"[GATE-REPAIR] {task.title[:80]}",
-        "description": goal,
+        # Unchanged, as on every retry: quarantine and the duplicate-agent
+        # check compare titles.
+        "title": task.title,
+        "description": f"{task.description}\n\n{_GATE_REPAIR_CONTEXT}\n\n{_build_gate_repair_goal(qg_result)}",
         "role": task.role,
         "priority": max(1, task.priority - 1),
-        "scope": "small",
-        "complexity": "medium",
+        "scope": task.scope.value,
+        "dispatch_tier": task.dispatch_tier.value,
+        "complexity": task.complexity.value,
+        "estimated_minutes": task.estimated_minutes,
+        "task_type": task.task_type.value,
+        "model": task.model,
+        "effort": task.effort,
+        "deadline": task.deadline,
+        "retry_count": task.retry_count + 1,
+        "max_retries": task.max_retries,
+        "retry_delay_s": task.retry_delay_s,
+        "max_output_tokens": task.max_output_tokens,
+        "max_turns": task.max_turns,
+        "meta_messages": list(task.meta_messages),
+        "depends_on": task.depends_on,
         "owned_files": task.owned_files,
-        "metadata": {"gate_repair_of": task.id, "gate_repair_attempted": True},
+        "completion_signals": [{"type": s.type, "value": s.value} for s in task.completion_signals],
+        "metadata": {
+            **task.metadata,
+            "original_task_id": _lineage_id(task),
+            "retry_of": task.id,
+            "gate_repair_of": task.id,
+            "gate_repair_attempted": True,
+        },
     }
     try:
         resp = orch._client.post(f"{server_url}/tasks", json=body)

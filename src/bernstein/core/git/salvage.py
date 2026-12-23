@@ -16,6 +16,9 @@ state into a durable location *before* the worktree is removed:
    ``.sdd/runtime/salvage/<session-id>-<timestamp>/`` whether the branch
    push succeeds, fails or is disabled.
 
+``.sdd/`` is ignored by git, so neither step sees the runner log an agent
+leaves in its worktree. :func:`preserve_runner_logs` copies that separately.
+
 The functions here are intentionally best-effort: any exception raised by
 a salvage step is logged and swallowed so that cleanup itself never fails
 because of a salvage failure - we'd rather lose the salvage than block the
@@ -24,8 +27,11 @@ orchestrator.
 
 from __future__ import annotations
 
+import filecmp
+import glob
 import json
 import logging
+import shutil
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -38,6 +44,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _SALVAGE_DIR_REL = ".sdd/runtime/salvage"
+_AGENT_LOGS_DIR_REL = ".sdd/runtime/agent_logs"
 _SALVAGE_BRANCH_PREFIX = "salvage/"
 # Worktree branches are named ``agent/<session-id>`` (core/git/worktree.py:1066).
 _AGENT_BRANCH_PREFIX = "agent/"
@@ -347,6 +354,53 @@ def _try_salvage_branch(
         logger.info("salvage step 4/4 ok (pushed %s to origin): session=%s", branch, session_id)
 
     return branch, pushed, errors
+
+
+def preserve_runner_logs(repo_root: Path, worktree_path: Path, session_id: str) -> Path | None:
+    """Copy a session's runner logs out of *worktree_path* before it is removed.
+
+    Local adapters write ``<session-id>*.log`` and ``<session-id>.manifest.json``
+    to ``.sdd/runtime/`` inside the worktree; containers and the runtime bridge
+    write ``<session-id>.log`` to ``.sdd/logs/``. Both names can exist at once,
+    so the second kind is kept in a ``logs/`` subdirectory.
+
+    Calling this again picks up what was written since the previous copy.
+
+    Args:
+        repo_root: Repository root that receives the copies.
+        worktree_path: Worktree about to be removed.
+        session_id: Agent session identifier (used for file and directory names).
+
+    Returns:
+        ``.sdd/runtime/agent_logs/<session-id>/`` under *repo_root* when it
+        holds at least one of the files, ``None`` otherwise.
+    """
+    stem = glob.escape(session_id)
+    runtime = worktree_path / ".sdd" / "runtime"
+    dest_dir = repo_root / _AGENT_LOGS_DIR_REL / session_id
+    targets = [(src, dest_dir / src.name) for src in runtime.glob(f"{stem}*.log")]
+    targets += [(src, dest_dir / src.name) for src in runtime.glob(f"{stem}.manifest.json")]
+    targets += [(src, dest_dir / "logs" / src.name) for src in (worktree_path / ".sdd" / "logs").glob(f"{stem}*.log")]
+    copied: list[str] = []
+    for src, dest in targets:
+        try:
+            if dest.exists() and filecmp.cmp(src, dest):
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+        except OSError as exc:
+            logger.warning("Could not keep log %s of session %s: %s", src.name, session_id, exc)
+            continue
+        copied.append(src.name)
+    if copied:
+        logger.info(
+            "Preserved %d runner log/manifest file(s) for session %s: %s -> %s",
+            len(copied),
+            session_id,
+            ", ".join(sorted(copied)),
+            dest_dir,
+        )
+    return dest_dir if any(dest.exists() for _src, dest in targets) else None
 
 
 def salvage_worktree(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 from typing import Any, ClassVar, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 import pytest
 from bernstein.core.models import ModelConfig
@@ -457,3 +457,65 @@ def test_wrapped_direct_adapter_shares_registered_identity_and_spawn_only_remain
             ledger=ledger, capability_id="test", model="local", input_text="hello"
         )
     assert len(ledger.list_records()) == 3
+
+
+def test_spawn_relays_owned_files_only_to_an_inner_adapter_that_accepts_them(tmp_path: Path) -> None:
+    class _Inner(_SchemaFixture):
+        received: ClassVar[list[list[str] | None]] = []
+
+        def spawn(self, *, owned_files: list[str] | None = None, **kwargs: Any) -> SpawnResult:
+            self.received.append(owned_files)
+            return SpawnResult(pid=1, log_path=tmp_path / "a.log")
+
+    plain = create_autospec(CLIAdapter, instance=True)
+    plain.spawn.return_value = SpawnResult(pid=2, log_path=tmp_path / "b.log")
+    plain.name.return_value = "plain"
+    for inner in (_Inner(), plain):
+        CachingAdapter(inner, tmp_path).spawn(
+            prompt=f"task for {inner.name()}",
+            workdir=tmp_path,
+            model_config=_model_config("sonnet"),
+            session_id="s1",
+            owned_files=["a.py"],
+        )
+    assert _Inner.received == [["a.py"]]
+    assert "owned_files" not in plain.spawn.call_args.kwargs
+
+
+def test_cache_answers_only_a_call_that_hands_the_inner_adapter_no_declared_files(tmp_path: Path) -> None:
+    class _Takes(_SchemaFixture):
+        def spawn(self, *, owned_files: list[str] | None = None, **kwargs: Any) -> SpawnResult:
+            return SpawnResult(pid=1, log_path=tmp_path / "a.log")
+
+    class _PositionalOnly(_SchemaFixture):
+        def spawn(self, owned_files: list[str] | None = None, /, **kwargs: Any) -> SpawnResult:
+            assert "owned_files" not in kwargs
+            return SpawnResult(pid=2, log_path=tmp_path / "b.log")
+
+    def spawn(inner: CLIAdapter, owned_files: list[str] | None) -> tuple[int, int]:
+        """The pid, and how many calls the cache says it has saved."""
+        wrapper = CachingAdapter(inner, tmp_path)
+        cache = _response_cache(wrapper)
+        cache.store(cache.task_key(inner.name(), "task", "task"), "done", verified=True)
+        saved = cache.get_stats()["total_saved_calls"]
+        pid = wrapper.spawn(
+            prompt="task",
+            workdir=tmp_path,
+            model_config=_model_config("sonnet"),
+            session_id="s1",
+            owned_files=owned_files,
+        ).pid
+        return pid, cache.get_stats()["total_saved_calls"] - saved
+
+    assert spawn(_Takes(), ["a.py"]) == (1, 0)
+    assert spawn(_Takes(), None) == (0, 1)
+    assert spawn(_PositionalOnly(), ["a.py"]) == (0, 1)
+    # A cache miss must not pass the keyword to a positional-only parameter.
+    result = CachingAdapter(_PositionalOnly(), tmp_path).spawn(
+        prompt="another task",
+        workdir=tmp_path,
+        model_config=_model_config("sonnet"),
+        session_id="s2",
+        owned_files=["a.py"],
+    )
+    assert result.pid == 2

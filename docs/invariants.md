@@ -4,11 +4,11 @@ Each entry below states one falsifiable property, the code path that enforces it
 
 ## 1. Budget cap enforcement
 
-**Invariant.** When spend reaches `100%` of a positive `budget_usd` cap under `BudgetPolicy.default()` (`BudgetAction.ABORT`, with `CostTracker.status().should_stop` set to `True`), `Orchestrator.tick()` spawns zero new agents; when `Orchestrator._enforce_budget_killswitch()` runs while `CostTracker.status().should_stop` is `True`, it sends `SHUTDOWN` to live sessions and kills any still running after `kill_grace_period_s`; and `route_task()` with `budget_aware_routing_enabled=True` suppresses automatic escalation when remaining budget falls strictly below `BUDGET_AWARE_OPUS_MARGIN * estimated_opus_cost_usd` (`DEFAULT_OPUS_TASK_COST_USD` by default).
+**Invariant.** When spend reaches `100%` of a positive `budget_usd` cap under `BudgetPolicy.default()`, or a positive `hard_budget_usd` under any `budget_usd` and any `BudgetPolicy` (`BudgetAction.ABORT`, with `CostTracker.status().should_stop` set to `True`), `Orchestrator.tick()` spawns zero new agents; when `Orchestrator._enforce_budget_killswitch()` runs while `CostTracker.status().should_stop` is `True`, it sends `SHUTDOWN` to live sessions and kills any still running after `kill_grace_period_s`; and `route_task()` with `budget_aware_routing_enabled=True` suppresses automatic escalation when remaining budget falls strictly below `BUDGET_AWARE_OPUS_MARGIN * estimated_opus_cost_usd` (`DEFAULT_OPUS_TASK_COST_USD` by default).
 
 **Enforced in**
 
-- `src/bernstein/core/cost/cost_tracker.py` (`CostTracker.record`, `CostTracker.status`)
+- `src/bernstein/core/cost/cost_tracker.py` (`CostTracker.record`, `CostTracker.status`, `CostTracker.hard_cap_reached`)
 - `src/bernstein/core/cost/budget_actions.py` (`BudgetPolicy.default`, `BudgetPolicy.evaluate`, `BudgetAction`)
 - `src/bernstein/core/orchestration/orchestrator.py` (`Orchestrator.tick`, `Orchestrator._evaluate_budget_policy`, `Orchestrator._enforce_budget_killswitch`)
 - `src/bernstein/core/routing/router_core.py` (`_check_opus_override`, `route_task`, `set_budget_context`)
@@ -17,6 +17,8 @@ Each entry below states one falsifiable property, the code path that enforces it
 
 - `tests/unit/test_regression_orchestrator.py::TestCostTrackerBudgetEnforcement::test_stops_at_100_percent`
 - `tests/unit/test_regression_orchestrator.py::TestCostTrackerBudgetEnforcement::test_budget_blocks_spawn_in_tick`
+- `tests/unit/test_orchestrator.py::TestOrchestratorTick::test_tick_stops_at_the_hard_budget`
+- `tests/unit/orchestration/test_orchestrator_tick_methods.py::test_evaluate_budget_policy_hard_cap_aborts_whatever_the_soft_budget`
 - `tests/unit/test_budget_killswitch.py::TestBudgetKillSwitchTransition::test_shutdown_signal_sent_to_all_live_agents`
 - `tests/unit/test_budget_killswitch.py::TestBudgetKillSwitchGracePeriod::test_sigkill_after_grace_window`
 - `tests/unit/test_budget_killswitch.py::TestBudgetKillSwitchGracePeriod::test_sigkill_only_once_per_agent`
@@ -27,8 +29,8 @@ Each entry below states one falsifiable property, the code path that enforces it
 
 **Known limits**
 
-- Setting `budget_usd=0.0` with `hard_budget_usd=0.0` (the default) disables the stop condition (`should_stop` remains `False` and `remaining_usd` is `inf`): `tests/unit/test_regression_orchestrator.py::TestCostTrackerBudgetEnforcement::test_unlimited_budget_never_stops`. When `budget_usd=0.0` and a positive `hard_budget_usd` is reached, `CostTracker.status().should_stop` flips to `True`, while `Orchestrator._evaluate_budget_policy()` still returns `None`.
-- `Orchestrator._tick_internal()` gates spawns and calls `_enforce_budget_killswitch()` on `BudgetAction.ABORT` from `Orchestrator._evaluate_budget_policy()`, not directly on `CostTracker.status().should_stop`. If `should_stop` flips to `True` below `100%` (for example via `hard_stop_threshold < 1.0` or `hard_budget_usd < budget_usd`), if a custom `BudgetPolicy` omits or raises the `1.0` `ABORT` threshold, or if an earlier `cost_dispatch_halt` branch holds the tick, the `ABORT` branch and `_enforce_budget_killswitch()` do not run on that tick.
+- Setting `budget_usd=0.0` with `hard_budget_usd=0.0` (the default) disables the stop condition (`should_stop` remains `False` and `remaining_usd` is `inf`): `tests/unit/test_regression_orchestrator.py::TestCostTrackerBudgetEnforcement::test_unlimited_budget_never_stops`.
+- `Orchestrator._tick_internal()` gates spawns and calls `_enforce_budget_killswitch()` on `BudgetAction.ABORT` from `Orchestrator._evaluate_budget_policy()`, not directly on `CostTracker.status().should_stop`. If `should_stop` flips to `True` below `100%` of the soft budget with no hard cap reached (via `hard_stop_threshold < 1.0`), if a custom `BudgetPolicy` omits or raises the `1.0` `ABORT` threshold and no hard cap is reached, or if an earlier `cost_dispatch_halt` branch holds the tick, the `ABORT` branch and `_enforce_budget_killswitch()` do not run on that tick.
 - The named tests in `tests/unit/test_budget_killswitch.py` bind `Orchestrator._enforce_budget_killswitch` onto a `SimpleNamespace` stub and call it directly rather than exercising it through `Orchestrator.tick()`.
 - In-flight sessions are not killed before `kill_grace_period_s` elapses, so spend from running tasks can continue during the grace window: `tests/unit/test_budget_killswitch.py::TestBudgetKillSwitchGracePeriod::test_no_sigkill_during_grace_window`.
 - Raising `budget_usd` so `should_stop` returns to `False` re-arms the kill-switch and clears its fired state: `tests/unit/test_budget_killswitch.py::TestBudgetKillSwitchRearm::test_rearms_when_spend_drops_back`.

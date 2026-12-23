@@ -1,11 +1,7 @@
 # Log redaction (PII filter)
 
-Bernstein installs a `logging.Filter` on the root Python logger at startup
-that rewrites email addresses, phone numbers, SSNs, and credit-card numbers
-to `[REDACTED]` before any log handler emits the record. Because filters run
-before handlers, every sink attached to the root logger - console, file,
-structured JSON - receives the sanitised text; nothing upstream of the filter
-is written to disk or stdout unredacted.
+Bernstein installs a logging filter to mask email addresses, phone numbers,
+SSNs, credit-card numbers, IBANs and recognized credentials in log messages.
 
 Source: `src/bernstein/core/observability/log_redact.py`.
 
@@ -43,23 +39,22 @@ install_pii_filter(logging.getLogger("my_module"))
 | `ssn` | `###-##-####` |
 | `credit_card` | 16 digits, optionally grouped in 4s with spaces or dashes |
 
-Matches are replaced with the literal string `[REDACTED]`. The filter
-mutates `record.msg` (when it is a string) and, for `%`-style lazy logging,
-each string value inside `record.args` (`dict` or `tuple`) - so both eager
-f-string messages and lazy `logger.info("... %s ...", value)` calls are
-covered.
+Log redaction also checks 15 to 34 uppercase ASCII letters and digits in
+IBAN format, either compact or spaced in groups of four. The checksum helps
+reduce false positives. It cannot verify national formats or account ownership.
 
-These four patterns are the same ones the [PII scan quality gate](pii-scan-gate.md)
-checks for at medium severity; the two mechanisms are independent (one scrubs
-runtime log output, the other scans agent-produced diffs before merge) and
-are not sharing state or configuration.
+The filter formats the message, then checks the original text for PII and
+credentials. Overlapping detections produce a single `[REDACTED]` mask. For
+example, an IBAN in an email address cannot leave the domain visible. The
+filter stores the masked text in `record.msg` and clears `record.args`.
+
+The [PII scan quality gate](pii-scan-gate.md) independently scans diffs
+for the four patterns in the table. The IBAN check applies to log redaction.
 
 ## Limitations
 
-- **Regex-only.** No context awareness beyond the four patterns above; text
-  that doesn't match one of them (names, addresses, free-text PII, secrets)
-  is not touched by this filter. Secret/credential detection is a separate
-  concern, covered by the [PII scan quality gate](pii-scan-gate.md).
+- **Pattern coverage.** Names, addresses and other free-form personal
+  information may fall outside the supported patterns.
 - **Only `record.msg` / `record.args` are scrubbed.** Exception tracebacks
   attached via `exc_info=True` are rendered by the log formatter directly
   from the traceback object (`formatException`), which this filter does not

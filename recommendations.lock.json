@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "repository": "sipyourdrink-ltd/design",
+  "ref": "2c1077076b49f99725dc12b20b42d53fc8614aab",
+  "files": {
+    "assets/brand/recommendations/bernstein-recommends-agentrust-dark.svg": {
+      "upstream": "v1/recommendations/bernstein-recommends-agentrust-dark.svg",
+      "sha256": "c01321c92414592ca707bafd70bdd54ac3242e3c8b6d65975ffe63ed63bbaf26"
+    },
+    "assets/brand/recommendations/bernstein-recommends-agentrust-light.svg": {
+      "upstream": "v1/recommendations/bernstein-recommends-agentrust-light.svg",
+      "sha256": "087a9036b1006b6e5b3f3d52eb6c451f06e73fae4c1da6dc301df17a65076e40"
+    },
+    "assets/brand/recommendations/bernstein-recommends-claude-dark.svg": {
+      "upstream": "v1/recommendations/bernstein-recommends-claude-dark.svg",
+      "sha256": "e1fa66f94f37608471958615a33c684936328323411c2d348914efa10d2dafcb"
+    },
+    "assets/brand/recommendations/bernstein-recommends-claude-light.svg": {
+      "upstream": "v1/recommendations/bernstein-recommends-claude-light.svg",
+      "sha256": "a4ee507b32c3681792fa027520dd446c12ddcf6c923d8501a1b653a7a5d48795"
+    },
+    "assets/brand/recommendations/bernstein-recommends-trace-dark.svg": {
+      "upstream": "v1/recommendations/bernstein-recommends-trace-dark.svg",
+      "sha256": "898042bbecafd1ea5f12ad1852e9287682b979fb54d556f0ed4735c3a3deeb62"
+    },
+    "assets/brand/recommendations/bernstein-recommends-trace-light.svg": {
+      "upstream": "v1/recommendations/bernstein-recommends-trace-light.svg",
+      "sha256": "272c1c97dc1bfdde7a43155ff5fc8279fa62005282022919613821599bc4364e"
+    }
+  }
+}

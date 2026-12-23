@@ -424,6 +424,11 @@ tuning:
     error_budget_min_failures: 10
 ```
 
+`stale_claim_timeout_s` counts from the end of the agent's runtime budget, so a
+live agent keeps its claim for as long as it may run: 15, 30 or 60 minutes by task
+scope, 120 for XL work, or `max_agent_runtime_s` when that is raised. A claim held
+by a dead agent is released on the next check, without this wait.
+
 Key default groups:
 
 | Group | Examples |
