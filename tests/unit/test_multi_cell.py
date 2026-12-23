@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 from bernstein.core.bulletin import BulletinBoard, BulletinMessage
@@ -444,6 +444,31 @@ class TestTickCell:
         assert "sess-1" in result.spawned
         assert spawned_session.cell_id == "cell-1"
         assert spawned_session in cell.workers
+
+    def test_cell_preserves_measured_age_and_skips_unknown(self, tmp_path: Path) -> None:
+        client = MagicMock()
+        client.get.return_value = _mock_response(
+            [
+                {**_task_json(id="a-unknown"), "created_at": 0.0},
+                _task_json(id="b-missing"),
+                {**_task_json(id="m-recent"), "created_at": 9_999.0},
+                {**_task_json(id="z-old"), "created_at": 1_000.0},
+            ]
+        )
+        spawner = MagicMock(spec=AgentSpawner)
+        spawner.spawn_for_tasks.side_effect = [_make_session(id=f"cell-{i}") for i in range(4)]
+        spawner.check_alive.return_value = True
+        orch = self._make_orchestrator(tmp_path, mock_client=client, mock_spawner=spawner)
+        with patch("bernstein.core.orchestration.tick_pipeline.time.time", return_value=10_000.0):
+            result = orch._tick_cell(_make_cell())
+        assert not result.errors
+        ordered = [call.args[0][0] for call in spawner.spawn_for_tasks.call_args_list]
+        assert [(task.id, task.created_at) for task in ordered] == [
+            ("z-old", 1_000.0),
+            ("a-unknown", 0.0),
+            ("b-missing", 0.0),
+            ("m-recent", 9_999.0),
+        ]
 
     def test_groups_by_role_and_spawns_per_batch(self, tmp_path: Path) -> None:
         """Two different roles → two separate spawn calls."""

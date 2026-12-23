@@ -37,8 +37,12 @@ zero exit code or a success marker. An earlier session abort keeps its
 original reason.
 
 Bernstein waits up to one second for a callback that can report an
-abort. If the callback is still pending, the call fails with
-`adapter post-exit callback incomplete`. An adapter may set
+abort. A mandatory callback sets `post_exit_outcome_checked=False` before
+it starts and publishes `True` only after checking the outcome and recording
+any refusal. A callback that times out or exits without confirmation fails
+the call with `adapter post-exit callback incomplete` unless a more specific
+failure is known. Codex requires a completed turn in the JSON event stream
+for a clean check. A local effort header alone is insufficient. An adapter may set
 `post_exit_bookkeeping_only=True` only for work that cannot change the
 outcome. Letta's memory export and metadata writes can finish separately.
 

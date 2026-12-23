@@ -324,6 +324,28 @@ def detect_sandbox_failure(log_text: str) -> tuple[str, int, int] | None:
     return detail, failed, total
 
 
+def _confirmed_codex_turn(log_text: str) -> bool:
+    """The local effort header and a partial JSON stream cannot confirm a clean turn."""
+    completed = False
+    for line in log_text.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return False
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind in ("turn.failed", "error"):
+            return False
+        if kind == "turn.started":
+            completed = False
+        elif kind == "turn.completed":
+            completed = True
+    return completed
+
+
 class CodexAdapter(CLIAdapter):
     """Spawn and monitor OpenAI Codex CLI sessions."""
 
@@ -542,7 +564,7 @@ class CodexAdapter(CLIAdapter):
 
         self._probe_fast_exit(proc, log_path, provider_name="codex")
 
-        result = SpawnResult(pid=proc.pid, log_path=log_path, proc=proc)
+        result = SpawnResult(pid=proc.pid, log_path=log_path, proc=proc, post_exit_outcome_checked=False)
         if timeout_seconds > 0:
             result.timeout_timer = self._start_timeout_watchdog(proc.pid, timeout_seconds, session_id)
 
@@ -562,20 +584,25 @@ class CodexAdapter(CLIAdapter):
         nothing; it does not raise, because by this point the process is gone
         and there is nothing left to fail.
         """
+        result.post_exit_outcome_checked = False
         try:
             proc.wait()
-            detected = detect_sandbox_failure(log_path.read_text(encoding="utf-8", errors="replace"))
-        except Exception as exc:  # bookkeeping must never wedge the worker
-            logger.debug("codex: sandbox-failure check skipped (%s)", type(exc).__name__)
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+            detected = detect_sandbox_failure(log_text)
+            if detected is None:
+                result.post_exit_outcome_checked = _confirmed_codex_turn(log_text)
+                return
+        except Exception as exc:
+            logger.debug("codex: post-exit outcome unavailable (%s)", type(exc).__name__)
             return
 
-        if detected is None:
-            return
         from bernstein.core.models import AbortReason
 
         detail, failed, total = detected
-        result.abort_reason = AbortReason.PERMISSION_DENIED
-        result.abort_detail = detail
+        if result.abort_reason is None:
+            result.abort_reason = AbortReason.PERMISSION_DENIED
+            result.abort_detail = detail
+        result.post_exit_outcome_checked = True
         logger.error("CodexAdapter: %s", detail)
         logger.error(
             "CodexAdapter: %d/%d shell commands refused; the run reported success regardless",
