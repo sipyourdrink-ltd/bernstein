@@ -27,7 +27,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from bernstein.core.git.git_basic import run_git
+from bernstein.core.git.git_basic import run_git, tracked_files
 from bernstein.core.git.git_ops import branch_delete, worktree_add, worktree_list, worktree_remove
 from bernstein.core.git.git_pr import _MERGE_DENY_EXACT, _MERGE_DENY_PREFIXES
 from bernstein.core.git.salvage import (
@@ -1722,13 +1722,19 @@ def write_worktree_lock(repo_root: Path, session_id: str, pid: int) -> Path:
 
 
 def remove_worktree_lock(repo_root: Path, session_id: str) -> None:
-    """Remove the lock file for a worktree session (T580).
+    """Remove the lock file for a worktree session (T580), unless the repository tracks it.
 
     Args:
         repo_root: Repository root directory.
         session_id: Agent session identifier.
     """
     lock_path = repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock"
+    if not lock_path.exists():
+        return
+    tracked = tracked_files(repo_root, _WORKTREE_LOCK_DIR)
+    if tracked is None or lock_path in tracked:
+        logger.debug("Leaving %s: the repository tracks it, or git could not tell", lock_path)
+        return
     try:
         lock_path.unlink(missing_ok=True)
     except OSError as exc:
@@ -1768,10 +1774,12 @@ def session_in_use(repo_root: Path, session_id: str, *, ignore_own_lock: bool = 
 
 def _recorded_pid(path: Path, key: str) -> int:
     """Return the PID that the JSON file at *path* names under *key*, or 0 when there is none."""
+    if not path.is_file():
+        return 0
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return int(data.get(key) or 0) if isinstance(data, dict) else 0
-    except (OSError, TypeError, ValueError):
+    except (OSError, OverflowError, TypeError, ValueError):
         return 0
 
 

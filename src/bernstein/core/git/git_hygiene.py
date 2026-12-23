@@ -33,7 +33,7 @@ import sys
 import time
 from typing import TYPE_CHECKING
 
-from bernstein.core.git.git_basic import run_git, run_git_z
+from bernstein.core.git.git_basic import is_tracked, run_git, tracked_files
 from bernstein.core.git.salvage import prepare_removal, registered_worktrees
 from bernstein.core.git.worktree_claude_md import claude_md_origin, restore_claude_md
 
@@ -436,20 +436,22 @@ def _delete_merged_agent_branches(
 
 
 def tracked_runtime_files(workdir: Path) -> set[Path] | None:
-    """Return the files under ``.sdd/runtime`` that the repository tracks.
+    """Return the files under ``.sdd/runtime`` that the repository tracks, see :func:`tracked_files`."""
+    return tracked_files(workdir, ".sdd/runtime")
 
-    Someone committed those, so they are not leftovers of a run. ``None`` when
-    git could not answer.
+
+def remove_runtime_file(path: Path, tracked: set[Path]) -> None:
+    """Delete a leftover file of a run; never raises.
+
+    A tracked file stays, and so does a directory that has its name: we only
+    write files there.
     """
-    names, stderr = run_git_z(["ls-files", "-z", "--", ".sdd/runtime"], workdir, timeout=10)
-    if names is not None:
-        return {workdir / name for name in names}
-    return set() if "not a git repository" in stderr else None
-
-
-def is_tracked(path: Path, tracked: set[Path]) -> bool:
-    """Return True when *path*, or a file that a directory above it replaced, is in *tracked*."""
-    return not tracked.isdisjoint((path, *path.parents))
+    if is_tracked(path, tracked) or (path.is_dir() and not path.is_symlink()):
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Could not remove %s: %s", path, exc)
 
 
 def _clean_stale_runtime(workdir: Path) -> None:
@@ -464,9 +466,7 @@ def _clean_stale_runtime(workdir: Path) -> None:
 
     # Stale PID files, and agents.json, which the next run writes again.
     for stale in [*(runtime / "pids").glob("*.pid"), runtime / "agents.json"]:
-        if not is_tracked(stale, tracked):
-            with contextlib.suppress(OSError):
-                stale.unlink(missing_ok=True)
+        remove_runtime_file(stale, tracked)
 
 
 def _restore_shim_claude_md(workdir: Path) -> bool:

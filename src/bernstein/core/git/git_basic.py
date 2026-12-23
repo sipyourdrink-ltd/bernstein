@@ -184,6 +184,24 @@ def run_git_z(
     return [os.fsdecode(record) for record in result.stdout.split(b"\0") if record], stderr
 
 
+def tracked_files(checkout: Path, directory: str) -> set[Path] | None:
+    """Return the files under *directory* that the repository at *checkout* tracks.
+
+    Someone committed those, so they are not leftovers of a run, whatever their
+    name. ``None`` when git could not answer; outside a repository the set is
+    empty.
+    """
+    names, stderr = run_git_z(["--literal-pathspecs", "ls-files", "-z", "--", directory], checkout, timeout=10)
+    if names is not None:
+        return {checkout / name for name in names}
+    return set() if "not a git repository" in stderr else None
+
+
+def is_tracked(path: Path, tracked: set[Path]) -> bool:
+    """Return True when *path*, or a file that a directory above it replaced, is in *tracked*."""
+    return not tracked.isdisjoint((path, *path.parents))
+
+
 # ------------------------------------------------------------------
 # Queries (read-only git operations used by write workflows)
 # ------------------------------------------------------------------

@@ -272,7 +272,11 @@ Git hygiene at startup, shutdown, and explicit cleanup leaves the
 repository-wide stash stack intact, including across linked worktrees. It also
 leaves alone local edits in tracked files marked `skip-worktree`. A `CLAUDE.md`
 that a killed run left in the checkout is replaced with the committed one, unless
-it was edited after Bernstein wrote it.
+it was edited after Bernstein wrote it. If another version was staged, that one is copied
+to `.sdd/runtime/salvage/` first.
+
+Files under `.sdd/runtime` and `.sdd/runs` that the repository tracks, and tracked
+worktree locks, are left alone, by the retention of old runs and logs as well.
 
 A directory under `.sdd/worktrees` that git no longer lists is removed only when it
 holds nothing but `.sdd/runtime` and `.sdd/logs`. Those move to
@@ -285,7 +289,11 @@ A worktree with uncommitted changes, including changes hidden by `skip-worktree`
 `salvage/<session>` branch when it was on an agent branch. It stays when that copy is
 not complete, when git cannot tell what changed, or when it contains a separate
 repository. It also stays when a submodule in it has changes or commits that are on no
-remote.
+remote, and when it is on a detached HEAD with commits that are on no branch.
+
+In the saved directory, `diff.patch` and `staged.patch` are for `git apply`. A patch can
+have other line endings than the file had, so `modified.json` and `untracked.json` keep
+the exact bytes in base64. File modes and timestamps are not kept there.
 
 Background cleanup and `bernstein worktrees gc` leave a worktree alone while another
 live process holds its lock. The orchestrator holds the locks of all worktrees it

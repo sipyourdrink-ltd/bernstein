@@ -202,6 +202,8 @@ def cleanup_cmd(workdir: Path, yes: bool, force: bool) -> None:
     candidates = sorted(session_id for session_id in manager.list_active() if session_id not in active_sessions)
     for session_id in candidates:
         manager.cleanup(session_id)
+    # A worktree whose work could not be saved is still there; the log says why.
+    kept = [name for name in candidates if (resolved_workdir / ".sdd" / "worktrees" / name).exists()]
 
     hygiene = run_hygiene(
         resolved_workdir,
@@ -212,10 +214,12 @@ def cleanup_cmd(workdir: Path, yes: bool, force: bool) -> None:
     skipped = hygiene.get("branches_skipped", 0)
     console.print(
         "[green]Cleanup complete.[/green] "
-        f"Removed {len(candidates)} inactive worktree(s); "
+        f"Removed {len(candidates) - len(kept)} inactive worktree(s); "
         f"pruned {hygiene['branches_deleted']} branch(es), "
         f"preserved {skipped} unmerged branch(es). Git stashes left intact."
     )
+    if kept:
+        console.print(f"[yellow]Kept, because their work could not be saved:[/yellow] {', '.join(kept)}")
 
 
 @click.command("history")

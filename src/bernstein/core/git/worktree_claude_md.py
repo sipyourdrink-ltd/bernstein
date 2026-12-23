@@ -21,6 +21,8 @@ import re
 import subprocess
 from typing import TYPE_CHECKING, Literal
 
+from bernstein.core.git.git_basic import run_git_z
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -227,8 +229,8 @@ def claude_md_origin(path: Path) -> ClaudeMdOrigin:
         ``foreign``: anything else, a link or an unreadable file included.
     """
     try:
-        # We always write a plain file, so a link is somebody's own.
-        raw = b"" if path.is_symlink() else path.read_bytes()
+        # We always write a plain file, so anything else is somebody's own. Reading a pipe would block.
+        raw = path.read_bytes() if path.is_file() and not path.is_symlink() else b""
     except OSError as exc:
         logger.debug("Cannot read %s: %s", path, exc)
         return "foreign"
@@ -288,41 +290,55 @@ def _mark_claude_md_skip_worktree(worktree_path: Path) -> None:
         logger.debug("Failed to mark CLAUDE.md skip-worktree in %s: %s", worktree_path, exc)
 
 
-def _keep_copy(worktree_path: Path, copies_root: Path) -> bool:
-    """Copy CLAUDE.md to *copies_root* unless HEAD already holds it; False when it could not."""
+def _keep_copies(worktree_path: Path, copies_root: Path) -> bool:
+    """Copy to *copies_root* what a checkout of CLAUDE.md would discard; False when it could not.
+
+    That is the file, unless we generated it, and what is staged, each unless
+    HEAD already holds it.
+    """
     path = worktree_path / "CLAUDE.md"
     try:
+        head, _ = run_git_z(["ls-tree", "-z", "HEAD", "--", "CLAUDE.md"], worktree_path, timeout=_GIT_COMMAND_TIMEOUT_S)
+        staged, stderr = run_git_z(
+            ["ls-files", "--stage", "-z", "--", "CLAUDE.md"], worktree_path, timeout=_GIT_COMMAND_TIMEOUT_S
+        )
+        if staged is None:
+            raise OSError(f"git could not read the index: {stderr}")
+        # "<mode> blob <id>\t<name>" and "<mode> <id> <stage>\t<name>"
+        committed = {(entry.split()[0], entry.split()[2]) for entry in head or []}
+        in_index = {(entry.split()[0], entry.split()[1]) for entry in staged}
+        # A link and a file can have the same bytes, so compare the kind as well.
+        known = {(mode == "120000", _read_blob(worktree_path, blob)) for mode, blob in committed}
+        versions = {(mode == "120000", _read_blob(worktree_path, blob)) for mode, blob in in_index - committed}
         if path.is_symlink():
             # The checkout replaces the link, not the file it points to.
-            content = os.fsencode(os.readlink(path))
-        elif path.exists():
-            content = path.read_bytes()
-        else:
-            return True
-        # A link and a file can have the same bytes, so compare the kind as well.
-        entry = subprocess.run(
-            ["git", "ls-tree", "HEAD", "--", "CLAUDE.md"],
-            cwd=worktree_path,
-            capture_output=True,
-            timeout=_GIT_COMMAND_TIMEOUT_S,
-            check=False,
-        )
-        same_kind = entry.stdout.startswith(b"120000 ") == path.is_symlink()
-        committed = subprocess.run(
-            ["git", "cat-file", "blob", "HEAD:./CLAUDE.md"],
-            cwd=worktree_path,
-            capture_output=True,
-            timeout=_GIT_COMMAND_TIMEOUT_S,
-            check=False,
-        )
-        if same_kind and committed.returncode == 0 and committed.stdout == content:
-            return True
-        copy = _write_new_copy(copies_root / ".sdd" / "runtime" / "salvage", content, link=path.is_symlink())
+            versions.add((True, os.fsencode(os.readlink(path))))
+        elif path.is_file():
+            if claude_md_origin(path) != "generated":
+                versions.add((False, path.read_bytes()))
+        elif os.path.lexists(path):
+            raise OSError("it is not a file")
+        for link, content in sorted(versions - known):
+            copy = _write_new_copy(copies_root / ".sdd" / "runtime" / "salvage", content, link=link)
+            logger.warning("Replacing %s with the committed version; what was there is in %s", path, copy)
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.warning("Leaving %s as it is: could not keep a copy: %s", path, exc)
         return False
-    logger.warning("Replacing %s with the committed version; what was there is in %s", path, copy)
     return True
+
+
+def _read_blob(checkout: Path, blob: str) -> bytes:
+    """Return the bytes of a git object."""
+    result = subprocess.run(
+        ["git", "cat-file", "blob", blob],
+        cwd=checkout,
+        capture_output=True,
+        timeout=_GIT_COMMAND_TIMEOUT_S,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise OSError(f"git could not read {blob}: {result.stderr.decode('utf-8', 'replace').strip()}")
+    return result.stdout
 
 
 def _write_new_copy(directory: Path, content: bytes, *, link: bool) -> Path:
@@ -346,8 +362,8 @@ def _write_new_copy(directory: Path, content: bytes, *, link: bool) -> Path:
 def restore_claude_md(worktree_path: Path, *, copies_root: Path | None = None) -> bool:
     """Clear the bits that hide changes to CLAUDE.md and restore it from HEAD.
 
-    Text that is not provably ours is copied to ``.sdd/runtime/salvage/`` first.
-    When that fails, the file stays as it is.
+    Text that is not provably ours is copied to ``.sdd/runtime/salvage/`` first,
+    a staged version included. When that fails, the file stays as it is.
 
     Args:
         worktree_path: Root of the agent worktree or repository.
@@ -357,9 +373,7 @@ def restore_claude_md(worktree_path: Path, *, copies_root: Path | None = None) -
     Returns:
         True if the restore succeeded, False otherwise.
     """
-    if claude_md_origin(worktree_path / "CLAUDE.md") != "generated" and not _keep_copy(
-        worktree_path, copies_root or worktree_path
-    ):
+    if not _keep_copies(worktree_path, copies_root or worktree_path):
         return False
     try:
         # One call clears one bit only, so each needs its own.

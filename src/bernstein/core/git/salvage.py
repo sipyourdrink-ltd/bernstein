@@ -32,6 +32,7 @@ matches go with a registered worktree, as they do in ``git worktree remove``.
 from __future__ import annotations
 
 import base64
+import contextlib
 import filecmp
 import glob
 import itertools
@@ -43,9 +44,13 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from bernstein.core.git.git_basic import run_git, run_git_z
+from bernstein.core.git.git_basic import run_git, run_git_z, tracked_files
 from bernstein.core.git.worktree_claude_md import claude_md_origin
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +97,7 @@ class SalvageResult:
     errors: list[str] = field(default_factory=list)
 
 
-def _collect_status(worktree_path: Path) -> tuple[list[str], list[str]] | None:
+def _collect_status(worktree_path: Path, *, env: Mapping[str, str] | None = None) -> tuple[list[str], list[str]] | None:
     """Return ``(changed, untracked)`` paths of the worktree, or ``None`` when git could not answer.
 
     *changed* includes *untracked*. ``.gitignore`` matches are in neither. A
@@ -103,6 +108,7 @@ def _collect_status(worktree_path: Path) -> tuple[list[str], list[str]] | None:
         ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none"],
         worktree_path,
         timeout=_SALVAGE_TIMEOUT_S,
+        env=env,
     )
     if records is None:
         logger.warning("git status failed in %s: %s", worktree_path, stderr)
@@ -114,6 +120,22 @@ def _is_own_checkout(path: Path) -> bool:
     """Return True when git run in *path* answers for *path* and not for a checkout around it."""
     top, _ = run_git_z(["rev-parse", "--path-format=absolute", "--show-toplevel"], path, timeout=10)
     return bool(top) and Path(top[0].removesuffix("\n")).resolve() == path.resolve()
+
+
+def _is_worktree_of(repo_root: Path, path: Path) -> bool:
+    """Return True when *path* is a checkout that shares the history of *repo_root*.
+
+    A registration alone does not show that: it outlives the directory, and
+    someone can have set up a repository of their own in the same place.
+    """
+    common = [
+        run_git_z(["rev-parse", "--path-format=absolute", "--git-common-dir"], place, timeout=10)[0]
+        for place in (repo_root, path)
+    ]
+    if not common[0] or not common[1]:
+        return False
+    ours, theirs = (Path(answer[0].removesuffix("\n")).resolve() for answer in common if answer)
+    return ours == theirs and _is_own_checkout(path)
 
 
 def _submodule_with_unsaved_work(checkout: Path) -> str | None:
@@ -166,8 +188,11 @@ def _write_patch_fallback(
     worktree_path: Path,
     repo_root: Path,
     session_id: str,
+    changed_files: list[str],
     untracked_files: list[str],
     ts: int,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[Path | None, list[str]]:
     """Dump the worktree's dirty state to a filesystem salvage directory.
 
@@ -180,13 +205,17 @@ def _write_patch_fallback(
       staged in one version and edited further, and both exist only here.
     - ``untracked.json``: untracked paths with their bytes in base64, or the
       target when the path is a symbolic link.
+    - ``modified.json``: the same for changed tracked files. A diff has the
+      content after git normalized its line endings or ran a clean filter.
 
     Args:
         worktree_path: Path to the dirty worktree.
         repo_root: Repository root used to resolve the salvage directory.
         session_id: Agent session identifier.
+        changed_files: Changed paths from :func:`_collect_status`.
         untracked_files: Untracked paths from :func:`_collect_status`.
         ts: Unix timestamp used in the salvage directory name.
+        env: Environment that makes git show hidden edits too.
 
     Returns:
         Tuple of (salvage directory path, errors). With any error the path is
@@ -195,7 +224,7 @@ def _write_patch_fallback(
     """
     out_dir = _salvage_dir(repo_root, session_id, ts)
     try:
-        errors = _fill_salvage_dir(out_dir, worktree_path, session_id, untracked_files, ts)
+        errors = _fill_salvage_dir(out_dir, worktree_path, session_id, changed_files, untracked_files, ts, env)
     except Exception as exc:
         errors = [f"patch fallback: {exc}"]
     if errors:
@@ -205,7 +234,13 @@ def _write_patch_fallback(
 
 
 def _fill_salvage_dir(
-    out_dir: Path, worktree_path: Path, session_id: str, untracked_files: list[str], ts: int
+    out_dir: Path,
+    worktree_path: Path,
+    session_id: str,
+    changed_files: list[str],
+    untracked_files: list[str],
+    ts: int,
+    env: Mapping[str, str] | None,
 ) -> list[str]:
     """Write the files that :func:`_write_patch_fallback` describes and return what went wrong."""
     errors: list[str] = []
@@ -214,35 +249,45 @@ def _fill_salvage_dir(
             ["diff", "--binary", "--no-ext-diff", "--no-textconv", f"--output={out_dir / name}", *scope],
             worktree_path,
             timeout=_SALVAGE_TIMEOUT_S,
+            env=env,
         )
         if not diff_r.ok:
             errors.append(f"git diff {' '.join(scope)}: {diff_r.stderr.strip()}")
 
-    payload: list[dict[str, str]] = []
-    for rel in untracked_files:
-        src = worktree_path / rel
-        try:
-            if src.is_symlink():
-                payload.append({"path": rel, "link_target": os.readlink(src)})
-            else:
-                payload.append({"path": rel, "base64": base64.b64encode(src.read_bytes()).decode("ascii")})
-        except OSError as exc:
-            errors.append(f"read untracked {rel!r}: {exc}")
-    (out_dir / "untracked.json").write_text(
-        json.dumps({"session_id": session_id, "files": payload}, indent=2), encoding="utf-8"
-    )
+    known_untracked = set(untracked_files)
+    # A deleted file has no bytes, and neither has a directory or a pipe in its place.
+    modified = [
+        name
+        for name in changed_files
+        if name not in known_untracked and ((worktree_path / name).is_symlink() or (worktree_path / name).is_file())
+    ]
+    for listing, names in (("untracked.json", untracked_files), ("modified.json", modified)):
+        payload: list[dict[str, str]] = []
+        for rel in names:
+            src = worktree_path / rel
+            try:
+                if src.is_symlink():
+                    payload.append({"path": rel, "link_target": os.readlink(src)})
+                else:
+                    payload.append({"path": rel, "base64": base64.b64encode(src.read_bytes()).decode("ascii")})
+            except OSError as exc:
+                errors.append(f"read {rel!r}: {exc}")
+        (out_dir / listing).write_text(
+            json.dumps({"session_id": session_id, "files": payload}, indent=2), encoding="utf-8"
+        )
 
     # Human-readable marker so operators can spot the salvage at a glance.
     (out_dir / "README.txt").write_text(
         "Salvaged uncommitted worktree state.\n"
         f"session_id: {session_id}\n"
         f"timestamp: {ts}\n"
-        f"untracked_count: {len(payload)}\n"
+        f"untracked_count: {len(untracked_files)}\n"
         "\n"
         "Restore with:\n"
         "  git apply diff.patch\n"
         "staged.patch is what was staged; apply it instead to get that version of the files.\n"
-        "untracked.json lists the other files: base64 is the content, link_target is where a link points.\n",
+        "untracked.json lists the other files: base64 is the content, link_target is where a link points.\n"
+        "modified.json has the changed files in the same form, with the exact bytes that a patch can normalize.\n",
         encoding="utf-8",
     )
     return errors
@@ -427,7 +472,7 @@ def _is_only_runner_state(path: Path) -> bool:
             for name in files:
                 parts = (here / name).relative_to(path).parts
                 if parts == (".git",):
-                    if not (here / name).read_bytes().startswith(b"gitdir:"):
+                    if not (here / name).is_file() or not (here / name).read_bytes().startswith(b"gitdir:"):
                         return False
                 elif len(parts) < 3 or parts[0] != ".sdd" or parts[1] not in {"runtime", "logs"}:
                     return False
@@ -464,7 +509,7 @@ def prepare_removal(
             reason = "it is a link" if registered is not None else "git could not list the worktrees"
         elif any(place.resolve().is_relative_to(path.resolve()) for place in copies):
             reason = "a link puts the copies of its work inside it"
-        elif path.resolve() in registered and _is_own_checkout(path):
+        elif path.resolve() in registered and _is_worktree_of(repo_root, path):
             preserve_runner_logs(repo_root, path, session_id)
             if agent_branch_only and not _is_clean_or_on_agent_branch(path):
                 reason = "it has uncommitted changes and is not on an agent branch"
@@ -540,23 +585,38 @@ def hidden_edits(checkout: Path) -> list[str] | None:
         present.remove("CLAUDE.md")
     if not present:
         return []
+    with _index_without_hiding_bits(checkout, present) as env:
+        if env is None:
+            return None
+        changed, _ = run_git_z(
+            ["diff", "--name-only", "-z", "--no-ext-diff", "--relative"], checkout, timeout=_SALVAGE_TIMEOUT_S, env=env
+        )
+    return None if changed is None else [name for name in present if name in set(changed)]
+
+
+@contextlib.contextmanager
+def _index_without_hiding_bits(checkout: Path, names: list[str]) -> Iterator[dict[str, str] | None]:
+    """Yield an environment in which git sees changes to *names*, or ``None`` when that failed.
+
+    Works on a copy of the index, so that *checkout* stays as it is.
+    """
+    if not names:
+        yield dict(os.environ)
+        return
     index, _ = run_git_z(["rev-parse", "--path-format=absolute", "--git-path", "index"], checkout, timeout=10)
     if not index:
-        return None
+        yield None
+        return
     with tempfile.TemporaryDirectory(prefix="bernstein-index-") as tmp:
         copy = Path(tmp) / "index"
         try:
             shutil.copyfile(index[0].removesuffix("\n"), copy)
         except OSError as exc:
             logger.warning("Could not read the index of %s: %s", checkout, exc)
-            return None
+            yield None
+            return
         env = os.environ | {"GIT_INDEX_FILE": str(copy)}
-        if not _clear_hiding_bits(checkout, present, env=env):
-            return None
-        changed, _ = run_git_z(
-            ["diff", "--name-only", "-z", "--no-ext-diff", "--relative"], checkout, timeout=_SALVAGE_TIMEOUT_S, env=env
-        )
-    return None if changed is None else [name for name in present if name in set(changed)]
+        yield env if _clear_hiding_bits(checkout, names, env=env) else None
 
 
 def _clear_hiding_bits(checkout: Path, names: list[str], *, env: dict[str, str] | None = None) -> bool:
@@ -596,10 +656,13 @@ def preserve_runner_logs(repo_root: Path, worktree_path: Path, session_id: str) 
     targets = [(src, dest_dir / src.name) for src in runtime.glob(f"{stem}*.log")]
     targets += [(src, dest_dir / src.name) for src in runtime.glob(f"{stem}.manifest.json")]
     targets += [(src, dest_dir / "logs" / src.name) for src in (worktree_path / ".sdd" / "logs").glob(f"{stem}*.log")]
+    # A link to a pipe or the like is no log, and reading it would block.
+    targets = [(src, dest) for src, dest in targets if src.is_file()]
+    tracked = tracked_files(repo_root, f"{_AGENT_LOGS_DIR_REL}/{session_id}") if targets else set()
     copied: list[str] = []
     for src, dest in targets:
         try:
-            if not _copy_beside(src, dest):
+            if not _copy_beside(src, dest, tracked):
                 continue
         except OSError as exc:
             logger.warning("Could not keep log %s of session %s: %s", src.name, session_id, exc)
@@ -616,11 +679,12 @@ def preserve_runner_logs(repo_root: Path, worktree_path: Path, session_id: str) 
     return dest_dir if any(dest.exists() for _src, dest in targets) else None
 
 
-def _copy_beside(src: Path, dest: Path) -> bool:
+def _copy_beside(src: Path, dest: Path, tracked: set[Path] | None) -> bool:
     """Copy *src* to *dest*, or to a numbered name next to it when *dest* holds something else.
 
     A log only grows, so an earlier copy that the new one begins with may be
-    replaced: no byte of it is lost.
+    replaced: no byte of it is lost. Not when it is one of the *tracked* files,
+    or when those are unknown.
 
     Returns:
         False when a copy with the same bytes is there already.
@@ -633,7 +697,7 @@ def _copy_beside(src: Path, dest: Path) -> bool:
                 continue
             if filecmp.cmp(src, target, shallow=False):
                 return False
-            if not _begins_with(src, target):
+            if tracked is None or target in tracked or not _begins_with(src, target):
                 continue
         # Written aside first, so that a full disk does not cost the earlier copy.
         handle, temporary = tempfile.mkstemp(prefix=f".{dest.name}-", dir=dest.parent)
@@ -655,6 +719,30 @@ def _begins_with(longer: Path, shorter: Path) -> bool:
             if whole.read(len(block)) != block:
                 return False
     return True
+
+
+def _unsaved(reason: str) -> SalvageResult:
+    return SalvageResult(salvaged=False, had_changes=True, errors=[reason])
+
+
+def _held_only_here(worktree_path: Path, changed: list[str]) -> str | None:
+    """Return why neither a diff nor a commit would save all of the worktree, or ``None``."""
+    module = _submodule_with_unsaved_work(worktree_path)
+    if module is not None:
+        return f"submodule {module!r} may hold work that is nowhere else"
+    # Of a repository inside the worktree both a commit and a diff keep only a link, not the files.
+    nested = [name for name in changed if os.path.lexists(worktree_path / name / ".git")]
+    if nested:
+        return f"separate repositories inside the worktree: {nested}"
+    # A detached HEAD: the reflog that still names its commits goes together with the worktree.
+    loose, stderr = run_git_z(
+        ["rev-list", "-1", "HEAD", "--not", "--branches", "--tags", "--remotes"],
+        worktree_path,
+        timeout=_SALVAGE_TIMEOUT_S,
+    )
+    if loose is None:
+        return f"git cannot tell whether its commits are on a branch: {stderr}"
+    return "it has commits that are on no branch" if loose else None
 
 
 def salvage_worktree(
@@ -689,56 +777,43 @@ def salvage_worktree(
     if not worktree_path.exists():
         return SalvageResult(salvaged=False, had_changes=False, errors=["worktree path does not exist"])
 
-    # Quick status probe - if the worktree is clean we exit immediately with no
-    # side effects.  This is the common case for successful agent runs.
+    patch_path: Path | None = None
     try:
-        # The worktree is about to go, so let the steps below see hidden edits too.
         hidden = hidden_edits(worktree_path)
-        readable = hidden is not None and (not hidden or _clear_hiding_bits(worktree_path, hidden))
-        status = _collect_status(worktree_path) if readable else None
+        # Look at hidden edits through a copy of the index: when the work cannot be saved, the
+        # worktree stays, and its owner keeps the bits.
+        if hidden is None:
+            return _unsaved("git cannot tell which files are changed")
+        with _index_without_hiding_bits(worktree_path, hidden) as env:
+            # Quick status probe - if the worktree is clean we exit immediately with no
+            # side effects.  This is the common case for successful agent runs.
+            status = _collect_status(worktree_path, env=env) if env is not None else None
+            if status is None:
+                return _unsaved("git cannot tell which files are changed")
+            changed, untracked = status
+            reason = _held_only_here(worktree_path, changed)
+            if reason is not None:
+                return _unsaved(reason)
+            if not changed:
+                return SalvageResult(salvaged=False, had_changes=False)
+
+            # 1. Filesystem copy first: the branch path commits the work, which empties ``git diff HEAD``
+            #    and drops a version that was only staged.
+            patch_path, patch_errors = _write_patch_fallback(
+                worktree_path, repo_root, session_id, changed, untracked, int(time.time()), env=env
+            )
+            errors.extend(patch_errors)
     except Exception as exc:
-        logger.warning("salvage: status probe failed for %s: %s", session_id, exc)
-        status = None
-    if status is None:
-        return SalvageResult(salvaged=False, had_changes=True, errors=["git cannot tell which files are changed"])
-
-    changed, untracked = status
-    try:
-        module = _submodule_with_unsaved_work(worktree_path)
-    except OSError as exc:
-        return SalvageResult(salvaged=False, had_changes=True, errors=[str(exc)])
-    if module is not None:
-        return SalvageResult(
-            salvaged=False, had_changes=True, errors=[f"submodule {module!r} may hold work that is nowhere else"]
-        )
-    if not changed:
-        return SalvageResult(salvaged=False, had_changes=False)
-
-    # Of a repository inside the worktree both a commit and a diff keep only a link, not the files.
-    # The worktree stays, so repeated sweeps must not pile up partial copies of it.
-    nested = [name for name in changed if os.path.lexists(worktree_path / name / ".git")]
-    if nested:
-        return SalvageResult(
-            salvaged=False, had_changes=True, errors=[f"separate repositories inside the worktree: {nested}"]
-        )
+        logger.warning("salvage: could not save the work of %s: %s", session_id, exc)
+        return _unsaved(str(exc))
 
     branch: str | None = None
     pushed = False
-    patch_path: Path | None = None
-
-    # 1. Filesystem copy first: the branch path commits the work, which empties ``git diff HEAD``
-    #    and drops a version that was only staged.
-    try:
-        patch_path, patch_errors = _write_patch_fallback(
-            worktree_path, repo_root, session_id, untracked, int(time.time())
-        )
-        errors.extend(patch_errors)
-    except Exception as exc:
-        logger.warning("salvage: patch fallback failed for %s: %s", session_id, exc)
-        errors.append(f"patch fallback: {exc}")
 
     # 2. The branch, which is easier to work with. Not without the copy: the worktree stays then.
-    if patch_path is not None:
+    if patch_path is not None and hidden and not _clear_hiding_bits(worktree_path, hidden):
+        errors.append("branch path: git could not unhide the changed files")
+    elif patch_path is not None:
         try:
             branch, pushed, branch_errors = _try_salvage_branch(worktree_path, repo_root, session_id, push=push)
             errors.extend(branch_errors)

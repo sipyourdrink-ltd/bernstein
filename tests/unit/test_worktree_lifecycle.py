@@ -270,7 +270,10 @@ class TestListActive:
 class TestRoundTrip:
     def test_create_then_cleanup_then_list_empty(self, mgr: WorktreeManager, repo_root: Path) -> None:
         """Verify create returns a path and cleanup succeeds without error."""
-        with patch("subprocess.run", return_value=_ok()) as mock_run:
+        with (
+            patch("subprocess.run", return_value=_ok()) as mock_run,
+            patch("bernstein.core.git.worktree.tracked_files", return_value=set()),
+        ):
             path = mgr.create("trip1")
             assert path == repo_root / ".sdd/worktrees/trip1"
             mgr.cleanup("trip1")

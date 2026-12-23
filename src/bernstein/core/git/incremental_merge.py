@@ -566,7 +566,7 @@ def _execute_incremental_merge(
             error=run_config_verdict.details,
         )
 
-    run_git(["add", "--", *merged], workdir)
+    run_git(["--literal-pathspecs", "add", "--", *merged], workdir)
     commit_msg = message or (
         f"Incremental merge from {branch}: " + (", ".join(merged[:3]) + (" …" if len(merged) > 3 else ""))
     )

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -17,6 +18,9 @@ from bernstein.core.git import salvage
 from bernstein.core.git.git_basic import GitResult, run_git
 from bernstein.core.git.salvage import salvage_worktree
 from bernstein.core.git.worktree import WorktreeManager
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 def _run(cmd: list[str], cwd: Path) -> None:
@@ -160,11 +164,11 @@ def test_salvage_logs_each_branch_step(
     _dirty_the_worktree(worktree_path)
     commands: list[list[str]] = []
 
-    def record_git(args: list[str], cwd: Path, *, timeout: int) -> GitResult:
+    def record_git(args: list[str], cwd: Path, *, timeout: int, env: Mapping[str, str] | None = None) -> GitResult:
         commands.append(args)
         if "push" in args:
             return push_result
-        return run_git(args, cwd, timeout=timeout)
+        return run_git(args, cwd, timeout=timeout, env=env)
 
     monkeypatch.setattr(salvage, "run_git", record_git)
     result = salvage_worktree(repo_root, worktree_path, session_id, **options)

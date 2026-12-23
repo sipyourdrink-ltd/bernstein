@@ -668,8 +668,8 @@ def reap_worktree(
 
     Returns:
         ``True`` when the directory was removed (or would have been in
-        dry-run mode); ``False`` if the directory was already gone or holds
-        work that could not be saved.
+        dry-run mode); ``False`` if the directory was already gone, is in use
+        or holds work that could not be saved.
     """
     target = worktree.path
     if not target.exists():
@@ -680,7 +680,10 @@ def reap_worktree(
         logger.info("reap (dry-run): would remove %s", target)
         return True
 
-    # The directory may have changed since it was classified.
+    # The directory may have changed since it was classified, or found a user.
+    if session_in_use(repo_root, worktree.session_id):
+        logger.warning("reap: keeping %s, a live process uses it", target)
+        return False
     if prepare_removal(repo_root, target, worktree.session_id) is None and not force_unsaved:
         return False
     try:
@@ -714,7 +717,7 @@ def reap_worktree(
 
 def _read_pid_record(repo_root: Path, session_id: str) -> dict[str, object] | None:
     pid_file = repo_root / ".sdd" / "runtime" / "pids" / f"{session_id}.json"
-    if not pid_file.exists():
+    if not pid_file.is_file():
         return None
     try:
         data = json.loads(pid_file.read_text(encoding="utf-8"))
@@ -733,7 +736,7 @@ def _coerce_pid(record: dict[str, object] | None) -> int | None:
         return None
     try:
         value = int(candidate)  # type: ignore[call-overload]  # dynamic parse
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return None
     return value if value > 0 else None
 
@@ -748,7 +751,7 @@ def _process_alive(pid: int) -> bool:
         return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (OverflowError, ProcessLookupError):
         return False
     except PermissionError:
         return True

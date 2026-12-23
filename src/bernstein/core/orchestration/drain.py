@@ -1009,7 +1009,7 @@ class DrainCoordinator:
         if not runtime_dir.exists():
             return
 
-        from bernstein.core.git.git_hygiene import is_tracked, tracked_runtime_files
+        from bernstein.core.git.git_hygiene import is_tracked, remove_runtime_file, tracked_runtime_files
 
         tracked = tracked_runtime_files(self._workdir)
         if tracked is None:
@@ -1024,5 +1024,4 @@ class DrainCoordinator:
         # agents.json, PID files and the shutdown coordination files of the finished run.
         names = ("agents.json", "draining", "supervisor_state.json")
         for stale in [*runtime_dir.glob("*.pid"), *(runtime_dir / name for name in names)]:
-            if not is_tracked(stale, tracked):
-                stale.unlink(missing_ok=True)
+            remove_runtime_file(stale, tracked)
