@@ -284,6 +284,7 @@ Everything deep lives on the [docs site](https://docs.bernstein.run/):
 | [companion plugins (`bernstein-addons`)](https://github.com/sipyourdrink-ltd/bernstein-addons) | optional companion plugins (`role-pack`, `sandcastle`, `brand-gate`) installed from source after trying core Bernstein |
 | [plugins](https://github.com/sipyourdrink-ltd/bernstein/blob/main/community/awesome-bernstein-plugins.md) | plugin list and installation instructions |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | scorecard, fuzzing, hardening |
+| [log redaction](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/security/log-redaction.md) | how the logging filter handles named card fields, free text and credentials |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | how it works under the hood |
 | [Compaction receipts](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | `bernstein compaction log` records proactive savings only after the task server confirms the new description |
 | [Tracked mentions](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | Directories, newsletters and citations |

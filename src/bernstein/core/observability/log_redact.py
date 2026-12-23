@@ -81,7 +81,17 @@ def _iban_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _valid_card(match: re.Match[str]) -> bool:
+# Adapted from brand-impersonation-detector, bid/redact.py (Apache-2.0).
+# Only extend the range in a named field. Other digit runs can be trace IDs.
+# Reject a partial match at a separator inside a longer number.
+_NAMED_CARD = re.compile(
+    r"""(?<![\w.-])(?P<quote>["']?)(?:(?:credit|debit)[ _-]?)?card(?:[ _-]?number)?"""
+    r"""(?P=quote)[ \t]*[:=][ \t]*["']?(?P<number>\d(?:[ -]?\d){12,18})(?!\w|[ -]\d)""",
+    re.IGNORECASE,
+)
+
+
+def _valid_card(number: str) -> bool:
     """Check whether a card-shaped match actually checksums as a card.
 
     Sixteen consecutive digits on their own are not a card number: trace ids,
@@ -89,10 +99,10 @@ def _valid_card(match: re.Match[str]) -> bool:
     rewrites legitimate identifiers in persisted records, which is the same
     false-positive class the credential rules below already avoid.
 
-    No length bound of its own: the ``credit_card`` pattern matches exactly
-    sixteen digits, so the shape is already fixed by the time this runs.
+    The patterns bound the digit count to 16 in free text and 13 to 19
+    in explicit card fields.
     """
-    digits = re.sub(r"[\s\-]", "", match.group(0))
+    digits = re.sub(r"[\s\-]", "", number)
     return luhn_check(digits)
 
 
@@ -127,10 +137,13 @@ _NAMED_VALUE_PATTERN = re.compile(
 
 def _pii_spans(text: str) -> list[tuple[int, int]]:
     spans = _iban_spans(text)
+    for field in _NAMED_CARD.finditer(text):
+        if _valid_card(field["number"]):
+            spans.append(field.span("number"))
     for label, pattern in _PII_PATTERNS:
         validator = _PII_VALIDATORS.get(label)
         for match in pattern.finditer(text):
-            if validator is None or validator(match):
+            if validator is None or validator(match.group(0)):
                 spans.append(match.span())
     return spans
 
