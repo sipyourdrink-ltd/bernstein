@@ -23,7 +23,7 @@ from bernstein.adapters.claude import ClaudeCodeAdapter
 from bernstein.agents.agency_provider import AgencyProvider
 from bernstein.cli import run_bootstrap, run_preflight
 from bernstein.cli.commands.acp_cmd import acp_group
-from bernstein.cli.helpers import SuggestingChoice, adapter_cli_choice
+from bernstein.cli.helpers import adapter_cli_choice
 from bernstein.core.config import name_suggestions
 from bernstein.core.config.seed import SeedError
 from bernstein.core.config.seed_parser import parse_launch_seed, parse_seed
@@ -75,6 +75,18 @@ def test_misspelt_name_is_named_with_its_suggestion(
 ) -> None:
     assert _warnings(tmp_path, caplog, body) == [
         f"Unknown role {written!r} in {field} of the seed file; did you mean {meant!r}?"
+    ]
+
+
+def test_misspelt_name_in_the_team_manifest_is_reported_once(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    (tmp_path / "templates" / "teams").mkdir(parents=True)
+    (tmp_path / "templates" / "teams" / "mine.toml").write_text(
+        'name = "mine"\nversion = "1.0.0"\n[[roles]]\nrole = "bakcend"\n[roles.model_policy]\nmodel = "opus"\n', "utf-8"
+    )
+    body = "team_manifest: mine\nrole_model_policy:\n  fronted:\n    model: opus\n"
+    assert _warnings(tmp_path, caplog, body) == [
+        "Unknown role 'bakcend' in the team manifest; did you mean 'backend'?",
+        "Unknown role 'fronted' in role_model_policy of the seed file; did you mean 'frontend'?",
     ]
 
 
@@ -265,23 +277,18 @@ def _probe(cli: str | None) -> None:
     click.echo(cli)
 
 
-@pytest.mark.parametrize(("command", "args"), [(_probe, ["--cli", "clude"]), (acp_group, ["--cli", "clude"])])
-def test_unknown_cli_value_suggests_the_closest_adapter(command: click.Command, args: list[str]) -> None:
-    result = CliRunner().invoke(command, args)
+@pytest.mark.parametrize("command", [_probe, acp_group])
+@pytest.mark.parametrize("value", ["clude", "CLUDE"])
+def test_unknown_cli_value_suggests_the_closest_adapter(command: click.Command, value: str) -> None:
+    result = CliRunner().invoke(command, ["--cli", value])
     assert result.exit_code == 2
     assert "Did you mean 'claude'?" in result.output
 
 
-@pytest.mark.parametrize("value", ["my-agent-3", "MY-AGENT-3"])
-def test_suggestion_ignores_letter_case_as_the_choice_does(value: str) -> None:
-    choice = SuggestingChoice(["My-Agent-2"], case_sensitive=False)
-    result = CliRunner().invoke(click.Command("probe", params=[click.Option(["--cli"], type=choice)]), ["--cli", value])
-    assert result.exit_code == 2
-    assert "Did you mean 'My-Agent-2'?" in result.output
-
-
-def test_unknown_cli_value_with_no_close_match_gets_no_suggestion() -> None:
-    result = CliRunner().invoke(_probe, ["--cli", "zzzzzzzz"])
+# No resemblance; aliases of codex, gemini and pydantic_ai that look like another adapter; a removed adapter.
+@pytest.mark.parametrize("value", ["zzzzzzzz", "openai", "gpt", "google", "clai", "cloudflare"])
+def test_cli_value_that_is_no_misspelling_gets_no_suggestion(value: str) -> None:
+    result = CliRunner().invoke(_probe, ["--cli", value])
     assert result.exit_code == 2
     assert "Did you mean" not in result.output
 
@@ -457,6 +464,7 @@ def _run(monkeypatch: pytest.MonkeyPatch, *args: str) -> str:
         # An alias of an adapter, and an adapter, that are not installed.
         ("anthropic", "claude", None),
         ("gemini", "gemini", None),
+        ("cloudflare", "cloudflare", None),
     ],
 )
 def test_run_suggests_the_adapter_that_was_probably_meant(
@@ -506,6 +514,14 @@ def test_every_suggested_adapter_is_one_that_a_spawn_accepts() -> None:
         meant = registry.closest_adapter_name(misspelt)
         assert meant in (None, "auto") or registry.adapter_name_for_provider(meant, "") is not None, misspelt
         assert meant != "mock", misspelt
+
+
+@pytest.mark.usefixtures("fresh_registry")
+@pytest.mark.parametrize("provides", [("company-agent", None), None, 5, property(lambda self: ("company-agent",))])
+def test_a_plugin_with_unusable_aliases_does_not_break_the_hint(provides: object) -> None:
+    registry.register_adapter("in-house", type("_InHouseAdapter", (ClaudeCodeAdapter,), {"provides": provides}))
+    assert registry.closest_adapter_name("clude") == "claude"
+    assert registry.closest_adapter_name("openai") is None
 
 
 @pytest.mark.usefixtures("fresh_registry")

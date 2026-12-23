@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import inspect
 import logging
+from collections.abc import Iterable
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -523,12 +524,18 @@ def closest_adapter_name(cli_name: str) -> str | None:
 
     For a hint in a message about a name that was not found. It only reads what is
     registered at that moment, so the hint must be a question: *cli_name* can be the
-    name or an alias of an adapter whose plugin is not loaded.
+    name or an alias of an adapter whose plugin is not loaded. A removed adapter is
+    not misspelt and gets no hint.
     """
     given = cli_name.strip().lower()
     adapters = dict(_ADAPTERS)
-    aliases = {alias.strip().lower() for entry in adapters.values() for alias in getattr(entry, "provides", ()) or ()}
-    if given in {"generic", *adapters, *aliases}:
+    known = {"generic", *adapters, *_REMOVED_ADAPTERS}
+    for entry in adapters.values():
+        provides = getattr(entry, "provides", None)
+        # A plugin can declare anything here, and a hint must not replace the message it is for.
+        if isinstance(provides, Iterable):
+            known.update(alias.strip().lower() for alias in provides if isinstance(alias, str))
+    if given in known:
         return None
     # A lookup compares in lower case, so it does not find a name with a capital letter.
     names = {name for name in adapters if name == name.lower() and name not in _NON_AGENT_STUBS}

@@ -155,11 +155,11 @@ The checks before `bernstein run` and the refused spawn both ask about the adapt
 with the closest name when there is one, so `cli: clade` is answered with
 `Did you mean 'claude'?`.
 
-Starting a run logs a warning when a role name in `team` or `role_model_policy`
-looks like a misspelling of a known one, and names the likely intended role. Known
-are the built-in roles, the roles of the downloaded Agency catalog, and every role
-with a `system_prompt.md` or `SKILL.md` in the project's templates, whatever that
-file holds. The warning changes nothing: a custom role name is kept, and a name
+Starting a run logs a warning when a role name in `team`, `role_model_policy` or the
+team manifest looks like a misspelling of a known one, and names the likely intended
+role. Known are the built-in roles, the roles of the downloaded Agency catalog, and
+every role with a `system_prompt.md` or `SKILL.md` in the project's templates,
+whatever that file holds. The warning changes nothing: a custom role name is kept, and a name
 that resembles no known one is not reported. It is logged once, and only for a seed
 that loads. Role names are not checked when reading the templates, the Agency catalog
 or the installed packages fails, or when roles can also come from `agent_catalog`, a

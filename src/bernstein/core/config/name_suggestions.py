@@ -5,8 +5,8 @@ rewritten, and a name that resembles no known one is left alone. The warning
 prints seed values, so call it only once the whole seed has validated. What it
 cannot check it skips: loading a seed must not fail because of it.
 
-A misspelt adapter needs no such guess: whatever looks one up refuses the name,
-and that error suggests the closest adapter.
+Adapter names are not checked here. The check before a run, a refused agent start
+and ``--cli`` fail for an unknown one and ask about the closest adapter.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
     from bernstein.core.config.seed_config import SeedConfig
 
-    #: Where a name stands in the seed file, the name, and the one it resembles.
+    #: Where a name stands, the name, and the one it resembles.
     _Finding = tuple[str, str, str]
 
 logger = logging.getLogger(__name__)
@@ -135,9 +135,14 @@ def _misspelt_roles(config: SeedConfig, seed_dir: Path, workdir: Path) -> list[_
     if not team and not policy:
         return []
     known = _known_roles(team, seed_dir, workdir)
+    team_place = "team of the seed file"
+    if config.team_manifest is not None:
+        # The whole team comes from the manifest then, and so do the policies of its roles.
+        team_place = "the team manifest"
+        policy = [role for role in policy if role not in team]
     found = [
-        (field, name, meant)
-        for field, names in (("team", team), ("role_model_policy", policy))
+        (place, name, meant)
+        for place, names in ((team_place, team), ("role_model_policy of the seed file", policy))
         for name in dict.fromkeys(names)
         if (meant := closest_name(name, known)) is not None
     ]
@@ -146,7 +151,7 @@ def _misspelt_roles(config: SeedConfig, seed_dir: Path, workdir: Path) -> list[_
 
 
 def warn_misspelt_roles(config: SeedConfig, *, seed_dir: Path, workdir: Path) -> None:
-    """Warn about likely misspellings among the roles in ``team`` and ``role_model_policy``.
+    """Warn about likely misspellings among the roles in the team and ``role_model_policy``.
 
     Args:
         config: The validated seed.
@@ -161,7 +166,5 @@ def warn_misspelt_roles(config: SeedConfig, *, seed_dir: Path, workdir: Path) ->
         # the user, so only its type is logged.
         logger.debug("Role names in the seed file not checked: %s", type(exc).__name__)
         return
-    for field, name, suggestion in found:
-        logger.warning(
-            "Unknown role '%s' in %s of the seed file; did you mean '%s'?", _shown(name), field, _shown(suggestion)
-        )
+    for place, name, suggestion in found:
+        logger.warning("Unknown role '%s' in %s; did you mean '%s'?", _shown(name), place, _shown(suggestion))

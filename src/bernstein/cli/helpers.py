@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import difflib
 import os
 import signal
 import sys
@@ -80,16 +79,16 @@ console = make_console()
 # ---------------------------------------------------------------------------
 
 
-class SuggestingChoice(click.Choice[str]):
-    """``click.Choice`` whose error also names the closest known value."""
+class AdapterChoice(click.Choice[str]):
+    """``click.Choice`` over adapter names whose error also asks about the closest one."""
 
     def get_invalid_choice_message(self, value: object, ctx: click.Context | None) -> str:
-        """Append the closest choice to Click's message, when there is one."""
+        """Append the closest adapter name to Click's message, when there is one."""
+        from bernstein.adapters.registry import closest_adapter_name
+
         message = super().get_invalid_choice_message(value, ctx)
-        # Compared the way Click compares them, for example without letter case.
-        known = {self.normalize_choice(choice, ctx): choice for choice in self.choices}
-        matches = difflib.get_close_matches(self.normalize_choice(value, ctx), known, n=1)
-        return f"{message} Did you mean {known[matches[0]]!r}?" if matches else message
+        closest = closest_adapter_name(str(value))
+        return f"{message} Did you mean {closest!r}?" if closest else message
 
 
 def adapter_cli_choice() -> click.Choice[str]:
@@ -108,7 +107,7 @@ def adapter_cli_choice() -> click.Choice[str]:
     """
     from bernstein.adapters.registry import selectable_adapter_names
 
-    return SuggestingChoice(sorted({*selectable_adapter_names(), "auto"}), case_sensitive=False)
+    return AdapterChoice(sorted({*selectable_adapter_names(), "auto"}), case_sensitive=False)
 
 
 def print_banner() -> None:
