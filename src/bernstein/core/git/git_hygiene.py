@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING
 
 from bernstein.core.git.git_basic import run_git, tracked_files
 from bernstein.core.git.salvage import prepare_removal, registered_worktrees, worktree_directories
-from bernstein.core.git.worktree_claude_md import claude_md_origin, restore_claude_md
+from bernstein.core.git.worktree_claude_md import restore_claude_md
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -44,9 +44,6 @@ if TYPE_CHECKING:
     from bernstein.core.git.git_basic import TrackedFiles
 
 logger = logging.getLogger(__name__)
-
-# Hygiene runs every few ticks; one warning per file is enough.
-_reported_edited_shims: set[Path] = set()
 
 
 def _rmtree_windows_safe(path: Path, max_attempts: int = 3) -> bool:
@@ -498,16 +495,7 @@ def _restore_shim_claude_md(workdir: Path) -> bool:
     leave out. The hash Bernstein writes into the file tells that it is ours and
     that nobody changed it since.
     """
-    claude_md = workdir / "CLAUDE.md"
-    origin = claude_md_origin(claude_md)
-    if origin == "edited" and claude_md not in _reported_edited_shims:
-        _reported_edited_shims.add(claude_md)
-        logger.warning(
-            "Keeping %s: a killed run left it there and it was edited since. Save your lines elsewhere, then run: "
-            "git update-index --no-skip-worktree CLAUDE.md && git checkout HEAD -- CLAUDE.md",
-            claude_md,
-        )
-    if origin in {"edited", "foreign"} or not restore_claude_md(workdir):
+    if not restore_claude_md(workdir):
         return False
     logger.info("Restored agent-shim CLAUDE.md to HEAD in %s", workdir)
     return True

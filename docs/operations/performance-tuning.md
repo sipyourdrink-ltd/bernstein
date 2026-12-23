@@ -271,9 +271,11 @@ best-effort.
 Git hygiene at startup, shutdown, and explicit cleanup leaves the
 repository-wide stash stack intact, including across linked worktrees. It also
 leaves alone local edits in tracked files marked `skip-worktree`. A `CLAUDE.md`
-that a killed run left in the checkout is replaced with the committed one, unless
-it was edited after Bernstein wrote it. If another version was staged, that one is copied
-to `.sdd/runtime/salvage/` first.
+that a killed run left in the checkout is replaced with the committed one only when the
+hash in it shows that nobody edited it, and no other version is staged. Otherwise the
+file, its index entry and its flags stay as they are, and the log says why. Older
+versions wrote no hash, so a file that such a version left behind stays until you
+restore it with the command in the log.
 
 Files under `.sdd/runtime` and `.sdd/runs` that the repository tracks, and tracked
 worktree locks, are left alone, by the retention of old runs and logs as well. Names

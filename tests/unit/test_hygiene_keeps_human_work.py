@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import hashlib
 import json
 import os
 import shutil
@@ -116,7 +115,7 @@ def test_a_sparse_checkout_stays_sparse(repo: Path, full: bool) -> None:
 @pytest.mark.parametrize("full", [True, False])
 @pytest.mark.parametrize("bits", [["--skip-worktree"], ["--skip-worktree", "--assume-unchanged"]])
 def test_a_shim_left_by_a_killed_run_is_still_replaced(repo: Path, full: bool, bits: list[str]) -> None:
-    (repo / "CLAUDE.md").write_text(SHIM, encoding="utf-8")
+    write_claude_md(repo, [], session_id="s-1", role="backend", workdir=repo)
     for bit in bits:
         _git(repo, "update-index", bit, "CLAUDE.md")
 
@@ -511,15 +510,41 @@ def test_an_untouched_shim_is_replaced_without_a_copy(repo: Path, full: bool) ->
     assert not (repo / ".sdd" / "runtime" / "salvage").exists()
 
 
-def test_a_shim_without_a_hash_is_copied_before_it_is_replaced(repo: Path) -> None:
-    (repo / "CLAUDE.md").write_text(SHIM + "maybe mine\n", encoding="utf-8")
-    _git(repo, "update-index", "--skip-worktree", "CLAUDE.md")
+def _state(checkout: Path) -> tuple[str, str]:
+    """The entry of CLAUDE.md in the index, with its mode and stage, and its bits."""
+    return _git(checkout, "ls-files", "--stage", "CLAUDE.md"), _git(checkout, "ls-files", "-v", "CLAUDE.md")
 
-    run_hygiene(repo)
 
-    assert (repo / "CLAUDE.md").read_text(encoding="utf-8") == "project rules\n"
-    [copy] = (repo / ".sdd" / "runtime" / "salvage").glob("CLAUDE-*.md")
-    assert copy.read_text(encoding="utf-8") == SHIM + "maybe mine\n"
+RESTORES = {
+    "full": lambda repo: run_hygiene(repo, full=True),
+    "periodic": lambda repo: run_hygiene(repo, full=False),
+    "gate": restore_claude_md,
+}
+
+
+@pytest.mark.parametrize("restore", RESTORES)
+@pytest.mark.parametrize("bit", ["--skip-worktree", "--assume-unchanged", None])
+@pytest.mark.parametrize("text", [SHIM, SHIM + "maybe mine\n", "my rules\n"])
+def test_a_claude_md_that_is_not_provably_ours_stays(repo: Path, restore: str, bit: str | None, text: str) -> None:
+    (repo / "CLAUDE.md").write_text(text, encoding="utf-8")
+    if bit:
+        _git(repo, "update-index", bit, "CLAUDE.md")
+    before = _state(repo)
+
+    RESTORES[restore](repo)
+
+    assert (repo / "CLAUDE.md").read_text(encoding="utf-8") == text
+    assert _state(repo) == before
+
+
+def test_a_shim_without_a_hash_is_reported_once(repo: Path, caplog: pytest.LogCaptureFixture) -> None:
+    (repo / "CLAUDE.md").write_text(SHIM, encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        run_hygiene(repo, full=False)
+        run_hygiene(repo, full=False)
+
+    assert sum(str(repo / "CLAUDE.md") in r.getMessage() for r in caplog.records) == 1
 
 
 @pytest.mark.parametrize("full", [True, False])
@@ -541,52 +566,14 @@ def test_a_shim_written_with_carriage_returns_is_still_ours(repo: Path) -> None:
     assert (repo / "CLAUDE.md").read_text(encoding="utf-8") == "project rules\n"
 
 
-def test_a_copy_never_goes_through_a_link(repo: Path) -> None:
-    text = SHIM + "maybe mine\n"
-    (repo / "CLAUDE.md").write_text(text, encoding="utf-8")
-    _git(repo, "update-index", "--skip-worktree", "CLAUDE.md")
-    copies = repo / ".sdd" / "runtime" / "salvage"
-    copies.mkdir(parents=True)
-    name = f"CLAUDE-{hashlib.sha256(text.encode()).hexdigest()[:16]}"
-    (copies / f"{name}.md").symlink_to(repo / "local.cfg")
-
-    run_hygiene(repo)
-
-    assert (repo / "local.cfg").read_text(encoding="utf-8") == "committed\n"
-    assert (copies / f"{name}-2.md").read_text(encoding="utf-8") == text
-
-
-def test_a_linked_claude_md_is_recorded_before_it_is_replaced(repo: Path) -> None:
+def test_a_linked_claude_md_stays(repo: Path) -> None:
     (repo / "mine.md").write_text("mine\n", encoding="utf-8")
     (repo / "CLAUDE.md").unlink()
     (repo / "CLAUDE.md").symlink_to("mine.md")
 
-    assert restore_claude_md(repo)
-
-    assert (repo / "CLAUDE.md").read_text(encoding="utf-8") == "project rules\n"
-    assert (repo / "mine.md").read_text(encoding="utf-8") == "mine\n"
-    [copy] = (repo / ".sdd" / "runtime" / "salvage").glob("CLAUDE-link-*.md")
-    assert copy.read_text(encoding="utf-8") == "mine.md"
-
-
-def test_the_quality_gate_restore_keeps_a_copy_outside_the_worktree(repo: Path) -> None:
-    worktree = _worktree(repo)
-    (worktree / "CLAUDE.md").write_text("my rules\n", encoding="utf-8")
-
-    assert restore_claude_md(worktree, copies_root=repo)
-
-    assert (worktree / "CLAUDE.md").read_text(encoding="utf-8") == "project rules\n"
-    [copy] = (repo / ".sdd" / "runtime" / "salvage").glob("CLAUDE-*.md")
-    assert copy.read_text(encoding="utf-8") == "my rules\n"
-
-
-def test_claude_md_stays_when_no_copy_can_be_written(repo: Path) -> None:
-    (repo / "CLAUDE.md").write_text("my rules\n", encoding="utf-8")
-    (repo / ".sdd").write_text("a file where the directory should be\n", encoding="utf-8")
-
     assert not restore_claude_md(repo)
 
-    assert (repo / "CLAUDE.md").read_text(encoding="utf-8") == "my rules\n"
+    assert os.readlink(repo / "CLAUDE.md") == "mine.md"
 
 
 def _hard_stop(repo: Path) -> None:
@@ -923,16 +910,6 @@ def test_drain_does_not_report_its_own_locks(repo: Path) -> None:
     assert not lock.exists()
 
 
-def test_a_link_with_the_text_of_the_committed_file_is_still_recorded(repo: Path) -> None:
-    (repo / "CLAUDE.md").unlink()
-    (repo / "CLAUDE.md").symlink_to("project rules\n")
-
-    assert restore_claude_md(repo)
-
-    [copy] = (repo / ".sdd" / "runtime" / "salvage").glob("CLAUDE-link-*.md")
-    assert copy.read_text(encoding="utf-8") == "project rules\n"
-
-
 def test_a_shim_that_quotes_an_earlier_one_is_still_ours(repo: Path) -> None:
     quoted = write_claude_md(repo, [], session_id="s-1", role="backend", workdir=repo).read_text(encoding="utf-8")
     write_claude_md(repo, [], session_id="s-2", role="backend", workdir=repo, extra_instructions=quoted)
@@ -1117,17 +1094,39 @@ def test_a_failed_copy_leaves_the_index_bits(repo: Path) -> None:
     assert _git(worktree, "ls-files", "-v", "local.cfg") == "S local.cfg"
 
 
-@pytest.mark.parametrize("full", [True, False])
-def test_a_staged_claude_md_is_copied_before_the_shim_goes(repo: Path, full: bool) -> None:
+def _stage_text(repo: Path) -> None:
     (repo / "CLAUDE.md").write_text("staged rules\n", encoding="utf-8")
     _git(repo, "add", "CLAUDE.md")
-    write_claude_md(repo, [], session_id="s-1", role="backend", workdir=repo)
 
-    run_hygiene(repo, full=full)
 
-    assert (repo / "CLAUDE.md").read_text(encoding="utf-8") == "project rules\n"
-    (copy,) = (repo / ".sdd" / "runtime" / "salvage").glob("CLAUDE-*.md")
-    assert copy.read_text(encoding="utf-8") == "staged rules\n"
+def _stage_mode(repo: Path) -> None:
+    _git(repo, "update-index", "--chmod=+x", "CLAUDE.md")
+
+
+def _stage_deletion(repo: Path) -> None:
+    _git(repo, "rm", "--cached", "CLAUDE.md")
+
+
+def _leave_unmerged(repo: Path) -> None:
+    _git(repo, "switch", "-c", "side")
+    (repo / "CLAUDE.md").write_text("side\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "side")
+    _git(repo, "switch", "main")
+    (repo / "CLAUDE.md").write_text("ours\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "ours")
+    subprocess.run(["git", "merge", "side"], cwd=repo, capture_output=True, check=False)
+
+
+@pytest.mark.parametrize("restore", RESTORES)
+@pytest.mark.parametrize("change", [_stage_text, _stage_mode, _stage_deletion, _leave_unmerged])
+def test_a_staged_claude_md_stays_with_the_shim(repo: Path, restore: str, change: Callable[[Path], None]) -> None:
+    change(repo)
+    shim = write_claude_md(repo, [], session_id="s-1", role="backend", workdir=repo)
+    before = shim.read_bytes(), _state(repo)
+
+    RESTORES[restore](repo)
+
+    assert (shim.read_bytes(), _state(repo)) == before
 
 
 # --- Input that is not what it should be ----------------------------------------------------

@@ -1139,7 +1139,7 @@ def run_quality_gates(
     if run_dir != workdir:
         from bernstein.core.git.worktree_claude_md import restore_claude_md
 
-        restore_claude_md(run_dir, copies_root=workdir)
+        restore_claude_md(run_dir)
 
     explicit_skip_gates = skip_gates if skip_gates is not None else _env_skip_gates()
     explicit_bypass_reason = bypass_reason if bypass_reason is not None else _env_bypass_reason()
