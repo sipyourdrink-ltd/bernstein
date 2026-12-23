@@ -48,6 +48,9 @@ _FIELDS: dict[bytes, tuple[str | None, ...]] = {
 _NO_KEY = (bytes.fromhex("06072a8648ce3d01"), bytes.fromhex("06092a864886f70d0107"))
 #: Password-based encryption in PKCS #5 and PKCS #12, as object identifiers.
 _ENCRYPTION = (bytes.fromhex("06092a864886f70d0105"), bytes.fromhex("060a2a864886f70d010c"))
+#: The least length of the SEQUENCE that names it: it also holds a salt and a count.
+#: The one in a public key or a signature mostly holds a name alone, in 14 bytes or fewer.
+_ENCRYPTION_LENGTH = 20
 #: The last field above a key encrypted in the older format, whose base64 is
 #: random from its first character.
 _CIPHER = re.compile(r"DEK-Info: ?[A-Z0-9-]+,[0-9A-Fa-f]{16,32}")
@@ -104,16 +107,18 @@ def _is_key(data: str, encrypted: bool) -> bool:
     An unencrypted key is a SEQUENCE of ``_FIELDS``, and where the next one is a
     SEQUENCE too, it opens with the name of the algorithm. An *encrypted* one is a
     SEQUENCE that opens with the name of the encryption. A short line shows only a
-    part of that name, and a public key starts with the same part, so ask for it only
-    below a header that says ``ENCRYPTED``. What is not shown counts as that of a key.
+    part of that name, and some public data starts with the same part, so ask for it
+    only below a header that says ``ENCRYPTED``. What is not shown counts as that of a key.
     """
     raw = base64.b64decode(data[: len(data) // 4 * 4])
     if raw.startswith(b"openssh-k"):
         return not encrypted
     fields = _content(raw)
     if encrypted:
+        if len(fields) < 2 or fields[0] != 0x30 or fields[1] < _ENCRYPTION_LENGTH:
+            return False
         name = fields[2:]
-        return fields[:1] == b"\x30" and any(name.startswith(oid) or oid.startswith(name) for oid in _ENCRYPTION)
+        return any(name.startswith(oid) or oid.startswith(name) for oid in _ENCRYPTION)
     if fields[:4] not in _FIELDS:
         return False
     algorithm = _content(fields[3:])

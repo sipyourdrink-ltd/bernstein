@@ -592,6 +592,22 @@ def test_a_signed_public_file_below_a_named_private_key_header_stays(kind: str, 
         assert label or _compaction(text).action == "allow"
 
 
+@pytest.mark.parametrize("kind", ["public key", "request", "certificate", "revocation list"])
+@pytest.mark.parametrize("width", [12, 16, 20, 32, 64])
+def test_a_public_file_in_records_with_their_own_ids_stays(kind: str, width: int) -> None:
+    """No two lines have the same text before them, so each is judged by what it shows."""
+    key = _rsa_key(2048)
+    public = key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode().strip()
+    pem = public if kind == "public key" else _signed(kind, key)
+    _, data, footer = _split(pem, width, wrapped=False)
+    rng = random.Random(_SEED)
+    for label in ("", "RSA ", "ENCRYPTED "):
+        lines = [f"expected {_header(label)}, found", pem.split("\n")[0], *data, footer]
+        text = "\n".join(json.dumps({"id": _rand(rng, _HEX, 32), "message": line}) for line in lines)
+        assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(label), "[REDACTED]")
+        assert label or _compaction(text).action == "allow"
+
+
 @pytest.mark.parametrize("label", ["", "RSA "])
 def test_an_allowed_key_does_not_let_another_secret_inside_pass(label: str) -> None:
     lines = _pem(random.Random(_SEED), label).split("\n")
