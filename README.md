@@ -75,7 +75,7 @@ You can run the scheduler and keep the run record locally.
 - **No LLM in the coordination loop.** The Python scheduler uses the plan and current task state to decide which tasks are ready.
 - **Hardware key evidence.** Offline PIV custody and FIDO2 approval verifiers share the receipt protocol, with pinned trust and explicit time. Token custody does not raise TRACE trust levels. See [hardware key evidence](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **Checkable after the fact.** Replay verification reports the first journal mismatch it finds. Set `BERNSTEIN_AUDIT=1` to add an HMAC-chained audit log.
-- **Session workspaces.** By default, a batch with coding tasks gets a Git worktree. The checkout is separate, but commands still run with host permissions. An artifact-only batch gets a directory under `.sdd/workspaces/`. Disabling worktrees shares the checkout. Git hygiene leaves repository stashes intact. See [sandbox options](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
+- **Session workspaces.** By default, a batch with coding tasks gets a Git worktree. The checkout is separate, but commands still run with host permissions. An artifact-only batch gets a directory under `.sdd/workspaces/`. Disabling worktrees shares the checkout. See [sandbox options](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md).
 - **Adapter selection.** Run `bernstein adapters list` to see 55 selectable CLI agent adapter names, including the `--prompt` wrapper.
 
 The full list is on the [capabilities page](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); the [feature matrix](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) is the exhaustive index.
@@ -221,7 +221,7 @@ The cost tracker’s `can_spawn()` check returns `False` when corrected cumulati
 
 The live budget tracker and the `.tokens` reader both use the dedicated rate for `gpt-5.4-mini`.
 
-For an in-process worker that exits naturally, the model-call ledger records whether it succeeded or failed and retains the available log tail. A refusal reported by the adapter after process exit counts as a failed call even when the exit code is zero. [Inspect a model-call record](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
+For an in-process worker that exits naturally, the model-call ledger records whether it succeeded or failed and retains the available log tail. [Inspect a model-call record](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring).
 
 ### everyday commands
 
