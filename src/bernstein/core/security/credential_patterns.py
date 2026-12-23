@@ -46,6 +46,9 @@ _FIELDS: dict[bytes, tuple[str | None, ...]] = {
 }
 #: What the SEQUENCE names in data that is no key: the field of a curve, PKCS #7 content.
 _NO_KEY = (bytes.fromhex("06072a8648ce3d01"), bytes.fromhex("06092a864886f70d0107"))
+#: How long the content of a key of version 1 is: that of X25519, Ed25519, X448 or
+#: Ed448 with its public key, which has one of two forms.
+_WITH_PUBLIC_KEY = (81, 83, 129, 131, 133)
 #: Password-based encryption in PKCS #5 and PKCS #12, as object identifiers.
 _ENCRYPTION = (bytes.fromhex("06092a864886f70d0105"), bytes.fromhex("060a2a864886f70d010c"))
 #: The last field above a key encrypted in the older format, whose base64 is
@@ -98,26 +101,32 @@ def _content(raw: bytes) -> bytes:
     return raw[2:] if raw[1] < 0x80 else raw[raw[1] - 0x7E :]
 
 
+def _size(raw: bytes) -> int:
+    """Return how long the content of the SEQUENCE at the start of *raw* is."""
+    return raw[1] if raw[1] < 0x80 else int.from_bytes(raw[2 : raw[1] - 0x7E])
+
+
 def _has_blocks(raw: bytes, algorithm: int) -> bool:
     """Tell whether the SEQUENCE at the start of *raw* has room for whole cipher blocks.
 
     They are its last field, below the one that names the *algorithm*, which has that
     length. A public RSA key has an odd number of bytes there.
     """
-    size = raw[1] if raw[1] < 0x80 else int.from_bytes(raw[2 : raw[1] - 0x7E])
-    field = size - 2 - algorithm
+    field = _size(raw) - 2 - algorithm
     return (field - (2 if field < 0x82 else 3 if field < 0x103 else 4)) % 8 == 0
 
 
-def _is_key(data: str, encrypted: bool) -> bool:
+def _is_key(data: str, encrypted: bool, inside: bool = False) -> bool:
     """Tell whether base64 *data*, 12 or more characters, is the start of a private key.
 
     An unencrypted key is a SEQUENCE of ``_FIELDS``, and where the next one is a
-    SEQUENCE too, it opens with the name of the algorithm. An *encrypted* one is a
-    SEQUENCE that opens with the name of the encryption. A short line shows only a
-    part of that name, and some public data starts with the same part. So ask for an
-    encrypted key only below a header that says ``ENCRYPTED``, and look at what else
-    is different. What is not shown counts as that of a key.
+    SEQUENCE too, it opens with the name of the algorithm, and an OCTET STRING is
+    below it. The body of a certificate starts in the same way, but has its issuer
+    there. An *encrypted* key is a SEQUENCE that opens with the name of the
+    encryption. A short line shows only a part of that name, and some public data
+    starts with the same part. So ask for an encrypted key only below a header that
+    says ``ENCRYPTED``, and look at what else is different. What is not shown counts
+    as that of a key, but not *inside* a line, where other data has parts like that.
     """
     raw = base64.b64decode(data[: len(data) // 4 * 4])
     if raw.startswith(b"openssh-k"):
@@ -135,9 +144,17 @@ def _is_key(data: str, encrypted: bool) -> bool:
     if fields[3] != 0x30:
         return True
     name = _content(fields[3:])
-    if fields[2] == 1 and any(oid.startswith(name) for oid in _NO_KEY):
-        return False  # few keys have version 1, but the parameters of every curve do
+    below = fields[5 + fields[4] :] if len(fields) > 4 and fields[4] < 0x80 else b""
+    if below:
+        return name[0] == 6 and below[0] == 4
+    if inside or (fields[2] == 1 and _size(raw) not in _WITH_PUBLIC_KEY):
+        return False
     return not name or (name[0] == 6 and not name.startswith(_NO_KEY))
+
+
+def _is_inside(text: str, start: int) -> bool:
+    """Tell whether *start* is inside a line of base64. A diff or a colour puts less before a line."""
+    return start > 3 and not text[start - 4 : start].strip(_BASE64)
 
 
 def _labels(start: re.Match[str]) -> tuple[str | None, ...]:
@@ -262,7 +279,7 @@ def _is_key_below(text: str, pos: int, start: re.Match[str], encrypted: bool) ->
                 data, end = data + line[1], line.end()
             if data != start[1]:
                 break
-    return _is_key(data, encrypted)
+    return _is_key(data, encrypted, _is_inside(text, start.start()))
 
 
 def private_keys(text: str) -> Iterator[PrivateKey]:
@@ -278,7 +295,10 @@ def private_keys(text: str) -> Iterator[PrivateKey]:
     # The text is read once, not again below each header.
     ciphers = list(_CIPHER.finditer(text))
     candidates = list(_KEY_START.finditer(text))
-    keys = {encrypted: [found for found in candidates if _is_key(found[1], encrypted)] for encrypted in (False, True)}
+    keys = {
+        encrypted: [found for found in candidates if _is_key(found[1], encrypted, _is_inside(text, found.start()))]
+        for encrypted in (False, True)
+    }
     own: dict[str | None, list[re.Match[str]]] = {}
     for marker in markers:
         own.setdefault(marker[2], []).append(marker)

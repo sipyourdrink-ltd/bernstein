@@ -643,6 +643,76 @@ def test_a_public_file_in_records_with_their_own_ids_stays(kind: str, width: int
         assert label or _compaction(text).action == "allow"
 
 
+#: How the names of signature algorithms are written, with the kind of key that signs.
+_SIGNATURES = {
+    "ed25519": bytes.fromhex("300506032b6570"),
+    "p256": bytes.fromhex("300a06082a8648ce3d040302"),
+    "rsa2048": bytes.fromhex("300d06092a864886f70d01010b0500"),
+    "rsa-pss": _PSS,
+}
+
+
+def _bundle(kind: str, signature: str, serial: int, pad: int) -> str:
+    """Return PKCS #7 data with two old certificates, or a revocation list and one of them.
+
+    A certificate of version 1 does not say so: its body starts with the serial
+    number and an algorithm. *pad* moves the second file by that many bytes.
+    """
+    keys = {
+        "ed25519": ed25519.Ed25519PrivateKey.from_private_bytes(bytes(32)),
+        "p256": ec.derive_private_key(1, ec.SECP256R1()),
+    }
+    public = keys.get(signature, _rsa_key(2048)).public_key()
+    algorithm, number = _SIGNATURES[signature], bytes([2, 1, serial])
+    issuer, subject = (
+        _der(0x30, _der(0x31, _der(0x30, bytes.fromhex("0603550403") + _der(12, b"a" * size)))) for size in (pad, 24)
+    )
+    dates = [_der(23, day) for day in (b"261222000000Z", b"261223000000Z")]
+    signed = algorithm + _der(3, bytes(65))
+    body = number + algorithm + issuer + _der(0x30, b"".join(dates)) + subject
+    body += public.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    certificate = _der(0x30, _der(0x30, body) + signed)
+    revoked = _der(0x30, _der(0x30, b"\2\1\1" + algorithm + subject + b"".join(dates)) + signed)
+    files = _der(0xA0, certificate * 2) if kind == "certificates" else _der(0xA0, certificate) + _der(0xA1, revoked)
+    content = _der(0x30, b"\2\1\1\x31\0" + _der(0x30, bytes.fromhex("06092a864886f70d010701")) + files + b"\x31\0")
+    data = base64.b64encode(_der(0x30, bytes.fromhex("06092a864886f70d010702") + _der(0xA0, content))).decode()
+    return "\n".join([f"{_DASHES}BEGIN PKCS7{_DASHES}", *textwrap.wrap(data, 64), f"{_DASHES}END PKCS7{_DASHES}"])
+
+
+@pytest.mark.parametrize("kind", ["certificates", "revocation list"])
+@pytest.mark.parametrize("signature", _SIGNATURES)
+@pytest.mark.parametrize("width", [12, 16, 20, 32, 64, 76])
+def test_a_bundle_below_a_named_private_key_header_stays(kind: str, signature: str, width: int) -> None:
+    """A file inside can start anywhere in a line, and what the line shows of it can look like a key."""
+    rng = random.Random(_SEED)
+    # Too little of the serial number 0 and the algorithm is shown in a short line.
+    serials = (0, 1) if width >= 32 and signature != "rsa-pss" else (1,)
+    for serial, pad in itertools.product(serials, range(1, width * 3 // 4 + 1)):
+        pem = _bundle(kind, signature, serial, pad)
+        _, data, footer = _split(pem, width, wrapped=False)
+        lines = [f"expected {_header()}, found", pem.split("\n")[0], *data, footer]
+        records = [json.dumps({"id": _rand(rng, _HEX, 32), "message": line}) for line in lines]
+        for text in ("\n".join(lines), "\n".join(records)):
+            assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(), "[REDACTED]")
+        assert _compaction("\n".join(records)).action == "allow"
+
+
+@pytest.mark.parametrize(("name", "size"), [("6e", 32), ("70", 32), ("6f", 56), ("71", 57)])
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("width", [12, 16, 20, 64])
+def test_the_first_line_of_a_key_with_its_public_key_is_removed(
+    name: str, size: int, wrapped: bool, width: int
+) -> None:
+    """Such a key has version 1, as a revocation list does."""
+    bits = b"\0" + bytes(range(size))
+    public = _der(0xA1, _der(3, bits)) if wrapped else _der(0x81, bits)
+    body = b"\2\1\1" + _der(0x30, _der(6, bytes.fromhex(f"2b65{name}"))) + _der(4, _der(4, bytes(range(size)))) + public
+    line = base64.b64encode(_der(0x30, body)).decode()[:width]
+    records = [json.dumps({"id": f"{number:032x}", "message": text}) for number, text in enumerate([_header(), line])]
+    want = "\n".join(records).replace(_header(), "[REDACTED]").replace(line, "[REDACTED]")
+    assert post_tool_enforcement.redact_tool_output("\n".join(records)) == want
+
+
 @pytest.mark.parametrize("label", ["", "RSA "])
 def test_an_allowed_key_does_not_let_another_secret_inside_pass(label: str) -> None:
     lines = _pem(random.Random(_SEED), label).split("\n")

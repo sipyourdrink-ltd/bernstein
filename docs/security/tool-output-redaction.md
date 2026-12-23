@@ -35,7 +35,10 @@ the first header to the last footer. When a message next to a key names such a
 header or footer, ordinary lines between the two can go with the key.
 
 A certificate, a certificate request, a revocation list, a public key or the
-parameters of a curve below a header that a message names stay.
+parameters of a curve below a header that a message names stay. So does a PKCS #7
+bundle of them. One line of an X.509 version 1 certificate in it can go if the
+line is shorter than 32 characters, or if the certificate has the serial number 0
+and an RSA-PSS signature.
 
 When the footer is missing, the header and the lines of the key that directly
 follow each other are removed. Each of them must have the same text before it as
