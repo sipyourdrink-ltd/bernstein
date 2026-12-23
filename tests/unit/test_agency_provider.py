@@ -325,6 +325,20 @@ class TestFetchAgents:
 # ---------------------------------------------------------------------------
 
 
+class TestDivisionRoles:
+    def test_names_the_roles_a_run_would_load(self, tmp_path: Path) -> None:
+        for file in ("gis/a.md", "engineering/b.md", "marketing/c.md", "scripts/run.py", ".github/pull_request.md"):
+            (tmp_path / file).parent.mkdir()
+            (tmp_path / file).write_text(MINIMAL_AGENT_MD if file[0] != "." else NO_FRONTMATTER_MD, encoding="utf-8")
+
+        provider = AgencyProvider(local_path=tmp_path)
+        assert provider.division_roles() == {"gis", "backend"}
+        assert {agent.role for agent in asyncio.run(provider.fetch_agents())} == {"gis", "backend"}
+
+    def test_missing_catalog_has_none(self, tmp_path: Path) -> None:
+        assert AgencyProvider(local_path=tmp_path / "absent").division_roles() == set()
+
+
 class TestRefresh:
     def test_refresh_returns_agents_like_fetch(self, tmp_path: Path) -> None:
         eng = tmp_path / "engineering"

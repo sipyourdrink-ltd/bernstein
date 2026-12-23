@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import subprocess
 import time
@@ -288,6 +289,29 @@ class AgencyProvider:
     def is_available(self) -> bool:
         """Return ``True`` if the local_path directory exists."""
         return self._local_path.is_dir()
+
+    def division_roles(self) -> set[str]:
+        """Return the roles that the divisions with agents stand for.
+
+        The folder names tell them, so no agent definition is read and nothing is
+        logged. :meth:`fetch_agents` can give an agent a built-in role instead,
+        when its own name points to one.
+
+        Raises:
+            OSError: If the catalog or a division cannot be listed.
+        """
+        try:
+            with os.scandir(self._local_path) as entries:
+                names = [entry.name for entry in entries if entry.is_dir()]
+        except (FileNotFoundError, NotADirectoryError):
+            return set()
+        return {
+            _division_to_role(name)
+            for name in names
+            if not name.startswith(".")
+            and name.lower() not in _NON_SOFTWARE_DIVISIONS
+            and any(file.endswith(".md") for file in os.listdir(self._local_path / name))
+        }
 
     # ------------------------------------------------------------------
     # Parsing helpers

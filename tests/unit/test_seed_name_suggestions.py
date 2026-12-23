@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import sys
+from importlib.metadata import entry_points
 from pathlib import Path
 
 import click
@@ -23,6 +23,17 @@ from bernstein.core.config.seed import SeedError
 from bernstein.core.config.seed_parser import parse_launch_seed, parse_seed
 
 _LOGGER = "bernstein.core.config.name_suggestions"
+
+_needs_permissions = pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions that bind the test user"
+)
+
+
+@pytest.fixture(autouse=True)
+def _nothing_installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hide the Agency catalog and the skill plugins of the machine that runs the tests."""
+    monkeypatch.setattr(AgencyProvider, "default_cache_path", lambda: tmp_path / "agency")
+    monkeypatch.setattr(name_suggestions, "entry_points", lambda *, group: [])
 
 
 def _warnings(tmp_path: Path, caplog: pytest.LogCaptureFixture, body: str) -> list[str]:
@@ -112,14 +123,14 @@ def test_directory_without_a_prompt_is_no_role(tmp_path: Path, caplog: pytest.Lo
 
 
 @pytest.fixture
-def agency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A downloaded Agency catalog with one agent, whose role is ``backends``, and an empty division."""
+def agency(tmp_path: Path) -> Path:
+    """A downloaded Agency catalog with the roles ``backends`` and ``finance``, and an empty division."""
     root = tmp_path / "agency"
-    for division in ("backends_team", "bakcend"):
+    for division in ("backends_team", "finance", "bakcend"):
         (root / division).mkdir(parents=True)
-    persona = "---\nname: Persona\ndescription: A specialist.\n---\nDo it.\n"
-    (root / "backends_team" / "persona.md").write_text(persona, "utf-8")
-    monkeypatch.setattr(AgencyProvider, "default_cache_path", lambda: root)
+    for division, name in (("backends_team", "Persona"), ("finance", "Cedar Security Auditor")):
+        agent = f"---\nname: {name}\ndescription: A specialist.\n---\nDo it.\n"
+        (root / division / "agent.md").write_text(agent, "utf-8")
     return root
 
 
@@ -127,27 +138,36 @@ def agency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_role_of_the_downloaded_agency_catalog_is_known(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     body = "team: [{0}]\nrole_model_policy:\n  {0}:\n    model: opus\n"
     assert _warnings(tmp_path, caplog, body.format("backends")) == []
-    assert _warnings(tmp_path, caplog, "team: [bakcend, backendsx]\n") == [
+    assert _warnings(tmp_path, caplog, "team: [bakcend, backendsx, finace]\n") == [
         "Unknown name 'bakcend' in team of the seed file; did you mean 'backend'?",
         "Unknown name 'backendsx' in team of the seed file; did you mean 'backends'?",
+        "Unknown name 'finace' in team of the seed file; did you mean 'finance'?",
     ]
 
 
 @pytest.mark.usefixtures("agency")
-def test_agency_catalog_is_read_while_an_event_loop_runs(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    async def load() -> list[str]:
-        return _warnings(tmp_path, caplog, "team: [backends, bakcend]\n")
+def test_no_logger_names_an_agent_of_the_agency_catalog(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    seed = tmp_path / "bernstein.yaml"
+    seed.write_text("goal: ship it\nteam: [bakcend]\n", "utf-8")
+    with caplog.at_level(logging.DEBUG):
+        parse_seed(seed)
+    assert "'bakcend'" in caplog.text
+    assert "Cedar" not in caplog.text
 
-    assert len(asyncio.run(load())) == 1
 
-
-def test_agency_catalog_that_a_run_refuses_never_rejects_a_seed(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, agency: Path
+@_needs_permissions
+@pytest.mark.parametrize(
+    ("locked", "checked"), [("backends_team/agent.md", True), ("backends_team", False), ("", False)]
+)
+def test_unreadable_agency_catalog_never_rejects_or_misjudges_a_seed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, agency: Path, locked: str, checked: bool
 ) -> None:
-    (agency / "agents.lock").write_text('{"content_digest": "0000"}', "utf-8")
-    assert _warnings(tmp_path, caplog, "team: [bakcend]\nrole_model_policy:\n  qa:\n    cli: clude\n") == [
-        "Unknown name 'clude' in role_model_policy.qa.cli of the seed file; did you mean 'claude'?"
-    ]
+    (agency / locked).chmod(0o000)
+    try:
+        messages = _warnings(tmp_path, caplog, "team: [backends, bakcend]\nrole_model_policy:\n  qa:\n    cli: clude\n")
+    finally:
+        (agency / locked).chmod(0o755)
+    assert [message.split("'")[1] for message in messages] == (["bakcend", "clude"] if checked else ["clude"])
 
 
 @pytest.mark.parametrize("written", ["backend-e\u0301quipe", "Backend-\u00e9quipe"])
@@ -200,6 +220,7 @@ def test_broken_metadata_of_an_installed_package_never_rejects_a_seed(
     (metadata / "METADATA").write_text("Name: example\nVersion: 1.0\n", "utf-8")
     (metadata / "entry_points.txt").write_bytes(b"\xff")
     monkeypatch.syspath_prepend(tmp_path / "packages")
+    monkeypatch.setattr(name_suggestions, "entry_points", entry_points)
     # Roles that a skill plugin adds are unknown then; adapter names are still checked.
     assert _warnings(tmp_path, caplog, "team: [bakcend]\nrole_model_policy:\n  qa:\n    cli: clude\n") == [
         "Unknown name 'clude' in role_model_policy.qa.cli of the seed file; did you mean 'claude'?"
@@ -242,9 +263,7 @@ def test_seed_in_a_subdirectory_sees_the_project_role_templates(
     assert _warnings(tmp_path / "configs", caplog, "team: [backends]\n") == []
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions that bind the test user"
-)
+@_needs_permissions
 @pytest.mark.parametrize(
     ("locked", "mode", "checked"),
     [
@@ -275,6 +294,22 @@ def test_unreadable_templates_never_reject_or_misjudge_a_seed(
         (tmp_path / locked).chmod(0o755)
     # Roles cannot be judged unless every template directory can be listed; adapter names still are.
     assert [message.split("'")[1] for message in messages] == (["bakcends", "clude"] if checked else ["clude"])
+
+
+@_needs_permissions
+def test_project_directory_that_must_not_be_entered_does_not_count_as_missing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Python 3.14 behaviour on every version, as above.
+    monkeypatch.setattr(Path, "is_dir", lambda self, **_: os.path.isdir(self))
+    project = tmp_path / ".bernstein"
+    _role_template(project, "backends")
+    assert _warnings(tmp_path, caplog, "team: [backends]\n") == []
+    project.chmod(0o000)
+    try:
+        assert _warnings(tmp_path, caplog, "team: [backends]\n") == []
+    finally:
+        project.chmod(0o755)
 
 
 @pytest.mark.parametrize(

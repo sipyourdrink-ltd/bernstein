@@ -9,12 +9,11 @@ and neither may a later lookup in the adapter registry.
 
 from __future__ import annotations
 
-import asyncio
 import difflib
 import logging
 import os
 import stat
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from importlib.metadata import entry_points
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -73,8 +72,19 @@ def _directories_with(file: str, directory: Path) -> set[str]:
     return {name for name in names if _may_be_file(directory / name / file)}
 
 
+def _templates_dir(directory: Path) -> Path:
+    """Return the templates a run in *directory* reads.
+
+    One that must not be entered raises ``OSError``: on Python 3.14
+    ``get_templates_dir`` would take it for missing and return the bundled ones.
+    """
+    with suppress(FileNotFoundError, NotADirectoryError):
+        (directory / ".bernstein" / "templates").stat()
+    return get_templates_dir(directory)
+
+
 def _known_roles(team: Iterable[str], seed_dir: Path) -> set[str]:
-    """Return the built-in roles and those with a prompt in the templates.
+    """Return the built-in roles, those of the Agency catalog and those with a prompt in the templates.
 
     A run starts a role from the skill of that name, else from its prompt in
     ``roles/``. It reads the templates of its working directory, which is not
@@ -85,8 +95,10 @@ def _known_roles(team: Iterable[str], seed_dir: Path) -> set[str]:
     another spelling, as macOS does for letter case and Unicode normalization.
     A policy entry gets no such allowance: it applies to the exact name only.
     """
-    known = set(KNOWN_ROLES)
-    for templates in {get_templates_dir(seed_dir), get_templates_dir(Path.cwd())}:
+    from bernstein.agents.agency_provider import AgencyProvider
+
+    known = {*KNOWN_ROLES, *AgencyProvider(AgencyProvider.default_cache_path()).division_roles()}
+    for templates in {_templates_dir(seed_dir), _templates_dir(Path.cwd())}:
         known |= _directories_with("SKILL.md", templates / "skills")
         known |= _directories_with("system_prompt.md", templates / "roles")
         known.update(name for name in team if os.path.isfile(templates / "roles" / name / "system_prompt.md"))
@@ -109,16 +121,6 @@ def _has_unlisted_roles(config: SeedConfig) -> bool:
     )
 
 
-def _agency_roles() -> set[str]:
-    """Return the roles of the downloaded Agency catalog, read the way a run reads it."""
-    from bernstein.agents.agency_provider import AgencyProvider
-
-    agents = AgencyProvider(AgencyProvider.default_cache_path()).fetch_agents()
-    # In a thread of its own: the server loads seeds while its event loop runs.
-    with ThreadPoolExecutor(1) as pool:
-        return {agent.role for agent in pool.submit(asyncio.run, agents).result()}
-
-
 def _misspelt_roles(config: SeedConfig, seed_dir: Path) -> list[_Finding]:
     team = config.team if isinstance(config.team, list) else []
     # "default" is the policy entry for roles that have none of their own.
@@ -126,17 +128,14 @@ def _misspelt_roles(config: SeedConfig, seed_dir: Path) -> list[_Finding]:
     if not team and not policy:
         return []
     known = _known_roles(team, seed_dir)
-    suspects = [
-        (field, name)
+    found = [
+        (field, name, meant)
         for field, names in (("team", team), ("role_model_policy", policy))
         for name in dict.fromkeys(names)
-        if closest_name(name, known) is not None
+        if (meant := closest_name(name, known)) is not None
     ]
-    if not suspects or _has_unlisted_roles(config):
-        return []
-    # Reading the catalog takes a moment, so it is left until a name looks misspelt.
-    known |= _agency_roles()
-    return [(field, name, meant) for field, name in suspects if (meant := closest_name(name, known)) is not None]
+    # Looking through the installed packages takes a moment, so it is left until a name looks misspelt.
+    return [] if found and _has_unlisted_roles(config) else found
 
 
 def _misspelt_adapters(config: SeedConfig, adapters: Collection[str]) -> list[_Finding]:
