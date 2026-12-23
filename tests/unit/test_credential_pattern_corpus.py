@@ -660,17 +660,18 @@ def test_short_lines_of_a_cut_off_key_are_removed(name: str, width: int, line: s
     above, data, _ = _split(_generated(name), width, wrapped=False)
     for count, below in itertools.product((1, 2), ("exit status 0", "Done", "SUCCESSFULLY", "+ next")):
         text, want = _shown(line, [*above, *[part for part in data if len(part) == width][:count]])
-        if credential_patterns._OPENSSH.startswith(data[0]) and count == 1 and width < 24:
+        if credential_patterns._OPENSSH.startswith(data[0]) and count == 1:
             want = text.replace(above[0], "[REDACTED]")
         assert post_tool_enforcement.redact_tool_output(text + below) == want + below
 
 
 @pytest.mark.parametrize("label", ["", "OPENSSH "])
-@pytest.mark.parametrize("size", range(12, 24))
+@pytest.mark.parametrize("size", range(12, 25))
 def test_the_name_of_the_openssh_format_between_a_named_header_and_footer_stays(label: str, size: int) -> None:
-    """The rest of the name is below it in a key, whatever stands between its lines."""
+    """The rest of the name, or that of a cipher, is below it in a key, whatever stands between its lines."""
     name = credential_patterns._OPENSSH[:size]
-    text = f"The format, {_header(label)}\n{name}\nЖди: e\u0301, עברית.\nExpected {_header(label, 'END')} here."
+    words = "Жди: e\u0301, עברית. EndpointConfiguration2, AESEncryptionKey and " + "B" * 24
+    text = f"The format, {_header(label)}\n{name}\n{words}\nExpected {_header(label, 'END')} here."
     assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(label), "[REDACTED]")
     assert label or _compaction(text).action == "allow"
     above, data, footer = _split(_generated("ed25519-openssh"), size, wrapped=False)
@@ -678,6 +679,51 @@ def test_the_name_of_the_openssh_format_between_a_named_header_and_footer_stays(
     for whole in (lines, [json.dumps({"id": f"{n * 7919:x}", "message": line}) for n, line in enumerate(lines)]):
         out = post_tool_enforcement.redact_tool_output(f"{text}\n" + "\n".join(whole))
         assert not [part for part in data[1:-1] if part in out]
+
+
+@pytest.mark.parametrize("size", range(12, 25))
+def test_a_public_key_below_the_name_of_the_openssh_format_stays(size: int) -> None:
+    """The type of a public key stands behind a length, as the cipher of a private one does."""
+    rng = random.Random(_SEED)
+    keys = (
+        ed25519.Ed25519PrivateKey.from_private_bytes(rng.randbytes(32)),
+        ec.derive_private_key(int.from_bytes(rng.randbytes(31)), ec.SECP256R1()),
+        _fixed_rsa_key(),
+    )
+    public = [key.public_key().public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode() for key in keys]
+    name = credential_patterns._OPENSSH[:size]
+    text = "\n".join([f"The format, {_header('')}", name, *public, f"Expected {_header('', 'END')} here."])
+    assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(""), "[REDACTED]")
+    assert _compaction(text).action == "allow"
+
+
+@pytest.mark.parametrize(
+    "cipher",
+    [
+        "none",
+        "3des-cbc",
+        "blowfish-cbc",
+        "rijndael-cbc@lysator.liu.se",
+        "aes128-cbc",
+        "aes256-ctr",
+        "aes256-gcm@openssh.com",
+        "chacha20-poly1305@openssh.com",
+    ],
+)
+@pytest.mark.parametrize("size", [*range(12, 25), 70])
+def test_an_openssh_key_with_any_cipher_and_text_between_its_lines_is_removed(cipher: str, size: int) -> None:
+    rng = random.Random(f"{_SEED} {cipher}")
+    fields = [
+        cipher.encode(),
+        b"none" if cipher == "none" else b"bcrypt",
+        b"" if cipher == "none" else rng.randbytes(24),
+    ]
+    raw = b"openssh-key-v1\0" + b"".join(len(field).to_bytes(4) + field for field in fields)
+    data = base64.b64encode(raw + (1).to_bytes(4) + rng.randbytes(250)).decode()
+    for before in ("", "DEBUG/"):
+        lines = [before + data[i : i + size] for i in range(0, len(data), size)]
+        text = "\nworker 2 is ready\n".join([_header("OPENSSH "), *lines, _header("OPENSSH ", "END")])
+        assert post_tool_enforcement.redact_tool_output(f"above\n{text}\nbelow") == "above\n[REDACTED]\nbelow"
 
 
 @pytest.mark.parametrize("name", _ENCODINGS)

@@ -58,6 +58,18 @@ _NAME = re.compile(rb"\x30(?:[\0-\x7f]|\x81.|\x82..)\x31", re.DOTALL)
 #: What every key in the format of OpenSSH starts with, in base64: "openssh-key-v1", a
 #: zero byte and the first three bytes of a length, which are zero too.
 _OPENSSH = "b3BlbnNzaC1rZXktdjEAAAAA"
+#: What follows in a key, in base64 as well: that length, the name of a cipher that OpenSSH
+#: has or had, and the zero bytes of the next length, up to the last whole character. Any
+#: name is not enough: that of the type of a public key stands behind a length too.
+_CIPHER_NAMES = tuple(
+    base64.b64encode(bytes((len(name),)) + name + bytes(3)).decode()[: (len(name) + 4) * 8 // 6]
+    for name in (
+        *(b"none", b"3des-cbc", b"blowfish-cbc", b"cast128-cbc", b"arcfour", b"arcfour128", b"arcfour256"),
+        *(b"aes128-cbc", b"aes192-cbc", b"aes256-cbc", b"rijndael-cbc@lysator.liu.se"),
+        *(b"aes128-ctr", b"aes192-ctr", b"aes256-ctr"),
+        *(b"aes128-gcm@openssh.com", b"aes256-gcm@openssh.com", b"chacha20-poly1305@openssh.com"),
+    )
+)
 #: Password-based encryption in PKCS #5 and PKCS #12, as object identifiers.
 _ENCRYPTION = (bytes.fromhex("06092a864886f70d0105"), bytes.fromhex("060a2a864886f70d010c"))
 #: The last field above a key encrypted in the older format, whose base64 is
@@ -447,21 +459,22 @@ def _is_public_below(text: str, pos: int, start: re.Match[str]) -> bool:
 
 
 def _named_only(text: str, starts: list[re.Match[str]]) -> set[int]:
-    """Return the places of those *starts* that show a part of ``_OPENSSH`` with the rest nowhere below.
+    """Return the places of those *starts* that show ``_OPENSSH`` or a part of it, with what follows nowhere below.
 
-    That part is in every key of this format, so it is no secret, and a page about the
-    format can show it. The next line of a key has the rest.
+    That is in every key of this format, so it is no secret, and a page about the
+    format can show it. The next line of a key goes on with the rest and a cipher, of
+    which so much is compared that it makes ``_SHORTEST`` characters with the rest.
     """
     alone: set[int] = set()
     rests: dict[str, list[int]] = {}
     for start in starts:
         shown = start[1]
-        if len(shown) < len(_OPENSSH) and _OPENSSH.startswith(shown):
-            rest = _OPENSSH[len(shown) :]
-            if len(rest) < _SHORTEST:  # the length goes on, with a small number, on the same line
-                rest += rf"[A-H][A-Za-z0-9+/]{{{_SHORTEST - 1 - len(rest)}}}"
+        if _OPENSSH.startswith(shown):
             if shown not in rests:
-                rests[shown] = [found.start() for found in re.finditer(f"(?<!{shown}){rest}", text)]
+                rest = _OPENSSH[len(shown) :]
+                names = "|".join(name[: _SHORTEST - len(rest)] for name in _CIPHER_NAMES)
+                below = re.finditer(rf"(?<!{shown})(?={rest}(?:{names}))", text)
+                rests[shown] = [found.start() for found in below]
             if _next(rests[shown], start.end(1)) == sys.maxsize:
                 alone.add(start.start())
     return alone

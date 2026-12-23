@@ -42,8 +42,19 @@ diff or a line of another program stands between them, the line where the
 certificate or list starts can look like a key and go. When a message below the
 bundle names the footer of a private key too, all from the header to that footer
 goes then. The same holds for a certificate or a list without the name of an
-issuer. The fixed text that every OpenSSH key starts with stays when the rest of
-it is nowhere below.
+issuer.
+
+The fixed text that every OpenSSH key starts with, or a part of it, stays when
+what follows it in a key is nowhere below: the rest of that text and the name of
+a cipher. With 12 characters of it shown, the name is not looked at. More of the
+start of a key than that fixed text counts as a key.
+
+So an OpenSSH key whose first line shows no more than that fixed text stays, with
+its footer too, when what follows is not found. That is so in lines of up to 24
+characters when the second line is missing, or when another message or a colour
+code breaks it near its start; when the first line was cut behind the fixed text;
+and for a cipher that OpenSSH never had. The compaction gate then allows such a
+key below a plain header, and hides or refuses it below a labelled one.
 
 When the footer is missing, the header and the lines of the key that directly
 follow each other are removed. Each of them must have the same text before it
@@ -51,11 +62,9 @@ as the first one, except for numbers and for IDs of the same length, and be as
 long. A word before the first line counts as an ID when it has a digit. A
 shorter line of 16 or more characters counts as the last. So below the first
 line, lines of fewer characters stay, and so does all below a line of other text.
-An OpenSSH key in lines of fewer than 24 characters stays too when its second line
-is missing. When the last line
-shown is a full one, a single word of 16 or more letters and digits directly
-below it that is no longer goes with the key, but a checksum of 32 or more digits
-stays. A header that no key follows is replaced alone.
+When the last line shown is a full one, a single word of 16 or more letters and
+digits directly below it that is no longer goes with the key, but a checksum of 32
+or more digits stays. A header that no key follows is replaced alone.
 
 A text can also show the fields of an encrypted key, such as `DEK-Info`, between
 a header and a footer that it names. It stays when no data stands below the
