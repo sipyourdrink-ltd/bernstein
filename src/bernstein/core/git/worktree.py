@@ -23,7 +23,7 @@ import stat
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -31,9 +31,12 @@ from typing import TYPE_CHECKING
 from bernstein.core.git.git_basic import run_git, tracked_files
 from bernstein.core.git.git_ops import branch_delete, worktree_add, worktree_list, worktree_remove
 from bernstein.core.git.git_pr import _MERGE_DENY_EXACT, _MERGE_DENY_PREFIXES
+from bernstein.core.git.own_files import record_own_file
 from bernstein.core.git.salvage import (
+    LOCAL_EXCLUDES_FILENAME,
     SalvageResult,
     prepare_removal,
+    push_salvage_branch,
     worktree_directories,
 )
 from bernstein.core.git.worktree_isolation import validate_worktree_isolation
@@ -43,6 +46,8 @@ from bernstein.core.platform_compat import IS_WINDOWS, process_alive, robust_rmt
 if TYPE_CHECKING:
     import threading
     from collections.abc import Iterator, Sequence
+
+    from bernstein.core.git.git_basic import GitResult
 
 logger = logging.getLogger(__name__)
 
@@ -282,6 +287,7 @@ def _copy_files(repo_root: Path, worktree_path: Path, files: Sequence[str]) -> N
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
+            record_own_file(worktree_path, target)
             logger.info("Copied %s into worktree", file_name)
         except OSError as exc:
             logger.warning("Failed to copy %r into worktree: %s", file_name, exc)
@@ -523,7 +529,7 @@ def _run_git_config(worktree_path: Path, args: list[str]) -> bool:
     return True
 
 
-_LOCAL_EXCLUDES_FILENAME = "bernstein-local-excludes"
+_LOCAL_EXCLUDES_FILENAME = LOCAL_EXCLUDES_FILENAME
 
 # Keys whose meaning changes the moment ``extensions.worktreeConfig`` is
 # enabled. See :func:`_worktree_config_would_rescope_core_settings`.
@@ -1394,13 +1400,24 @@ class WorktreeManager:
         #    destructive happens. The logs are copied here, not only by the
         #    callers, so that no path to cleanup can forget them.
         if self._salvage_on_cleanup and os.path.lexists(worktree_path):
-            self._last_salvage = prepare_removal(self.repo_root, worktree_path, session_id, push=self._salvage_push)
+            self._last_salvage = prepare_removal(self.repo_root, worktree_path, session_id)
             if self._last_salvage is None:
                 return
 
-        # 1. Remove the worktree (--force handles dirty state)
+        # 1. Remove the worktree. Once the work is committed, git can check
+        #    again and refuse when something was saved there since.
         try:
-            result = worktree_remove(self.repo_root, worktree_path)
+            result: GitResult | None = None
+            if self._last_salvage is not None and not self._last_salvage.leaves_changes:
+                result = worktree_remove(self.repo_root, worktree_path, force=False)
+                if not result.ok and os.path.lexists(worktree_path):
+                    self._push_salvaged(session_id)
+                    self._last_salvage = prepare_removal(self.repo_root, worktree_path, session_id)
+                    if self._last_salvage is None:
+                        return
+                    result = None
+            if result is None:
+                result = worktree_remove(self.repo_root, worktree_path)
             if "not a working tree" in result.stderr:
                 # An orphan that git does not list. Step 0 has moved out what it held.
                 if self._salvage_on_cleanup and worktree_path.is_dir():
@@ -1439,6 +1456,8 @@ class WorktreeManager:
                     session_id,
                     worktree_path,
                 )
+
+        self._push_salvaged(session_id)
 
         # 1c. Preserve committed-but-unmerged work to the graveyard before the
         #     force branch delete (issue #2792). The step-0 salvage only
@@ -1485,6 +1504,16 @@ class WorktreeManager:
         remove_worktree_lock(self.repo_root, session_id)
 
         logger.info("Cleaned up worktree for session %s", session_id)
+
+    def _push_salvaged(self, session_id: str) -> None:
+        """Push the salvage branch of the last cleanup step, when there is one and pushing is on."""
+        saved = self._last_salvage
+        if not self._salvage_push or saved is None or saved.branch is None:
+            return
+        problem = push_salvage_branch(self.repo_root, saved.branch, session_id)
+        self._last_salvage = replace(
+            saved, branch_pushed=problem is None, errors=[*saved.errors, *([problem] if problem else [])]
+        )
 
     @property
     def last_salvage(self) -> SalvageResult | None:

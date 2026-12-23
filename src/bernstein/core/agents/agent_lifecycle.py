@@ -28,7 +28,12 @@ import httpx
 from bernstein.core import defaults as _defaults
 from bernstein.core import heartbeat as heartbeat_protocol  # type: ignore[attr-defined]  # meta-path redirect
 from bernstein.core.cost import price_model_usage
-from bernstein.core.git.salvage import SALVAGE_EXCLUDE_PATHSPECS, preserve_runner_logs
+from bernstein.core.git.salvage import (
+    SALVAGE_EXCLUDE_PATHSPECS,
+    main_checkout,
+    preserve_runner_logs,
+    save_before_commit,
+)
 from bernstein.core.lifecycle import transition_agent
 from bernstein.core.metrics import get_collector
 from bernstein.core.models import AbortReason, AgentSession, Task, TaskStatus, TransitionReason
@@ -325,6 +330,10 @@ def _save_partial_work(
     then attempts to merge the branch back to main via
     ``reap_completed_agent()``.
 
+    A commit holds one version of each file, so the work is copied to
+    ``.sdd/runtime/salvage/`` first. Without a complete copy there is no commit;
+    the merge then takes what the agent committed, and the worktree stays.
+
     All errors are suppressed so the cleanup path is never interrupted.
 
     Args:
@@ -348,19 +357,25 @@ def _save_partial_work(
     committed = False
     salvaged_commit = ""
     try:
-        subprocess.run(
-            ["git", "add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS],
-            cwd=wt,
-            capture_output=True,
-            timeout=10,
-        )
-        result = subprocess.run(
-            ["git", "commit", "-m", f"[WIP] {session.id} partial work"],
-            cwd=wt,
-            capture_output=True,
-            timeout=10,
-        )
-        committed = result.returncode == 0
+        main = main_checkout(Path(wt))
+        saved = save_before_commit(main, Path(wt), session.id) if main is not None else None
+        if saved is not None and saved.salvaged:
+            subprocess.run(
+                ["git", "add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS],
+                cwd=wt,
+                capture_output=True,
+                timeout=10,
+            )
+            result = subprocess.run(
+                ["git", "commit", "-m", f"[WIP] {session.id} partial work"],
+                cwd=wt,
+                capture_output=True,
+                timeout=10,
+            )
+            committed = result.returncode == 0
+        elif saved is None or saved.had_changes:
+            problem = "; ".join(saved.errors) if saved is not None else "git could not list the worktrees"
+            logger.warning("Not committing the uncommitted work in %s: %s", wt, problem)
         if committed:
             rev_r = subprocess.run(
                 ["git", "rev-parse", "HEAD"],

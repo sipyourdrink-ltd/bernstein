@@ -4313,11 +4313,13 @@ class Orchestrator:
 
         Scans ``.sdd/worktrees/`` for directories whose name is not in the
         current run's active sessions.  For any such directory with a
-        non-empty ``git status --porcelain`` the directory is renamed into
+        non-empty ``git status --porcelain`` git moves the worktree to
         ``.sdd/worktrees/preserved/<session_id>-<timestamp>`` and a bulletin
         message is posted so a fresh agent can pick it up.  Worktrees with
         a clean status are left untouched -- the normal zombie cleanup will
-        remove them.
+        remove them.  So are those that a live process uses, and those that
+        git cannot move: a plain rename would cut them off from their index
+        and detached commits.
 
         Errors are logged at debug level and swallowed; this runs on the
         startup hot-path and must never block orchestrator boot.
@@ -4326,6 +4328,9 @@ class Orchestrator:
             List of preserved worktree paths (after the move).
         """
         import subprocess
+
+        from bernstein.core.git.git_basic import run_git
+        from bernstein.core.git.worktree import session_in_use
 
         worktree_base = self._workdir / ".sdd" / "worktrees"
         if not worktree_base.is_dir():
@@ -4341,7 +4346,7 @@ class Orchestrator:
             # Skip bookkeeping dirs (.locks) and the preserved root itself
             if entry.name.startswith(".") or entry.name == "preserved":
                 continue
-            if entry.name in active_session_ids:
+            if entry.name in active_session_ids or session_in_use(self._workdir, entry.name, ignore_own_lock=True):
                 continue
             try:
                 result = subprocess.run(
@@ -4362,9 +4367,12 @@ class Orchestrator:
             try:
                 preserved_root.mkdir(parents=True, exist_ok=True)
                 dest = preserved_root / f"{entry.name}-{int(time.time())}"
-                entry.rename(dest)
-            except OSError as exc:
+                moved = run_git(["worktree", "move", str(entry), str(dest)], self._workdir)
+            except (OSError, subprocess.SubprocessError) as exc:
                 logger.debug("Failed to preserve worktree %s: %s", entry, exc)
+                continue
+            if not moved.ok:
+                logger.warning("Leaving %s with uncommitted work in its place: %s", entry, moved.stderr.strip())
                 continue
 
             preserved.append(dest)

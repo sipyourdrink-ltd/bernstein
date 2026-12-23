@@ -316,7 +316,7 @@ def test_drain_saves_leftover_work_and_log_before_removal(repo: Path, tmp_path: 
 
 
 def test_drain_leaves_unsaved_work_that_is_not_on_an_agent_branch(repo: Path) -> None:
-    """``.claude/worktrees`` is swept too, but salvage only renames ``agent/*`` branches."""
+    """``.claude/worktrees`` is swept too, but there only an ``agent/*`` branch makes a worktree ours."""
     worktree = _add_worktree(repo, ".claude", "side-quest", "worktree-side-quest")
     (worktree / "README.md").write_text("seed\nedited\n", encoding="utf-8")
     (worktree / "pkg").mkdir()
@@ -327,7 +327,7 @@ def test_drain_leaves_unsaved_work_that_is_not_on_an_agent_branch(repo: Path) ->
     assert (worktree / "README.md").read_text(encoding="utf-8") == "seed\nedited\n"
     assert (worktree / "pkg" / "mod.py").read_text(encoding="utf-8") == "y = 2\n"
     assert _git(repo, "branch", "--list", "worktree-side-quest") != ""
-    assert ".claude/worktrees/side-quest" in coordinator._phases[5].detail
+    assert "side-quest" not in coordinator._phases[5].detail
     # It stays where it is, so repeated stops must not pile up copies of it.
     assert not (repo / ".sdd" / "runtime" / "salvage").exists()
 

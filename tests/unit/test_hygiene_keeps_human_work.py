@@ -23,14 +23,17 @@ from unittest.mock import Mock
 
 import pytest
 
-from bernstein.cli.commands.stop_cmd import _cleanup_runtime_artifacts
+from bernstein.cli.commands.stop_cmd import _cleanup_runtime_artifacts, return_claimed_to_open
+from bernstein.core.agents.agent_lifecycle import _save_partial_work
 from bernstein.core.agents.spawner_worktree import cleanup_worktree, prune_orphan_worktrees
 from bernstein.core.config.platform_compat import process_alive
-from bernstein.core.git.git_basic import TrackedFiles, run_git_z
+from bernstein.core.git import salvage
+from bernstein.core.git.git_basic import TrackedFiles, run_git_z, safe_push
 from bernstein.core.git.git_hygiene import run_hygiene
+from bernstein.core.git.git_pr import merge_with_conflict_detection
 from bernstein.core.git.incremental_merge import incremental_merge_files
 from bernstein.core.git.salvage import hidden_edits, preserve_runner_logs
-from bernstein.core.git.worktree import WorktreeManager, write_worktree_lock
+from bernstein.core.git.worktree import WorktreeManager, WorktreeSetupConfig, write_worktree_lock
 from bernstein.core.git.worktree_claude_md import restore_claude_md, write_claude_md
 from bernstein.core.orchestration.drain import AgentDrainStatus, DrainCoordinator
 from bernstein.core.persistence.disk_retention import prune_old_agent_logs, prune_old_runs, prune_old_wal_files
@@ -212,16 +215,20 @@ def _drain(repo: Path) -> int:
     return asyncio.run(DrainCoordinator(repo)._remove_all_worktrees())
 
 
+def _spawner_without_a_manager_for(repo: Path, entry: Path) -> None:
+    cleanup_worktree(
+        entry.name,
+        worktree_roots={},
+        worktree_paths={entry.name: entry},
+        worktree_managers={},
+        worktree_mgr=None,
+        workdir=repo,
+    )
+
+
 def _spawner_without_a_manager(repo: Path) -> None:
     for entry in (repo / ".sdd" / "worktrees").iterdir():
-        cleanup_worktree(
-            entry.name,
-            worktree_roots={},
-            worktree_paths={entry.name: entry},
-            worktree_managers={},
-            worktree_mgr=None,
-            workdir=repo,
-        )
+        _spawner_without_a_manager_for(repo, entry)
 
 
 def _gc(repo: Path) -> None:
@@ -1254,10 +1261,10 @@ def test_a_tracked_log_in_other_case_is_not_overwritten(repo: Path) -> None:
 
 
 def test_names_are_compared_like_a_file_system_does(tmp_path: Path) -> None:
-    tracked = TrackedFiles(tmp_path, ["Caf\u00e9/Notes.md", "a/b.txt"])
+    tracked = TrackedFiles(tmp_path, ["Men\u00fc/Notes.md", "a/b.txt"])
 
-    assert tracked.overlaps(tmp_path / "cafe\u0301" / "NOTES.MD")
-    assert tracked.overlaps(tmp_path / "CAFE\u0301")
+    assert tracked.overlaps(tmp_path / "menu\u0308" / "NOTES.MD")
+    assert tracked.overlaps(tmp_path / "MENU\u0308")
     assert tracked.overlaps(tmp_path / "a" / "b.txt" / "below")
     assert tracked.overlaps(tmp_path)
     assert not tracked.overlaps(tmp_path / "a" / "b.txt.bak")
@@ -1508,3 +1515,336 @@ def test_a_git_file_with_more_than_the_pointer_stays(repo: Path, sweep: str) -> 
     SWEEPS[sweep](repo)
 
     assert pointer.read_bytes() == b"gitdir: /gone\nmy note\n"
+
+
+# --- What git does not mention -----------------------------------------------------------------
+
+
+@pytest.fixture
+def own_ignore_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Where a person lists what git should ignore everywhere. Not that of whoever runs the tests."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    path = tmp_path / "config" / "git" / "ignore"
+    path.parent.mkdir(parents=True)
+    return path
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+@pytest.mark.parametrize("name", ["auth/login.py", ".env", ".claude/settings.local.json", ".sdd/notes.md"])
+def test_a_new_file_that_only_our_list_hides_is_saved(repo: Path, own_ignore_list: Path, sweep: str, name: str) -> None:
+    (repo / ".gitignore").unlink()
+    _git(repo, "commit", "-am", "ignore nothing")
+    worktree = WorktreeManager(repo, salvage_push=False).create("s-1")
+    (repo / ".sdd" / "worktrees" / ".locks" / "s-1.lock").unlink()
+    file = worktree / name
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_bytes(b"only copy\n")
+    assert _git(worktree, "status", "--porcelain") == ""
+
+    SWEEPS[sweep](repo)
+
+    if worktree.exists():
+        assert sweep in {"hygiene", "gc"}
+        assert file.read_bytes() == b"only copy\n"
+    else:
+        assert _saved(repo, "untracked.json") == {name: b"only copy\n"}
+
+
+def test_a_file_that_the_person_ignores_as_well_goes(repo: Path, own_ignore_list: Path) -> None:
+    own_ignore_list.write_text(".env\n", encoding="utf-8")
+    manager = WorktreeManager(repo, salvage_push=False)
+    worktree = manager.create("s-1")
+    (worktree / ".env").write_bytes(b"ignored\n")
+
+    manager.cleanup("s-1")
+
+    assert not worktree.exists()
+    assert not (repo / ".sdd" / "runtime" / "salvage").exists()
+
+
+@pytest.mark.parametrize("edited", [True, False])
+def test_a_file_we_copied_into_the_worktree_is_saved_only_when_edited(repo: Path, edited: bool) -> None:
+    (repo / "bernstein.yaml").write_bytes(b"theirs\n")
+    manager = WorktreeManager(repo, WorktreeSetupConfig(copy_files=("bernstein.yaml",)), salvage_push=False)
+    copy = manager.create("s-1") / "bernstein.yaml"
+    assert copy.read_bytes() == b"theirs\n"
+    if edited:
+        copy.write_bytes(b"only copy\n")
+
+    manager.cleanup("s-1")
+
+    assert not copy.exists()
+    if edited:
+        assert _saved(repo, "untracked.json") == {"bernstein.yaml": b"only copy\n"}
+    else:
+        assert not (repo / ".sdd" / "runtime" / "salvage").exists()
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_no_sweep_removes_a_repository_in_an_ignored_directory(repo: Path, sweep: str) -> None:
+    (repo / ".gitignore").write_text(".sdd/\n.claude/\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "ignore .claude")
+    worktree = _worktree(repo)
+    inner = worktree / ".claude" / "worktrees" / "sub"
+    _git(worktree, "worktree", "add", "-b", "sub", str(inner))
+    (inner / "local.cfg").write_bytes(b"only copy\n")
+    assert _git(worktree, "status", "--porcelain") == ""
+
+    SWEEPS[sweep](repo)
+
+    assert (inner / "local.cfg").read_bytes() == b"only copy\n"
+
+
+def test_a_pushed_clone_in_an_ignored_directory_does_not_keep_the_worktree(repo: Path) -> None:
+    (repo / ".gitignore").write_text(".sdd/\ndeps/\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "ignore deps")
+    worktree = _worktree(repo)
+    _git(worktree, "clone", str(repo), "deps/tool")
+
+    assert _drain(repo) == 1
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_edits_that_git_put_aside_keep_the_worktree(repo: Path, sweep: str) -> None:
+    worktree = _worktree(repo)
+    _git(worktree, "switch", "-c", "other")
+    (worktree / "docs" / "guide.md").write_text("other\n", encoding="utf-8")
+    _git(worktree, "commit", "-am", "other")
+    _git(worktree, "switch", "agent/s-1")
+    (worktree / "docs" / "guide.md").write_text("agent\n", encoding="utf-8")
+    _git(worktree, "commit", "-am", "agent")
+    (worktree / "local.cfg").write_text("only copy\n", encoding="utf-8")
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(worktree, "merge", "--autostash", "other")
+    assert (worktree / "local.cfg").read_text(encoding="utf-8") == "committed\n"
+
+    SWEEPS[sweep](repo)
+
+    _git(worktree, "merge", "--abort")
+    assert (worktree / "local.cfg").read_text(encoding="utf-8") == "only copy\n"
+
+
+# --- What changes while we work ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sweep", ["session", "stale", "drain"])
+def test_a_file_saved_after_the_copy_survives(repo: Path, sweep: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    worktree = _worktree(repo)
+    (worktree / "local.cfg").write_bytes(b"early\n")
+    late = worktree / "late.txt"
+    real = salvage.prepare_removal
+
+    def then_someone_saves(*args: object, **kwargs: object) -> object:
+        saved = real(*args, **kwargs)  # type: ignore[arg-type]
+        monkeypatch.setattr(salvage, "prepare_removal", real)
+        monkeypatch.setattr("bernstein.core.git.worktree.prepare_removal", real)
+        late.write_bytes(b"late\n")
+        return saved
+
+    monkeypatch.setattr(salvage, "prepare_removal", then_someone_saves)
+    monkeypatch.setattr("bernstein.core.git.worktree.prepare_removal", then_someone_saves)
+
+    SWEEPS[sweep](repo)
+
+    if worktree.exists():
+        assert late.read_bytes() == b"late\n"
+    else:
+        listings = (repo / ".sdd" / "runtime" / "salvage").glob("*/untracked.json")
+        saved = [entry for path in listings for entry in json.loads(path.read_text(encoding="utf-8"))["files"]]
+        assert saved == [{"path": "late.txt", "base64": base64.b64encode(b"late\n").decode()}]
+
+
+def test_drain_leaves_the_worktrees_that_people_made(repo: Path) -> None:
+    mine = repo / ".claude" / "worktrees" / "mine"
+    ours = repo / ".claude" / "worktrees" / "s-1"
+    _git(repo, "worktree", "add", "-b", "feature/mine", str(mine))
+    _git(repo, "worktree", "add", "-b", "agent/s-1", str(ours))
+
+    assert _drain(repo) == 1
+
+    assert mine.exists()
+    assert not ours.exists()
+
+
+def _start_merge(repo: Path) -> None:
+    _git(repo, "switch", "-c", "other")
+    (repo / "local.cfg").write_text("other\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "other")
+    _git(repo, "switch", "main")
+    (repo / "local.cfg").write_text("mine\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "mine")
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(repo, "merge", "other")
+    (repo / "local.cfg").write_text("resolved by hand\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("staged", [True, False])
+@pytest.mark.parametrize("step", ["merge", "incremental merge", "push"])
+def test_a_merge_that_someone_has_not_finished_is_not_aborted(
+    repo: Path, tmp_path: Path, step: str, staged: bool
+) -> None:
+    _git(repo, "switch", "-c", "agent/s-1")
+    (repo / "agent.txt").write_text("agent\n", encoding="utf-8")
+    _git(repo, "add", "agent.txt")
+    _git(repo, "commit", "-m", "agent")
+    _git(repo, "init", "--bare", str(tmp_path / "remote"))
+    _git(repo, "remote", "add", "origin", str(tmp_path / "remote"))
+    _git(repo, "push", "origin", "agent/s-1:main")
+    _git(repo, "switch", "main")
+    _start_merge(repo)
+    if staged:
+        _git(repo, "add", "local.cfg")
+    before = _git(repo, "status", "--porcelain")
+
+    if step == "merge":
+        assert not merge_with_conflict_detection(repo, "agent/s-1").success
+    elif step == "push":
+        assert not safe_push(repo, "main").ok
+    else:
+        assert not incremental_merge_files(repo, repo / ".sdd" / "runtime", "s-1", ["agent.txt"]).success
+
+    assert _git(repo, "status", "--porcelain") == before
+    assert (repo / ".git" / "MERGE_HEAD").exists()
+    assert (repo / "local.cfg").read_text(encoding="utf-8") == "resolved by hand\n"
+
+
+def test_a_finished_session_saves_what_its_commit_drops(repo: Path) -> None:
+    worktree = _worktree(repo)
+    (worktree / "local.cfg").write_bytes(b"only staged\n")
+    _git(worktree, "add", "local.cfg")
+    (worktree / "local.cfg").write_bytes(b"edited\n")
+
+    assert _save_partial_work(Mock(get_worktree_path=Mock(return_value=worktree)), Mock(id="s-1", task_ids=[]))
+
+    assert _git(worktree, "show", "HEAD:local.cfg") == "edited"
+    (staged,) = (repo / ".sdd" / "runtime" / "salvage").glob("*/staged.patch")
+    _git(repo, "apply", str(staged))
+    assert (repo / "local.cfg").read_bytes() == b"only staged\n"
+
+
+def test_a_finished_session_does_not_commit_what_it_cannot_copy(repo: Path) -> None:
+    worktree = _worktree(repo)
+    (worktree / "local.cfg").write_bytes(b"edited\n")
+    (repo / ".sdd" / "runtime").mkdir(parents=True, exist_ok=True)
+    (repo / ".sdd" / "runtime" / "salvage").write_text("no directory", encoding="utf-8")
+
+    assert not _save_partial_work(Mock(get_worktree_path=Mock(return_value=worktree)), Mock(id="s-1", task_ids=[]))
+
+    assert _git(worktree, "log", "-1", "--format=%s") == "seed"
+    assert _git(worktree, "status", "--porcelain") == "M local.cfg"
+
+
+@needs_permissions
+@pytest.mark.parametrize("closed", [".", ".."])
+def test_a_worktree_we_may_not_enter_does_not_stop_the_drain(repo: Path, closed: str) -> None:
+    worktree = _worktree(repo)
+    (worktree / "local.cfg").write_bytes(b"only copy\n")
+
+    with _locked((worktree / closed).resolve()):
+        assert not _commit_in_drain(repo, worktree)
+        assert _drain(repo) == 0
+        _spawner_without_a_manager_for(repo, worktree)
+        assert not [row for row in classify_worktrees(repo, measure_size=False) if row.is_reapable]
+
+    assert (worktree / "local.cfg").read_bytes() == b"only copy\n"
+
+
+# --- What an incremental merge commits ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("setting", "mode", "content"),
+    [
+        ("core.fileMode=false", "100755", b"#!/bin/sh\n"),
+        ("core.symlinks=false", "120000", b"local.cfg"),
+        ("core.autocrlf=true", "100644", b"one\r\ntwo\r\n"),
+    ],
+)
+def test_an_incremental_merge_commits_what_the_agent_committed(
+    repo: Path, setting: str, mode: str, content: bytes
+) -> None:
+    """With these settings, usual on Windows, the file on disk differs from the one in the commit."""
+    blob = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"], cwd=repo, input=content, check=True, capture_output=True
+    ).stdout.decode()
+    _git(repo, "switch", "-c", "agent/s-1")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"{mode},{blob.strip()},new")
+    _git(repo, "commit", "-m", "agent")
+    _git(repo, "switch", "-f", "main")
+    _git(repo, "config", *setting.split("="))
+
+    assert incremental_merge_files(repo, repo / ".sdd" / "runtime", "s-1", ["new"]).success
+
+    assert _git(repo, "ls-tree", "HEAD", "new") == _git(repo, "ls-tree", "agent/s-1", "new")
+    assert _git(repo, "status", "--porcelain") == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the hook is a shell script")
+def test_an_incremental_merge_leaves_nothing_behind_when_a_hook_reformats(repo: Path) -> None:
+    _git(repo, "switch", "-c", "agent/s-1")
+    (repo / "local.cfg").write_text("agent   \n", encoding="utf-8")
+    _git(repo, "commit", "-am", "agent")
+    _git(repo, "switch", "main")
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho agent > local.cfg\ngit add local.cfg\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    assert incremental_merge_files(repo, repo / ".sdd" / "runtime", "s-1", ["local.cfg"]).success
+
+    assert _git(repo, "show", "HEAD:local.cfg") == "agent"
+    assert _git(repo, "status", "--porcelain") == ""
+
+
+# --- Tickets -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stop", ["hard stop", "drain"])
+def test_a_ticket_saved_again_after_we_took_it_survives(
+    repo: Path, stop: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    backlog = repo / ".sdd" / "backlog"
+    for name in ("claimed", "open"):
+        (backlog / name).mkdir(parents=True)
+        (backlog / name / "T-1.yaml").write_text(f"{name}\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
+
+    with caplog.at_level("WARNING"):
+        if stop == "drain":
+            DrainCoordinator(repo)._move_tickets()
+        else:
+            assert return_claimed_to_open() == 0
+
+    assert (backlog / "open" / "T-1.yaml").read_text(encoding="utf-8") == "open\n"
+    assert (backlog / "claimed" / "T-1.yaml").read_text(encoding="utf-8") == "claimed\n"
+    assert "T-1.yaml" in caplog.text
+
+
+def test_a_ticket_with_the_same_first_word_as_a_closed_one_goes_back(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backlog = repo / ".sdd" / "backlog"
+    for name in ("claimed/feat-x.md", "claimed/2026-05-07-b.md", "closed/feat-foo.md", "closed/2026-05-07-a.md"):
+        (backlog / name).parent.mkdir(parents=True, exist_ok=True)
+        (backlog / name).write_text(name, encoding="utf-8")
+    monkeypatch.chdir(repo)
+
+    assert return_claimed_to_open() == 2
+
+    assert (backlog / "open" / "feat-x.md").read_text(encoding="utf-8") == "claimed/feat-x.md"
+    assert (backlog / "open" / "2026-05-07-b.md").is_file()
+
+
+def test_another_version_of_a_closed_ticket_is_kept_next_to_it(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backlog = repo / ".sdd" / "backlog"
+    for name in ("claimed", "closed"):
+        (backlog / name).mkdir(parents=True)
+        (backlog / name / "12-a.md").write_text(name, encoding="utf-8")
+    monkeypatch.chdir(repo)
+
+    assert return_claimed_to_open() == 0
+
+    assert (backlog / "closed" / "12-a.md").read_text(encoding="utf-8") == "closed"
+    assert (backlog / "closed" / "12-a-2.md").read_text(encoding="utf-8") == "claimed"
+    assert not list((backlog / "claimed").iterdir())

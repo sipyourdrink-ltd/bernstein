@@ -291,8 +291,9 @@ A worktree with uncommitted changes, including changes hidden by `skip-worktree`
 `assume-unchanged`, is saved to `.sdd/runtime/salvage/` before removal, and to a
 `salvage/<session>` branch when it was on an agent branch. It stays when that copy is
 not complete, when git cannot tell what changed, or when it contains a separate
-repository. It also stays when a submodule in it has changes or commits that are on no
-remote, and when it is on a detached HEAD with commits that are on no branch.
+repository, also in an ignored directory. It also stays when a submodule in it has
+changes or commits that are on no remote, when it is on a detached HEAD with commits
+that are on no branch, and while a merge or rebase in it holds an autostash.
 
 In the saved directory, `diff.patch` and `staged.patch` are for `git apply`. A patch can
 have other line endings than the file had, so `modified.json` and `untracked.json` keep
@@ -300,20 +301,31 @@ the exact bytes in base64. `conflicts.json` is there when a merge conflict was n
 resolved: it has the common ancestor and both sides of each file, which no patch can
 hold. File modes and timestamps of changed files are not kept.
 
-`bernstein stop` commits the work of agents that were still running. It writes the same
-copy first, because a commit drops what was staged in another version. Without a
-complete copy it does not commit.
+`bernstein stop` commits the work of agents that were still running, and the cleanup of
+a finished session commits what its agent left. Both write the same copy first, because
+a commit drops what was staged in another version. Without a complete copy they do not
+commit.
+
+`bernstein stop` also removes worktrees under `.claude/worktrees`, but only those on an
+`agent/*` branch. It moves taken tickets back to `.sdd/backlog/open/`. When another
+version of a ticket is there, the taken one stays in `claimed/`, and the log names it.
+
+While a merge, rebase, cherry-pick or revert is in progress in the main checkout,
+Bernstein does not merge there. The work stays on the branch of the agent.
 
 Background cleanup and `bernstein worktrees gc` leave a worktree alone while another
 live process holds its lock, and while the lock or the PID record cannot be read. The
 orchestrator holds the locks of all worktrees it created, so `gc` removes those only
-after it has stopped. A drain and the cleanup of a finished session do not check this:
-they remove the worktree of an agent they consider stopped.
+after it has stopped. A drain, the cleanup of a finished session and `bernstein cleanup`
+do not check this: they remove the worktree of an agent they consider stopped, after
+saving its work.
 
-What counts as a change is git's decision. Files that `.gitignore` matches are
-removed with the worktree and are not saved, as with `git worktree remove`. A file
-that differs from the commit only in line endings that `.gitattributes` normalizes
-is not a change.
+What counts as a change is git's decision. Files that `.gitignore`,
+`.git/info/exclude` or your `core.excludesFile` match are removed with the worktree and
+are not saved, as with `git worktree remove`. Bernstein hides a few more names from git
+in its worktrees, such as `.env` and `auth/`. Such a file is saved unless Bernstein put
+it there. A file that differs from the commit only in what `.gitattributes` normalizes,
+such as line endings, is not a change.
 
 ```bash
 bernstein cleanup            # removes inactive worktrees and their branches

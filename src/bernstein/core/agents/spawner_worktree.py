@@ -13,6 +13,7 @@ git worktree - no checkout, no agent branch, nothing to merge back.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import subprocess
 from typing import TYPE_CHECKING
@@ -146,7 +147,7 @@ def cleanup_worktree(
         worktree_path = worktree_paths.get(session_id)
         if (
             worktree_path is not None
-            and worktree_path.exists()
+            and os.path.lexists(worktree_path)
             and prepare_removal(worktree_root, worktree_path, session_id) is not None
         ):
             try:

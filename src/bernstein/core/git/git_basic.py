@@ -467,6 +467,31 @@ def fetch(cwd: Path, remote: str = "origin") -> GitResult:
     return run_git(["fetch", remote], cwd, timeout=60)
 
 
+def operation_in_progress(cwd: Path) -> str | None:
+    """Return which git operation someone has not finished in the checkout *cwd*, or ``None``.
+
+    Ours end before we let go of the checkout. So this one is a person's, and
+    an ``--abort`` from us would throw away what they resolved so far.
+    """
+    markers = {
+        "MERGE_HEAD": "merge",
+        "rebase-merge": "rebase",
+        "rebase-apply": "rebase",
+        "CHERRY_PICK_HEAD": "cherry-pick",
+        "REVERT_HEAD": "revert",
+    }
+    answer, _ = run_git_z(
+        ["rev-parse", "--path-format=absolute", *(part for name in markers for part in ("--git-path", name))],
+        cwd,
+        timeout=10,
+    )
+    places = answer[0].splitlines() if answer else []
+    for place, operation in zip(places, markers.values(), strict=False):
+        if os.path.lexists(place):
+            return operation
+    return None
+
+
 def _safe_abort(cwd: Path, kind: str) -> None:
     """Best-effort ``git <kind> --abort`` that never raises.
 
@@ -500,6 +525,10 @@ def _rebase_or_merge(cwd: Path, remote: str, branch: str) -> GitResult | None:
     Returns:
         Failed merge result if both rebase and merge fail, else None.
     """
+    unfinished = operation_in_progress(cwd)
+    if unfinished is not None:
+        logger.warning("Not updating %s: someone has a %s in progress there", cwd, unfinished)
+        return GitResult(returncode=1, stdout="", stderr=f"a {unfinished} is in progress in {cwd}")
     try:
         rebase_r = run_git(["rebase", f"{remote}/{branch}"], cwd, timeout=120)
     except (subprocess.SubprocessError, OSError) as exc:

@@ -37,6 +37,7 @@ def _fail(stderr: str = "error") -> GitResult:
 def _clean_workdir(monkeypatch: pytest.MonkeyPatch) -> None:
     """``tmp_path`` is no repository there; TestDirtyTargetFiles covers the check in a real one."""
     monkeypatch.setattr("bernstein.core.git.incremental_merge._dirty_target_files", lambda _workdir, _files: [])
+    monkeypatch.setattr("bernstein.core.git.incremental_merge.run_git_z", lambda *_args, **_kwargs: ([], ""))
 
 
 # ---------------------------------------------------------------------------
@@ -171,7 +172,9 @@ class TestIncrementalMergeFiles:
             _ok("src/foo.py\nsrc/bar.py\n"),  # ls-tree
             _ok(""),  # git checkout
             _ok(""),  # git add
+            _ok(""),  # git read-tree, into the index of the commit
             _ok("1 file changed"),  # git commit
+            _ok(""),  # git reset: our entries as committed
             _ok(commit_sha),  # rev-parse HEAD
         ]
 
@@ -199,6 +202,7 @@ class TestIncrementalMergeFiles:
             _ok("src/foo.py\n"),  # ls-tree
             _ok(""),  # git checkout
             _ok(""),  # git add
+            _ok(""),  # git read-tree, into the index of the commit
             _fail("nothing to commit, working tree clean"),  # git commit
             _ok(""),  # git diff --cached: same as HEAD
         ]
@@ -242,7 +246,9 @@ class TestIncrementalMergeFiles:
             _ok("src/foo.py\n"),  # ls-tree
             _ok(""),  # checkout
             _ok(""),  # add
+            _ok(""),  # git read-tree, into the index of the commit
             _ok(""),  # commit
+            _ok(""),  # reset
             _ok(commit_sha),  # rev-parse
         ]
 
@@ -250,8 +256,9 @@ class TestIncrementalMergeFiles:
             "bernstein.core.incremental_merge.run_git",
             side_effect=call_seq,
         ):
-            incremental_merge_files(tmp_path, runtime_dir, "sess", ["src/foo.py"], merge_lock=lock)
+            result = incremental_merge_files(tmp_path, runtime_dir, "sess", ["src/foo.py"], merge_lock=lock)
 
+        assert result.commit_sha == commit_sha
         # Lock must not be held after the call
         assert not lock.locked()
 
@@ -274,7 +281,9 @@ class TestIncrementalMergeFiles:
             _ok("src/new.py\n"),  # ls-tree for candidates
             _ok(""),  # checkout
             _ok(""),  # add
+            _ok(""),  # git read-tree, into the index of the commit
             _ok("1 file"),  # commit
+            _ok(""),  # reset
             _ok(commit_sha),  # rev-parse
         ]
 
@@ -456,7 +465,9 @@ class TestAuditNinetyConcurrentWrite:
             _ok("src/api.py\n"),  # ls-tree
             _ok(""),  # checkout
             _ok(""),  # add
+            _ok(""),  # git read-tree, into the index of the commit
             _ok("1 file changed"),  # commit
+            _ok(""),  # reset
             _ok(commit_sha),  # rev-parse HEAD
         ]
 

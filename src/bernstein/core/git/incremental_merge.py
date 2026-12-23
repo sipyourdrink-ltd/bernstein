@@ -40,21 +40,20 @@ import json
 import logging
 import os
 import posixpath
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from bernstein.core.git.git_basic import run_git, run_git_z
+from bernstein.core.git.git_basic import GitResult, operation_in_progress, run_git, run_git_z
 from bernstein.core.git.read_set_admission import ReadSetAdmissionRefused, check_read_set_changed
 from bernstein.core.git.read_set_receipt import refuse_read_set
 from bernstein.core.git.salvage import hidden_edits
 from bernstein.core.quality.run_config_gate import check_paths
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from bernstein.core.security.audit_chain import AuditChainStore
 
 logger = logging.getLogger(__name__)
@@ -478,6 +477,18 @@ def incremental_merge_files(
         # otherwise an operator edit that lands between the check and the
         # checkout would still be silently clobbered.
         def _do_merge() -> IncrementalMergeResult:
+            unfinished = operation_in_progress(workdir)
+            if unfinished is not None:
+                # Our commit would conclude it with whatever is staged.
+                return IncrementalMergeResult(
+                    success=False,
+                    merged_files=[],
+                    skipped_already_merged=already_merged_requested,
+                    uncommitted_files=uncommitted,
+                    conflicting_files=[],
+                    commit_sha="",
+                    error=f"Refusing incremental merge: someone has a {unfinished} in progress in the main workdir",
+                )
             dirty = _dirty_target_files(workdir, to_checkout)
             if dirty:
                 logger.warning(
@@ -570,8 +581,7 @@ def _execute_incremental_merge(
     commit_msg = message or (
         f"Incremental merge from {branch}: " + (", ".join(merged[:3]) + (" …" if len(merged) > 3 else ""))
     )
-    # ``--only``: what someone else has staged in this checkout is not part of the merge.
-    commit_result = run_git(["--literal-pathspecs", "commit", "--only", "-m", commit_msg, "--", *merged], workdir)
+    commit_result = _commit_only(workdir, merged, commit_msg)
 
     if not commit_result.ok:
         return _handle_failed_commit(
@@ -607,6 +617,32 @@ def _execute_incremental_merge(
         commit_sha=commit_sha,
         error="",
     )
+
+
+def _commit_only(workdir: Path, names: list[str], message: str) -> GitResult:
+    """Commit the staged version of *names*, and nothing else that is staged in *workdir*.
+
+    ``git commit --only`` would take the files from the disk, where a mode, a
+    link or a line ending can differ from what the agent committed. So the
+    commit gets an index of its own: HEAD with our entries. Hooks see that one,
+    and may change it.
+    """
+    staged, stderr = run_git_z(["--literal-pathspecs", "ls-files", "--stage", "-z", "--", *names], workdir)
+    if staged is None:
+        return GitResult(returncode=1, stdout="", stderr=stderr)
+    with tempfile.TemporaryDirectory(prefix="bernstein-index-") as tmp:
+        env = os.environ | {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        prepared = run_git(["read-tree", "HEAD"], workdir, env=env)
+        if not prepared.ok:
+            return prepared
+        updated, stderr = run_git_z(["update-index", "-z", "--index-info"], workdir, names=staged, env=env)
+        if updated is None:
+            return GitResult(returncode=1, stdout="", stderr=stderr)
+        result = run_git(["commit", "-m", message], workdir, env=env)
+    if result.ok:
+        # A hook may have committed another version than the one we staged.
+        run_git(["--literal-pathspecs", "reset", "--quiet", "HEAD", "--", *names], workdir)
+    return result
 
 
 def _handle_failed_commit(

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from bernstein.core.config.run_overlay import RUN_CONFIG_PATHS
-from bernstein.core.git.git_basic import GitResult, run_git
+from bernstein.core.git.git_basic import GitResult, operation_in_progress, run_git
 from bernstein.core.git.read_set_admission import ReadSetAdmissionRefused, check_read_set_changed
 from bernstein.core.git.read_set_receipt import refuse_read_set
 from bernstein.core.security.audit_chain import AuditChainStore
@@ -370,6 +370,14 @@ def merge_with_conflict_detection(
             # such failure into an admission. An unanswered question
             # refuses, and names the reason instead of the drift.
             raise ReadSetAdmissionRefused(f"Read-set admission check could not run: {exc}") from exc
+
+    unfinished = operation_in_progress(cwd)
+    if unfinished is not None:
+        return MergeResult(
+            success=False,
+            conflicting_files=[],
+            error=f"someone has a {unfinished} in progress in {cwd}. Finish it, then merge {branch}",
+        )
 
     with start_span("task.merge_with_conflict_detection", {"branch": branch}):
         # 1. Attempt the merge without committing
@@ -743,8 +751,11 @@ def worktree_add(cwd: Path, path: Path, branch: str) -> GitResult:
     )
 
 
-def worktree_remove(cwd: Path, path: Path) -> GitResult:
-    """Remove a worktree (force), with Windows retry logic.
+def worktree_remove(cwd: Path, path: Path, *, force: bool = True) -> GitResult:
+    """Remove a worktree, with Windows retry logic.
+
+    Without *force* git refuses when the worktree has changes. This function
+    then returns the refusal and does nothing else.
 
     On Windows, file locks from recently-terminated processes or antivirus
     can prevent immediate deletion. This function retries up to 3 times with
@@ -754,11 +765,11 @@ def worktree_remove(cwd: Path, path: Path) -> GitResult:
 
     for attempt in range(max_attempts):
         result = run_git(
-            ["worktree", "remove", "--force", str(path)],
+            ["worktree", "remove", *(["--force"] if force else []), str(path)],
             cwd,
             timeout=30,
         )
-        if result.ok:
+        if result.ok or not force:
             return result
 
         # On Windows, retry after a short delay (file locks may release)

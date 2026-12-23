@@ -122,6 +122,7 @@ from bernstein.core.context import TaskContextBuilder
 from bernstein.core.context_recommendations import RecommendationEngine
 from bernstein.core.defaults import SDD_SERVER_PORT, SPAWN
 from bernstein.core.evidence.run_artifacts import record_persistent_agent_step
+from bernstein.core.git.own_files import write_own_file
 from bernstein.core.lessons import gather_lessons_for_context
 from bernstein.core.lifecycle import transition_agent
 from bernstein.core.models import (
@@ -931,7 +932,7 @@ def _inject_scheduled_tasks(
         ]
     }
     try:
-        tasks_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        write_own_file(workdir, tasks_path, json.dumps(payload, indent=2) + "\n")
         logger.debug(
             "Injected scheduled health-check task (interval=%dm) → %s",
             health_interval_minutes,

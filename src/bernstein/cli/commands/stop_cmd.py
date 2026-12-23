@@ -34,6 +34,7 @@ from bernstein.cli.helpers import (
     sigkill_pid,
 )
 from bernstein.core.observability.icons import get_icons
+from bernstein.core.persistence.tickets import move_ticket, ticket_key
 from bernstein.core.process_utils import cmdline_matches, process_cwd
 from bernstein.core.runtime_state import read_supervisor_state
 
@@ -147,9 +148,9 @@ def return_claimed_to_open() -> int:
     """Move all claimed backlog tickets back to open.
 
     Files in ``.sdd/backlog/claimed/`` are moved to ``.sdd/backlog/open/``
-    so they can be picked up by the next run.  Files whose ticket number
-    already exists in ``backlog/closed/`` (i.e. duplicate of a completed
-    task) are silently deleted instead.
+    so they can be picked up by the next run.  A ticket that is already in
+    ``backlog/closed/`` or ``backlog/done/`` moves there instead.  Nothing is
+    overwritten, see :func:`~bernstein.core.persistence.tickets.move_ticket`.
 
     Returns:
         Number of files moved back to open.
@@ -161,26 +162,20 @@ def return_claimed_to_open() -> int:
 
     open_dir.mkdir(parents=True, exist_ok=True)
 
-    closed_nums: set[str] = set()
-    closed_dir = Path(".sdd/backlog/closed")
-    if closed_dir.exists():
-        closed_nums = {f.name.split("-")[0] for f in (*closed_dir.glob(_YAML_GLOB), *closed_dir.glob("*.md"))}
-    # Also check backlog/done/ which some codepaths use
-    done_dir = Path(".sdd/backlog/done")
-    if done_dir.exists():
-        closed_nums |= {f.name.split("-")[0] for f in (*done_dir.glob(_YAML_GLOB), *done_dir.glob("*.md"))}
+    # Some codepaths use backlog/done/ instead of backlog/closed/.
+    completed = {
+        ticket_key(f): f.parent
+        for directory in (Path(".sdd/backlog/done"), Path(".sdd/backlog/closed"))
+        for f in (*directory.glob(_YAML_GLOB), *directory.glob("*.md"))
+    }
 
     count = 0
     for f in (*claimed_dir.glob(_YAML_GLOB), *claimed_dir.glob("*.md")):
-        if not f.exists():
-            continue
-        num = f.name.split("-")[0]
-        with contextlib.suppress(FileNotFoundError):
-            if num in closed_nums:
-                f.unlink()  # already completed - remove duplicate
-            else:
-                f.rename(open_dir / f.name)
-                count += 1
+        finished = completed.get(ticket_key(f))
+        if finished is not None:
+            move_ticket(f, finished, rename=True)
+        elif move_ticket(f, open_dir):
+            count += 1
     return count
 
 

@@ -18,10 +18,24 @@ shutdown and `worktrees gc` had similar gaps.
   commits that are on no remote, or when it has commits that are on no branch. The copy
   in `.sdd/runtime/salvage/` now includes binary changes, files in new directories,
   versions that were only staged, both sides of unresolved merge conflicts and the
-  exact bytes of changed files. A drain writes this copy before it commits.
+  exact bytes of changed files. A drain and the cleanup of a finished session write
+  this copy before they commit.
+- A worktree also stays when a merge or rebase in it holds an autostash, when a
+  separate repository is in an ignored directory, or when something was saved in it
+  while it was being removed.
+- New files that only Bernstein hides from git, such as `.env` or `auth/login.py`, are
+  saved with the rest. Files that Bernstein put there are not.
+- Bernstein no longer aborts a merge, rebase, cherry-pick or revert that you have in
+  progress in the main checkout. It does not merge there until you are done.
+- Returning taken tickets to the backlog no longer deletes or overwrites another ticket
+  with a similar name.
+- `bernstein stop` removes a worktree under `.claude/worktrees` only when it is on an
+  `agent/*` branch.
+- Worktrees that are kept after a restart move with their git data, and one that a live
+  process uses is not moved.
 - An incremental merge refuses to overwrite hidden changes and files that git does not
-  track or ignores. It commits only the files it was asked for; what else is staged in
-  the checkout stays staged.
+  track or ignores. It commits only the files it was asked for, as the agent committed
+  them; what else is staged in the checkout stays staged.
 - Copying a runner log no longer overwrites another file at the destination, unless
   that is an earlier, shorter copy of the same log.
 - Pruning, hygiene and `worktrees gc` leave a worktree alone while another live process

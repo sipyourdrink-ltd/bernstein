@@ -31,7 +31,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from bernstein.core.git.salvage import hidden_edits, prepare_removal, registered_worktrees, worktree_directories
+from bernstein.core.git.salvage import (
+    files_hidden_by_us,
+    hidden_edits,
+    prepare_removal,
+    registered_worktrees,
+    worktree_directories,
+)
 from bernstein.core.git.worktree import session_in_use
 
 logger = logging.getLogger(__name__)
@@ -201,7 +207,7 @@ def worktrees_root(repo_root: Path) -> Path:
     location when it exists, otherwise fall back to the legacy path.
     """
     runtime = repo_root / ".sdd" / "runtime" / "worktrees"
-    if runtime.is_dir():
+    if os.path.isdir(runtime):  # Not Path.is_dir, which raises when it may not look.
         return runtime
     return repo_root / ".sdd" / "worktrees"
 
@@ -306,7 +312,7 @@ def _classify_one(
     # holding files may carry the only copy of an agent's output and is
     # surfaced for manual handling instead of being deleted blindly.
     git_anchor = path / ".git"
-    if not git_anchor.exists():
+    if not os.path.exists(git_anchor):
         return ClassifiedWorktree(
             path=path,
             session_id=session_id,
@@ -628,7 +634,7 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
     if dirty is None or dirty:
         # ``None`` (undecidable) is treated as dirty: preserve on doubt.
         return True
-    if hidden_edits(path) != []:
+    if hidden_edits(path) != [] or files_hidden_by_us(path) != []:
         # Same rule for changes that ``git status`` does not show.
         return True
 

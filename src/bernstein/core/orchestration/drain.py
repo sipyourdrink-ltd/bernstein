@@ -31,12 +31,16 @@ from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
+from bernstein.core.git.git_basic import run_git_z
 from bernstein.core.orchestration.process_utils import is_process_alive
+from bernstein.core.persistence.tickets import move_ticket
 from bernstein.core.platform_compat import kill_process, kill_process_group
 from bernstein.core.runtime_state import read_supervisor_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
+
+    from bernstein.core.git.salvage import SalvageResult
 
 logger = logging.getLogger(__name__)
 
@@ -192,8 +196,11 @@ def _rmtree_windows_safe(path: Path, max_attempts: int = 3) -> bool:
     if not path.exists():
         return True
 
-    def _onerror(func: Callable[[str], object], fpath: str, exc_info: object) -> None:
+    def _onerror(func: Callable[..., object], fpath: str, exc_info: Any) -> None:
         """Handle permission errors by making file writable and retrying."""
+        if func not in (os.unlink, os.remove, os.rmdir):
+            # A directory that cannot be read. Nobody knows what is in it, so it stays.
+            raise exc_info[1]
         with contextlib.suppress(OSError):
             # Intentional: clear read-only flag on internal worktree files
             # during cleanup so shutil.rmtree can delete them (Windows).
@@ -215,6 +222,12 @@ def _rmtree_windows_safe(path: Path, max_attempts: int = 3) -> bool:
                 logger.warning("Failed to remove %s after %d attempts: %s", path, attempts, exc)
                 return False
     return False
+
+
+def _is_on_agent_branch(checkout: Path) -> bool:
+    """Return True when *checkout* is on a branch that we make for an agent."""
+    branch, _ = run_git_z(["rev-parse", "--abbrev-ref", "HEAD"], checkout)
+    return branch is not None and bool(branch) and branch[0].startswith("agent/")
 
 
 def _is_process_alive(pid: int) -> bool:
@@ -458,11 +471,16 @@ class DrainCoordinator:
         if not agent.worktree_path:
             return False
         wt = Path(agent.worktree_path)
-        if not wt.exists():
+        if not os.path.exists(wt):  # Not Path.exists, which raises when it may not look.
+            return False
+        if os.path.realpath(wt) == os.path.realpath(self._workdir):
+            # The person's own checkout. It stays after the drain, so nothing there needs a commit.
             return False
 
-        status_result = _run_git(["status", "--porcelain"], cwd=wt)
-        if status_result.returncode != 0 or not status_result.stdout.strip():
+        changes, problem = run_git_z(["status", "--porcelain", "-z"], wt)
+        if changes is None:
+            logger.warning("Not committing the work in %s: %s", wt, problem)
+        if not changes:
             return False
 
         saved = save_before_commit(self._workdir, wt, agent.session_id)
@@ -491,13 +509,10 @@ class DrainCoordinator:
         for agent in self._agents:
             if not agent.worktree_path:
                 continue
-            wt = Path(agent.worktree_path)
-            if not wt.exists():
+            branch_result, _ = run_git_z(["rev-parse", "--abbrev-ref", "HEAD"], Path(agent.worktree_path))
+            if not branch_result:
                 continue
-            branch_result = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=wt)
-            if branch_result.returncode != 0:
-                continue
-            branch = branch_result.stdout.strip()
+            branch = branch_result[0].strip()
             if not branch or branch == "main":
                 continue
             log_result = _run_git(["log", f"main..{branch}", "--oneline"], cwd=self._workdir)
@@ -514,7 +529,12 @@ class DrainCoordinator:
             phase.detail = "Auto-commit disabled"
             return
 
-        committed = sum(1 for agent in self._agents if self._try_commit_worktree(agent))
+        committed = 0
+        for agent in self._agents:
+            try:
+                committed += self._try_commit_worktree(agent)
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.warning("Not committing the work in %s: %s", agent.worktree_path, exc)
         self._detect_branches_ahead()
 
         phase.detail = (
@@ -608,6 +628,9 @@ class DrainCoordinator:
     async def _remove_all_worktrees(self) -> int:
         """Remove ALL agent worktrees from .sdd/worktrees/ and .claude/worktrees/.
 
+        People, and sessions they started themselves, also work in
+        ``.claude/worktrees``. There only those on an ``agent/*`` branch are ours.
+
         Returns:
             Number of worktrees successfully removed.
         """
@@ -621,17 +644,20 @@ class DrainCoordinator:
         count = 0
         for wt_dir in wt_dirs:
             for entry in worktree_directories(wt_dir):
-                if not self._save_before_removal(entry):
+                if wt_dir.parent.name == ".claude" and not _is_on_agent_branch(entry):
+                    continue
+                saved = self._save_before_removal(entry)
+                if saved is None:
                     self._left_in_place.append(entry.relative_to(self._workdir).as_posix())
                     continue
-                if await self._try_remove_worktree(entry):
+                if await self._try_remove_worktree(entry, saved):
                     count += 1
                     if wt_dir.parent.name == ".sdd":
                         remove_worktree_lock(self._workdir, entry.name)
         return count
 
-    def _save_before_removal(self, entry: Path) -> bool:
-        """Copy out what only *entry* holds; return False when it has to stay.
+    def _save_before_removal(self, entry: Path) -> SalvageResult | None:
+        """Copy out what only *entry* holds; return ``None`` when it has to stay.
 
         The commit phase covers agents that were alive when the drain began. A
         worktree left by an agent that died earlier still has its runner log
@@ -640,14 +666,22 @@ class DrainCoordinator:
         """
         from bernstein.core.git.salvage import prepare_removal
 
-        # ``.claude/worktrees`` is swept too, and people work there on their own branches.
+        # A person can have switched a worktree to a branch of their own.
         saved = prepare_removal(self._workdir, entry, entry.name, agent_branch_only=True)
         if saved is not None and saved.branch is not None:
             self._salvaged.append(saved.branch)
-        return saved is not None
+        return saved
 
-    async def _try_remove_worktree(self, entry: Path) -> bool:
+    async def _try_remove_worktree(self, entry: Path, saved: SalvageResult) -> bool:
         """Try to remove a single worktree with platform-aware retries."""
+        if not saved.leaves_changes:
+            # Git checks again, and refuses when something was saved there since.
+            result = _run_git(["worktree", "remove", str(entry)], cwd=self._workdir)
+            if result.returncode == 0:
+                return True
+            if self._save_before_removal(entry) is None:
+                self._left_in_place.append(entry.relative_to(self._workdir).as_posix())
+                return False
         max_git_attempts = 3 if sys.platform == "win32" else 1
         for attempt in range(max_git_attempts):
             result = _run_git(
@@ -896,15 +930,9 @@ class DrainCoordinator:
             # Check if any completed agent handled this ticket.
             is_done = any(sid in content for sid in completed_sessions)
 
-            dest = (done_dir if is_done else open_dir) / ticket_path.name
-
-            try:
-                shutil.move(str(ticket_path), str(dest))
-                logger.info("Moved ticket %s → %s", ticket_path.name, dest.parent.name)
-            except FileNotFoundError:
-                pass  # already moved by another cleanup path
-            except OSError as exc:
-                logger.warning("Failed to move ticket %s: %s", ticket_path.name, exc)
+            dest = done_dir if is_done else open_dir
+            if move_ticket(ticket_path, dest):
+                logger.info("Moved ticket %s → %s", ticket_path.name, dest.name)
 
     async def _stop_infrastructure(self) -> None:
         """Terminate the watchdog, spawner, and server for this run."""
