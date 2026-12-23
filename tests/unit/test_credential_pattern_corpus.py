@@ -7,6 +7,7 @@ key is assembled at run time, so no key-shaped string is stored in this file.
 
 from __future__ import annotations
 
+import datetime
 import functools
 import itertools
 import json
@@ -16,6 +17,8 @@ import string
 from typing import TYPE_CHECKING
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa, x25519
 from cryptography.hazmat.primitives.serialization import (
     BestAvailableEncryption,
@@ -25,7 +28,7 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
-from bernstein.core.security import guardrails, pii_output_gate, post_tool_enforcement
+from bernstein.core.security import credential_patterns, guardrails, pii_output_gate, post_tool_enforcement
 from bernstein.core.security.credential_patterns import private_keys
 from bernstein.core.tokens import sensitive_gate
 from bernstein.eval import incident_synthesizer
@@ -119,7 +122,7 @@ def _detector(holds: Callable[[str], bool]) -> _Check:
 def _removed(secret: str, output: str) -> bool:
     """True when no 12 characters in a row of the key material are left in *output*."""
     lines = secret.split("\n")
-    material = lines[1:-1] if len(lines) > 1 else lines
+    material = filter(None, lines[1:-1]) if len(lines) > 1 else lines
     return not any(line[i : i + 12] in output for line in material for i in range(max(1, len(line) - 11)))
 
 
@@ -265,6 +268,7 @@ _ENCODINGS = {
     "p256-pkcs8-encrypted": ("p256", PrivateFormat.PKCS8, True),
     "p256-sec1": ("p256", PrivateFormat.TraditionalOpenSSL, False),
     "rsa-pkcs8": ("rsa", PrivateFormat.PKCS8, False),
+    "rsa-pkcs8-encrypted": ("rsa", PrivateFormat.PKCS8, True),
     "rsa-pkcs1": ("rsa", PrivateFormat.TraditionalOpenSSL, False),
     "rsa-pkcs1-encrypted": ("rsa", PrivateFormat.TraditionalOpenSSL, True),
     "ed25519-openssh": ("ed25519", PrivateFormat.OpenSSH, False),
@@ -346,6 +350,17 @@ def test_hook_redactor_removes_exactly_the_whole_lines_of_a_cut_off_key(name: st
 
 
 @pytest.mark.parametrize("name", _ENCODINGS)
+@pytest.mark.parametrize("width", [16, 20, 24, 36])
+@pytest.mark.parametrize("line", ["{}\n", "+{}\n", "\x1b[32m{}\x1b[0m\n"], ids=["plain", "diff", "colour"])
+def test_short_lines_of_a_cut_off_key_are_removed(name: str, width: int, line: str) -> None:
+    """One of them is not enough to know the key, and a word below it is no part of it."""
+    above, data, _ = _split(_generated(name), width, wrapped=False)
+    for count, below in itertools.product((1, 2), ("exit status 0", "Done", "SUCCESSFULLY", "+ next")):
+        text, want = _shown(line, [*above, *[part for part in data if len(part) == width][:count]])
+        assert post_tool_enforcement.redact_tool_output(text + below) == want + below
+
+
+@pytest.mark.parametrize("name", _ENCODINGS)
 @pytest.mark.parametrize("width", [24, 64])
 @pytest.mark.parametrize("whole", [True, False])
 def test_hook_redactor_removes_a_key_from_log_lines_with_much_metadata(name: str, width: int, whole: bool) -> None:
@@ -373,6 +388,12 @@ def test_hook_redactor_removes_a_key_from_log_lines_with_much_metadata(name: str
 def test_hook_redactor_keeps_the_text_below_a_cut_off_key(follower: str) -> None:
     text = "\n".join([_header(), *_body(random.Random(_SEED)), follower])
     assert post_tool_enforcement.redact_tool_output(text) == f"[REDACTED]\n{follower}"
+
+
+def test_a_short_line_of_hexadecimal_digits_is_part_of_a_cut_off_key() -> None:
+    """Zero bytes are ``A`` in base64, and an OpenSSH key has many."""
+    text = "\n".join([_header("OPENSSH "), "b3BlbnNzaC1rZXkt", "7A16AAAAEAAAAAEA", "AAAzAAAAC3NzaC1l", "exit status 0"])
+    assert post_tool_enforcement.redact_tool_output(text) == "[REDACTED]\nexit status 0"
 
 
 def test_a_long_word_below_a_cut_off_key_is_taken_for_its_last_line() -> None:
@@ -405,6 +426,49 @@ def test_text_between_a_header_and_its_footer_goes_with_the_key(name: str, other
         assert re.sub(r"\[REDACTED:[^\]]*\]", "[REDACTED]", decision.text) == "before\n[REDACTED]\nafter"
 
 
+@pytest.mark.parametrize("name", ["rsa-pkcs8", "rsa-pkcs1", "rsa-pkcs1-encrypted", "rsa-pkcs8-encrypted"])
+@pytest.mark.parametrize(
+    "message",
+    [
+        f"expected {_header('{0}')}",
+        f"no {_header('{0}', 'END')} found",
+        f"nothing between {_header('{0}')} and {_header('{0}', 'END')}",
+        f"BEGIN = '{_header('{0}')}'\nEND = '{_header('{0}', 'END')}'",
+    ],
+)
+def test_a_message_in_a_key_that_names_its_header_or_footer_leaves_nothing(name: str, message: str) -> None:
+    lines = _generated(name).split("\n")
+    start = lines.index("") + 1 if "" in lines else 1
+    own = lines[0].removeprefix(f"{_DASHES}BEGIN ").removesuffix(f"PRIVATE KEY{_DASHES}")
+    for label in {own, "", "RSA ", "EC "}:
+        for place in range(1, len(lines) - 1):
+            text = "\n".join(["before", *lines[:place], message.format(label), *lines[place:], "after"])
+            out = post_tool_enforcement.redact_tool_output(text)
+            if place > start:
+                assert out == "before\n[REDACTED]\nafter"
+            # Above the key, the message can stay.
+            assert _removed("\n".join(line for line in lines if ": " not in line), out)
+            assert _compaction_stops(text, _generated(name))
+
+
+@pytest.mark.parametrize("name", _ENCODINGS)
+@pytest.mark.parametrize("cut", [False, True])
+def test_a_key_that_lost_its_line_breaks_leaves_nothing(name: str, cut: bool) -> None:
+    lines = _generated(name).split("\n")
+    out = post_tool_enforcement.redact_tool_output("".join(lines[:-1] if cut else lines))
+    assert out.startswith("[REDACTED]")
+    assert _removed("\n".join(line for line in lines if ": " not in line), out)
+
+
+@pytest.mark.timeout(20)
+def test_many_labels_and_footers_do_not_stall_the_redactor() -> None:
+    start = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+    keys = "".join(f"{_header(f'K{number} ')}\n{start}\n" for number in range(5_000))
+    footers = "".join(f"{_header(f'K{number} ', 'END')}\nword\n" for number in range(5_000))
+    out = post_tool_enforcement.redact_tool_output(keys + footers + f"{_header('', 'END')}\nword\n" * 10_000)
+    assert start not in out
+
+
 def test_the_footer_of_another_kind_of_key_ends_no_key() -> None:
     key = "\n".join([_header(), *_body(random.Random(_SEED))])
     text = f"{key}\n普通文本, טקסט רגיל, ordinary text\nthe footer is {_header('RSA ', 'END')}"
@@ -433,6 +497,47 @@ def test_two_keys_printed_at_the_same_time_are_removed_whole(
     assert re.sub(r"\[REDACTED:[^\]]*\]", "[REDACTED]", decision.text) == want
 
 
+@pytest.mark.parametrize(
+    "names", list(itertools.permutations(["rsa-pkcs8", "rsa-pkcs1", "p256-pkcs8", "p256-sec1"], 2))
+)
+@pytest.mark.parametrize(
+    "record",
+    [
+        '{{"id": "{id}", "worker": {worker}, "message": "{line}"}}',
+        '{{"message": "{line}", "worker": {worker}, "id": "{id}"}}',
+        'id={id} worker={worker} msg="{line}"',
+        "worker {worker}, record {id}: '{line}'",
+        "{id} {line}",
+    ],
+)
+def test_keys_in_log_records_with_an_id_of_their_own_leave_nothing(names: tuple[str, str], record: str) -> None:
+    """No two lines start alike, so only the footers tell where the keys end."""
+    rng = random.Random(_SEED)
+    writers = [_generated(name).split("\n") for name in names]
+    for _ in range(5):
+        left = [list(lines) for lines in writers]
+        records = []
+        while any(left):
+            worker = rng.choice([index for index, lines in enumerate(left) if lines])
+            records.append(record.format(id=_rand(rng, _HEX, 32), worker=worker, line=left[worker].pop(0)))
+        text = "\n".join(["before", *records, "after"])
+        for out in (post_tool_enforcement.redact_tool_output(text), _compaction(text).text):
+            assert out.startswith("before\n")
+            assert out.endswith("\nafter")
+            assert all(_removed(_generated(name), out) for name in names)
+
+
+@pytest.mark.parametrize("label", ["", "RSA "])
+def test_log_lines_between_a_key_and_a_named_footer_stay(label: str) -> None:
+    pem = _pem(random.Random(_SEED), label)
+    records = "\n".join(
+        f'{{"id": "{number:032x}", "event": "authentication", "state": "SUCCESSFULLY"}}' for number in range(5)
+    )
+    text = f"expected {_header(label)}\n{pem}\n{records}\nand {_header(label, 'END')}"
+    want = text.replace(pem, "[REDACTED]").replace(_header(label), "[REDACTED]")
+    assert post_tool_enforcement.redact_tool_output(text) == want
+
+
 @pytest.mark.parametrize("label", ["", "RSA "])
 def test_constants_around_a_key_do_not_take_the_text_between_them(label: str) -> None:
     pem = _pem(random.Random(_SEED), label)
@@ -449,6 +554,40 @@ def test_a_public_key_below_a_named_private_key_header_stays(width: int) -> None
     text = "\n".join([f"expected {_header()}, found", pem.split("\n")[0], *data, footer])
     assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(), "[REDACTED]")
     assert _compaction(text).action == "allow"
+
+
+@functools.cache
+def _rsa_key(size: int) -> rsa.RSAPrivateKey:
+    return rsa.generate_private_key(65537, size)
+
+
+def _signed(kind: str, key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey) -> str:
+    """Return a certificate request, a certificate or a revocation list that *key* signed."""
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "example.test")])
+    start = datetime.datetime(2026, 12, 22, tzinfo=datetime.UTC)
+    end = start + datetime.timedelta(days=1)
+    if kind == "request":
+        request = x509.CertificateSigningRequestBuilder().subject_name(name)
+        return request.sign(key, hashes.SHA256()).public_bytes(Encoding.PEM).decode().strip()
+    if kind == "certificate":
+        certificate = x509.CertificateBuilder(name, name, key.public_key(), 1, start, end)
+        return certificate.sign(key, hashes.SHA256()).public_bytes(Encoding.PEM).decode().strip()
+    revoked = x509.CertificateRevocationListBuilder(name, start, end)
+    return revoked.sign(key, hashes.SHA256()).public_bytes(Encoding.PEM).decode().strip()
+
+
+@pytest.mark.parametrize("kind", ["request", "certificate", "revocation list"])
+@pytest.mark.parametrize("size", [0, 2048, 4096], ids=["p256", "rsa2048", "rsa4096"])
+@pytest.mark.parametrize("width", [12, 16, 20, 24, 32, 48, 64, 76])
+def test_a_signed_public_file_below_a_named_private_key_header_stays(kind: str, size: int, width: int) -> None:
+    """Each has a version number and an algorithm near its start, as a private key does."""
+    pem = _signed(kind, _rsa_key(size) if size else ec.generate_private_key(ec.SECP256R1()))
+    _, data, footer = _split(pem, width, wrapped=False)
+    for label in ("", "RSA ", "ENCRYPTED "):
+        text = "\n".join([f"expected {_header(label)}, found", pem.split("\n")[0], *data, footer])
+        assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(label), "[REDACTED]")
+        # A labelled header alone stops the compaction, as before.
+        assert label or _compaction(text).action == "allow"
 
 
 @pytest.mark.parametrize("label", ["", "RSA "])
@@ -560,7 +699,12 @@ def test_a_key_with_more_text_directly_behind_it_is_caught(check: str, first: st
     rng = random.Random(_SEED)
     keys = [_FAMILIES[first](rng), _FAMILIES[second](rng) if second else "_v2"]
     text = "export DEPLOY_TOKEN=" + "".join(keys)
-    assert all(_CHECKS[check][1](text, key) for key in (keys if second else keys[:1]))
+    if not second:
+        keys.pop()
+    assert all(_CHECKS[check][1](text, key) for key in keys)
+    # A check that only holds the text says nothing about the second key.
+    patterns = (credential_patterns.ANTHROPIC_KEY, credential_patterns.OPENAI_PROJECT_KEY)
+    assert sorted(found for pattern in patterns for found in pattern.findall(text)) == sorted(keys)
 
 
 @pytest.mark.parametrize("family", _FAMILIES)

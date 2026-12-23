@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import re
+import string
 from bisect import bisect_left
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -30,12 +31,21 @@ PEM_HEADER = r"-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----"
 
 _MARKER = re.compile(r"-----(BEGIN|END)\s+(?:([A-Z0-9]+)\s+)?PRIVATE\s+KEY-----")
 
-#: Where a key can start: a SEQUENCE or "openssh-key" in base64. 12 characters
-#: tell whether it is one, 24 tell an encrypted key from a public one.
-_KEY_START = re.compile(r"(?=((?:M[A-I]|b3)[A-Za-z0-9+/]{10,22}))")
+#: Where a key can start: a SEQUENCE or "openssh-key" in base64. Not directly below
+#: the first bytes of a longer SEQUENCE: that is a part of a certificate, a request
+#: for one or a revocation list, and it can start like a key.
+_KEY_START = re.compile(r"(?=((?:M[A-I]|b3)[A-Za-z0-9+/]{10,38}))(?<!MI[GH][A-Za-z0-9+/])")
+#: How many characters of a key tell it from other data of the same form.
+_ENOUGH = 40
 #: How the fields of an unencrypted key start: the INTEGER 0 or 1, then a
-#: SEQUENCE, INTEGER or OCTET STRING.
-_FIELDS = tuple(bytes((2, 1, version, kind)) for version in (0, 1) for kind in (0x30, 2, 4))
+#: SEQUENCE, INTEGER or OCTET STRING. And the labels of such keys.
+_FIELDS: dict[bytes, tuple[str | None, ...]] = {
+    bytes((2, 1, version, kind)): labels
+    for version in (0, 1)
+    for kind, labels in ((0x30, (None,)), (2, ("RSA", "DSA")), (4, ("EC",)))
+}
+#: What the SEQUENCE names in data that is no key: the field of a curve, PKCS #7 content.
+_NO_KEY = (bytes.fromhex("06072a8648ce3d01"), bytes.fromhex("06092a864886f70d0107"))
 #: Password-based encryption in PKCS #5 and PKCS #12, as object identifiers.
 _ENCRYPTION = (bytes.fromhex("06092a864886f70d0105"), bytes.fromhex("060a2a864886f70d010c"))
 #: The last field above a key encrypted in the older format, whose base64 is
@@ -48,14 +58,22 @@ _LINE_BREAK = re.compile(_BREAK)
 #: White space, real or written as text.
 _SPACE = re.compile(rf"(?:\s|{_BREAK})*+")
 _NUMBER = re.compile(r"( *[0-9]+)")
-#: How much of a line before a header or footer is compared.
-_PREFIX = 200
-#: A line of a key: base64 that is no checksum and no part of a file name.
+#: How far apart a header and a footer can be in one sentence that names both.
+_SENTENCE = 1000
+#: What is taken for more of a key: base64 with a number in it that is no checksum,
+#: or that has padding.
+_MORE = re.compile(
+    r"(?<![\w+/=-])(?:(?!(?:[0-9a-f]+|[0-9A-F]+)(?![\w+/=]))(?=[A-Za-z+/]*[0-9])[A-Za-z0-9+/]{24,}={0,2}"
+    r"|(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=))(?![\w+/=.$-])"
+)
+#: A line of a key: base64 that is no checksum, which has 32 digits or more, and no
+#: part of a file name.
 _DATA = (
-    r"(?!(?:[0-9a-f]+|[0-9A-F]+)(?![\w+/]))(?=[A-Za-z0-9+/=]{16})"
+    r"(?!(?:[0-9a-f]{32,}|[0-9A-F]{32,})(?![\w+/]))(?=[A-Za-z0-9+/=]{16})"
     r"([A-Za-z0-9+/]++={0,2}+)(?!\.?[\w/-])"
 )
 _FIRST_LINE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+_BASE64 = f"{string.ascii_letters}{string.digits}+/"
 
 
 class PrivateKey(NamedTuple):
@@ -73,69 +91,106 @@ class PrivateKey(NamedTuple):
     spans: list[tuple[int, int]]
 
 
-def _is_key(data: str, encrypted: bool) -> bool:
-    """Tell whether base64 *data*, 12 to 24 characters, is the start of a private key.
+def _content(raw: bytes) -> bytes:
+    """Return what *raw* shows of the content of the SEQUENCE it starts with, if any."""
+    if len(raw) < 2 or raw[0] != 0x30 or raw[1] > 0x83:
+        return b""
+    return raw[2:] if raw[1] < 0x80 else raw[raw[1] - 0x7E :]
 
-    An unencrypted key is a SEQUENCE of ``_FIELDS``. An *encrypted* one is a SEQUENCE
-    that opens with the name of the encryption. A short line shows only a part of that
-    name, and a public key starts with the same part, so ask for it only below a
-    header that says ``ENCRYPTED``.
+
+def _is_key(data: str, encrypted: bool) -> bool:
+    """Tell whether base64 *data*, 12 or more characters, is the start of a private key.
+
+    An unencrypted key is a SEQUENCE of ``_FIELDS``, and where the next one is a
+    SEQUENCE too, it opens with the name of the algorithm. An *encrypted* one is a
+    SEQUENCE that opens with the name of the encryption. A short line shows only a
+    part of that name, and a public key starts with the same part, so ask for it only
+    below a header that says ``ENCRYPTED``. What is not shown counts as that of a key.
     """
     raw = base64.b64decode(data[: len(data) // 4 * 4])
     if raw.startswith(b"openssh-k"):
         return not encrypted
-    if raw[0] != 0x30 or raw[1] > 0x83:
+    fields = _content(raw)
+    if encrypted:
+        name = fields[2:]
+        return fields[:1] == b"\x30" and any(name.startswith(oid) or oid.startswith(name) for oid in _ENCRYPTION)
+    if fields[:4] not in _FIELDS:
         return False
-    fields = raw[2:] if raw[1] < 0x80 else raw[raw[1] - 0x7E :]
-    if not encrypted:
-        return fields.startswith(_FIELDS)
-    name = fields[2:]
-    return fields[0] == 0x30 and any(name.startswith(oid) or oid.startswith(name) for oid in _ENCRYPTION)
+    algorithm = _content(fields[3:])
+    return not algorithm or (algorithm[0] == 6 and not algorithm.startswith(_NO_KEY))
 
 
-def _first(places: list[re.Match[str]], pos: int, stop: int) -> re.Match[str] | None:
-    """Return the first of the sorted *places* between *pos* and *stop*."""
+def _labels(start: re.Match[str]) -> tuple[str | None, ...]:
+    """Return the labels a key can have that starts at *start*, a match of ``_CIPHER`` or of a key."""
+    if start.re is _CIPHER:
+        return ("RSA", "DSA", "EC")
+    raw = base64.b64decode(start[1][: len(start[1]) // 4 * 4])
+    return _FIELDS.get(_content(raw)[:4], ("OPENSSH",))
+
+
+def _within(places: list[re.Match[str]], pos: int, stop: int) -> Iterator[re.Match[str]]:
+    """Yield those of the sorted *places* that are between *pos* and *stop*."""
     index = bisect_left(places, pos, key=lambda place: place.start())
-    return places[index] if index < len(places) and places[index].start() < stop else None
+    while index < len(places) and places[index].start() < stop:
+        yield places[index]
+        index += 1
 
 
-def _footers(text: str, markers: list[re.Match[str]]) -> dict[int, re.Match[str]]:
-    """Return the footer of each header in *markers* that has one, by the index of the header.
+def _footers(text: str, markers: list[re.Match[str]], starts: list[int]) -> dict[int, re.Match[str]]:
+    """Return the footers of the headers in *markers* that have one, by the place of the header.
 
-    Two programs that print a key at the same time mix their lines, and then the next
-    footer can be that of the other key. What a log puts before a header and before
-    its footer is the same, except for numbers. A key in a string has nothing before
-    its footer, or something else than before its header: there the two directly
-    follow each other.
+    All *markers* have the same label, and *starts* are the places where a key with
+    that label starts. A footer belongs to the last header above the last start that
+    has no footer yet. When programs that print at the same time mix their lines, it
+    can be that of another key, but then a start is left, so that the outer header
+    gets the last footer. A message can also name a footer in the middle of a key:
+    where more of a key stands above a footer that no start is left for, the key
+    before goes on to there.
     """
     found: dict[int, re.Match[str]] = {}
-    waiting: dict[tuple[str | None, str], list[int]] = {}
-    last: tuple[str | None, str] | None = None
-    for index, marker in enumerate(markers):
-        before = _LINE_BREAK.split(text[max(0, marker.start() - _PREFIX) : marker.start()])[-1]
-        place = (marker[2], _NUMBER.sub("0", before))
+    waiting: list[re.Match[str]] = []
+    free = starts.copy()
+    last: re.Match[str] | None = None
+    done = 0  # nothing above is more of the last key
+    for marker in markers:
         if marker[1] == "BEGIN":
-            waiting.setdefault(place, []).append(index)
-            last = place
+            waiting.append(marker)
             continue
-        if last and last[0] == marker[2] and (not before or not waiting.get(place)):
-            place = last
-        if waiting.get(place):
-            found[waiting[place].pop()] = marker
-        last = None
+        right = marker.start()
+        if waiting:
+            left = waiting[-1].end()
+            done = max(done, left)
+            one_line = right - left < _SENTENCE and not _LINE_BREAK.search(text, left, right)
+            if one_line and bisect_left(starts, left) == bisect_left(starts, right):
+                waiting.pop()  # a sentence that names both
+                continue
+        start = bisect_left(free, right) - 1
+        header = bisect_left(waiting, free[start], key=lambda above: above.start()) - 1 if start >= 0 else -1
+        if header >= 0:
+            last = waiting.pop(header)
+            del free[start]
+        elif last is None or not _MORE.search(text, done, right):
+            done = max(done, right)
+            continue
+        found[last.start()] = marker
+        done = marker.end()
     return found
 
 
-def _next_line(text: str, pos: int, start: int, breaks: str = "") -> re.Pattern[str]:
+def _line_start(text: str, pos: int, start: int) -> int:
+    """Return where the line that *start* is on begins, or *pos* when that is later."""
+    return max([pos, *(found.end() for found in _LINE_BREAK.finditer(text, pos, start))])
+
+
+def _next_line(text: str, pos: int, start: int, breaks: str = "", data: str = _DATA) -> re.Pattern[str]:
     """Return a pattern for the line below one that has its own text at *start*.
 
     A diff or a log puts the same before each line, except for the numbers in it.
-    *pos* is where the header ends.
+    *pos* is where the header ends, *data* what the line must have.
     """
-    left = max([pos, *(found.end() for found in _LINE_BREAK.finditer(text, pos, start))])
-    parts = _NUMBER.split(text[left:start])
+    parts = _NUMBER.split(text[_line_start(text, pos, start) : start])
     prefix = "".join(" *+[0-9]++" if index % 2 else re.escape(part) for index, part in enumerate(parts))
-    return re.compile(rf"(?:(?:[ \t]*{_BREAK}|[^\n]*+\n){prefix}){breaks}{_DATA}")
+    return re.compile(rf"(?:(?:[ \t]*{_BREAK}|[^\n]*+\n){prefix}){breaks}{data}")
 
 
 def _cut_off(text: str, pos: int, stop: int, start: re.Match[str], cipher: bool) -> list[tuple[int, int]]:
@@ -146,8 +201,8 @@ def _cut_off(text: str, pos: int, stop: int, start: re.Match[str], cipher: bool)
     """
     below = _next_line(text, pos, start.start())
     if cipher:
-        # An empty line stands between the fields and the key.
-        first = _next_line(text, pos, start.start(), "{1,2}").match(text, start.end(), stop)
+        # An empty line stands between the fields and the key, unless all breaks are lost.
+        first = _next_line(text, pos, start.start(), "{0,2}").match(text, start.end(), stop)
         lines = [first.span(1)] if first else []
     else:
         first = _FIRST_LINE.match(text, start.start(), stop)
@@ -163,6 +218,26 @@ def _cut_off(text: str, pos: int, stop: int, start: re.Match[str], cipher: bool)
     return lines
 
 
+def _is_key_below(text: str, pos: int, start: re.Match[str], encrypted: bool) -> bool:
+    """Tell whether the base64 at *start*, below a header that ends at *pos*, is a private key.
+
+    Short lines are read together, which is safe only where no footer is missing a key.
+    A key is longer than that, so a line of another length is no part of it. What
+    seems to start within a line can be the public key in a request for a certificate.
+    """
+    data = start[1]
+    if len(data) < _ENOUGH:
+        left = _line_start(text, pos, start.start())
+        word = left + len(text[left : start.start()].rstrip(_BASE64))
+        for first in (start.start(), word):
+            below, end = _next_line(text, pos, first, data="([A-Za-z0-9+/]++)"), start.end(1)
+            while len(data) < _ENOUGH and (line := below.match(text, end)) and len(line[1]) == start.end(1) - first:
+                data, end = data + line[1], line.end()
+            if data != start[1]:
+                break
+    return _is_key(data, encrypted)
+
+
 def private_keys(text: str) -> Iterator[PrivateKey]:
     """Yield every PEM private-key header in *text* with the key below it.
 
@@ -176,20 +251,45 @@ def private_keys(text: str) -> Iterator[PrivateKey]:
     # The text is read once, not again below each header.
     ciphers = list(_CIPHER.finditer(text))
     candidates = list(_KEY_START.finditer(text))
-    starts = {encrypted: [m for m in candidates if _is_key(m[1], encrypted)] for encrypted in (False, True)}
-    footers = _footers(text, markers)
+    keys = {encrypted: [found for found in candidates if _is_key(found[1], encrypted)] for encrypted in (False, True)}
+    own: dict[str | None, list[re.Match[str]]] = {}
+    for marker in markers:
+        own.setdefault(marker[2], []).append(marker)
+    starts: dict[str | None, list[int]] = {label: [] for label in own}
+    starts["ENCRYPTED"] = [found.start() for found in keys[True]]
+    end = 0
+    for found in sorted((*ciphers, *keys[False]), key=lambda found: found.start()):
+        if found.start() < end:
+            continue  # a key can have another one inside, such as that of a curve in PKCS #8
+        word = _FIRST_LINE.match(text, found.start())
+        end = word.end() if word else end
+        above = bisect_left(markers, found.start(), key=lambda marker: marker.start()) - 1
+        # Some files have the wrong label, so that of the marker above counts too.
+        for label in {*_labels(found), markers[above][2] if above >= 0 else None} - {"ENCRYPTED"}:
+            if label in starts:
+                starts[label].append(found.start())
+    footers: dict[int, re.Match[str]] = {}
+    for label, marked in own.items():
+        footers |= _footers(text, marked, starts[label])
     for index, marker in enumerate(markers):
         if marker[1] == "END":
             continue
         label, header = marker[2] or "", marker.span()
-        own = starts[label == "ENCRYPTED"]
-        footer = footers.get(index)
-        if footer and (_first(ciphers, header[1], footer.start()) or _first(own, header[1], footer.start())):
+        footer = footers.get(header[0])
+        if footer:
             yield PrivateKey(label, header, True, True, [(header[0], footer.end())])
             continue
+        encrypted = label == "ENCRYPTED"
         stop = markers[index + 1].start() if index + 1 < len(markers) else len(text)
-        cipher = _first(ciphers, header[1], stop)
-        start = cipher or _first(own, header[1], stop)
+        cipher = next(_within(ciphers, header[1], stop), None)
+        start = cipher or next(
+            (
+                found
+                for found in _within(keys[encrypted], header[1], stop)
+                if _is_key_below(text, header[1], found, encrypted)
+            ),
+            None,
+        )
         lines = _cut_off(text, header[1], stop, start, cipher is not None) if start else []
         spans = [header]
         for line in lines:

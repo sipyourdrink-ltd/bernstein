@@ -31,7 +31,11 @@ numbers.
 A PEM private key becomes one `[REDACTED]` from its header to its footer. That
 includes what a diff, a log or another program put between its lines. Two keys
 printed at the same time, with their lines mixed, become one `[REDACTED]` from
-the first header to the last footer.
+the first header to the last footer. When a message next to a key names such a
+header or footer, ordinary lines between the two can go with the key.
+
+A certificate, a certificate request, a revocation list or a public key below a
+header that a message names stays.
 
 When the footer is missing, the header and the lines of the key that directly
 follow each other are removed. Each of them must have the same text before it as
