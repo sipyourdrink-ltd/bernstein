@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import re
 import string
+import sys
 from bisect import bisect_left
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -55,6 +56,12 @@ _ENCRYPTION = (bytes.fromhex("06092a864886f70d0105"), bytes.fromhex("060a2a86488
 #: The last field above a key encrypted in the older format, whose base64 is
 #: random from its first character.
 _CIPHER = re.compile(r"DEK-Info: ?[A-Z0-9-]+,[0-9A-Fa-f]{16,32}")
+#: How much base64 a line of a key has at least.
+_SHORTEST = 12
+_RUN = re.compile(rf"[A-Za-z0-9+/]{{{_SHORTEST},}}")
+_KINDS = (string.digits, string.ascii_lowercase, string.ascii_uppercase)
+#: More of a key than a sentence shows of its start. A space can stand where a line ended.
+_BODY = re.compile(rf"{_RUN.pattern} ?{_RUN.pattern}")
 
 #: A line break, real or written as text in JSON or a shell string.
 _BREAK = r"(?:\r?\n|\\+r\\+n|\\+[nr])"
@@ -66,11 +73,13 @@ _NUMBER = re.compile(r"((?<! ) *+[0-9]+)")
 _WORD = re.compile(r"((?<! ) *+[\w-]+)")
 #: How far apart a header and a footer can be in one sentence that names both.
 _SENTENCE = 1000
+#: How many numbers the text before a line of a key can have to be compared with that before the next one.
+_MOST_NUMBERS = 1000
 #: What is taken for more of a key: base64 with a number in it that is no checksum,
-#: or that has padding.
+#: or that has padding. A marker can be directly before or after it.
 _MORE = re.compile(
-    r"(?<![\w+/=-])(?:(?!(?:[0-9a-f]+|[0-9A-F]+)(?![\w+/=]))(?=[A-Za-z+/]*[0-9])[A-Za-z0-9+/]{24,}={0,2}"
-    r"|(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=))(?![\w+/=.$-])"
+    r"(?:(?<![\w+/=-])|(?<=-----))(?:(?!(?:[0-9a-f]+|[0-9A-F]+)(?![\w+/=]))(?=[A-Za-z+/]*[0-9])[A-Za-z0-9+/]{24,}={0,2}"
+    r"|(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=))(?:(?![\w+/=.$-])|(?=-----))"
 )
 #: A line of a key: base64 that is no checksum, which has 32 digits or more, and no
 #: part of a file name.
@@ -168,6 +177,30 @@ def _labels(start: re.Match[str]) -> tuple[str | None, ...]:
     return _FIELDS.get(_content(raw)[:4], ("OPENSSH",))
 
 
+def _data_below(text: str, ciphers: list[re.Match[str]]) -> dict[int, tuple[int, int]]:
+    """Return the first data below each of the *ciphers*, by the place of the field.
+
+    A text can show the field without a key. Data is base64 with a digit, a small and
+    a capital letter, which a checksum and most paths do not have. It directly follows
+    the field when all line breaks are lost.
+    """
+    if not ciphers:
+        return {}
+    runs = [run.span() for run in _RUN.finditer(text) if all(any(char in run[0] for char in kind) for kind in _KINDS)]
+    found: dict[int, tuple[int, int]] = {}
+    for cipher in ciphers:
+        index = bisect_left(runs, cipher.end() + _SHORTEST, key=lambda run: run[1])
+        if index < len(runs):
+            found[cipher.start()] = (max(cipher.end(), runs[index][0]), runs[index][1])
+    return found
+
+
+def _next(places: list[int], pos: int) -> int:
+    """Return the first of the sorted *places* that is not above *pos*, or one below any text."""
+    index = bisect_left(places, pos)
+    return places[index] if index < len(places) else sys.maxsize
+
+
 def _within(places: list[re.Match[str]], pos: int, stop: int) -> Iterator[re.Match[str]]:
     """Yield those of the sorted *places* that are between *pos* and *stop*."""
     index = bisect_left(places, pos, key=lambda place: place.start())
@@ -176,43 +209,69 @@ def _within(places: list[re.Match[str]], pos: int, stop: int) -> Iterator[re.Mat
         index += 1
 
 
-def _footers(text: str, markers: list[re.Match[str]], starts: list[int]) -> dict[int, re.Match[str]]:
+def _in_one_line(text: str, left: int, right: int) -> bool:
+    """Tell whether *right* is on the line of *left*, not far behind it."""
+    return 0 <= right - left < _SENTENCE and not _LINE_BREAK.search(text, left, right)
+
+
+def _footers(text: str, markers: list[re.Match[str]], starts: list[int], fields: list[int]) -> dict[int, re.Match[str]]:
     """Return the footers of the headers in *markers* that have one, by the place of the header.
 
-    All *markers* have the same label, and *starts* are the places where a key with
-    that label starts. A footer belongs to the last header above the last start that
-    has no footer yet. When programs that print at the same time mix their lines, it
-    can be that of another key, but then a start is left, so that the outer header
-    gets the last footer. A message can also name a footer in the middle of a key:
-    where more of a key stands above a footer that no start is left for, the key
-    before goes on to there.
+    All *markers* have the same label, *starts* are the places where a key with that
+    label starts, and *fields* those of the encryption fields. A footer belongs to
+    the last header above the last start that has no footer yet. When programs that
+    print at the same time mix their lines, it can be that of another key, but then a
+    start is left, so that the outer header gets the last footer. A message can also
+    name a footer in the middle of a key: where more of a key stands above a footer
+    that no header is left for, the key before goes on to there.
     """
     found: dict[int, re.Match[str]] = {}
     waiting: list[re.Match[str]] = []
+    named: re.Match[str] | None = None  # the last header in a sentence that names both
     free = starts.copy()
     last: re.Match[str] | None = None
     done = 0  # nothing above is more of the last key
-    for marker in markers:
+    for index, marker in enumerate(markers):
         if marker[1] == "BEGIN":
             waiting.append(marker)
             continue
         right = marker.start()
-        if waiting:
-            left = waiting[-1].end()
-            done = max(done, left)
-            one_line = right - left < _SENTENCE and not _LINE_BREAK.search(text, left, right)
-            if one_line and bisect_left(starts, left) == bisect_left(starts, right):
-                waiting.pop()  # a sentence that names both
-                continue
         start = bisect_left(free, right) - 1
         header = bisect_left(waiting, free[start], key=lambda above: above.start()) - 1 if start >= 0 else -1
+        if waiting:
+            left = waiting[-1].end()
+            above, done = done, max(done, left)
+            empty = all(bisect_left(places, left) == bisect_left(places, right) for places in (starts, fields))
+            # A sentence that names both, if no footer that ended a key stands between them.
+            if empty and above <= left and _in_one_line(text, left, right):
+                # It can be the end of a key on one line instead: one that is open, or one that a message
+                # in it seemed to end. But then no other footer follows on that line.
+                data = _MORE.search(text, left, right) is not None
+                ends = data or not text[left:right].strip() if header >= 0 else data and last is not None
+                ends = ends and (header >= 0 or _in_one_line(text, above, left))
+                after = markers[index + 1] if index + 1 < len(markers) else None
+                if after and after[1] == "END" and not _LINE_BREAK.search(text, marker.end(), after.start()):
+                    ends = False
+                if not ends:
+                    named = waiting.pop()
+                    continue
         if header >= 0:
             last = waiting.pop(header)
             del free[start]
-        elif last is None or not _goes_on(text, done, marker):
-            done = max(done, right)
-            continue
-        found[last.start()] = marker
+        else:
+            more = last is not None and _goes_on(text, done, marker)
+            behind = named if start >= 0 and named and _in_one_line(text, named.end(), free[start]) else None
+            named = None if behind else named
+            flat = behind and not _LINE_BREAK.search(text, free[start], right)
+            if flat and _BODY.search(text, free[start], right):
+                # The lines of the key are one, with a message behind its header.
+                last = last if more else behind
+                del free[start]
+            elif not more:
+                done = max(done, right)
+                continue
+        if last:
+            found[last.start()] = marker
         done = marker.end()
     return found
 
@@ -243,8 +302,12 @@ def _before(part: str) -> str:
 
 
 def _prefix(text: str, pos: int, start: int) -> str:
-    """Return a pattern for the text before *start* on its line, but not above *pos*, on another line."""
-    return "".join(map(_before, _WORD.split(text[_line_start(text, pos, start) : start])))
+    """Return a pattern for the text before *start* on its line, but not above *pos*, on another line.
+
+    Each number in that text takes time to compile, so where there are too many, nothing matches.
+    """
+    before = text[_line_start(text, pos, start) : start]
+    return "".join(map(_before, _WORD.split(before))) if len(_NUMBER.findall(before)) <= _MOST_NUMBERS else "(?!)"
 
 
 def _goes_on(text: str, pos: int, footer: re.Match[str]) -> bool:
@@ -341,20 +404,38 @@ def private_keys(text: str) -> Iterator[PrivateKey]:
         own.setdefault(marker[2], []).append(marker)
     starts: dict[str | None, list[int]] = {label: [] for label in own}
     starts["ENCRYPTED"] = [found.start() for found in keys[True]]
+    data = _data_below(text, ciphers)
+    edges: dict[tuple[str, str | None], list[int]] = {(edge, label): [] for edge in ("BEGIN", "END") for label in own}
+    for marker in markers:
+        edges[marker[1], marker[2]].append(marker.start())
+    headers = [marker for marker in markers if marker[1] == "BEGIN"]
+    begun: dict[str | None, list[re.Match[str]]] = {label: [] for label in own}
     end = 0
     for found in sorted((*ciphers, *keys[False]), key=lambda found: found.start()):
         if found.start() < end:
             continue  # a key can have another one inside, such as that of a curve in PKCS #8
         word = _FIRST_LINE.match(text, found.start())
         end = word.end() if word else end
-        above = bisect_left(markers, found.start(), key=lambda marker: marker.start()) - 1
-        # Some files have the wrong label, so that of the marker above counts too.
-        for label in {*_labels(found), markers[above][2] if above >= 0 else None} - {"ENCRYPTED"}:
-            if label in starts:
-                starts[label].append(found.start())
+        above = bisect_left(headers, found.start(), key=lambda header: header.start()) - 1
+        # Some files have the wrong label, so that of the header above counts too.
+        for label in {*_labels(found), headers[above][2] if above >= 0 else None} - {"ENCRYPTED"}:
+            if label in own:
+                begun[label].append(found)
+    for label, matches in begun.items():
+        places = [found.start() for found in matches]
+        for found, place in zip(matches, places, strict=True):
+            if found.re is _CIPHER:
+                # A field that was only shown has no header above it, no data below it, or that of a key
+                # with a header of its own. Other data below it counts, even past a footer.
+                header = _next(edges["BEGIN", label], _next(edges["END", label], place))
+                shown = place not in data or _next(places, header) < data[place][1]
+                if shown or _next(edges["BEGIN", label], 0) > place:
+                    continue
+                place = data[place][0]
+            starts[label].append(place)
     footers: dict[int, re.Match[str]] = {}
     for label, marked in own.items():
-        footers |= _footers(text, marked, starts[label])
+        footers |= _footers(text, marked, sorted(starts[label]), [cipher.start() for cipher in ciphers])
     for index, marker in enumerate(markers):
         if marker[1] == "END":
             continue

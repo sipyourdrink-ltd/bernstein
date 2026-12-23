@@ -104,7 +104,9 @@ compaction:
 
 An allowlist entry is either a rule id (`content.aws-access-key`) or a rule
 id plus the first 8 hex chars of the span hash
-(`content.aws-access-key:1a2b3c4d`). An allowed finding passes together with
+(`content.aws-access-key:1a2b3c4d`). A private key is one finding from its header
+to its footer, also when a message between its lines names a footer. An allowed
+finding passes together with
 what other rules would redact inside its span. A private key is the exception:
 a log can have put another secret between its lines, and that one is still
 redacted. A finding that refuses the whole input still does so.

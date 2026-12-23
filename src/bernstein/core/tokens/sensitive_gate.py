@@ -20,7 +20,8 @@ Design rules
   (``.env``, ``id_rsa``, ``*.pem``, ``.ssh/`` ...) signal that credential
   *file contents* may surround the token in ways the gate cannot
   delimit, so any such hit refuses the compaction outright. An
-  unterminated PEM header likewise refuses.
+  unterminated PEM header with a label likewise refuses, one without a
+  label only when the start of a key follows.
 * **Hash only, never content.** Findings carry the SHA-256 of the span;
   the span text itself is never stored on a finding or an audit event.
 
@@ -299,6 +300,15 @@ def _extra_rules(config: GateConfig) -> tuple[_Rule, ...]:
     return tuple(rules)
 
 
+def _outermost(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return those of the *spans* that lie within no other one, sorted."""
+    kept: list[tuple[int, int]] = []
+    for start, end in sorted(spans, key=lambda span: (span[0], -span[1])):
+        if not kept or end > kept[-1][1]:
+            kept.append((start, end))
+    return kept
+
+
 def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
     """Run every rule over *text* and return all hits (may overlap)."""
     findings: list[GateFinding] = []
@@ -329,11 +339,14 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
             if key.found and not key.label:
                 headers.append(key.header)
             continue
-        start, end = key.spans[0]
-        if any(s <= start and end <= e for s, e in complete_pem_spans):
-            continue
-        complete_pem_spans.append((start, end))
-        shared.append((_PEM_RULE_ID, start, end))
+        complete_pem_spans.append(key.spans[0])
+        shared.append((_PEM_RULE_ID, *key.spans[0]))
+    # A message in a key can name its footer, and then the rule above ends there. One hit
+    # is reported for the whole key, so that an allowlist entry for it lets the key pass.
+    complete_pem_spans = _outermost(complete_pem_spans)
+    whole = set(complete_pem_spans)
+    findings = [hit for hit in findings if hit.rule_id != _PEM_RULE_ID or (hit.start, hit.end) in whole]
+    shared = [hit for hit in shared if hit[1:] in whole]
 
     # PEM headers not inside a complete block are unterminated -> refuse.
     for start, end in headers:

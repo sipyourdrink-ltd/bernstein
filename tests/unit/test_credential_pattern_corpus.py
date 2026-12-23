@@ -238,6 +238,194 @@ def test_hook_redactor_removes_a_cut_off_key_below_its_encryption_fields() -> No
     assert out == "\n".join(["[REDACTED]", *fields, "[REDACTED]", "exit status 0"])
 
 
+@pytest.mark.parametrize("label", ["", "RSA "])
+@pytest.mark.parametrize(
+    "below",
+    [
+        "",
+        "\nдля נמשך",
+        "\nthe encrypted body follows",
+        f"\nsha256 {'0a' * 32}",
+    ],
+)
+def test_encryption_fields_without_a_key_stay(label: str, below: str) -> None:
+    """A page can show what the fields look like between a header and a footer."""
+    fields = f"Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,{'0A' * 16}{below}"
+    text = f"Expected {_header(label)}\n{fields}\nand then {_header(label, 'END')}, see above"
+    assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(label), "[REDACTED]")
+    assert label or _compaction(text).action == "allow"
+    rng = random.Random(_SEED)
+    fields = ["Proc-Type: 4,ENCRYPTED", f"DEK-Info: AES-256-CBC,{_rand(rng, _HEX, 32).upper()}", ""]
+    body = [_rand(rng, _B64, 64) for _ in range(3)]
+    for key in (_pem(rng, label), "\n".join([_header(label), *fields, *body, _header(label, "END")])):
+        out = post_tool_enforcement.redact_tool_output(f"{text}\n{key}\n{text}")
+        assert out == "\n[REDACTED]\n".join([text.replace(_header(label), "[REDACTED]")] * 2)
+
+
+@pytest.mark.parametrize("label", ["", "RSA "])
+@pytest.mark.parametrize("closed", [True, False])
+def test_encryption_fields_named_above_the_first_header_stay(label: str, closed: bool) -> None:
+    """A page can name the field first, and show a fingerprint and a footer further down."""
+    example = [_header(label), "...", _header(label, "END")] if closed else [_header(label)]
+    fingerprint = _rand(random.Random(_SEED), _B64, 43)
+    field = f"Old files have `DEK-Info: AES-128-CBC,{'0A' * 16}`."
+    text = "\n".join([field, *example, fingerprint, f"It ends at {_header(label, 'END')}."])
+    assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(label), "[REDACTED]")
+    assert label or _compaction(text).action == "allow"
+
+
+def test_a_line_with_very_many_numbers_is_not_made_a_pattern() -> None:
+    """A pattern with 25,000 numbers takes seconds to compile."""
+    text = "\n" + "word 12 " * 1001
+    assert credential_patterns._prefix(text, 0, len(text)) == "(?!)"
+    assert re.fullmatch(credential_patterns._prefix(text, 0, len(text) - 8), text[1:-8])
+
+
+@pytest.mark.parametrize("label", ["", "RSA "])
+def test_encryption_fields_above_a_path_stay(label: str) -> None:
+    fields = f"DEK-Info: AES-256-CBC,{'0A' * 16}\nsee docs/security/v2/encryption1"
+    text = f"Expected {_header(label)}\n{fields}\nand then {_header(label, 'END')}, see above"
+    assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(label), "[REDACTED]")
+
+
+@pytest.mark.parametrize("width", [12, 16, 64])
+@pytest.mark.parametrize("labels", [("RSA ", "RSA "), ("RSA ", "EC "), ("RSA ", "")])
+@pytest.mark.parametrize("both", [True, False])
+def test_an_encrypted_key_mixed_with_another_one_leaves_no_line(
+    width: int, labels: tuple[str, str], both: bool
+) -> None:
+    """The first data below the fields can be that of the other key."""
+    rng = random.Random(_SEED)
+    for _ in range(40):
+        queues = []
+        for label, encrypted in zip(labels, (True, both), strict=True):
+            data = _rand(rng, _B64, 640) if encrypted else "".join(_body(rng, label, 10))
+            fields = ["Proc-Type: 4,ENCRYPTED", f"DEK-Info: AES-256-CBC,{_rand(rng, _HEX, 32).upper()}", ""]
+            body = [data[pos : pos + width] for pos in range(0, len(data), width)]
+            queues.append([_header(label), *(fields if encrypted else []), *body, _header(label, "END")])
+        shown = {line for queue in queues for line in queue if _DASHES not in line and ":" not in line and line}
+        lines = [queues[0].pop(0) for _ in range(3)]
+        while any(queues):
+            lines.append(rng.choice([queue for queue in queues if queue]).pop(0))
+        out = post_tool_enforcement.redact_tool_output("\n".join(["before", *lines, "after"]))
+        assert not [line for line in shown if line in out]
+        assert out.startswith("before\n[REDACTED]")
+        assert out.endswith("[REDACTED]\nafter")
+
+
+@pytest.mark.parametrize("width", [12, 16, 64])
+@pytest.mark.parametrize("joint", ["\n", "\\n", " ", ""])
+@pytest.mark.parametrize("above", [1, 3, 4])
+@pytest.mark.parametrize(
+    "named",
+    [["BEGIN"], ["END"], ["END", "BEGIN"], ["BEGIN", "END"], ["END BEGIN"], ["BEGIN END"], ["END BEGIN", "END"]],
+)
+def test_markers_named_above_the_body_of_an_encrypted_key_leave_none_of_it(
+    width: int, joint: str, above: int, named: list[str]
+) -> None:
+    rng = random.Random(_SEED)
+    data = _rand(rng, _B64, 640)
+    body = [data[pos : pos + width] for pos in range(0, len(data), width)]
+    fields = ["Proc-Type: 4,ENCRYPTED", f"DEK-Info: AES-256-CBC,{_rand(rng, _HEX, 32).upper()}", ""]
+    lines = [_header("RSA "), *fields, *body, _header("RSA ", "END")]
+    lines[above:above] = [f"no {' or '.join(_header('RSA ', kind) for kind in kinds.split())} yet" for kinds in named]
+    text = joint.join(lines) + "\ndone"
+    for out in (post_tool_enforcement.redact_tool_output(text), _compaction(text).text):
+        assert not [line for line in body if line in out]
+        assert out.endswith("]\ndone")
+
+
+def test_another_key_between_the_fields_and_the_data_of_an_encrypted_key_leaves_no_line() -> None:
+    rng = random.Random(_SEED)
+    body = [_rand(rng, _B64, 64) for _ in range(6)]
+    other = _body(rng, "OPENSSH ")
+    lines = [
+        *(_header("RSA "), "Proc-Type: 4,ENCRYPTED", f"DEK-Info: AES-256-CBC,{_rand(rng, _HEX, 32).upper()}"),
+        f"expected {_header('RSA ', 'END')} before {_header('RSA ')}",
+        *(_header("OPENSSH "), *other, _header("OPENSSH ", "END")),
+        *(*body, _header("RSA ", "END"), "done"),
+    ]
+    text = "\n".join(lines)
+    for out in (post_tool_enforcement.redact_tool_output(text), _compaction(text).text):
+        assert not [line for line in (*body, *other) if line in out]
+        assert out.endswith("done")
+
+
+def test_a_message_in_a_key_without_line_breaks_leaves_none_of_it() -> None:
+    rng = random.Random(_SEED)
+    body = [_rand(rng, _B64, 12) for _ in range(15)]
+    fields = f"Proc-Type: 4,ENCRYPTEDDEK-Info: AES-256-CBC,{_rand(rng, _HEX, 32).upper()}"
+    named = f"WARN got {_header('EC ')} twice{body[0]}{_header('EC ', 'END')}"
+    text = f"{_header('EC ')}{fields}{named}{''.join(body[1:])}{_header('EC ', 'END')}\ndone"
+    for out in (post_tool_enforcement.redact_tool_output(text), _compaction(text).text):
+        assert not [line for line in body if line in out]
+        assert out.endswith("done")
+
+
+@pytest.mark.parametrize("joint", [" ", ""])
+@pytest.mark.parametrize("fields", [False, True])
+def test_a_header_named_in_a_key_on_one_line_leaves_none_of_it(joint: str, fields: bool) -> None:
+    rng = random.Random(_SEED)
+    body = [_rand(rng, _B64, 64) for _ in range(3)] if fields else _body(rng, "RSA ")
+    above = [f"DEK-Info: AES-256-CBC,{_rand(rng, _HEX, 32).upper()}"] if fields else []
+    text = joint.join([_header("RSA "), *above, *body[:2], _header("RSA "), body[2], _header("RSA ", "END")]) + "\ndone"
+    for out in (post_tool_enforcement.redact_tool_output(text), _compaction(text).text):
+        assert not [line for line in body if line in out]
+        assert out.endswith("done")
+
+
+@pytest.mark.parametrize("width", [16, 64])
+@pytest.mark.parametrize("joint", [" ", ""])
+@pytest.mark.parametrize("fields", [False, True])
+def test_a_header_and_then_a_footer_named_in_a_key_on_one_line_leave_none_of_it(
+    joint: str, fields: bool, width: int
+) -> None:
+    rng = random.Random(_SEED)
+    body = [_rand(rng, _B64, 64) for _ in range(4)] if fields else _body(rng, "RSA ")
+    body = [*body[:2], *(line[at : at + width] for line in body[2:] for at in range(0, len(line), width))]
+    above = [f"DEK-Info: AES-256-CBC,{_rand(rng, _HEX, 32).upper()}"] if fields else []
+    named = [_header("RSA "), body[1], _header("RSA ", "END")]
+    text = joint.join([_header("RSA "), *above, body[0], *named, *body[2:], _header("RSA ", "END")]) + "\ndone"
+    for out in (post_tool_enforcement.redact_tool_output(text), _compaction(text).text):
+        assert not [line for line in body if line in out]
+        assert out.endswith("done")
+
+
+@pytest.mark.parametrize("joint", [" ", ""])
+@pytest.mark.parametrize("fields", [False, True])
+@pytest.mark.parametrize("footer_first", [False, True])
+def test_one_message_in_a_key_on_one_line_leaves_none_of_it(joint: str, fields: bool, footer_first: bool) -> None:
+    rng = random.Random(_SEED)
+    body = [_rand(rng, _B64, 64) for _ in range(4)] if fields else _body(rng, "RSA ")
+    above = [f"DEK-Info: AES-256-CBC,{_rand(rng, _HEX, 32).upper()}"] if fields else []
+    if footer_first:
+        lines = [*body[:2], "expected", _header("RSA ", "END"), "before", _header("RSA "), *body[2:]]
+    else:
+        lines = [*body, "must start with", _header("RSA ")]
+    text = joint.join([_header("RSA "), *above, *lines, _header("RSA ", "END")]) + "\ndone"
+    for out in (post_tool_enforcement.redact_tool_output(text), _compaction(text).text):
+        assert not [line for line in body if line in out]
+        assert out.endswith("done")
+
+
+@pytest.mark.parametrize("start", ["MIIEvQIBADANBg", "MIGHAgEAMBMGByqG"])
+@pytest.mark.parametrize("below", [" ", "\n\nLoading\n\nCall load(path) with the path of the file.\n\n"])
+def test_a_sentence_that_shows_how_a_key_starts_hides_no_text(start: str, below: str) -> None:
+    rest = f" and `{_header('', 'END')}`, and its base64 starts with `{start}`.{below}Is `{_header('', 'END')}` there?"
+    text = f"A file has all between `{_header('')}`{rest}"
+    assert post_tool_enforcement.redact_tool_output(text).endswith(rest)
+    assert _compaction(text).text == text
+
+
+@pytest.mark.parametrize("label", ["", "RSA "])
+@pytest.mark.parametrize("joint", ["\n", " "])
+def test_data_far_below_shown_encryption_fields_does_not_count(label: str, joint: str) -> None:
+    """A page goes on below its example, and there can be a digest in base64."""
+    sample = joint.join([_header(label), f"DEK-Info: AES-256-CBC,{'0A' * 16}", _header(label, "END")])
+    text = f"{sample}\nThe next part.\nintegrity sha512-{_rand(random.Random(_SEED), _B64, 86)}==\nThe end."
+    assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(label), "[REDACTED]")
+
+
 def test_hook_redactor_keeps_the_text_around_a_key() -> None:
     pem = _pem(random.Random(_SEED))
     out = post_tool_enforcement.redact_tool_output(f"before\n{pem}\nbetween\n{pem}\nafter")
@@ -819,6 +1007,18 @@ def test_an_allowlist_entry_for_a_block_covers_the_key_inside_it() -> None:
     (block,) = _compaction(text).findings
     config = sensitive_gate.GateConfig(allow=(f"{block.rule_id}:{block.span_hash[:8]}",))
     assert sensitive_gate.scan_for_sensitive_content(text, config=config).action == "allow"
+
+
+@pytest.mark.parametrize("label", ["", "RSA "])
+def test_an_allowlist_entry_for_a_key_with_its_footer_named_inside_counts(label: str) -> None:
+    lines = _pem(random.Random(_SEED), label).split("\n")
+    text = "\n".join(["found", *lines[:2], f"waiting for {_header(label, 'END')}", *lines[2:]])
+    (key,) = _compaction(text).findings
+    assert (key.start, key.end) == (len("found\n"), len(text))
+    config = sensitive_gate.GateConfig(allow=(f"{key.rule_id}:{key.span_hash[:8]}",))
+    decision = sensitive_gate.scan_for_sensitive_content(text, config=config)
+    assert decision.action == "allow"
+    assert decision.suppressed == (key,)
 
 
 def test_an_allowed_secret_that_two_rules_find_passes() -> None:

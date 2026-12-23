@@ -49,14 +49,25 @@ follow each other are removed. Each of them must have the same text before it
 as the first one, except for numbers and for IDs of the same length, and be as
 long. A word before the first line counts as an ID when it has a digit. A
 shorter line of 16 or more characters counts as the last. So lines of fewer
-characters stay, and so does all below a line of other text; a single long word
-directly below the key is removed with it. A header that no key follows is
-replaced alone.
+characters stay, and so does all below a line of other text. When the last line
+shown is a full one, a single word of 16 or more letters and digits directly
+below it that is no longer goes with the key, but a checksum of 32 or more digits
+stays. A header that no key follows is replaced alone.
+
+A text can also show the fields of an encrypted key, such as `DEK-Info`, between
+a header and a footer that it names. It stays when no data stands below the
+fields, other than a key with a header of its own. As data count 12 or more
+characters of base64 (letters, digits, `+` and `/`) with a digit, a small and a
+capital letter, so a file path or a URL can look like it. Then all from the header
+to the next footer below the data goes.
 
 A key is recognised by its first line. When that line is missing, or shows fewer
 than 12 characters of the key, only the header is replaced, with a footer or
 without. That is so for a key in such short lines, and for output that was wrapped
-again so that the first line of the key breaks near its start.
+again so that the first line of the key breaks near its start. A key in the older
+encrypted format is found by its `DEK-Info` field as well: with a footer, data in
+any line below the field is enough; without one, the first line below the fields
+must have 16 or more characters.
 
 **Blocking** (execution is refused): output that looks like credential
 exfiltration — `curl`/`wget`/`scp`/`rsync` aimed at a paste or tunnelling host.
