@@ -333,9 +333,10 @@ own, below.
 ##### `bernstein task complete`
 
 Resolves the task-server URL and the session token itself, from
-`BERNSTEIN_SERVER_URL` / `.sdd/runtime/server.port` and `BERNSTEIN_AUTH_TOKEN`
-/ the persisted run-token file, so a completion does not have to be
-hand-assembled as a request with a bearer header.
+`BERNSTEIN_SERVER_URL` / `.sdd/runtime/server.port` and `BERNSTEIN_AGENT_TOKEN`
+(set for a spawned agent) / `BERNSTEIN_AUTH_TOKEN` / the persisted run-token
+file, so a completion does not have to be hand-assembled as a request with a
+bearer header.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -868,7 +869,7 @@ Exit codes: `0` detected (or named with `--agent`), `2` usage error, `3` run wit
 |---|---|---|
 | `--server URL` | required | Central Bernstein task server URL (e.g. `http://central:8052`). |
 | `--token TOKEN` | none | Bearer token for cluster auth. |
-| `--withhold-agent-token` | off | Remove `BERNSTEIN_AUTH_TOKEN` and `BERNSTEIN_CLUSTER_AUTH_SECRET` from the environment of spawned agents, and fail a task whose agent exits 0 without work on its branch. Agents still get a task-scoped token (and `BERNSTEIN_HOOK_SECRET`, Cloudflare Access headers), so this is not isolation. See [cluster mode](../operations/cluster-mode.md). |
+| `--withhold-agent-token` | off | Keep the worker's bearer token out of the environment of spawned agents, and fail a task whose agent exits 0 without work on its branch. Agents still get a task-scoped token (and `BERNSTEIN_HOOK_SECRET`, Cloudflare Access headers), so this is not isolation. See [cluster mode](../operations/cluster-mode.md). |
 | `--name NAME` | hostname | Worker node name. |
 | `--slots N` | 6 | Max concurrent agents on this worker. |
 | `--roles LIST` | `backend,qa,security,frontend` | Comma-separated roles this worker accepts. |

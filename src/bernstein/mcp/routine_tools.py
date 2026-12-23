@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -26,6 +25,7 @@ from bernstein.core.planning.scenario_library import (
     load_scenario_library,
     packaged_scenarios_dir,
 )
+from bernstein.core.run_auth_token import auth_token_from_env
 from bernstein.mcp.input_validation import (
     ValidationError,
     validate_or_error,
@@ -44,9 +44,6 @@ _SCENARIOS_DIR = packaged_scenarios_dir()
 
 # HTTP timeout for the task-server calls these tools make (seconds).
 _HTTP_TIMEOUT = 5.0
-
-# Env var holding the bearer token; mirrors mcp.server convention.
-_AUTH_TOKEN_ENV = "BERNSTEIN_AUTH_TOKEN"
 
 
 def list_scenarios(scenarios_dir: Path | None = None) -> list[dict[str, Any]]:
@@ -103,7 +100,7 @@ def get_scenario_detail(scenario_id: str, scenarios_dir: Path | None = None) -> 
 
 
 def _auth_headers() -> dict[str, str]:
-    tok = os.environ.get(_AUTH_TOKEN_ENV, "")
+    tok = auth_token_from_env()
     return {"Authorization": f"Bearer {tok}"} if tok else {}
 
 

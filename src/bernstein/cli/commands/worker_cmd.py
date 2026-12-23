@@ -29,6 +29,7 @@ import subprocess
 import time
 from contextlib import suppress
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 import httpx
@@ -36,6 +37,9 @@ import httpx
 from bernstein.cli.helpers import access_proxy_headers, adapter_cli_choice, console
 from bernstein.core.capacity_wake import CapacityWake, WakeReason
 from bernstein.core.poll_config import PollConfig, validate_poll_config
+
+if TYPE_CHECKING:
+    from bernstein.core.spawner import AgentSpawner
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +203,7 @@ class WorkerLoop:
         self._running = False
         self._active_tasks: dict[str, int] = {}  # task_id -> pid
         self._task_sessions: dict[str, str] = {}  # task_id -> session_id
+        self._task_spawners: dict[str, AgentSpawner] = {}  # each knows its agent's token
         # task_id -> agent Popen. Holds the exit code when another thread reaps.
         self._task_procs: dict[str, subprocess.Popen[bytes]] = {}
         self._status_missing_since: dict[str, float] = {}
@@ -614,7 +619,9 @@ class WorkerLoop:
                     if task_id in self._empty_branches:
                         cause = "agent branch holds no work since spawn"
                     detail = f"{detail}; delivery failed: {cause}"
-            self._task_sessions.pop(task_id, None)
+            session_id = self._task_sessions.pop(task_id, "")
+            if spawner := self._task_spawners.pop(task_id, None):
+                spawner.revoke_agent_token(session_id)
             self._spawn_records.pop(task_id, None)
             self._empty_branches.discard(task_id)
             self._pending_reports.append((task_id, ok, detail, delivery))
@@ -971,12 +978,11 @@ class WorkerLoop:
                 # model coerces to a model the adapter can run instead of a
                 # Claude tier name it would refuse (#2804).
                 default_model=self._spawn_default_model,
+                server_token="" if self._withhold_agent_token else self._auth_token or "",
             )
-            # Spawned agents reach the central server through the standard
-            # env vars. Adapters launch agents with an allowlist-filtered
-            # environment (build_filtered_env), so only allowlisted vars
-            # propagate; both vars below are in the base allowlist in
-            # adapters/env_isolation.py.
+            # Adapters launch agents with an allowlist-filtered environment
+            # (build_filtered_env): the agent gets the server URL, a hook secret
+            # and, as BERNSTEIN_AGENT_TOKEN, the token chosen above.
             os.environ["BERNSTEIN_SERVER_URL"] = self._server_url
             if self._withhold_agent_token:
                 # An agent holding this credential can call /complete itself,
@@ -997,6 +1003,7 @@ class WorkerLoop:
             session = spawner.spawn_for_tasks([Task.from_dict(task)])
             if session and session.pid:
                 self._task_sessions[task_id] = session.id
+                self._task_spawners[task_id] = spawner
                 proc = getattr(spawner, "_procs", {}).get(session.id)
                 if isinstance(proc, subprocess.Popen):
                     self._task_procs[task_id] = proc

@@ -22,6 +22,8 @@ the fleet aggregator - authenticates the same way the CLI does.
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
 import logging
 import os
 import stat
@@ -33,6 +35,17 @@ from bernstein.core.defaults import SDD_AUTH_TOKEN
 logger = logging.getLogger(__name__)
 
 _TOKEN_FILE_MODE = 0o600
+
+#: The operator's token. It opens every route for every task, so it stays with
+#: the processes the operator runs and is never put in an agent's environment.
+OPERATOR_TOKEN_ENV = "BERNSTEIN_AUTH_TOKEN"
+
+#: The token issued to one agent, scoped to that agent's tasks. The spawner puts
+#: it in the agent's environment, so a process that has it is an agent.
+AGENT_TOKEN_ENV = "BERNSTEIN_AGENT_TOKEN"
+
+#: The secret that signs hook events. It opens no other route.
+HOOK_SECRET_ENV = "BERNSTEIN_HOOK_SECRET"
 
 
 def run_auth_token_path(workdir: Path) -> Path:
@@ -158,6 +171,26 @@ def read_run_auth_token(workdir: Path | None = None) -> str | None:
     return token or None
 
 
+def auth_token_from_env() -> str:
+    """Return the token named by this process's environment, or ``""``.
+
+    The agent token comes first: an agent presents the token scoped to its own
+    tasks even where an operator token is also within reach.
+    """
+    return os.environ.get(AGENT_TOKEN_ENV, "") or os.environ.get(OPERATOR_TOKEN_ENV, "")
+
+
+def derive_hook_secret(operator_token: str) -> str:
+    """Return the hook-signing secret used when ``BERNSTEIN_HOOK_SECRET`` is unset.
+
+    The server and the spawner run in separate processes and share only the
+    operator token, so both derive the secret from it. The derivation is
+    one-way: an agent that holds the secret can sign hook events and nothing
+    else.
+    """
+    return hmac.new(operator_token.encode("utf-8"), b"bernstein-hook-secret-v1", hashlib.sha256).hexdigest()
+
+
 #: Cloudflare Access service-token credentials. A central server published
 #: through a Cloudflare tunnel behind an Access application rejects, at the
 #: edge, every request that lacks both headers - before the server's own
@@ -186,8 +219,10 @@ def auth_headers(workdir: Path | None = None) -> dict[str, str]:
 
     Resolution order (issue #2794):
 
-    1. The ``BERNSTEIN_AUTH_TOKEN`` env var, when the caller inherited it.
-    2. The persisted run token file under ``.sdd/runtime`` (written by the
+    1. The ``BERNSTEIN_AGENT_TOKEN`` env var, which the spawner sets for an
+       agent. It reaches only that agent's tasks.
+    2. The ``BERNSTEIN_AUTH_TOKEN`` env var, when the caller inherited it.
+    3. The persisted run token file under ``.sdd/runtime`` (written by the
        launcher when it auto-generates a token), so a monitor invoked from a
        shell that never inherited the launcher env still authenticates.
 
@@ -201,9 +236,7 @@ def auth_headers(workdir: Path | None = None) -> dict[str, str]:
         behind Cloudflare Access.
     """
     headers = access_proxy_headers()
-    token = os.environ.get("BERNSTEIN_AUTH_TOKEN")
-    if not token:
-        token = read_run_auth_token(workdir or Path.cwd())
+    token = auth_token_from_env() or read_run_auth_token(workdir or Path.cwd())
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return headers

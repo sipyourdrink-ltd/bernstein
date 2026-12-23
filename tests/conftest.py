@@ -390,6 +390,9 @@ def _disable_auth_for_tests(request: pytest.FixtureRequest, monkeypatch: pytest.
     the auth behaviour itself (see ``tests/unit/test_auth_middleware_defaults.py``)
     mark themselves with ``pytest.mark.auth_enabled`` to opt out.
     """
+    # An agent that runs this suite has its own token in the environment, and
+    # every client prefers it to the one a test sets.
+    monkeypatch.delenv("BERNSTEIN_AGENT_TOKEN", raising=False)
 
     if request.node.get_closest_marker("auth_enabled") is not None:
         # Remove the env var so the middleware sees a "secure-by-default" env.

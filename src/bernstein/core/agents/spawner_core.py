@@ -31,6 +31,7 @@ from bernstein.adapters.base import (
     SpawnResult,
     accepts_keyword,
 )
+from bernstein.adapters.env_isolation import agent_token_scope, use_agent_token
 from bernstein.adapters.openclaw import API_KEY_ENV as OPENCLAW_API_KEY_ENV
 from bernstein.adapters.openclaw import resolve_openclaw_route
 from bernstein.adapters.plugin_sdk import (
@@ -748,6 +749,11 @@ def _resolve_task_server_url(workdir: Path | None = None) -> str:
     return "http://127.0.0.1:8052"
 
 
+#: How much longer than its agent a token lives, so that the agent's last
+#: requests still authenticate.
+_TOKEN_EXPIRY_MARGIN_S = 3600
+
+
 def _render_auth_section(token_path: Path, workdir: Path | None = None) -> str:
     """Return authentication instructions to inject into every agent's prompt.
 
@@ -828,11 +834,10 @@ def _render_auth_section(token_path: Path, workdir: Path | None = None) -> str:
         "```\n"
         "It exits non-zero and prints the reason if the server is unreachable or\n"
         "rejects the token, so you never mis-read a failure as success.\n"
-        "If the token file is unreadable for any reason, fall back to the\n"
-        "`BERNSTEIN_AUTH_TOKEN` environment variable, which is exported into\n"
-        "your shell:\n"
+        "If the token file is unreadable or the server refuses its token, use\n"
+        "the `BERNSTEIN_AGENT_TOKEN` environment variable instead:\n"
         "```bash\n"
-        '-H "Authorization: Bearer $BERNSTEIN_AUTH_TOKEN"\n'
+        '-H "Authorization: Bearer $BERNSTEIN_AGENT_TOKEN"\n'
         "```\n"
     )
 
@@ -1875,7 +1880,11 @@ class AgentSpawner:
         context_policy_config: dict[str, Any] | None = None,
         policy_hook_registry: PolicyHookRegistry | None = None,
         agent_manifest_exporter: Callable[[str, str], list[dict[str, str]]] | None = None,
+        server_token: str = "",
     ) -> None:
+        # A cluster worker passes its own token here: the central server does not
+        # know the tokens this spawner issues.
+        self._server_token = server_token
         self._agent_manifest_exporter = agent_manifest_exporter
         self._policy_hook_registry = policy_hook_registry
         self._enable_caching = enable_caching
@@ -2159,6 +2168,7 @@ class AgentSpawner:
         task_ids: list[str],
         *,
         parent_identity_id: str | None = None,
+        max_runtime_s: int = 0,
     ) -> Path:
         """Issue a short-lived task-scoped JWT and write it to a 0600 token file.
 
@@ -2182,6 +2192,8 @@ class AgentSpawner:
                 identity for a nested spawn, otherwise the run root.  Minting
                 with it records one delegation hop (#5047); ``None`` records
                 none, which is the pre-#5047 behaviour.
+            max_runtime_s: How long the agent may run. Its token outlives
+                that: the agent has no other way to reach the server.
 
         Returns:
             Absolute path to the written token file.
@@ -2193,12 +2205,17 @@ class AgentSpawner:
         """
         import os
 
+        from bernstein.core.identity.agent_jwt import TASK_TOKEN_EXPIRY_S
+
+        needed_s = max_runtime_s + _TOKEN_EXPIRY_MARGIN_S
         _, raw_token = self._identity_store.create_identity(
             session_id,
             role,
             parent_identity_id=parent_identity_id,
             task_ids=task_ids,
             metadata={"source": "spawner", "run_id": getattr(self, "_run_id", "")},
+            # 0 keeps the store's default lifetime.
+            token_expiry_s=needed_s if needed_s > TASK_TOKEN_EXPIRY_S else 0,
         )
 
         # ``resolve(strict=False)`` returns an absolute path even when the
@@ -2222,19 +2239,67 @@ class AgentSpawner:
         logger.info("Issued zero-trust token for session %s (tasks=%s)", session_id, task_ids or "unrestricted")
         return token_path
 
-    def _revoke_agent_token(self, session_id: str) -> None:
-        """Revoke the agent identity and delete the token file on reap.
+    def _authenticate_agent(self, session: AgentSession, prompt: str) -> str:
+        """Issue the session's token and return *prompt* with the section that explains it.
+
+        The token goes to the agent twice: as a file named in the prompt and as
+        ``BERNSTEIN_AGENT_TOKEN`` in the environment the adapter builds, which
+        also works where the file's host path does not (a container). On a
+        cluster worker the variable holds the worker's token instead. Auth
+        failures never block spawning, with one exception, below.
+
+        Raises:
+            DelegationWriteError: the delegation hop could not be recorded.
+        """
+        # The delegating identity is the spawning agent's for a nested spawn and
+        # the run root otherwise; minting under it records the delegation hop
+        # (#5047). Empty means no root was minted, and nothing is recorded.
+        from bernstein.core.identity.agent_jwt import DelegationWriteError
+
+        delegating_identity: str | None = session.parent_id or getattr(self, "_run_root_identity_id", "") or None
+        try:
+            token_path = self._issue_agent_token(
+                session.id,
+                session.role,
+                list(session.task_ids),
+                parent_identity_id=delegating_identity,
+                max_runtime_s=session.timeout_s or 0,
+            )
+            use_agent_token(getattr(self, "_server_token", "") or token_path.read_text(encoding="utf-8"))
+            return prompt + _render_auth_section(token_path, self._workdir)
+        except DelegationWriteError as exc:
+            # FAIL CLOSED, and only for this type. A delegation that cannot be
+            # receipted must not spawn: the chain would be short by exactly the
+            # hop a verifier needs, and a hop that was never written is
+            # indistinguishable from one that never happened. Every other
+            # identity failure keeps the log-and-continue behaviour below it.
+            self._audit_spawn_refused_unreceipted(session.id, delegating_identity or "", str(exc))
+            logger.error("Spawn refused for %s: delegation hop not recorded: %s", session.id, exc)
+            raise
+        except Exception as exc:
+            # Only the session_id and exception are logged.
+            # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
+            logger.warning("Zero-trust token issuance failed for %s: %s", session.id, exc)
+            return prompt
+
+    def revoke_agent_token(self, session_id: str) -> None:
+        """Revoke the identity of an agent that ended and delete its token file.
+
+        Several paths end an agent, and more than one can run for the same
+        session. The first call revokes; later ones do nothing.
 
         Args:
             session_id: The agent session ID whose token should be revoked.
         """
-        try:
-            self._identity_store.revoke(session_id, reason="agent reaped", actor="spawner")
-        except Exception as exc:
-            logger.debug("Could not revoke identity %s: %s", session_id, exc)
-
         token_path = self._agent_token_files.pop(session_id, None)
-        if token_path is not None and token_path.exists():
+        if token_path is None:
+            return
+        try:
+            self._identity_store.revoke(session_id, reason="agent ended", actor="spawner")
+        except Exception as exc:
+            logger.warning("Could not revoke identity %s: %s", session_id, exc)
+
+        if token_path.exists():
             try:
                 token_path.unlink()
             except OSError as exc:
@@ -2706,6 +2771,7 @@ class AgentSpawner:
             merge_queue=self._merge_queue,
             quality_gate_config=self._quality_gate_config,
         )
+        self.revoke_agent_token(session.id)
         try:
             if retain_output:
                 termination_codes = (-signal.SIGTERM, 128 + signal.SIGTERM)
@@ -4054,6 +4120,7 @@ class AgentSpawner:
             raise BridgeError("No runtime bridge configured", agent_id=session.id)
         self._run_bridge_call(self._runtime_bridge.cancel(session.id))
 
+    @agent_token_scope()
     def spawn_for_tasks(self, tasks: list[Task], model_override: str | None = None) -> AgentSession:
         """Route, render prompt, and spawn an agent for a task batch."""
         import os
@@ -5426,38 +5493,7 @@ class AgentSpawner:
         )
 
         # Zero-trust: issue a short-lived, task-scoped JWT for this agent.
-        # The token is written to a 0600 file and its path is injected into
-        # the prompt so the agent can include it in task server requests.
-        # Auth failures still never block spawning -- with ONE exception, below.
-        #
-        # The delegating identity is the spawning agent's for a nested spawn and
-        # the run root otherwise; minting under it records the delegation hop
-        # (#5047). Empty means no root was minted, and nothing is recorded.
-        from bernstein.core.identity.agent_jwt import DelegationWriteError
-
-        _delegating_identity: str | None = session.parent_id or getattr(self, "_run_root_identity_id", "") or None
-        try:
-            task_ids_for_scope = [t.id for t in tasks]
-            _token_path = self._issue_agent_token(
-                session_id,
-                role,
-                task_ids_for_scope,
-                parent_identity_id=_delegating_identity,
-            )
-            prompt = prompt + _render_auth_section(_token_path, self._workdir)
-        except DelegationWriteError as _deleg_exc:
-            # FAIL CLOSED, and only for this type. A delegation that cannot be
-            # receipted must not spawn: the chain would be short by exactly the
-            # hop a verifier needs, and a hop that was never written is
-            # indistinguishable from one that never happened. Every other
-            # identity failure keeps the log-and-continue behaviour above it.
-            self._audit_spawn_refused_unreceipted(session_id, _delegating_identity or "", str(_deleg_exc))
-            logger.error("Spawn refused for %s: delegation hop not recorded: %s", session_id, _deleg_exc)
-            raise
-        except Exception as _token_exc:
-            # Only the session_id and exception are logged.
-            # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
-            logger.warning("Zero-trust token issuance failed for %s: %s", session_id, _token_exc)
+        prompt = self._authenticate_agent(session, prompt)
 
         # Prompt size pre-check: estimate token count and reject or
         # truncate before spending a worktree + adapter spawn on an oversized prompt.
@@ -6517,6 +6553,7 @@ class AgentSpawner:
             if isinstance(t.metadata, dict):
                 t.metadata["injected_skills"] = copy.deepcopy(carried)
 
+    @agent_token_scope()
     def spawn_for_resume(
         self,
         tasks: list[Task],
@@ -6699,6 +6736,7 @@ class AgentSpawner:
             endpoint_base_url=_policy_preview.get("base_url", ""),
             endpoint_profile_name=_policy_preview.get("endpoint", ""),
         )
+        prompt = self._authenticate_agent(session, prompt)
 
         # Record declared context on resume exactly like a fresh spawn
         # (#3375): the resumed worker reads its context from the preserved
@@ -8210,6 +8248,7 @@ class AgentSpawner:
                 abort_detail=detail,
                 finish_reason="kill_requested",
             )
+        self.revoke_agent_token(session.id)
         recorded = self._finalize_cleanup_call(
             session, outcome=model_call_outcome, error=session.abort_detail or detail
         )

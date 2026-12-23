@@ -89,7 +89,7 @@ Common flags (`worker_cmd.py:371-430`):
 | -------------------------- | ------------------ | --------------------------------------------------------------------- |
 | `--server URL`             | required           | Central server URL. Also reads `BERNSTEIN_SERVER_URL`.                 |
 | `--token TOKEN`            | from env           | Bearer token for cluster auth. Also reads `BERNSTEIN_AUTH_TOKEN`.      |
-| `--withhold-agent-token`   | off                | Remove `BERNSTEIN_AUTH_TOKEN` and `BERNSTEIN_CLUSTER_AUTH_SECRET` from the environment of spawned agents, and fail a task whose agent exits 0 without work on its branch. Nothing else is withheld: each agent still gets a task-scoped token, which a server that shares the worker's `.sdd/auth` directory accepts (there an agent can complete its own task), and `BERNSTEIN_HOOK_SECRET` and `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` still reach it. This is not isolation: an agent under the same user can read the worker's environment, command line and files. The flag also does not remove the token from disk: `bernstein task complete` reads `.sdd/runtime/auth.token` from the directory it runs in, so on a machine that also hosts the central an agent that runs it in the central's checkout picks the token up by itself and can complete the task (the file is there when the central generated the token itself). Claude Code agents need `BERNSTEIN_HOOK_SECRET` set on worker and server, to a value other than the token, to sign hooks. Also reads `BERNSTEIN_WORKER_WITHHOLD_AGENT_TOKEN`. |
+| `--withhold-agent-token`   | off                | Keep the worker's bearer token out of the environment of spawned agents (`BERNSTEIN_AGENT_TOKEN`, `BERNSTEIN_AUTH_TOKEN`, `BERNSTEIN_CLUSTER_AUTH_SECRET`), and fail a task whose agent exits 0 without work on its branch. Nothing else is withheld: each agent still gets a task-scoped token, which a server that shares the worker's `.sdd/auth` directory accepts (there an agent can complete its own task), and `BERNSTEIN_HOOK_SECRET` and `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` still reach it. This is not isolation: an agent under the same user can read the worker's environment, command line and files. The flag also does not remove the token from disk: `bernstein task complete` reads `.sdd/runtime/auth.token` from the directory it runs in, so on a machine that also hosts the central an agent that runs it in the central's checkout picks the token up by itself and can complete the task (the file is there when the central generated the token itself). Claude Code agents need `BERNSTEIN_HOOK_SECRET` set on worker and server, to a value other than the token, to sign hooks. Also reads `BERNSTEIN_WORKER_WITHHOLD_AGENT_TOKEN`. |
 | `--name NAME`              | hostname           | Worker name shown in `/cluster/nodes`.                                 |
 | `--slots N`                | 6                  | Maximum concurrent agents on this worker (= node capacity).            |
 | `--roles a,b,c`            | backend,qa,security,frontend | Roles this worker accepts.                                |
@@ -158,6 +158,12 @@ central through the same edge. With only one of the two set, neither is sent,
 and the edge's 403 shows the misconfiguration. The bearer token is still
 required: Access decides whether a request may reach the server, and the
 server still decides what the caller may do.
+
+An agent on a worker finds the worker's bearer token in
+`BERNSTEIN_AGENT_TOKEN`, because a central on another machine does not know the
+tokens a worker issues. That token reaches every task. To keep it from agents,
+start the worker with `--withhold-agent-token`. An agent then has only its own
+token, so such a central refuses its reports, and the worker reports the result.
 
 ### Proxied and tunnelled workers: restarts and rate limits
 
