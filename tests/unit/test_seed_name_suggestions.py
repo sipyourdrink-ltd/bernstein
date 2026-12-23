@@ -490,6 +490,7 @@ def fresh_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(registry, "_ADAPTERS", dict(registry._ADAPTERS))
     monkeypatch.setattr(registry, "_PROVIDER_ALIAS_TABLE", {})
     monkeypatch.setattr(registry, "_provider_aliases_built", False)
+    monkeypatch.setattr(registry, "_loaded_plugins", set(registry._loaded_plugins))
 
 
 @pytest.mark.usefixtures("fresh_registry")
@@ -530,7 +531,32 @@ def test_a_refusal_survives_two_adapters_with_one_alias(
     with pytest.raises(ValueError, match="claimed by both"):
         registry.adapter_name_for_provider("claude", "")
     assert "'codex' not found in PATH" in _refusal(monkeypatch, capsys, "codex")
-    assert "Did you mean 'claude'?" in _refusal(monkeypatch, capsys, "clude")
+    refusal = _refusal(monkeypatch, capsys, "clude")
+    assert "Unknown adapter 'clude'" in refusal
+    assert "Did you mean" not in refusal  # 'claude' is refused too
+
+
+@pytest.mark.usefixtures("fresh_registry")
+def test_messages_know_the_aliases_that_a_lookup_knows(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The first lookup fixes the aliases, so an adapter registered later is found by its name only."""
+
+    class _Early(ClaudeCodeAdapter):
+        provides = ("early-alias",)
+
+    class _Late(ClaudeCodeAdapter):
+        provides = ("late-alias",)
+
+    registry.register_adapter("in-house", _Early)
+    assert registry.adapter_name_for_provider("early-alias", "") == "in-house"
+    registry.register_adapter("in-house", _Late)
+    assert registry.adapter_name_for_provider("early-alias", "") == "in-house"
+    assert "'early-alias' not found in PATH" in _refusal(monkeypatch, capsys, "early-alias")
+    assert registry.closest_adapter_name("early-alas") == "early-alias"
+    assert registry.adapter_name_for_provider("late-alias", "") is None
+    assert "Unknown adapter 'late-alias'" in _refusal(monkeypatch, capsys, "late-alias")
+    assert registry.closest_adapter_name("late-alas") != "late-alias"
 
 
 @pytest.mark.usefixtures("fresh_registry")
@@ -545,18 +571,29 @@ def test_a_refusal_survives_damaged_package_metadata(
 
 
 @pytest.mark.usefixtures("fresh_registry")
+@pytest.mark.parametrize("name", ["in-house", "anthropic", "claude"], ids=["new", "alias", "replacement"])
 def test_an_alias_is_not_called_unknown_before_its_plugin_is_loaded(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
     """The refusal comes while another thread loads the plugin, and must not affect later lookups."""
 
     class _InHouseAdapter(ClaudeCodeAdapter):
         provides = ("in-house-alias",)
 
-    plugin = EntryPoint("in-house", "in_house:Adapter", "bernstein.adapters")
+    refusals: list[str] = []
+
+    def _load(_: EntryPoint) -> type[ClaudeCodeAdapter]:
+        refusals.append(_refusal(monkeypatch, capsys, "in-house-alias"))
+        return _InHouseAdapter
+
+    plugin = EntryPoint(name, "in_house:Adapter", "bernstein.adapters")
+    monkeypatch.setattr(EntryPoint, "load", _load)
     monkeypatch.setattr(registry, "entry_points", lambda *, group: [plugin])
-    assert "'in-house-alias' not found in PATH" in _refusal(monkeypatch, capsys, "in-house-alias")
-    registry.register_adapter("in-house", _InHouseAdapter)
-    assert "'in-house-alias' not found in PATH" in _refusal(monkeypatch, capsys, "in-house-alias")
+    monkeypatch.setattr(registry, "_entrypoints_loaded", False)
+    refusals.append(_refusal(monkeypatch, capsys, "in-house-alias"))
+    assert registry.adapter_name_for_provider("in-house-alias", "") == name
+    refusals.append(_refusal(monkeypatch, capsys, "in-house-alias"))
+    assert len(refusals) == 3
+    for refusal in refusals:
+        assert "'in-house-alias' not found in PATH" in refusal
     assert "Did you mean 'in-house-alias'?" in _refusal(monkeypatch, capsys, "in-house-alas")
-    assert registry.adapter_name_for_provider("in-house-alias", "") == "in-house"
