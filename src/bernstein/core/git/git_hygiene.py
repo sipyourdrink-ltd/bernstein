@@ -152,7 +152,8 @@ def run_hygiene(
 
     Returns:
         Dict with counts: worktrees_cleaned, branches_deleted, stash_dropped,
-        branches_skipped (new: unmerged branches left alone for safety).
+        branches_skipped (unmerged branches left alone for safety).
+        stash_dropped is retained for compatibility and is always zero.
     """
     stats: dict[str, int] = {
         "worktrees_cleaned": 0,
@@ -181,21 +182,18 @@ def run_hygiene(
     _clean_skip_worktree_files(workdir)
 
     if full:
-        # 5. Drop stale stashes (shutdown only)
-        stats["stash_dropped"] = _drop_stale_stashes(workdir)
-
-        # 6. Clean stale runtime state
+        # Stashes belong to the entire repository, including linked worktrees.
+        # We cannot establish ownership, so never remove them during hygiene.
+        # 5. Clean stale runtime state
         _clean_stale_runtime(workdir)
 
     total = sum(stats.values())
     if total > 0:
         logger.info(
-            "Git hygiene: cleaned %d worktree(s), %d branch(es) deleted, "
-            "%d branch(es) preserved (unmerged), %d stash(es)",
+            "Git hygiene: cleaned %d worktree(s), %d branch(es) deleted, %d branch(es) preserved (unmerged)",
             stats["worktrees_cleaned"],
             stats["branches_deleted"],
             stats["branches_skipped"],
-            stats["stash_dropped"],
         )
 
     return stats
@@ -438,19 +436,6 @@ def _delete_merged_agent_branches(
             skipped += 1
 
     return deleted, skipped
-
-
-def _drop_stale_stashes(workdir: Path) -> int:
-    """Drop all git stashes (agent work should be committed, not stashed)."""
-    result = run_git(["stash", "list"], workdir, timeout=10)
-    if not result.ok or not result.stdout.strip():
-        return 0
-
-    count = len(result.stdout.strip().splitlines())
-    if count > 0:
-        run_git(["stash", "clear"], workdir, timeout=10)
-        logger.debug("Dropped %d stash(es)", count)
-    return count
 
 
 def _clean_stale_runtime(workdir: Path) -> None:

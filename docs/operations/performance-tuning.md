@@ -268,6 +268,9 @@ active sessions stay protected. Inspect the inactive worktrees and branches
 for work you want to keep before either cleanup command; preservation is
 best-effort.
 
+Git hygiene at startup, shutdown, and explicit cleanup leaves the
+repository-wide stash stack intact, including across linked worktrees.
+
 ```bash
 bernstein cleanup            # removes inactive worktrees and their branches
 bernstein cleanup --force    # also permits pruning other unmerged agent branches

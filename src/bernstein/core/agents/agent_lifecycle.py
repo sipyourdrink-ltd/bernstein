@@ -605,7 +605,15 @@ def _handle_orphaned_task_guarded(
 
 def _handle_dead_agent(orch: Any, session: AgentSession, tasks_snapshot: dict[str, list[Task]]) -> None:
     """Process a single agent that has been detected as dead."""
-    abort_reason, abort_detail = classify_agent_abort_reason(session)
+    collect = getattr(getattr(orch, "_spawner", None), "collect_adapter_outcome", None)
+    if collect is not None:
+        collect(session)
+    # Capture this before the lifecycle transition supplies its own exit classification.
+    clean_exit = session.exit_code == 0 and session.abort_reason is None
+    if session.abort_reason is not None:
+        abort_reason, abort_detail = session.abort_reason, session.abort_detail
+    else:
+        abort_reason, abort_detail = classify_agent_abort_reason(session)
     transition_reason = TransitionReason.ABORTED
     if session.finish_reason == "max_output_tokens":
         transition_reason = TransitionReason.MAX_OUTPUT_TOKENS
@@ -636,7 +644,7 @@ def _handle_dead_agent(orch: Any, session: AgentSession, tasks_snapshot: dict[st
     if isinstance(workdir, Path):
         from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
 
-        finalize_session_model_call_on_cleanup(workdir / ".sdd", session, execution_succeeded=session.exit_code == 0)
+        finalize_session_model_call_on_cleanup(workdir / ".sdd", session, execution_succeeded=clean_exit)
     # issue #5844: record the checkpointed-retry reference before any of this
     # session's tasks reach a retry decision below, and before _dispose_dead_worktree
     # touches the worktree.

@@ -29,6 +29,25 @@ resume. Bernstein records the requested ID in the session and model-call
 ledger and passes it to `codex exec -m`. The provider decides which models
 and efforts it accepts.
 
+## Post-exit adapter results
+
+Before finalizing a model call, Bernstein checks the result of the same
+adapter invocation, including after resume. A reported abort overrides a
+zero exit code or a success marker. An earlier session abort keeps its
+original reason.
+
+Bernstein waits up to one second for a callback that can report an
+abort. If the callback is still pending, the call fails with
+`adapter post-exit callback incomplete`. An adapter may set
+`post_exit_bookkeeping_only=True` only for work that cannot change the
+outcome. Letta's memory export and metadata writes can finish separately.
+
+If an in-process invocation is still running or its result is missing
+when cleanup finishes waiting, the call fails with
+`in-process adapter outcome unavailable`. In both cases a known provider
+error takes precedence over the generic error. Inspect the session log
+before deciding whether to retry.
+
 ## Claude terminal results and the model-call ledger
 
 Claude can emit a terminal `result` whose `subtype` is `success` even when an
