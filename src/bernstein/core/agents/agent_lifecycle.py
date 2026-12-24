@@ -586,6 +586,45 @@ def _has_held_tasks(orch: Any, session: AgentSession) -> bool:
     return isinstance(held, set) and not held.isdisjoint(session.task_ids)
 
 
+def _may_still_be_done(orch: Any, task_id: str) -> bool:
+    """False only when the task server says *task_id* is no longer ``done``."""
+    try:
+        resp = orch._client.get(f"{orch._config.server_url}/tasks/{task_id}")
+        if resp.status_code == 404:
+            return False
+        resp.raise_for_status()
+        return Task.from_dict(resp.json()).status == TaskStatus.DONE
+    except Exception as exc:
+        logger.warning("Could not read held task %s (%s); it stays held", task_id, exc)
+        return True
+
+
+def release_moved_holds(orch: Any, done_tasks: list[Task]) -> None:
+    """Stop holding a task that was closed, reopened or failed while it waited.
+
+    A dead session kept only for such a task is disposed of here: the reapers
+    act once, at death. Each missing task is read again, because a list read
+    page by page can skip one. A session with a ``done`` task is left alone:
+    ``process_completed_tasks`` decides that merge.
+    """
+    held: set[str] = orch._held_done_tasks
+    missing = held - {task.id for task in done_tasks}
+    moved = {task_id for task_id in missing if not _may_still_be_done(orch, task_id)}
+    if not moved:
+        return
+    held -= moved
+    for session in list(orch._agents.values()):
+        if session.status != "dead" or moved.isdisjoint(session.task_ids) or _has_held_tasks(orch, session):
+            continue
+        if _has_accepted_task(orch, session):
+            continue
+        _dispose_dead_worktree(orch, session, reason="held_task_released")
+        # A task claimed again since then keeps its new agent's mapping.
+        _release_task_to_session(
+            orch, [tid for tid in session.task_ids if orch._task_to_session.get(tid) == session.id]
+        )
+
+
 def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> None:
     """Reap a dead, timed-out or recycled agent; merge its work only when accepted (#6539).
 

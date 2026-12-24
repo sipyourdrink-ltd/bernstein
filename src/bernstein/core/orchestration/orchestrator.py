@@ -37,6 +37,7 @@ import httpx
 from bernstein.core.agent_lifecycle import (
     reap_dead_agents,
     refresh_agent_states,
+    release_moved_holds,
 )
 from bernstein.core.agent_recycling import (
     check_kill_signals,
@@ -2204,6 +2205,7 @@ class Orchestrator:
 
         # 4. Check done tasks, run janitor, record evolution metrics
         process_completed_tasks(self, done_tasks, result)
+        release_moved_holds(self, done_tasks)
 
         # 4x. Periodic git hygiene
         # Gated behind _run_slow - git operations are IO-heavy.

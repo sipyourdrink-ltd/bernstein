@@ -174,6 +174,54 @@ def test_rejected_approval_merges_nothing(tmp_path: Path) -> None:
     assert orch._spawner.get_worktree_path(_SID) is None
 
 
+def test_closing_a_held_task_disposes_of_its_dead_agent(tmp_path: Path) -> None:
+    orch, session, adapter, repo, server = _setup(tmp_path)
+    assert "T-1" in orch._held_done_tasks
+    _exit(orch, session, adapter)
+    server.statuses["T-1"] = "closed"
+
+    assert orch.tick().verified == []
+
+    assert session.status == "dead"
+    assert not orch._held_done_tasks
+    assert "T-1" not in orch._task_to_session
+    assert "T-2" not in orch._task_to_session
+    assert orch._spawner.get_worktree_path(_SID) is None
+    assert _SID not in orch._worktree_holders({})
+    assert _merged(repo) == {".gitignore"}
+    assert _kept(repo, "one.txt")
+    assert _kept(repo, "two-uncommitted.txt")
+
+
+def test_reopened_held_task_runs_again(tmp_path: Path) -> None:
+    orch, session, adapter, repo, server = _setup(tmp_path)
+    _exit(orch, session, adapter)
+    server.statuses["T-1"] = "open"
+
+    assert _tick(orch) == []
+    assert not orch._held_done_tasks
+    assert "T-1" not in orch._task_to_session
+    assert "T-1" not in orch._processed_done_tasks
+    assert orch._spawner.get_worktree_path(_SID) is None
+    assert _merged(repo) == {".gitignore"}
+
+    redo = "backend-redo"
+    spawner = orch._spawner
+    worktree = spawner._worktree_mgr.create(redo)  # type: ignore[union-attr]
+    spawner._worktree_paths[redo] = worktree
+    spawner._worktree_roots[redo] = repo.resolve()
+    adapter.is_alive.return_value = True
+    orch._agents[redo] = AgentSession(
+        id=redo, role="backend", pid=12, task_ids=["T-1"], status="working", spawn_ts=time.time()
+    )
+    orch._task_to_session["T-1"] = redo
+    _commit(worktree, "redo.txt")
+    server.statuses["T-1"] = "done"
+
+    assert _tick(orch) == ["T-1"]
+    assert "redo.txt" in _merged(repo)
+
+
 def test_held_task_waits_out_an_unreadable_server(tmp_path: Path) -> None:
     orch, session, adapter, repo, server = _setup(tmp_path)
     _exit(orch, session, adapter)

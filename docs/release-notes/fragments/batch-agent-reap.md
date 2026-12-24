@@ -9,4 +9,6 @@ agent had not committed are kept on a salvage ref. A task such an agent left
 unfinished is retried or failed without being completed from what it left
 behind. At the end of a run a waiting
 task is processed even if its agent is still working, so what that agent has
-committed by then is merged with it.
+committed by then is merged with it. One case is unchanged: if an agent ends
+before the orchestrator has seen its first task reported done, nothing waits
+for that task.
