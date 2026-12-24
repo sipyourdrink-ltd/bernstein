@@ -14,8 +14,9 @@ from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
-from bernstein.adapters.skills_injector import inject_skills
 from bernstein.core.agent_signals import AgentSignalManager
+
+from bernstein.adapters.skills_injector import inject_skills
 from bernstein.core.agents import spawn_prompt, spawner_core
 from bernstein.core.git.worktree_claude_md import claude_md_origin, write_claude_md
 
