@@ -33,14 +33,20 @@ class _Server:
     def __init__(self, **statuses: str) -> None:
         self.statuses = {tid.replace("_", "-"): status for tid, status in statuses.items()}
         self.writes: list[str] = []
+        self.down = False
 
     def _task(self, task_id: str) -> dict[str, object]:
         return _task_as_dict(_make_task(id=task_id, status=self.statuses[task_id]))
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if self.down:
+            raise httpx.ConnectError("down", request=request)
         if request.method != "GET":
             self.writes.append(f"{path} {request.content.decode()}")
+            task_id, _, action = path.removeprefix("/tasks/").partition("/")
+            if task_id in self.statuses and action in ("fail", "reopen"):
+                self.statuses[task_id] = "failed" if action == "fail" else "open"
             return httpx.Response(200, json={})
         if path == "/tasks":
             wanted = request.url.params.get("status")

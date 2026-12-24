@@ -93,33 +93,70 @@ def _kept(repo: Path, name: str) -> bool:
     )
 
 
+def _tick(orch: Orchestrator, times: int = 12) -> list[str]:
+    """Tick past a normal tick, where stale claims are released."""
+    verified: list[str] = []
+    for _ in range(times):
+        verified += orch.tick().verified
+    return verified
+
+
+def _retries(server: _Server) -> list[str]:
+    return [w for w in server.writes if w.startswith("/tasks/T-2/fail")]
+
+
 @pytest.mark.parametrize("stop", [_exit, _time_out], ids=["exits", "times-out"])
 def test_accepted_task_merges_without_the_uncommitted_files(tmp_path: Path, stop) -> None:  # type: ignore[no-untyped-def]
     orch, session, adapter, repo, server = _setup(tmp_path)
     stop(orch, session, adapter)
 
     with patch.object(task_lifecycle, "_run_verification_gates", wraps=task_lifecycle._run_verification_gates) as gates:
-        orch.tick()
+        verified = _tick(orch)
 
+    assert verified == ["T-1"]
     assert [call.args[1].id for call in gates.call_args_list] == ["T-1"]
+    assert gates.call_args.args[2] is session
     assert {"one.txt", "two-committed.txt"} <= _merged(repo)
     assert "two-uncommitted.txt" not in _merged(repo)
     assert _kept(repo, "two-uncommitted.txt")
-    assert server.gave_away("T-2") != []
+    assert orch._spawner.get_worktree_path(_SID) is None
+    assert len(_retries(server)) == 1
 
 
-@pytest.mark.parametrize("stop", [_exit, _time_out], ids=["exits", "times-out"])
-def test_refused_task_merges_nothing(tmp_path: Path, stop) -> None:  # type: ignore[no-untyped-def]
+def test_refused_task_is_checked_once_and_its_redo_is_checked_and_merged(tmp_path: Path) -> None:
     orch, session, adapter, repo, server = _setup(tmp_path)
-    stop(orch, session, adapter)
+    _exit(orch, session, adapter)
 
-    with patch.object(task_lifecycle, "_run_verification_gates", return_value=(False, None)):
-        orch.tick()
+    with patch.object(task_lifecycle, "_run_verification_gates", return_value=(False, None)) as gates:
+        assert _tick(orch) == []
 
+    assert gates.call_count == 1
+    assert server.statuses["T-1"] == "open"
+    assert "T-1" not in orch._processed_done_tasks
     assert _merged(repo) == {".gitignore"}
     assert _kept(repo, "one.txt")
     assert _kept(repo, "two-uncommitted.txt")
-    assert server.gave_away("T-2") != []
+    assert orch._spawner.get_worktree_path(_SID) is None
+    assert len(_retries(server)) == 1
+
+    redo = "backend-redo"
+    spawner = orch._spawner
+    worktree = spawner._worktree_mgr.create(redo)  # type: ignore[union-attr]
+    spawner._worktree_paths[redo] = worktree
+    spawner._worktree_roots[redo] = repo.resolve()
+    adapter.is_alive.return_value = True
+    orch._agents[redo] = AgentSession(
+        id=redo, role="backend", pid=12, task_ids=["T-1"], status="working", spawn_ts=time.time()
+    )
+    orch._task_to_session["T-1"] = redo
+    _commit(worktree, "redo.txt")
+    server.statuses["T-1"] = "done"
+
+    with patch.object(task_lifecycle, "_run_verification_gates", wraps=task_lifecycle._run_verification_gates) as gates:
+        assert _tick(orch) == ["T-1"]
+
+    assert gates.call_count == 1
+    assert "redo.txt" in _merged(repo)
 
 
 def test_rejected_approval_merges_nothing(tmp_path: Path) -> None:
@@ -129,8 +166,25 @@ def test_rejected_approval_merges_nothing(tmp_path: Path) -> None:
     orch._approval_gate = gate
     _exit(orch, session, adapter)
 
-    orch.tick()
+    _tick(orch)
 
     gate.evaluate.assert_called_once()
     assert _merged(repo) == {".gitignore"}
     assert _kept(repo, "two-uncommitted.txt")
+    assert orch._spawner.get_worktree_path(_SID) is None
+
+
+def test_held_task_waits_out_an_unreadable_server(tmp_path: Path) -> None:
+    orch, session, adapter, repo, server = _setup(tmp_path)
+    _exit(orch, session, adapter)
+    server.down = True
+
+    assert orch.tick().verified == []
+    assert session.status == "dead"
+    assert orch._task_to_session["T-1"] == _SID
+    assert orch._spawner.get_worktree_path(_SID) is not None
+    assert _merged(repo) == {".gitignore"}
+
+    server.down = False
+    assert _tick(orch) == ["T-1"]
+    assert "one.txt" in _merged(repo)

@@ -184,7 +184,6 @@ from bernstein.core.task_lifecycle import (
     note_queued_retries,
     prepare_speculative_warm_pool,
     process_completed_tasks,
-    release_held_tasks,
     retry_or_fail_task,
     should_auto_decompose,
 )
@@ -4449,6 +4448,7 @@ class Orchestrator:
         failed and retried under a new id.
         """
         live = {s.id for s in self._agents.values() if s.status != "dead"}
+        live |= {self._task_to_session[tid] for tid in self._held_done_tasks if tid in self._task_to_session}
         finished = {t.id for status in LANE_FINISHED_STATUSES for t in tasks_by_status.get(status.value, [])}
         return live | {
             worktree.name for task_id, worktree in self._preserved_worktrees.items() if task_id not in finished
@@ -4794,8 +4794,9 @@ class Orchestrator:
 
         transition_agent(session, "dead", actor="orchestrator", reason="max_cost_per_agent exceeded")
         self._release_file_ownership(session.id)
-        held = release_held_tasks(self, session)
-        self._release_task_to_session(session.task_ids)
+        held = not self._held_done_tasks.isdisjoint(session.task_ids)
+        if not held:
+            self._release_task_to_session(session.task_ids)
         self._record_provider_health(session, success=False)
 
         for task_id in [] if held else list(session.task_ids):

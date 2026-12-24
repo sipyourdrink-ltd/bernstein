@@ -5,6 +5,8 @@ as the first one was reported done. The other tasks were then retried or failed,
 and unfinished commits for them could be merged unverified. A reported task now
 waits until the agent holds no other task, or has exited or timed out. It then
 goes through the same checks and approval before anything is merged; files the
-agent had not committed are kept on a salvage ref. At the end of a run a waiting
+agent had not committed are kept on a salvage ref. A task such an agent left
+unfinished is retried or failed without being completed from what it left
+behind. At the end of a run a waiting
 task is processed even if its agent is still working, so what that agent has
 committed by then is merged with it.

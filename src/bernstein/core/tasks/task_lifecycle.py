@@ -5494,68 +5494,6 @@ def _waits_for_sibling_tasks(orch: Any, task_id: str, done_ids: set[str]) -> boo
     return any(_sibling_still_held(orch, session, tid) for tid in siblings)
 
 
-def release_held_tasks(orch: Any, session: AgentSession) -> bool:
-    """Process the done tasks a stopping agent was held for.
-
-    Call before anything disposes of the agent's worktree, so that the same
-    gates and approval as for a running agent decide whether its branch is
-    merged. Uncommitted files are not committed; cleanup keeps them on a
-    salvage ref. A task the agent left unfinished is retried or failed.
-
-    Args:
-        orch: Orchestrator instance.
-        session: The agent that exited, timed out or is being stopped.
-
-    Returns:
-        True when the session had held tasks. The caller must then neither
-        merge nor remove its worktree: what the gates left there stays.
-    """
-    held = getattr(orch, "_held_done_tasks", None)
-    if not isinstance(held, set) or held.isdisjoint(session.task_ids):
-        return False
-
-    from bernstein.core.agents.agent_lifecycle import _preserve_runner_logs
-    from bernstein.core.orchestration.orchestrator import TickResult
-
-    _preserve_runner_logs(orch, session)
-    done: list[Task] = []
-    unfinished: list[str] = []
-    for task_id in session.task_ids:
-        if task_id in orch._processed_done_tasks:
-            continue
-        try:
-            resp = orch._client.get(f"{orch._config.server_url}/tasks/{task_id}")
-            resp.raise_for_status()
-            task = Task.from_dict(resp.json())
-        except Exception as exc:
-            logger.warning("Could not read task %s of stopping agent %s: %s", task_id, session.id, exc)
-            continue
-        if task.status == TaskStatus.DONE:
-            done.append(task)
-        elif task.status in (TaskStatus.CLAIMED, TaskStatus.IN_PROGRESS):
-            unfinished.append(task_id)
-
-    held.difference_update(session.task_ids)
-    for task in done:
-        orch._task_to_session[task.id] = session.id
-    try:
-        result = TickResult()
-        process_completed_tasks(orch, done, result, wait_for_siblings=False)
-        orch._record_tick_events(result, {})
-    except Exception:
-        logger.exception("Processing held tasks of agent %s failed; its branch is not merged", session.id)
-    finally:
-        for task in done:
-            orch._task_to_session.pop(task.id, None)
-
-    for task_id in unfinished:
-        try:
-            orch._retry_or_fail_task(task_id, reason=f"Agent {session.id} stopped before finishing this task")
-        except Exception:
-            logger.warning("Could not retry unfinished task %s", task_id, exc_info=True)
-    return True
-
-
 def process_completed_tasks(
     orch: Any,  # Orchestrator instance
     done_tasks: list[Task],
