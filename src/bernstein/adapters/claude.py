@@ -802,12 +802,14 @@ class ClaudeCodeAdapter(CLIAdapter):
         hook_url = f"{server_url}/hooks/{session_id}"
         # Sign the body with HMAC-SHA256 before posting.  ``openssl`` is in the
         # base image on every supported OS; we read the secret from the env
-        # var the adapter also exports when spawning the agent.
+        # var the adapter also exports when spawning the agent.  OpenSSL prints
+        # "SHA2-256(stdin)= <hex>" and the LibreSSL that ships with macOS prints
+        # only the hex, so the signature is the last field, not the second.
         curl_cmd = (
             "sh -c '"
             'SECRET="$BERNSTEIN_HOOK_SECRET"; '
             "BODY=$(cat); "
-            'SIG=$(printf "%s" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | awk "{print \\$2}"); '
+            'SIG=$(printf "%s" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | awk "{print \\$NF}"); '
             'curl -sS -X POST -H "Content-Type: application/json" '
             f'-H "X-Bernstein-Hook-Signature-256: sha256=$SIG" -d "$BODY" {hook_url}'
             "'"
