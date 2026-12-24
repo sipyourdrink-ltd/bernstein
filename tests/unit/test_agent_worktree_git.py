@@ -10,13 +10,19 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
+from bernstein.core.models import AgentSession, ModelConfig, Task
+from bernstein.core.orchestrator import TickResult
 
-from bernstein.core.agents import agent_lifecycle, container
+from bernstein.core.agents import agent_lifecycle, container, spawner_core
+from bernstein.core.agents.spawn_analyzer import SpawnAnalyzer
+from bernstein.core.agents.spawner_core import AgentSpawner
 from bernstein.core.git import agent_worktree, salvage
 from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.git_basic import run_git, run_git_z
 from bernstein.core.orchestration import drain
+from bernstein.core.sandbox import DockerSandbox
 from bernstein.core.tasks import task_lifecycle
+from tests.unit.test_task_lifecycle import _claim_orch
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -385,31 +391,141 @@ def test_a_worktree_without_its_registration_gets_no_container(tmp_path: Path) -
     at = Layout(tmp_path)
     (at.repo / ".git" / "worktrees" / "s1" / "gitdir").unlink()
 
-    with pytest.raises(container.ContainerError, match="not registered"):
+    with pytest.raises(container.WorkspaceProtectionError, match="not registered"):
         at.give_to_container()
 
 
-def _old_git(at: Layout, monkeypatch: pytest.MonkeyPatch) -> None:
+def _git_without_numbered_settings(at: Layout, monkeypatch: pytest.MonkeyPatch, version: str) -> None:
     """Put a ``git`` first on the path that ignores settings given by number, as before 2.31."""
     shim = at.tmp / "old-git" / "git"
     shim.parent.mkdir()
-    shim.write_text(f"#!/bin/sh\nunset GIT_CONFIG_COUNT\nexec '{shutil.which('git')}' \"$@\"\n")
+    shim.write_text(
+        "#!/bin/sh\n"
+        f"[ \"$1\" = --version ] && echo 'git version {version}' && exit 0\n"
+        "unset GIT_CONFIG_COUNT\n"
+        f"exec '{shutil.which('git')}' \"$@\"\n"
+    )
     shim.chmod(0o755)
     monkeypatch.setenv("PATH", f"{shim.parent}{os.pathsep}{os.environ['PATH']}")
 
 
-def test_a_git_that_fails_the_check_gets_no_container(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("version", "names_2_31"), [("2.25.1", True), ("2.99.0", False)])
+def test_a_git_that_fails_the_check_gets_no_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, names_2_31: bool
+) -> None:
     at = Layout(tmp_path)
+    mark = at.repo / ".git" / "worktrees" / "s1" / "bernstein-contained"
     with monkeypatch.context() as patched:
-        _old_git(at, patched)
-        with pytest.raises(container.ContainerError, match=r"git version .* 2\.31 or later"):
+        _git_without_numbered_settings(at, patched, version)
+        with pytest.raises(container.WorkspaceProtectionError) as refused:
             at.give_to_container()
-    assert not (at.repo / ".git" / "worktrees" / "s1" / "bernstein-contained").exists()
+    assert f"git version {version} does not keep host git out" in str(refused.value)
+    assert ("install git 2.31 or later" in str(refused.value)) is names_2_31
+    assert "turn container isolation off on purpose" in str(refused.value)
+    assert not mark.exists()
 
     # A failure is not remembered.
     at.give_to_container()
 
+    assert mark.exists()
+
+
+@pytest.mark.parametrize("variable", ["GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_INDEX_FILE"])
+def test_the_check_does_not_depend_on_inherited_repository_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    at = Layout(tmp_path)
+    monkeypatch.setenv(variable, str(tmp_path / "elsewhere" / "x"))
+
+    at.give_to_container()
+
     assert (at.repo / ".git" / "worktrees" / "s1" / "bernstein-contained").exists()
+
+
+def _spawner(at: Layout, adapter: MagicMock, **options: object) -> AgentSpawner:
+    adapter.name.return_value = "claude"
+    with patch.object(spawner_core, "get_registry", return_value=MagicMock()):
+        return AgentSpawner(adapter=adapter, templates_dir=at.tmp, workdir=at.repo, use_worktrees=False, **options)  # type: ignore[arg-type]
+
+
+def _spawn(spawner: AgentSpawner, at: Layout, adapter: MagicMock, path: str) -> object:
+    spawn = spawner._spawn_in_sandbox if path == "sandbox" else spawner._spawn_in_container
+    return spawn(
+        session_id="s1",
+        prompt="work",
+        spawn_cwd=at.worktree,
+        model_config=ModelConfig("sonnet", "high"),
+        mcp_config=None,
+        session=AgentSession(id="s1", role="backend"),
+        adapter=adapter,
+    )
+
+
+@pytest.mark.parametrize("path", ["container", "two-phase", "sandbox"])
+def test_a_refused_worktree_stops_the_spawn_on_every_container_path(tmp_path: Path, path: str) -> None:
+    at = Layout(tmp_path)
+    (at.repo / ".git" / "worktrees" / "s1" / "gitdir").unlink()
+    adapter = MagicMock()
+    with patch.object(container, "_resolve_runtime_cmd", return_value="docker"), _runtime_only(MagicMock()):
+        if path == "sandbox":
+            spawner = _spawner(at, adapter, sandbox=DockerSandbox(enabled=True))
+        else:
+            two_phase = container.TwoPhaseSandboxConfig(setup_commands=("true",)) if path == "two-phase" else None
+            spawner = _spawner(at, adapter, container_config=container.ContainerConfig(two_phase_sandbox=two_phase))
+        spawner._adapter_cmd_for_container = MagicMock(return_value=["true"])  # type: ignore[method-assign]
+
+        with pytest.raises(container.WorkspaceProtectionError, match="not registered"):
+            _spawn(spawner, at, adapter, path)
+
+    adapter.spawn.assert_not_called()
+    assert spawner.isolation_downgrades == []
+
+
+def test_another_container_error_still_falls_back_and_is_recorded(tmp_path: Path) -> None:
+    at = Layout(tmp_path)
+    adapter = MagicMock()
+    with patch.object(container, "_resolve_runtime_cmd", return_value="docker"):
+        spawner = _spawner(at, adapter, container_config=container.ContainerConfig())
+    spawner._adapter_cmd_for_container = MagicMock(return_value=["true"])  # type: ignore[method-assign]
+    failed = MagicMock(returncode=1, stdout="", stderr="daemon is not running")
+
+    with _runtime_only(failed):
+        _spawn(spawner, at, adapter, "container")
+
+    adapter.spawn.assert_called_once()
+    assert [entry.actual for entry in spawner.isolation_downgrades] == ["none"]
+
+
+def test_the_refusal_is_not_treated_as_a_passing_fault() -> None:
+    analysis = SpawnAnalyzer().analyze(container.WorkspaceProtectionError("no"), MagicMock(role="backend"))
+
+    assert not analysis.is_transient
+    assert analysis.error_type == "workspace_protection"
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_a_refused_task_fails_once_and_is_not_queued_again(
+    tmp_path: Path, make_task: Callable[..., Task], refused: bool
+) -> None:
+    error = container.WorkspaceProtectionError if refused else OSError
+    orch = _claim_orch(tmp_path)
+    orch._retried_task_ids = set()
+    orch._spawner.spawn_for_tasks.side_effect = error("permission denied")
+    task = make_task(id="T-refused")
+    result = TickResult()
+    with (
+        patch.object(
+            task_lifecycle, "_claim_task_with_conflict_retry", return_value=(MagicMock(status_code=200), None)
+        ),
+        patch.object(task_lifecycle, "try_fast_path_batch", return_value=False),
+        patch.object(task_lifecycle, "_spawn_supervisor_for"),
+        patch.object(task_lifecycle, "get_collector"),
+        patch.object(task_lifecycle, "fail_task") as failed,
+    ):
+        task_lifecycle.claim_and_spawn_batches(orch, [[task]], 0, set(), set(), result)
+
+    failed.assert_called_once()
+    assert (task.id in orch._retried_task_ids) is refused
 
 
 def test_the_check_runs_once_after_it_has_passed(tmp_path: Path) -> None:
