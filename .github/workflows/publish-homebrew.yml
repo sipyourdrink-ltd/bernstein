@@ -35,10 +35,9 @@ jobs:
     needs: trusted-source
     name: Update Homebrew formula
     runs-on: ubuntu-latest
-    # The pypi environment is kept for publish.yml's `publish` job (PyPI
-    # trusted publishing is scoped to it). This job pushes to the tap with
-    # HOMEBREW_TAP_TOKEN, a secret of the release-channels environment,
-    # which has its own required reviewer.
+    # PyPI trusted publishing is scoped to the pypi environment. This job
+    # pushes to the tap with HOMEBREW_TAP_TOKEN, a secret of the
+    # release-channels environment, which also has a required reviewer.
     environment: release-channels
     timeout-minutes: 15
     permissions:

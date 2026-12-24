@@ -284,10 +284,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: [trusted-source, build]
     timeout-minutes: 10
-    # The pypi environment is kept for the `publish` job, the one job in this
-    # graph whose OIDC exchange is scoped to it (PyPI trusted publishing).
-    # This job does its own token/API auth, so it runs under
-    # release-channels, which has its own required reviewer.
+    # PyPI trusted publishing is scoped to the pypi environment, and the
+    # `publish` job is the only one in this graph that uses it. This job does
+    # its own token/API auth, so it runs under release-channels, which also
+    # has a required reviewer.
     environment: release-channels
     permissions:
       contents: write
@@ -772,12 +772,12 @@ jobs:
     # live, and a failed submission fails the run.
     if: always() && needs.registry-readiness.result == 'success' && needs.registry-readiness.outputs.ready == 'true'
     timeout-minutes: 10
-    # The pypi environment is kept for the `publish` job. This job also holds
-    # id-token: write, but the MCP registry's GitHub OIDC exchange only
+    # PyPI trusted publishing is scoped to the pypi environment. This job also
+    # holds id-token: write, but the MCP registry's GitHub OIDC exchange only
     # checks the token's repository-owner claim (io.github.<owner>/* is
     # granted to any workflow run in the org) -- it does not check which
     # environment, if any, the run declared. It runs under release-channels,
-    # which has its own required reviewer.
+    # which also has a required reviewer.
     environment: release-channels
     permissions:
       contents: read

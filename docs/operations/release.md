@@ -36,7 +36,7 @@ environments. All three allow only `main`, `v*` and `ext-v*`.
 
 | Environment | Jobs |
 |---|---|
-| `pypi` | `publish` in `publish.yml` |
+| `pypi` | `publish` in `publish.yml`; also `publish` in `publish-extension.yml`, which ships the VS Code extension separately |
 | `copr` | `publish-copr` in `publish.yml` |
 | `release-channels` | `github-release`, `publish-npm`, `dispatch-homebrew` and `publish-mcp-registry` in `publish.yml`; the publishing job in each of `publish-docker.yml`, `publish-homebrew.yml` and `sbom.yml` |
 
