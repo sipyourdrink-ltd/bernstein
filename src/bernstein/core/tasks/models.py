@@ -653,6 +653,9 @@ class Task:
     # this value is used verbatim for the Claude adapter's --max-turns flag,
     # bypassing all scope/complexity-derived math. None = auto-compute as before.
     max_turns: int | None = None
+    # Keep new fields at the end for callers using positional construction.
+    # Each grant gets its own identity, retained through terminal corrections.
+    claim_token: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialise a Task into a JSON-safe mapping that ``from_dict`` reads back.
@@ -707,6 +710,7 @@ class Task:
             "progress_log": list(self.progress_log),
             "version": self.version,
             "claimed_by_session": self.claimed_by_session,
+            "claim_token": self.claim_token,
             "parent_session_id": self.parent_session_id,
             "execution_mode": self.execution_mode,
             "verification_count": self.verification_count,
@@ -843,6 +847,7 @@ class Task:
             progress_log=list(raw.get("progress_log", [])),
             version=raw.get("version", 1),
             claimed_by_session=raw.get("claimed_by_session"),
+            claim_token=raw.get("claim_token"),
             parent_session_id=raw.get("parent_session_id"),
             execution_mode=raw.get("execution_mode"),
             verification_count=raw.get("verification_count", 0),

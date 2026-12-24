@@ -27,7 +27,7 @@ from bernstein.core.eu_ai_act import (
     merge_bernstein_risk,
     merge_eu_ai_act_risk,
 )
-from bernstein.core.lifecycle import IllegalTransitionError
+from bernstein.core.lifecycle import ClaimFenceError, IllegalTransitionError, check_claim_fence
 from bernstein.core.log_safe import for_log
 from bernstein.core.persistence.store import RoleMismatchError
 from bernstein.core.role_classifier import classify_role
@@ -1804,12 +1804,26 @@ def _parse_terminal_body(body: TaskCompleteRequest) -> WorkerCompletion | Worker
     return None
 
 
+def _claim_superseded(exc: ClaimFenceError) -> HTTPException:
+    """Give reporters a stable indication that this claim cannot be retried."""
+    logger.warning(
+        "Terminal report refused for superseded claim, task_id=%s current_status=%s",
+        for_log(exc.task_id),
+        for_log(exc.task_status),
+    )
+    return HTTPException(
+        status_code=409,
+        detail={"error": "claim_superseded", "task_id": exc.task_id, "status": exc.task_status, "message": str(exc)},
+    )
+
+
 async def _handle_contract_violation(
     request: Request,
     task_id: str,
     violation: ContractViolation,
     store: TaskStore,
     sse_bus: SSEBus,
+    claim_token: str | None,
 ) -> HTTPException:
     """Fail a task whose terminal payload violated the contract.
 
@@ -1819,7 +1833,9 @@ async def _handle_contract_violation(
     schema error path, or 409 when the task is already terminal).
     """
     try:
-        failed_task = await store.fail_contract_violation(task_id, violation)
+        failed_task = await store.fail_contract_violation(task_id, violation, claim_token=claim_token)
+    except ClaimFenceError as exc:
+        return _claim_superseded(exc)
     except IllegalTransitionError as exc:
         return HTTPException(status_code=409, detail=str(exc))
     logger.warning(
@@ -1917,7 +1933,7 @@ async def _finalize_refusal(
     "/tasks/{task_id}/complete",
     responses={
         404: {"description": "Task not found"},
-        409: {"description": "Invalid state transition"},
+        409: {"description": "Invalid state transition or superseded claim"},
         422: {"description": "Empty result_summary or contract violation - task auto-failed"},
     },
 )
@@ -1946,9 +1962,11 @@ async def complete_task(task_id: str, body: TaskCompleteRequest, request: Reques
             if task is None:
                 raise KeyError
             _require_task_access(task, request)
-            # Auto-claim if task reverted to "open" (e.g. after orchestrator
-            # restart reconciliation).  Prevents agents from looping on 409.
-            if task.status.value == "open":
+            # Reject an already stale report before fetch or auto-commit.
+            # The store repeats this check under its lock at transition time.
+            check_claim_fence(task, body.claim_token)
+            # Preserve auto-claim after restart for callers without a token.
+            if task.status.value == "open" and body.claim_token is None:
                 logger.info(
                     "task.complete auto-claim: task_id=%s reverted to open, re-claiming before complete",
                     for_log(task_id),
@@ -1957,7 +1975,7 @@ async def complete_task(task_id: str, body: TaskCompleteRequest, request: Reques
             structured = _parse_terminal_body(body)
             if isinstance(structured, WorkerRefusal):
                 refusal = structured
-                task = await store.refuse(task_id, refusal)
+                task = await store.refuse(task_id, refusal, claim_token=body.claim_token)
             else:
                 if structured is not None:
                     result_summary = structured.summary
@@ -1974,15 +1992,19 @@ async def complete_task(task_id: str, body: TaskCompleteRequest, request: Reques
                 # the bounded-reopen path.  Logging contract in
                 # ``_run_auto_commit_pre_complete``.
                 _run_auto_commit_pre_complete(request, task)
-                task = await store.complete(task_id, result_summary, completion=structured)
+                task = await store.complete(
+                    task_id, result_summary, completion=structured, claim_token=body.claim_token
+                )
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found") from None
+        except ClaimFenceError as exc:
+            raise _claim_superseded(exc) from None
         except RoleMismatchError as exc:
             # Only the auto-claim above raises this: an agent token may not
             # claim (and so finish) an open task of another role.
             raise HTTPException(status_code=403, detail=str(exc)) from None
         except ContractViolation as exc:
-            raise await _handle_contract_violation(request, task_id, exc, store, sse_bus) from None
+            raise await _handle_contract_violation(request, task_id, exc, store, sse_bus, body.claim_token) from None
         except EmptyCompletionError as exc:
             # empty summary is handled inside ``complete()``
             # (task is auto-failed under the lock).  Surface a structured
@@ -2075,7 +2097,10 @@ async def wait_for_subtasks(task_id: str, body: TaskWaitForSubtasksRequest, requ
 
 @router.post(
     "/tasks/{task_id}/fail",
-    responses={404: {"description": "Task not found"}, 409: {"description": "Invalid state transition"}},
+    responses={
+        404: {"description": "Task not found"},
+        409: {"description": "Invalid state transition or superseded claim"},
+    },
 )
 async def fail_task(task_id: str, body: TaskFailRequest, request: Request) -> TaskResponse:
     """Mark a task as failed."""
@@ -2086,16 +2111,21 @@ async def fail_task(task_id: str, body: TaskFailRequest, request: Request) -> Ta
         if existing_task is None:
             raise KeyError
         _require_task_access(existing_task, request)
+        check_claim_fence(existing_task, body.claim_token)
         # Auto-claim if task reverted to "open" (same rationale as /complete).
-        if existing_task.status.value == "open":
+        # Unfenced callers only, for the same reason: adopting a dead claim from
+        # a fenced report would let it fail work it no longer owns.
+        if existing_task.status.value == "open" and body.claim_token is None:
             logger.info(
                 "task.fail auto-claim: task_id=%s reverted to open, re-claiming before fail",
                 for_log(task_id),
             )
             await store.claim_by_id(task_id, agent_role=_caller_agent_role(request))
-        task = await store.fail(task_id, body.reason)
+        task = await store.fail(task_id, body.reason, claim_token=body.claim_token)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found") from None
+    except ClaimFenceError as exc:
+        raise _claim_superseded(exc) from None
     except RoleMismatchError as exc:
         # Raised by the auto-claim above, as in ``complete_task``.
         raise HTTPException(status_code=403, detail=str(exc)) from None

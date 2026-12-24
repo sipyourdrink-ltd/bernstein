@@ -79,6 +79,31 @@ mapped to the worker that delivered it, and the guarantee it does carry is
 that no task is ever mapped to one claimant while another node holds it,
 because every path back to the pool records a release first.
 
+## Claim tokens for terminal reports
+
+`GET /tasks/next/{role}` and `POST /tasks/{id}/claim` return a fresh
+`claim_token` with each grant. Save it with that execution's result and
+send it unchanged in the JSON body of `POST /tasks/{id}/complete` or
+`POST /tasks/{id}/fail`, including on retries. The batch claim response
+still contains only lists of task IDs.
+
+| Report | Server behavior |
+| --- | --- |
+| Token matches the original claim | Normal transition rules apply. A late failure can correct that claim's own `done` result. |
+| Token differs from the current grant or the task has returned to the pool | HTTP 409 with `detail.error` set to `claim_superseded`. The task stays unchanged. |
+| Token omitted or null | Legacy behavior applies. A delayed report can still affect a later claim, including through automatic claiming of an open task. |
+
+The store checks the token when applying the transition. This also covers
+typed refusals and failures caused by an empty or invalid completion.
+Releasing, reopening or requeuing a task retires its token. Startup recovery
+retires claims it reopens. Completed tasks retain their claim across journal
+replay so the same execution can still correct its outcome.
+
+Stop retrying a report that received `claim_superseded`. A later task read
+can show another execution's token. Substituting it would attribute the old
+result to the new execution. Tokens identify executions. All existing
+authorization checks still apply.
+
 ## Worker mailbox
 
 `POST /tasks/{task_id}/messages` hands a structured payload to a worker's

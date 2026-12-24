@@ -32,7 +32,7 @@
 Bernstein は AI エージェントのためのオープンソース・ガバナンスレイヤーです。policy as code の上で動きます。誰が何をしてよいか・何に承認が要るか・何を記録すべきかをポリシーとして書けば、Bernstein がそれを適用し、検証可能な記録を作ります。決定論的スケジューラ - 調整ループにモデルは入らない - がエージェントを並列に走らせ、成果物をゲートで検査し、全ステップを記録します。だから実行は事後に、オフラインで、アーティファクトだけから検証できます。CLI コーディングエージェントはそのまま動き(Claude Code, Codex, Gemini CLI)、同じレイヤーがあらゆるエージェントワークロードをガバナンスします: 成果物は diff でも、調査レポートでも、データセットでも、監査エビデンスパックでも構いません。エアギャップ用インストールプロファイル同梱。Apache-2.0。
 
 ### 概要
-<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
+<!-- l10n: en="at a glance" hash="sha256:35daa966da44" -->
 
 スケジューラーの実行も記録の保存もローカルで行えます。
 
@@ -45,6 +45,8 @@ Bernstein は AI エージェントのためのオープンソース・ガバナ
 全一覧は[ケーパビリティのページ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md)に、網羅的な索引は[機能マトリクス](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md)にある。
 
 タスクサーバーでは、新規タスクの取得に対して、状態を永続化するオペレーター管理のゲートを設定できます。[ガイド](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/claim-admission.md).
+
+タスク API のクライアントは、完了または失敗を報告する際に[タスク取得時に受け取った元のトークンを送信](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/orchestration/worker-coordination.md#claim-tokens-for-terminal-reports)できます。これにより、報告が遅れて届いても、その後の割り当てに影響しません。
 
 ロール別アダプターポリシーでは、個別に指定されていないロールに既定の許可リストを任意で設定できます。[ガイド](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/role-adapter-policy.md)を参照してください。
 

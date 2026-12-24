@@ -32,7 +32,7 @@
 Bernstein é a camada de governança open source para agentes de IA. Funciona em cima de policy as code: você escreve a política - quem pode fazer o quê, o que precisa de aprovação, o que precisa ser registrado - e o Bernstein a aplica e produz o registro verificável. Um escalonador determinístico - sem modelo no loop de coordenação - executa agentes em paralelo, filtra o que produzem com gates e registra cada passo, de modo que uma execução pode ser verificada depois, offline, apenas com os artefatos. Agentes CLI de código funcionam de fábrica (Claude Code, Codex, Gemini CLI), e a mesma camada governa qualquer carga agêntica: a entrega pode ser um diff, um relatório de pesquisa, um dataset ou um pacote de evidências de auditoria. Perfil de instalação air-gap incluído. Apache-2.0.
 
 ### em resumo
-<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
+<!-- l10n: en="at a glance" hash="sha256:35daa966da44" -->
 
 Você pode executar o agendador e manter o registro da execução localmente.
 
@@ -45,6 +45,8 @@ Você pode executar o agendador e manter o registro da execução localmente.
 A lista completa está na [página de capacidades](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md); a [matriz de recursos](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) é o índice exaustivo.
 
 O servidor de tarefas oferece um controle persistente do operador para a obtenção de novas tarefas; consulte o [guia](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/claim-admission.md).
+
+Ao informar a conclusão ou a falha de uma tarefa, os clientes da API de tarefas podem [enviar o token da atribuição original](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/orchestration/worker-coordination.md#claim-tokens-for-terminal-reports) para evitar que um relatório atrasado altere uma atribuição mais recente.
 
 A política de adaptadores por função permite definir uma lista padrão opcional de adaptadores permitidos para funções não listadas; consulte o [guia](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/role-adapter-policy.md).
 

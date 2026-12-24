@@ -419,6 +419,11 @@ class TaskResponse(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: float
     claimed_at: float | None = None
+    # Identity of the current execution claim, issued with the grant. A worker
+    # echoes it back on /complete and /fail so a report that outlived its own
+    # claim can be refused instead of landing on whoever holds the task now.
+    # None once the claim is surrendered (release, reopen, node departure).
+    claim_token: str | None = None
     completed_at: float | None = None
     closed_at: float | None = None
     deadline: float | None = None
@@ -477,12 +482,17 @@ class TaskCompleteRequest(BaseModel):
     to the shared remote sets ``agent_branch`` and ``agent_sha`` so the
     central can fetch and merge the work instead of looking for a local
     worktree that does not exist.
+
+    Echo the ``claim_token`` from the execution that produced this report.
+    A superseded token returns HTTP 409. Omitting the token preserves legacy
+    behavior and allows a delayed report to affect a later claim.
     """
 
     result_summary: str = ""
     payload: dict[str, Any] | None = None
     agent_branch: str | None = None
     agent_sha: str | None = None
+    claim_token: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -499,9 +509,15 @@ class TaskCompleteRequest(BaseModel):
 
 
 class TaskFailRequest(BaseModel):
-    """Body for POST /tasks/{task_id}/fail."""
+    """Body for POST /tasks/{task_id}/fail.
+
+    Echo the original ``claim_token`` to limit this failure to that execution.
+    The same claim can correct its own completion. A superseded token returns
+    HTTP 409. Omitting the token preserves legacy behavior.
+    """
 
     reason: str = ""
+    claim_token: str | None = None
 
     @field_validator("reason")
     @classmethod

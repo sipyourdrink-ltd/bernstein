@@ -41,10 +41,7 @@ may already belong to a newer claimant. Without claim identity carried by the
 report, the server cannot distinguish a delayed report from an earlier attempt
 from a report belonging to the current attempt.
 
-This first regression slice intentionally leaves tokenless admission and public
-request fields unchanged. It adds tests and documentation only; it does not
-implement a production fence or define a legacy-caller migration policy.
-
-Claim identity and legacy migration require a separate design coordinated with
-the server-side claim fence in PR #6628. Durable terminal-report outbox work is
-outside this slice.
+Clients can now [include the original claim token](../orchestration/worker-coordination.md#claim-tokens-for-terminal-reports)
+to bind a report to its execution (#6628). Callers that omit the token still
+have the behavior above. The migration policy for those callers remains open
+in #6644. Durable worker delivery is a separate change.

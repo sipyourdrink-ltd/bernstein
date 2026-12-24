@@ -1328,7 +1328,7 @@
             "description": "Task not found"
           },
           "409": {
-            "description": "Invalid state transition"
+            "description": "Invalid state transition or superseded claim"
           },
           "422": {
             "description": "Empty result_summary or contract violation - task auto-failed"
@@ -1433,7 +1433,7 @@
             "description": "Task not found"
           },
           "409": {
-            "description": "Invalid state transition"
+            "description": "Invalid state transition or superseded claim"
           },
           "422": {
             "description": "Validation Error",
@@ -10905,7 +10905,7 @@
             "description": "Task not found"
           },
           "409": {
-            "description": "Invalid state transition"
+            "description": "Invalid state transition or superseded claim"
           },
           "422": {
             "description": "Empty result_summary or contract violation - task auto-failed"
@@ -11010,7 +11010,7 @@
             "description": "Task not found"
           },
           "409": {
-            "description": "Invalid state transition"
+            "description": "Invalid state transition or superseded claim"
           },
           "422": {
             "description": "Validation Error",
@@ -22645,11 +22645,22 @@
               }
             ],
             "title": "Agent Sha"
+          },
+          "claim_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claim Token"
           }
         },
         "type": "object",
         "title": "TaskCompleteRequest",
-        "description": "Body for POST /tasks/{task_id}/complete.\n\n``result_summary`` is the legacy free-form summary and stays accepted\nunchanged. ``payload`` carries a structured terminal payload under the\nworker completion contract (#2244) - either a completion or a typed\nrefusal - and is schema-validated at the API boundary; an invalid\npayload is a typed ``contract_violation`` failure, never a silent\naccept. When ``payload`` is provided, ``result_summary`` is ignored.\n\nRemote delivery (#6538): a worker node that pushed its agent branch\nto the shared remote sets ``agent_branch`` and ``agent_sha`` so the\ncentral can fetch and merge the work instead of looking for a local\nworktree that does not exist."
+        "description": "Body for POST /tasks/{task_id}/complete.\n\n``result_summary`` is the legacy free-form summary and stays accepted\nunchanged. ``payload`` carries a structured terminal payload under the\nworker completion contract (#2244) - either a completion or a typed\nrefusal - and is schema-validated at the API boundary; an invalid\npayload is a typed ``contract_violation`` failure, never a silent\naccept. When ``payload`` is provided, ``result_summary`` is ignored.\n\nRemote delivery (#6538): a worker node that pushed its agent branch\nto the shared remote sets ``agent_branch`` and ``agent_sha`` so the\ncentral can fetch and merge the work instead of looking for a local\nworktree that does not exist.\n\nEcho the ``claim_token`` from the execution that produced this report.\nA superseded token returns HTTP 409. Omitting the token preserves legacy\nbehavior and allows a delayed report to affect a later claim."
       },
       "TaskCountsResponse": {
         "properties": {
@@ -23297,11 +23308,22 @@
             "type": "string",
             "title": "Reason",
             "default": ""
+          },
+          "claim_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claim Token"
           }
         },
         "type": "object",
         "title": "TaskFailRequest",
-        "description": "Body for POST /tasks/{task_id}/fail."
+        "description": "Body for POST /tasks/{task_id}/fail.\n\nEcho the original ``claim_token`` to limit this failure to that execution.\nThe same claim can correct its own completion. A superseded token returns\nHTTP 409. Omitting the token preserves legacy behavior."
       },
       "TaskMessagePost": {
         "properties": {
@@ -23984,6 +24006,17 @@
             ],
             "title": "Claimed At"
           },
+          "claim_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claim Token"
+          },
           "completed_at": {
             "anyOf": [
               {
@@ -24493,6 +24526,17 @@
               }
             ],
             "title": "Claimed At"
+          },
+          "claim_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claim Token"
           },
           "completed_at": {
             "anyOf": [

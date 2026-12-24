@@ -8,12 +8,14 @@ import asyncio
 import inspect
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import bernstein.core.store_postgres as store_postgres
 import pytest
 from bernstein.core.models import TaskStatus, TaskType
 
 from bernstein.core.server.server_models import TaskCreate
+from bernstein.core.tasks.lifecycle import ClaimFenceError
 from bernstein.core.tasks.models import DispatchTier
 
 
@@ -119,6 +121,36 @@ def test_row_to_task_parses_upgrade_details_and_completion_signals() -> None:
     assert task.upgrade_details is not None
     assert task.upgrade_details.risk_assessment.level == "high"
     assert [(signal.type, signal.value) for signal in task.completion_signals] == [("path_exists", "src/demo.py")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["done", "failed"])
+async def test_terminal_update_checks_claim_in_sql_before_archiving(
+    status: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(store_postgres, "_ASYNCPG_AVAILABLE", True)
+    conn = AsyncMock()
+    store = store_postgres.PostgresTaskStore("postgresql://example")
+    cast("Any", store)._pool = _FakePool(conn)
+    transition = store.complete if status == "done" else store.fail
+    conn.fetchrow.side_effect = [None, {"status": "claimed"}]
+    with pytest.raises(ClaimFenceError):
+        await transition("task-1", "late", claim_token="old")
+    query, *params = conn.fetchrow.await_args_list[0].args
+    assert "UPDATE tasks" in query
+    assert "$4::text IS NULL" in query
+    assert "status <> 'open' AND claim_token IS NOT DISTINCT FROM $4::text" in query
+    assert params == ["task-1", "late", status, "old"]
+    conn.execute.assert_not_awaited()
+
+    conn.fetchrow.side_effect = [None, None]
+    with pytest.raises(KeyError):
+        await transition("missing", "absent", claim_token="old")
+    conn.execute.assert_not_awaited()
+
+    conn.fetchrow.side_effect = [_task_row(status=status, claim_token="current")]
+    assert (await transition("task-1", "ok", claim_token="current")).claim_token == "current"
+    conn.execute.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -854,6 +886,7 @@ def test_claim_batch_accepts_route_call_shape(monkeypatch: pytest.MonkeyPatch) -
     assert claimed == ["task-1"]
     assert failed == []
     assert "claimed_by_session" in conn.queries[0][0]
+    assert "claim_token = gen_random_uuid()::text" in " ".join(conn.queries[0][0].split())
     assert "sess-1" in conn.queries[0][1]
 
 
@@ -866,6 +899,9 @@ def test_ddl_adds_claim_owner_column_to_existing_installs() -> None:
     """
     assert "claimed_by_session" in store_postgres._DDL
     assert "ADD COLUMN IF NOT EXISTS claimed_by_session" in store_postgres._DDL
+    assert "ADD COLUMN IF NOT EXISTS claim_token TEXT" in store_postgres._DDL
+    for sql in (store_postgres._CLAIM_NEXT_SQL, store_postgres._CLAIM_BY_ID_SQL, store_postgres._CLAIM_BY_ID_CAS_SQL):
+        assert "claim_token = gen_random_uuid()::text" in sql
 
 
 def test_ddl_defines_and_migrates_the_tenant_column() -> None:

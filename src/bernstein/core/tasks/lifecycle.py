@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import json
 import logging
 import time
@@ -128,6 +129,37 @@ class IllegalTransitionError(TaskDomainError):
         self.from_status = from_status
         self.to_status = to_status
         super().__init__(f"Illegal {entity_type} transition: {from_status!r} -> {to_status!r} (entity {entity_id})")
+
+
+class ClaimFenceError(TaskDomainError):
+    """A terminal report refers to a released or superseded execution claim."""
+
+    def __init__(self, task_id: str, task_status: str) -> None:
+        self.task_id = task_id
+        self.task_status = task_status
+        super().__init__(f"Claim for task {task_id!r} was superseded (task is now {task_status!r})")
+
+
+def check_claim_fence(task: Task, claim_token: str | None) -> None:
+    """Check a supplied token under the same lock as the terminal transition.
+
+    Callers that omit the token retain legacy behavior. An open task has no
+    live claim, even if a requeue path left a token on the record.
+    """
+    if claim_token is None:
+        return
+    current = task.claim_token
+    # Issued tokens are ASCII. Reject other text before compare_digest,
+    # which only accepts ASCII strings.
+    if (
+        task.status is TaskStatus.OPEN
+        or not isinstance(current, str)
+        or not current
+        or not current.isascii()
+        or not claim_token.isascii()
+        or not hmac.compare_digest(current, claim_token)
+    ):
+        raise ClaimFenceError(task.id, task.status.value)
 
 
 # ---------------------------------------------------------------------------

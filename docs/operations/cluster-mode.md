@@ -390,8 +390,11 @@ At each `node_heartbeat_interval_s` sweep it moves `ONLINE` nodes whose
 heartbeat age has reached `node_timeout_s` to `OFFLINE` and retains their rows.
 For each newly offline node, the task store reopens its `CLAIMED` and
 `IN_PROGRESS` tasks whose `claimed_by_session` exactly matches that node ID.
-It clears the owner and claim time. Another worker can then claim the
-`OPEN` tasks normally.
+It clears the owner, claim time and claim token. Another worker can then
+claim the `OPEN` tasks normally. A completion or failure carrying the old
+token receives HTTP 409 with `detail.error` set to `claim_superseded`.
+Reports that omit the token retain legacy behavior. See
+[claim tokens for terminal reports](../orchestration/worker-coordination.md#claim-tokens-for-terminal-reports).
 
 The sweep leaves other task statuses and owners alone. It acts only on new
 `ONLINE` to `OFFLINE` transitions, leaving already offline, cordoned or

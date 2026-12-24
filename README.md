@@ -82,6 +82,8 @@ The full list is on the [capabilities page](https://github.com/sipyourdrink-ltd/
 
 The task server supports a persistent operator-controlled gate for new task claims; see the [guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/claim-admission.md).
 
+Task API clients can [send the original claim token](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/orchestration/worker-coordination.md#claim-tokens-for-terminal-reports) with a completion or failure to prevent a delayed report from changing a newer claim.
+
 Role-adapter policy supports an optional default allow-list for unlisted roles; see the [guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/role-adapter-policy.md).
 
 ### what a run looks like
