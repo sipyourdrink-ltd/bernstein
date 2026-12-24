@@ -2072,7 +2072,8 @@ def test_the_merge_gate_marks_each_character_of_many_blocks_once(shape: str, mon
             marked[start:end] = b"\x01" * (end - start)
     monkeypatch.setattr(pii_output_gate, "bytearray", Counted, raising=False)
     assert pii_output_gate._private_key_mask(text) == marked
-    assert sum(written) <= len(text)  # and more than 200 times the text when each block is written whole
+    # Written whole, the blocks take about 250 times the text, and 1.8 times for "headers named in one".
+    assert 0 < sum(written) <= len(text)
 
 
 def test_an_allowed_block_does_not_let_the_next_ones_in_it_pass() -> None:
