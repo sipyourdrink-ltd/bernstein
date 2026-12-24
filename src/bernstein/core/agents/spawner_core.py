@@ -46,6 +46,7 @@ from bernstein.bridges.base import AgentState, AgentStatus, BridgeError, Runtime
 from bernstein.core import defaults as _defaults
 from bernstein.core.agents import project_context as _project_context
 from bernstein.core.agents.adapter_health import AdapterHealthMonitor
+from bernstein.core.agents.agent_signals import agent_signal_file
 from bernstein.core.agents.attachment_dispatch import (
     AttachmentDispatchError,
     DispatchedAttachments,
@@ -691,21 +692,24 @@ def _diagnose_spawn_failure(
     return reason
 
 
-def _render_signal_check(session_id: str) -> str:
+def _render_signal_check(session_id: str, workdir: Path | None = None) -> str:
     """Return signal-check instructions to append to every agent's system prompt.
 
     Args:
         session_id: The session ID assigned to this agent.
+        workdir: Root the orchestrator writes signals under, see
+            :func:`~bernstein.core.agents.agent_signals.agent_signal_file`.
 
     Returns:
         Markdown block instructing the agent to poll signal files.
     """
+    wakeup, shutdown = (agent_signal_file(session_id, name, workdir) for name in ("WAKEUP", "SHUTDOWN"))
     return (
         "\n## Signal files (check periodically)\n"
         "Every 60 seconds, check for orchestrator signals:\n"
         "```bash\n"
-        f"cat .sdd/runtime/signals/{session_id}/WAKEUP 2>/dev/null\n"
-        f"cat .sdd/runtime/signals/{session_id}/SHUTDOWN 2>/dev/null\n"
+        f"cat {wakeup} 2>/dev/null\n"
+        f"cat {shutdown} 2>/dev/null\n"
         "```\n"
         "If **SHUTDOWN** exists:\n"
         "```bash\n"
@@ -1237,6 +1241,7 @@ def _render_prompt_with_receipt(
     file_ownership: dict[str, str] | None = None,
     model: str = "",
     context_policy: Any = None,
+    agent_sees_host_paths: bool = True,
 ) -> tuple[str, ContextReceipt]:
     """Build the full agent prompt from role template + tasks + context.
 
@@ -1252,6 +1257,8 @@ def _render_prompt_with_receipt(
         tasks: Batch of 1-3 tasks (all same role).
         templates_dir: Root of templates/roles/ directory.
         workdir: Project working directory.
+        agent_sees_host_paths: False when the agent runs on another filesystem
+            view (container, sandbox, runtime bridge).
         agency_catalog: Optional Agency agent catalog for extended roles.
         spawner_config: Optional spawner config used for prompt-side limits.
         catalog_system_prompt: Optional system prompt from a catalog agent.
@@ -1531,7 +1538,8 @@ def _render_prompt_with_receipt(
         except Exception as exc:
             logger.debug("Heartbeat instructions unavailable: %s", exc)
     if session_id:
-        named_sections.append(("signal_check", deduplicate_section(_render_signal_check(session_id))))
+        signals_workdir = workdir if agent_sees_host_paths else None
+        named_sections.append(("signal_check", deduplicate_section(_render_signal_check(session_id, signals_workdir))))
 
     if meta_messages:
         nudges_block = "\n## Operational nudges\n" + "\n".join(f"- {m}" for m in meta_messages) + "\n"
@@ -2449,6 +2457,14 @@ class AgentSpawner:
         if self._sandbox_session is not None:
             return getattr(self._sandbox_session, "backend_name", "worktree") != "worktree"
         return self._sandbox_backend is not None and self._sandbox_manifest_factory is not None
+
+    def _agent_sees_host_paths(self) -> bool:
+        """Return False when a new agent will not share the host filesystem view."""
+        if self._runtime_bridge is not None:
+            return False
+        if self._in_process is not None and self._backend == AgentBackend.IN_PROCESS:
+            return True
+        return self._sandbox is None and self._container_mgr is None and not self._sandbox_session_routing_active()
 
     def cleanup_worktree(self, session_id: str) -> None:
         """Remove the worktree and branch for a dead agent session.
@@ -5462,6 +5478,7 @@ class AgentSpawner:
                 file_ownership=file_ownership,
                 model=model_config.model,
                 context_policy=self._context_policy,
+                agent_sees_host_paths=self._agent_sees_host_paths(),
             )
 
         agent_source = catalog_agent.source if catalog_agent else "built-in"
@@ -5870,6 +5887,7 @@ class AgentSpawner:
                 tasks=tasks,
                 session_id=session_id,
                 templates_dir=self._templates_dir,
+                signals_workdir=self._workdir if self._agent_sees_host_paths() else None,
             )
             audit_snapshot: list[dict[str, str]] = injected_skills_audit or []
             session.injected_skills = copy.deepcopy(audit_snapshot)

@@ -7,8 +7,8 @@ whenToUse: Periodically while working, approximately every 60 seconds, or before
 Check for orchestrator signals:
 
 ```bash
-cat .sdd/runtime/signals/{{SESSION_ID}}/WAKEUP 2>/dev/null
-cat .sdd/runtime/signals/{{SESSION_ID}}/SHUTDOWN 2>/dev/null
+cat {{WAKEUP_FILE}} 2>/dev/null
+cat {{SHUTDOWN_FILE}} 2>/dev/null
 ```
 
 If **SHUTDOWN** exists: commit any in-progress work and exit immediately:

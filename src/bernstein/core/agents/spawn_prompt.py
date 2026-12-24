@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core.agents import project_context as _project_context
+from bernstein.core.agents.agent_signals import agent_signal_file
 from bernstein.core.agents.heartbeat import HeartbeatMonitor
 from bernstein.core.agents.project_context import resolve_project_context
 from bernstein.core.agents.prompt_segments import segment_prompt, segments_digest
@@ -514,22 +515,27 @@ def _list_subdirs_cached(path: Path) -> list[str]:
     return names
 
 
-def _render_signal_check(session_id: str) -> str:
+def _render_signal_check(session_id: str, workdir: Path | None = None) -> str:
     """Return signal-check instructions to append to every agent's system prompt.
 
     Args:
         session_id: The session ID assigned to this agent.
+        workdir: Root the orchestrator writes signals under, see
+            :func:`~bernstein.core.agents.agent_signals.agent_signal_file`.
 
     Returns:
         Markdown block instructing the agent to poll signal files.
     """
+    wakeup, shutdown, command = (
+        agent_signal_file(session_id, name, workdir) for name in ("WAKEUP", "SHUTDOWN", "COMMAND")
+    )
     return (
         "\n## Signal files (check periodically)\n"
         "Every 60 seconds, check for orchestrator signals:\n"
         "```bash\n"
-        f"cat .sdd/runtime/signals/{session_id}/WAKEUP 2>/dev/null\n"
-        f"cat .sdd/runtime/signals/{session_id}/SHUTDOWN 2>/dev/null\n"
-        f"cat .sdd/runtime/signals/{session_id}/COMMAND 2>/dev/null\n"
+        f"cat {wakeup} 2>/dev/null\n"
+        f"cat {shutdown} 2>/dev/null\n"
+        f"cat {command} 2>/dev/null\n"
         "```\n"
         "If **SHUTDOWN** exists:\n"
         "```bash\n"
@@ -540,7 +546,7 @@ def _render_signal_check(session_id: str) -> str:
         "If **COMMAND** exists: read its content as an instruction from the user, "
         "execute it, then delete the file:\n"
         "```bash\n"
-        f"rm .sdd/runtime/signals/{session_id}/COMMAND\n"
+        f"rm {command}\n"
         "```\n"
     )
 
@@ -1196,7 +1202,7 @@ def _render_prompt(
         except Exception as exc:
             logger.debug("Heartbeat instructions unavailable: %s", exc)
     if session_id:
-        named_sections.append(("signal", deduplicate_section(_render_signal_check(session_id))))
+        named_sections.append(("signal", deduplicate_section(_render_signal_check(session_id, workdir))))
 
     if meta_messages:
         nudges_block = "\n## Operational nudges\n" + "\n".join(f"- {m}" for m in meta_messages) + "\n"

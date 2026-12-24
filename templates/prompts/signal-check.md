@@ -3,8 +3,8 @@
 Every 60 seconds while working, check for orchestrator signal files:
 
 ```bash
-cat .sdd/runtime/signals/{SESSION_ID}/WAKEUP 2>/dev/null
-cat .sdd/runtime/signals/{SESSION_ID}/SHUTDOWN 2>/dev/null
+cat {WAKEUP_FILE} 2>/dev/null
+cat {SHUTDOWN_FILE} 2>/dev/null
 ```
 
 ## If SHUTDOWN exists

@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 import yaml
 
+from bernstein.core.agents.agent_signals import agent_signal_file
 from bernstein.core.security.path_containment import (
     PathContainmentError,
     contained_subpath,
@@ -187,6 +188,8 @@ def render_skill_template(
     *,
     session_id: str = "",
     tasks: list[Task] | None = None,
+    signals_workdir: Path | None = None,
+    agent_cwd: Path | None = None,
 ) -> str:
     """Render a skill template by substituting ``{{PLACEHOLDER}}`` tokens.
 
@@ -196,11 +199,16 @@ def render_skill_template(
     - ``{{COMPLETE_CMDS}}``: ``bernstein task complete`` commands to mark all
       tasks complete
     - ``{{TASK_IDS}}``: space-separated task ID list
+    - ``{{WAKEUP_FILE}}``, ``{{SHUTDOWN_FILE}}``: the session's signal files,
+      relative to *agent_cwd*
 
     Args:
         content: Raw skill template content.
         session_id: Agent session identifier.
         tasks: Tasks assigned to this agent.  Used to generate completion commands.
+        signals_workdir: Root the orchestrator writes signals under; ``None``
+            keeps the signal paths relative to the agent's own directory.
+        agent_cwd: Directory the agent starts in.
 
     Returns:
         Rendered skill content with placeholders substituted.
@@ -231,6 +239,10 @@ def render_skill_template(
     result = result.replace("{{SESSION_ID}}", session_id)
     result = result.replace("{{COMPLETE_CMDS}}", complete_cmds)
     result = result.replace("{{TASK_IDS}}", task_ids)
+    for name in ("WAKEUP", "SHUTDOWN"):
+        # Relative, never absolute: an agent can commit this file.
+        signal_file = agent_signal_file(session_id, name, signals_workdir, relative_to=agent_cwd)
+        result = result.replace(f"{{{{{name}_FILE}}}}", signal_file)
     return result
 
 
@@ -240,6 +252,7 @@ def inject_skills(
     tasks: list[Task],
     session_id: str,
     templates_dir: Path,
+    signals_workdir: Path | None = None,
 ) -> list[dict[str, str]]:
     """Write role-specific Claude Code skills into the worktree.
 
@@ -256,6 +269,8 @@ def inject_skills(
         session_id: Agent session identifier, embedded in signal-check paths.
         templates_dir: Path to ``templates/roles/`` directory.  Skills are
             resolved from the sibling ``../skills/`` directory.
+        signals_workdir: Root the orchestrator writes signals under, see
+            :func:`render_skill_template`.
     """
     skills_source_dir = templates_dir.parent / "skills"
     if not skills_source_dir.is_dir():
@@ -390,7 +405,13 @@ def inject_skills(
         )
 
         pre_render_digest: str = hashlib.blake2b(sanitized.encode("utf-8")).hexdigest()
-        rendered: str = render_skill_template(sanitized, session_id=session_id, tasks=tasks)
+        rendered: str = render_skill_template(
+            sanitized,
+            session_id=session_id,
+            tasks=tasks,
+            signals_workdir=signals_workdir,
+            agent_cwd=workdir,
+        )
         rendered_bytes = rendered.encode("utf-8")
         rendered_digest: str = hashlib.blake2b(rendered_bytes).hexdigest()
 

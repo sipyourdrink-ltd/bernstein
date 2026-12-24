@@ -1,0 +1,107 @@
+"""An agent's signal commands must read the files the orchestrator writes.
+
+Signals are written under the run's checkout, while an agent usually works in a
+worktree of its own. Each test takes the ``cat`` commands an agent is given and
+resolves them from that agent's working directory.
+"""
+
+from __future__ import annotations
+
+import shlex
+from pathlib import Path
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
+import pytest
+from bernstein.adapters.skills_injector import inject_skills
+from bernstein.core.agent_signals import AgentSignalManager
+from bernstein.core.agents import spawn_prompt, spawner_core
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from unittest.mock import MagicMock
+
+    from bernstein.core.models import Task
+
+_TEMPLATES = Path(__file__).resolve().parents[2] / "templates"
+
+
+def _signal_paths(text: str) -> dict[str, str]:
+    """Map signal name to the path argument of its ``cat`` command."""
+    paths: dict[str, str] = {}
+    for line in text.splitlines():
+        if line.startswith("cat ") and line.endswith(" 2>/dev/null"):
+            path = shlex.split(line.removesuffix(" 2>/dev/null"))[1]
+            paths[path.rsplit("/", 1)[1]] = path
+    return paths
+
+
+def _write_shutdown(root: Path, session_id: str) -> None:
+    AgentSignalManager(root).write_shutdown(session_id, reason="stalled", task_title="Task")
+
+
+def _root_and_worktree(tmp_path: Path, session_id: str) -> tuple[Path, Path]:
+    root = tmp_path / "my project"
+    worktree = root / ".sdd" / "worktrees" / session_id
+    worktree.mkdir(parents=True)
+    return root, worktree
+
+
+@pytest.mark.parametrize("module", (spawner_core, spawn_prompt))
+@pytest.mark.parametrize("in_worktree", (True, False))
+def test_prompt_commands_read_written_signals(
+    module: object, in_worktree: bool, tmp_path: Path, make_task: Callable[..., Task]
+) -> None:
+    root, worktree = _root_and_worktree(tmp_path, "s-1")
+    cwd = worktree if in_worktree else root
+
+    prompt = module._render_prompt([make_task()], tmp_path / "roles", root, session_id="s-1")  # type: ignore[attr-defined]
+    _write_shutdown(root, "s-1")
+
+    assert "# SHUTDOWN" in (cwd / _signal_paths(prompt)["SHUTDOWN"]).read_text(encoding="utf-8")
+
+
+def test_prompt_stays_relative_without_host_filesystem(tmp_path: Path, make_task: Callable[..., Task]) -> None:
+    prompt, _ = spawner_core._render_prompt_with_receipt(
+        [make_task()], tmp_path / "roles", tmp_path, session_id="s-1", agent_sees_host_paths=False
+    )
+
+    assert _signal_paths(prompt)["SHUTDOWN"] == ".sdd/runtime/signals/s-1/SHUTDOWN"
+
+
+def test_skill_commands_read_written_signals_without_host_path(tmp_path: Path) -> None:
+    root, worktree = _root_and_worktree(tmp_path, "s-1")
+
+    inject_skills(
+        workdir=worktree,
+        role="backend",
+        tasks=[],
+        session_id="s-1",
+        templates_dir=_TEMPLATES / "roles",
+        signals_workdir=root,
+    )
+    skill = (worktree / ".claude" / "skills" / "bernstein-signal-check.md").read_text(encoding="utf-8")
+    _write_shutdown(root, "s-1")
+
+    assert "# SHUTDOWN" in (worktree / _signal_paths(skill)["SHUTDOWN"]).read_text(encoding="utf-8")
+    assert tmp_path.name not in skill
+
+
+def test_spawned_worktree_agent_is_pointed_at_the_run_checkout(
+    tmp_path: Path, make_task: Callable[..., Task], mock_adapter_factory: Callable[..., MagicMock]
+) -> None:
+    from bernstein.core.spawner import AgentSpawner
+
+    adapter = mock_adapter_factory(pid=42)
+    templates_dir = tmp_path / "templates" / "roles"
+    templates_dir.mkdir(parents=True)
+    worktree = tmp_path / ".sdd" / "worktrees" / "agent"
+    worktree.mkdir(parents=True)
+    spawner = AgentSpawner(adapter, templates_dir, tmp_path, use_worktrees=True, default_model="mock-model")
+
+    with patch.object(spawner._worktree_mgr, "create", return_value=worktree):
+        session = spawner.spawn_for_tasks([make_task()])
+    _write_shutdown(tmp_path, session.id)
+
+    path = _signal_paths(adapter.spawn.call_args.kwargs["prompt"])["SHUTDOWN"]
+    assert "# SHUTDOWN" in (worktree / path).read_text(encoding="utf-8")
