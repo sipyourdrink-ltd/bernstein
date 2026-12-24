@@ -1515,9 +1515,10 @@ def test_command_timeout_keeps_leader_unreaped_until_pipe_deadline_expires(
         "    [sys.executable, '-c', 'import time; time.sleep(15)'],\n"
         "    start_new_session=True,\n"
         ")\n"
-        "pathlib.Path(sys.argv[1]).write_text(str(p.pid), encoding='utf-8')\n",
+        "pathlib.Path(sys.argv[1]).write_text(f'{p.pid}\\n', encoding='utf-8')\n",
         encoding="utf-8",
     )
+    pid_ready = _hold_timeout_until_pid(monkeypatch, gc_pid_file)
     cmd = shell_join([sys.executable, str(launcher), str(gc_pid_file)])
     spec = _spec_from(
         f"""
@@ -1537,7 +1538,7 @@ nodes:
             f"leader was prematurely reaped before _reap_command_tree: {observed_returncodes}"
         )
     finally:
-        if gc_pid_file.exists():
+        if pid_ready:
             import contextlib
 
             gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
@@ -1548,6 +1549,7 @@ nodes:
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX setsid detached pipe holder")
 def test_command_timeout_detached_pipe_holder_marks_cleanup_unconfirmed_and_leaks_no_threads(
     runner_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """B2: detached setsid grandchild holding pipes open marks cleanup_confirmed=False and leaks no reader threads."""
     import os
@@ -1560,19 +1562,19 @@ def test_command_timeout_detached_pipe_holder_marks_cleanup_unconfirmed_and_leak
     cleanup_marker = runner_workdir / "detached_cleanup.txt"
     gc_script = runner_workdir / "detached_writer_b2.py"
     gc_script.write_text(
-        "import sys, time\nsys.stdout.write('detached\\n')\nsys.stdout.flush()\ntime.sleep(15)\n",
+        "import os, pathlib, sys, time\n"
+        "sys.stdout.write('detached\\n')\n"
+        "sys.stdout.flush()\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n', encoding='utf-8')\n"
+        "time.sleep(15)\n",
         encoding="utf-8",
     )
     launcher = runner_workdir / "spawn_detached_b2.py"
     launcher.write_text(
-        "import pathlib, subprocess, sys\n"
-        "p = subprocess.Popen(\n"
-        "    [sys.executable, sys.argv[1]],\n"
-        "    start_new_session=True,\n"
-        ")\n"
-        "pathlib.Path(sys.argv[2]).write_text(str(p.pid), encoding='utf-8')\n",
+        "import subprocess, sys\nsubprocess.Popen([sys.executable, *sys.argv[1:]], start_new_session=True)\n",
         encoding="utf-8",
     )
+    pid_ready = _hold_timeout_until_pid(monkeypatch, gc_pid_file)
     cmd = shell_join([sys.executable, str(launcher), str(gc_script), str(gc_pid_file)])
     spec = _spec_from(
         f"""
@@ -1604,7 +1606,7 @@ nodes:
         leaked = [t.name for t in threading.enumerate() if t.name.startswith(("wf-stdout-", "wf-stderr-"))]
         assert leaked == [], f"leaked workflow pipe reader threads: {leaked}"
     finally:
-        if gc_pid_file.exists():
+        if pid_ready:
             import contextlib
 
             gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
