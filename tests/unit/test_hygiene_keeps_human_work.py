@@ -2326,6 +2326,20 @@ def test_a_name_that_is_not_utf8_does_not_stop_the_look_at_worktrees(repo: Path)
     assert worktree_fingerprint(worktree).dirty
 
 
+def test_a_clean_worktree_in_a_directory_that_is_not_utf8_is_seen_as_clean(repo: Path, tmp_path: Path) -> None:
+    odd = tmp_path / os.fsdecode(b"\xe9")
+    try:
+        odd.mkdir()
+    except OSError:
+        pytest.skip("this file system takes only UTF-8 names")
+    worktree = odd / "s-1"
+    _git(repo, "worktree", "add", "--detach", str(worktree))
+
+    fingerprint = worktree_fingerprint(worktree)
+
+    assert (fingerprint.head_sha, fingerprint.dirty) == (_git(repo, "rev-parse", "HEAD"), False)
+
+
 def test_a_process_with_an_odd_argument_does_not_hide_the_agents_from_the_drain(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

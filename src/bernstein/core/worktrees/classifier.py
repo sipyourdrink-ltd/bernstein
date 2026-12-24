@@ -442,9 +442,6 @@ def _is_own_worktree_root(path: Path) -> bool:
             ["git", "rev-parse", "--show-toplevel"],
             cwd=path,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             check=False,
             timeout=_FINGERPRINT_GIT_TIMEOUT_S,
         )
@@ -453,12 +450,11 @@ def _is_own_worktree_root(path: Path) -> bool:
         return False
     if proc.returncode != 0:
         return False
-    toplevel = proc.stdout.strip()
-    if not toplevel:
-        return False
     try:
-        return Path(toplevel).resolve() == path.resolve()
-    except OSError:
+        # A path to compare with ``path``, so it is decoded as Python decodes paths.
+        toplevel = os.fsdecode(proc.stdout).rstrip("\r\n")
+        return bool(toplevel) and Path(toplevel).resolve() == path.resolve()
+    except (OSError, ValueError):
         return False
 
 
