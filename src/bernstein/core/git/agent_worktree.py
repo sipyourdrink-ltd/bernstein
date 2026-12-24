@@ -3,20 +3,25 @@
 A container gets a task worktree mounted writable, so everything in it is
 input. For such a worktree the host takes the git directory from the main
 repository and not from the ``.git`` file in the worktree, runs no hook and no
-filesystem monitor, and does not let git start inside a nested repository.
+filesystem monitor, and lets git work only with git directories that are inside
+the main repository's own. A git that a command starts in a nested repository
+stops before it reads a file there, whatever the command and whatever the
+worktree's ``.gitmodules`` says. Some commands then fail instead.
 
 Which worktrees those are is noted in their git directory, which no container
 gets. Every other directory is left exactly as it was.
 
 This does not cover programs that the host's own git settings name, such as
-clean filters and textconv drivers: ``.gitattributes`` in a worktree can
-select one of them, but cannot define one.
+clean filters and textconv drivers: ``.gitattributes`` in the worktree can
+select one of them for the worktree's own files. One that is named by a path
+into the worktree runs whatever the container left at that path.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -27,6 +32,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 CONTAINED_MARK_FILENAME = "bernstein-contained"
+
+# The mark is also a settings file: it takes back the value in ``_REFUSE``.
+_MARK_CONTENT = "[core]\n\tcommitGraph = true\n"
+# Not a boolean, so a git that reads its index with this value stops.
+_REFUSE = ("core.commitGraph", "refused-git-directory-outside-the-project")
 
 _SETTINGS = (
     ("core.fsmonitor", "false"),
@@ -108,9 +118,23 @@ def mark_contained(workspace: Path) -> Path | None:
     for worktree, git_dir in _registered_worktrees(root):
         mark = git_dir / CONTAINED_MARK_FILENAME
         if worktree == root and not mark.exists():
-            mark.touch()
+            # Renamed into place: a host git command must not see half of it.
+            draft = mark.with_name(f"{mark.name}.{os.getpid()}")
+            draft.write_text(_MARK_CONTENT, "utf-8")
+            draft.replace(mark)
             return mark
     return None
+
+
+def _inside_main_repository(git_dir: Path) -> tuple[str, str]:
+    """Return the setting that allows git directories below the main repository's.
+
+    Settings from the environment reach every git that a command starts, and
+    win over what a repository says itself. *git_dir* is
+    ``<main>/worktrees/<name>``.
+    """
+    pattern = re.sub(r"([\\*?\[])", r"\\\1", git_dir.parent.parent.as_posix())
+    return f"includeIf.gitdir:{pattern}/**.path", str(git_dir / CONTAINED_MARK_FILENAME)
 
 
 def _subcommand_index(args: Sequence[str]) -> int | None:
@@ -159,10 +183,12 @@ def agent_git(
     child["GIT_DIR"] = str(git_dir)
     child["GIT_WORK_TREE"] = str(root)
     first = int(child.get("GIT_CONFIG_COUNT") or 0)
-    for number, (key, value) in enumerate(_SETTINGS, start=first):
+    # The order counts: what is included has to come after what it takes back.
+    settings = (*_SETTINGS, _REFUSE, _inside_main_repository(git_dir))
+    for number, (key, value) in enumerate(settings, start=first):
         child[f"GIT_CONFIG_KEY_{number}"] = key
         child[f"GIT_CONFIG_VALUE_{number}"] = value
-    child["GIT_CONFIG_COUNT"] = str(first + len(_SETTINGS))
+    child["GIT_CONFIG_COUNT"] = str(first + len(settings))
 
     prepared = list(args)
     index = _subcommand_index(prepared)

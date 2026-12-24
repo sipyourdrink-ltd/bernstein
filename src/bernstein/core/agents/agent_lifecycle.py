@@ -371,22 +371,23 @@ def _save_partial_work(
         saved = save_before_commit(project, Path(wt), session.id) if project is not None else None
         if saved is not None and saved.salvaged:
             git_args, git_env = agent_git(["add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS, *saved.leave_out], wt)
-            subprocess.run(
+            added = subprocess.run(
                 ["git", *git_args],
                 cwd=wt,
                 capture_output=True,
                 timeout=10,
                 **git_env,
             )
-            git_args, git_env = agent_git(["commit", "-m", f"[WIP] {session.id} partial work"], wt)
-            result = subprocess.run(
-                ["git", *git_args],
-                cwd=wt,
-                capture_output=True,
-                timeout=10,
-                **git_env,
-            )
-            committed = result.returncode == 0
+            if added.returncode == 0:
+                git_args, git_env = agent_git(["commit", "-m", f"[WIP] {session.id} partial work"], wt)
+                result = subprocess.run(
+                    ["git", *git_args],
+                    cwd=wt,
+                    capture_output=True,
+                    timeout=10,
+                    **git_env,
+                )
+                committed = result.returncode == 0
         elif saved is None or saved.had_changes:
             problem = "; ".join(saved.errors) if saved is not None else "git could not list the worktrees"
             logger.warning("Not committing the uncommitted work in %s: %s", wt, problem)
