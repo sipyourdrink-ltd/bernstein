@@ -173,6 +173,9 @@ also requires an `always_allow_promotion` event. If an audit write or the
 final rename fails, the resolver receives an error and the request stays
 pending. Restore storage access before retrying a still-valid request.
 If the wait expires during an outage, the timeout still denies the call.
+The denial takes at most about 15 seconds, even if another process holds the
+queue or audit lock. In that case the rejection may not be recorded. A
+resolver that cannot take the queue lock within ten seconds gets an error.
 A process that dies between the audit entry and the rename leaves an entry
 for a decision that was never published. The request can then be decided
 again, and only the published file says which entry counts.

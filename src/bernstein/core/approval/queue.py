@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import Future
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
@@ -110,6 +112,16 @@ _PENDING_SUFFIX = ".json"
 #: Lock file that serialises resolvers in different processes.
 _LOCK_NAME = ".resolve.lock"
 
+#: How long a resolver waits for that lock before it gives up.
+LOCK_WAIT_SECONDS: float = 10.0
+
+#: Pause between two attempts to take the lock.
+_LOCK_RETRY_SECONDS = 0.05
+
+#: How long recording the rejection that ends a wait may take. The waiter is
+#: denied when it is not recorded by then.
+SETTLE_LIMIT_SECONDS: float = 15.0
+
 
 def _coerce_nonce(value: bytes | bytearray | str) -> bytes | None:
     """Return *value* normalised to raw bytes, or ``None`` if unparseable.
@@ -136,17 +148,40 @@ def _nonces_equal(a: bytes, b: bytes) -> bool:
     return hmac.compare_digest(a, b)
 
 
-def _lock_fd(fd: int) -> None:
-    """Take an exclusive lock on *fd* that the OS drops if this process dies."""
+def _try_lock_fd(fd: int) -> bool:
+    """Try to lock *fd* exclusively; the OS drops the lock if this process dies.
+
+    Returns:
+        ``False`` when another holder has the lock.
+    """
+    try:
+        if sys.platform == "win32":
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            return False
+        raise
+    return True
+
+
+def _is_file_at(path: Path, fd: int) -> bool:
+    """Return whether *path* still names the file open as *fd*.
+
+    A lock on a file that was deleted or replaced excludes nobody who opens
+    the path later. Windows does not delete a file that is open here.
+    """
     if sys.platform == "win32":
-        # Retries for about ten seconds, then raises OSError.
-        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-    else:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        return True
+    try:
+        return os.path.samestat(os.fstat(fd), os.stat(path))
+    except FileNotFoundError:
+        return False
 
 
 def _unlock_fd(fd: int) -> None:
-    """Release the lock taken by :func:`_lock_fd`."""
+    """Release the lock taken by :func:`_try_lock_fd`."""
     if sys.platform == "win32":
         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
     else:
@@ -155,17 +190,30 @@ def _unlock_fd(fd: int) -> None:
 
 @contextlib.contextmanager
 def _exclusive(lock_path: Path) -> Iterator[None]:
-    """Hold *lock_path* against every other process and queue instance."""
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        _lock_fd(fd)
+    """Hold *lock_path* against every other process and queue instance.
+
+    Raises:
+        TimeoutError: When it is not free within :data:`LOCK_WAIT_SECONDS`.
+    """
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            yield
-        finally:
-            # Closing the file releases the lock as well.
-            with contextlib.suppress(OSError):
-                _unlock_fd(fd)
+            if _try_lock_fd(fd) and _is_file_at(lock_path, fd):
+                break
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{lock_path.name} is held by another process")
+        time.sleep(_LOCK_RETRY_SECONDS)
+    try:
+        yield
     finally:
+        # Closing the file releases the lock as well.
+        with contextlib.suppress(OSError):
+            _unlock_fd(fd)
         os.close(fd)
 
 
@@ -442,7 +490,8 @@ class ApprovalQueue:
         A file that does not verify is not a decision: it is set aside as
         ``<id>.resolved.json.unverified`` and this decision is published.
 
-        Audit and publication errors propagate to the resolver. Until
+        Audit and publication errors propagate to the resolver, as does a
+        ``TimeoutError`` when another process keeps the lock. Until
         publication succeeds the request and its nonce remain pending.
 
         Args:
@@ -626,7 +675,7 @@ class ApprovalQueue:
             try:
                 resolved = self._adopt_published(approval_id)
             except UnverifiedResolutionError as exc:
-                return self._refuse_unverified(pending, exc)
+                return await self._refuse_unverified(pending, exc)
             except OSError as exc:
                 # It may be a decision that is readable a moment later.
                 logger.debug("Could not read the resolution of %s: %s", sanitize_log(approval_id), exc)
@@ -642,12 +691,7 @@ class ApprovalQueue:
             f"timed out after {pending.ttl_seconds}s without an operator decision."
         )
         try:
-            resolved = self.resolve(
-                approval_id,
-                ApprovalDecision.REJECT,
-                principal=TTL_EXPIRY_PRINCIPAL,
-                reason=reason,
-            )
+            resolved = await self._reject_wait(pending, principal=TTL_EXPIRY_PRINCIPAL, reason=reason)
         except Exception as persist_error:
             # Callers must still observe a timeout denial even when the
             # rejection cannot be recorded. Keep the cause for diagnosis.
@@ -657,7 +701,43 @@ class ApprovalQueue:
             return resolved
         raise ApprovalTimeoutError(reason)
 
-    def _refuse_unverified(self, pending: PendingApproval, cause: UnverifiedResolutionError) -> ResolvedApproval:
+    async def _reject_wait(
+        self,
+        pending: PendingApproval,
+        *,
+        principal: ApprovalPrincipal,
+        reason: str,
+        source: str = "human",
+    ) -> ResolvedApproval:
+        """Record the rejection that ends a wait, within :data:`SETTLE_LIMIT_SECONDS`.
+
+        The queue lock and the audit log's own lock can both be held by
+        another process. A daemon thread waits for them, so that neither this
+        wait nor the exit of a hook process does. If the rejection is recorded
+        after the limit, it is still the same rejection. The thread holds
+        ``self._lock``, so other users of this instance wait until it is done.
+
+        Raises:
+            TimeoutError: When the limit passes first.
+        """
+        outcome: Future[ResolvedApproval] = Future()
+        # From here on a cancelled wait leaves the outcome to the thread.
+        outcome.set_running_or_notify_cancel()
+
+        def record() -> None:
+            try:
+                resolution = self.resolve(
+                    pending.id, ApprovalDecision.REJECT, principal=principal, reason=reason, source=source
+                )
+            except BaseException as exc:
+                outcome.set_exception(exc)
+            else:
+                outcome.set_result(resolution)
+
+        threading.Thread(target=record, name=f"reject-{pending.id}", daemon=True).start()
+        return await asyncio.wait_for(asyncio.wrap_future(outcome), timeout=SETTLE_LIMIT_SECONDS)
+
+    async def _refuse_unverified(self, pending: PendingApproval, cause: UnverifiedResolutionError) -> ResolvedApproval:
         """Reject *pending* because of the file in its resolution slot.
 
         :meth:`resolve` looks again under the lock, so a decision that an
@@ -669,12 +749,8 @@ class ApprovalQueue:
         """
         reason = f"The resolution file for approval {pending.id} could not be verified: {cause}."
         try:
-            return self.resolve(
-                pending.id,
-                ApprovalDecision.REJECT,
-                principal=UNVERIFIED_FILE_PRINCIPAL,
-                reason=reason,
-                source=UNVERIFIED_SOURCE,
+            return await self._reject_wait(
+                pending, principal=UNVERIFIED_FILE_PRINCIPAL, reason=reason, source=UNVERIFIED_SOURCE
             )
         except Exception as persist_error:
             raise ApprovalTimeoutError(f"{reason} Could not record the rejection.") from persist_error

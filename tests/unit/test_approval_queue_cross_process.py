@@ -64,6 +64,18 @@ queue.resolve(
 """
 
 
+#: Holds the queue lock until its standard input closes.
+_HOLD_LOCK_SCRIPT = """
+import sys
+from pathlib import Path
+from bernstein.core.approval.queue import _exclusive
+
+with _exclusive(Path(sys.argv[1])):
+    print("held", flush=True)
+    sys.stdin.read()
+"""
+
+
 def _open(root: Path) -> ApprovalQueue:
     return ApprovalQueue(root / ".sdd" / "runtime" / "approvals")
 
@@ -240,6 +252,89 @@ def test_overlapping_resolvers_record_one_decision(tmp_path: Path, monkeypatch: 
     assert one.result().principal == _ALICE
     assert _audited(first) == [(_ALICE.identifier, "reject")]
     assert json.loads(_resolved_file(first, pending).read_text())["decision"] == "reject"
+
+
+# ---------------------------------------------------------------------------
+# A lock that is not free
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_timeout_denies_while_another_process_holds_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waiting = _open(tmp_path)
+    pending = _push(waiting)
+    lock = waiting.base_dir / queue_module._LOCK_NAME
+    holder = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        _HOLD_LOCK_SCRIPT,
+        str(lock),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    assert holder.stdin is not None and holder.stdout is not None
+    try:
+        assert (await asyncio.wait_for(holder.stdout.readline(), timeout=60)).strip() == b"held"
+        monkeypatch.setattr(queue_module, "LOCK_WAIT_SECONDS", 0.2)
+        with pytest.raises(ApprovalTimeoutError) as error:
+            await asyncio.wait_for(waiting.wait_for(pending.id, timeout_seconds=0), timeout=10)
+    finally:
+        holder.stdin.close()
+        await holder.wait()
+
+    assert isinstance(error.value.__cause__, OSError)
+    assert _audited(waiting) == []
+
+
+@pytest.mark.asyncio
+async def test_timeout_denies_while_the_rejection_cannot_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any other lock on the way, such as the audit log's, is bounded as well."""
+    waiting = _open(tmp_path)
+    pending = _push(waiting)
+    release = threading.Event()
+    record = queue_module._record_human_approval_decision
+
+    def stuck(*args: Any, **kwargs: Any) -> None:
+        release.wait(timeout=60)
+        record(*args, **kwargs)
+
+    monkeypatch.setattr(queue_module, "_record_human_approval_decision", stuck)
+    monkeypatch.setattr(queue_module, "SETTLE_LIMIT_SECONDS", 0.2)
+    try:
+        with pytest.raises(ApprovalTimeoutError):
+            await asyncio.wait_for(waiting.wait_for(pending.id, timeout_seconds=0), timeout=10)
+    finally:
+        release.set()
+    # The queue is free again once the thread is done.
+    resolution = await asyncio.to_thread(waiting.get_resolution, pending.id)
+    assert resolution is not None
+    assert resolution.decision is ApprovalDecision.REJECT
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="an open file cannot be deleted")
+def test_lock_is_taken_again_when_its_file_was_replaced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock = tmp_path / "lock"
+    attempts: list[int] = []
+    try_lock = queue_module._try_lock_fd
+
+    def lock_then_lose_the_file(fd: int) -> bool:
+        taken = try_lock(fd)
+        attempts.append(fd)
+        if len(attempts) == 1:
+            lock.unlink()
+        return taken
+
+    monkeypatch.setattr(queue_module, "_try_lock_fd", lock_then_lose_the_file)
+    monkeypatch.setattr(queue_module, "LOCK_WAIT_SECONDS", 0.2)
+    with queue_module._exclusive(lock):
+        assert len(attempts) == 2
+        monkeypatch.setattr(queue_module, "_try_lock_fd", try_lock)
+        with pytest.raises(TimeoutError), queue_module._exclusive(lock):
+            pass
 
 
 # ---------------------------------------------------------------------------
