@@ -676,3 +676,10 @@ def test_allow_is_not_widened_by_line_joining(tmp_path: Path, command: str, cove
     rules = [PermissionRule(id="allow-status", action=RuleAction.ALLOW, tool="Bash", command="git status*")]
 
     assert match_tool_call(rules, "Bash", {"command": command}, trees=(tmp_path,)).matched is covered
+
+
+def test_powershell_allow_does_not_join_lines_at_a_trailing_backslash(tmp_path: Path) -> None:
+    rules = [PermissionRule(id="allow-list", action=RuleAction.ALLOW, tool="PowerShell", command="Get-ChildItem *")]
+    command = "Get-ChildItem C:\\src\\\nRemove-Item -Recurse C:\\build"
+
+    assert not match_tool_call(rules, "PowerShell", {"command": command}, trees=(tmp_path,)).matched

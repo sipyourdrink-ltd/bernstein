@@ -622,8 +622,9 @@ def match_tool_call(
                 values = [command.strip(), joined.strip(), *_command_parts(command)]
                 values += [*_command_parts(joined), *_unquoted_parts(joined)]
             else:
-                # A comment is not continued by a backslash, so keep its newline.
-                values = [*_command_parts(command if "#" in command else joined)]
+                # A backslash continues neither a comment nor a PowerShell line.
+                literal = tool_name == "PowerShell" or "#" in command
+                values = [*_command_parts(command if literal else joined)]
         if rule.path is not None:
             tried = replace(rule, path=os.path.expanduser(rule.path.removeprefix("./")))
         if strict and _CASE_BLIND and tried.path is not None:

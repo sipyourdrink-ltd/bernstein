@@ -142,8 +142,9 @@ Once you have an effective action and a hook outcome:
 6. No rule + hook = `ALLOW` → **ALLOW**
 7. No rule + hook = `NEUTRAL` → **ASK** (default to safety)
 
-If a tool call surprises you, the resolution chain above is the
-shortest path to a useful answer.
+If a `permission_rules` entry refused a call you expected to pass, or let one
+through, read [Where the rules are applied](#where-the-rules-are-applied)
+instead: the hook does not use the resolution chain above.
 
 ---
 
@@ -197,7 +198,8 @@ they were when the agent started.
   `PowerShell`.
 - A `deny` or `ask` command pattern is tried on the whole line and on each
   command chained with `&&`, `||`, `;`, `|`, `&` or a newline. A backslash at
-  the end of a line joins it to the next. An `allow` applies only when every
+  the end of a line joins it to the next, except for an `allow` when the tool is
+  `PowerShell` or the command contains `#`. An `allow` applies only when every
   part matches it.
 
 What refuses, and when:
@@ -229,6 +231,9 @@ This is a guard against an agent's mistakes, not a sandbox.
   also cuts the line, so an `allow` such as `grep *` or `git commit *` does not
   cover it and a following `deny` refuses it. An `allow` pattern that contains
   a separator never matches. `deny` and `ask` can match quoted text.
+- An unpaired quote, such as an apostrophe in a comment, turns off the reading
+  that respects quotes. A `deny` or `ask` pattern can then miss a flag that
+  follows a quoted separator.
 - `path` rules see the path a file tool names. A shell command can open the
   file, a search of a parent directory (`Grep`, `Glob`) can show its content or
   name, and an MCP tool that names its argument differently is not matched.
