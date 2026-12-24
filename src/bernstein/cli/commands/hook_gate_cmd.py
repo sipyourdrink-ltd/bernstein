@@ -16,7 +16,8 @@ chain, so a downstream verifier cannot tell from the schema whether the gate
 fired here or scheduler-side. The scheduler-side gate stays authoritative and
 runs regardless; the in-process gate is defence in depth. Enforcement is
 fail-open on unexpected errors -- a bug in sealing must never wedge a worker --
-but a computed block is always emitted.
+but a computed block is always emitted, and waits only a limited time for its
+receipt.
 
     bernstein hook-gate check --session <id> --event PreToolUse
     bernstein hook-gate check --session <id> --event Stop
@@ -27,18 +28,26 @@ from __future__ import annotations
 import json
 import logging
 import sys
+import threading
+from concurrent.futures import Future
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import click
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from collections.abc import Callable
+
     from bernstein.core.security.hook_gate import GateOutcome
 
 logger = logging.getLogger(__name__)
 
 _ALLOW = 0
 _BLOCK = 2
+
+#: Name of the threads that record a decision.
+_RECORD_THREAD = "hook-gate-record"
 
 
 @click.group("hook-gate")
@@ -153,30 +162,39 @@ def hook_gate_check_cmd(session_id: str, event: str, workdir: str, timestamp: in
         receipt_task_id = f"{policy.task_id}#gate:pretooluse:{ts}"
 
     # Seal the receipt (fail-open on seal errors: the decision still stands).
+    sealed_task_id = ""
     try:
-        seal_gate_receipt(
-            workdir=root,
-            task_id=receipt_task_id,
-            outcomes=outcome.outcomes,
-            timestamp=ts,
+        _record_within_limit(
+            partial(
+                seal_gate_receipt,
+                workdir=root,
+                task_id=receipt_task_id,
+                outcomes=outcome.outcomes,
+                timestamp=ts,
+            )
         )
+        sealed_task_id = receipt_task_id
     except Exception as exc:  # sealing must never wedge the worker
         # Credential-adjacent path (touches the audit HMAC key): log the
         # exception type only, never its text.
         logger.warning("hook-gate: receipt seal skipped, exception type %s", type(exc).__name__)
 
     # Stream the decision into the JSONL sidecar the orchestrator ingests,
-    # linked to the receipt it sealed (event-to-receipt mapping in ingestion).
+    # linked to the receipt it sealed (event-to-receipt mapping in ingestion),
+    # or to none when the seal failed or did not finish in time.
     try:
         from bernstein.core.server.hooks_receiver import write_gate_decision_event
 
-        write_gate_decision_event(
-            session_id,
-            root,
-            gate_event=outcome.event,
-            blocked=outcome.blocked,
-            reason=outcome.reason,
-            receipt_task_id=receipt_task_id,
+        _record_within_limit(
+            partial(
+                write_gate_decision_event,
+                session_id,
+                root,
+                gate_event=outcome.event,
+                blocked=outcome.blocked,
+                reason=outcome.reason,
+                receipt_task_id=sealed_task_id,
+            )
         )
     except Exception as exc:  # observability must never wedge the worker
         logger.debug("hook-gate: gate decision sidecar skipped, exception type %s", type(exc).__name__)
@@ -186,6 +204,32 @@ def hook_gate_check_cmd(session_id: str, event: str, workdir: str, timestamp: in
         click.echo(outcome.reason or "hook-gate: blocked", err=True)
         raise SystemExit(_BLOCK)
     raise SystemExit(_ALLOW)
+
+
+def _record_within_limit(write: Callable[[], object]) -> None:
+    """Run *write*, but stop waiting for it after ``SETTLE_LIMIT_SECONDS``.
+
+    Another process can hold a lock that the write needs, and the agent runtime
+    drops a hook that takes too long together with its decision. A daemon
+    thread waits instead, so that the exit of this process does not.
+
+    Raises:
+        TimeoutError: When the limit passes first.
+    """
+    from bernstein.core.approval.config import SETTLE_LIMIT_SECONDS
+
+    outcome: Future[None] = Future()
+
+    def run() -> None:
+        try:
+            write()
+        except BaseException as exc:
+            outcome.set_exception(exc)
+        else:
+            outcome.set_result(None)
+
+    threading.Thread(target=run, name=_RECORD_THREAD, daemon=True).start()
+    outcome.result(timeout=SETTLE_LIMIT_SECONDS)
 
 
 def _enforce_approval_gate(

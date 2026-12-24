@@ -54,6 +54,9 @@ in-process or scheduler-side.
 Enforcement is fail-open on unexpected errors: a bug while sealing a receipt
 must never wedge a worker, so sealing failures are logged and swallowed —
 but a computed block/allow decision is always emitted from the check itself.
+The check waits at most 15 seconds for the receipt and as long again for the
+entry in the session's hook log. A decision whose receipt is not stored by then
+applies all the same, and its log entry has an empty `receipt_task_id`.
 An unsafe or unrecognised session id degrades to allow-through rather than
 touching the filesystem with an unvalidated path.
 
