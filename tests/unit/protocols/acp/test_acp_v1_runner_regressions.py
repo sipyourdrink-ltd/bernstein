@@ -64,7 +64,7 @@ from bernstein.core.tasks.models import ModelConfig, TaskStatus
 from bernstein.core.tasks.task_store_core import TaskStore
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1866,6 +1866,14 @@ def _held_audit_lock(workdir: Path, *, at_most: float = 10.0) -> Iterator[thread
         release()
 
 
+async def _recordings_over() -> None:
+    """Wait for the threads that record approval decisions."""
+    for thread in threading.enumerate():
+        if thread.name.startswith(("acp-reject-", "acp-resolve-", "reject-")):
+            await asyncio.to_thread(thread.join, 30)
+            assert not thread.is_alive()
+
+
 def test_cancel_stops_the_worker_before_it_waits_for_the_audit_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1901,7 +1909,8 @@ def test_cancel_stops_the_worker_before_it_waits_for_the_audit_log(
             await asyncio.gather(*runner._rejecting)  # pyright: ignore[reportPrivateUsage]
             assert not released.is_set()
         # The rejection was only late: it is recorded once the lock is free.
-        resolution = await asyncio.to_thread(bridge.queue.get_resolution, pending.id)
+        await _recordings_over()
+        resolution = bridge.queue.get_resolution(pending.id)
         assert resolution is not None
         assert resolution.decision is ApprovalDecision.REJECT
         assert resolution.reason == "user cancelled"
@@ -1982,7 +1991,8 @@ def test_cancelled_turn_ends_while_the_audit_log_is_locked(
         assert outcome["stopReason"] == "cancelled"
         assert len(started) == int(worker_runs)
         assert reaped == ([worker] if worker_runs else [])
-        resolution = await asyncio.to_thread(queue.get_resolution, pending.id)
+        await _recordings_over()
+        resolution = queue.get_resolution(pending.id)
         assert resolution is not None
         assert resolution.decision is ApprovalDecision.REJECT
 
@@ -2085,21 +2095,130 @@ def test_a_late_rejection_leaves_the_next_turn_alone(tmp_path: Path, monkeypatch
         asked = PendingApproval(session_id="sess-1", agent_role="backend", tool_name="Write", tool_args={})
         cancelled.queue.push(asked)
         with _held_audit_lock(tmp_path) as released:
-            # The cancel and the turn both record. One waits for the audit log,
-            # the other reads the requests only after that.
+            # The cancel and the turn both record.
             await asyncio.gather(*(cancelled.reject_all_pending("user cancelled") for _ in range(2)))
             assert not released.is_set()
             asked_next = PendingApproval(session_id="sess-1", agent_role="backend", tool_name="Write", tool_args={})
             following.queue.push(asked_next)
-        for thread in threading.enumerate():
-            if thread.name == "acp-reject-sess-1":
-                await asyncio.to_thread(thread.join, 30)
-                assert not thread.is_alive()
+        await _recordings_over()
+        # A thread that gets to run only now reads the next turn's request as well.
+        cancelled._record_rejections(  # pyright: ignore[reportPrivateUsage]
+            "user cancelled", asked_until=asked.created_at
+        )
 
         resolution = cancelled.queue.get_resolution(asked.id)
         assert resolution is not None
         assert resolution.decision is ApprovalDecision.REJECT
         assert cancelled.queue.get_resolution(asked_next.id) is None
         assert [pending.id for pending in cancelled.queue.list_pending(session_id="sess-1")] == [asked_next.id]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("case", ["answered", "answered-but-recorded-too-late", "unanswered"])
+def test_a_permission_request_under_a_locked_audit_log_stalls_no_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """The first session's decision waits for its audit log; the second session can still be cancelled."""
+    from bernstein.core.approval import queue as queue_module
+    from bernstein.core.security.audit import AuditLog
+
+    monkeypatch.setenv("BERNSTEIN_AUDIT_KEY_PATH", str(tmp_path / "audit.key"))
+    monkeypatch.setattr(queue_module, "SETTLE_LIMIT_SECONDS", 2.0)
+    recording = threading.Event()
+    record = queue_module._record_human_approval_decision  # pyright: ignore[reportPrivateUsage]
+
+    def _record(audit_dir: Path, **details: Any) -> None:
+        if audit_dir.is_relative_to(tmp_path / "locked"):
+            recording.set()
+        record(audit_dir, **details)
+
+    monkeypatch.setattr(queue_module, "_record_human_approval_decision", _record)
+
+    async def _run() -> None:
+        started: list[str] = []
+
+        async def _worker(session: ACPSession, _prompt: str, _workdir: Path, cancel: asyncio.Event) -> str:
+            started.append(session.session_id)
+            await cancel.wait()
+            return "stopped"
+
+        server = build_default_server(server_url=None, adapter_name="mock")
+        runner = EmbeddedOrchestratorRunner(registry=server.registry, worker_executor=_worker)
+        server.registry.prompt_runner = runner.run_prompt
+        server.registry.task_canceller = runner.cancel_session
+        transport, reader, capture = _wire_stdio(server)
+
+        def send(frame: dict[str, Any]) -> None:
+            reader.feed_data(json.dumps({"jsonrpc": "2.0", **frame}).encode() + b"\n")
+
+        async def receive(**expected: Any) -> dict[str, Any]:
+            while True:
+                frame = json.loads(await asyncio.wait_for(capture.readline(), timeout=40))
+                if all(frame.get(key) == value for key, value in expected.items()):
+                    return frame
+
+        async def open_session(number: int, workdir: Path) -> str:
+            workdir.mkdir()
+            send({"id": number, "method": "session/new", "params": {"cwd": str(workdir), "mcpServers": []}})
+            return (await receive(id=number))["result"]["sessionId"]
+
+        async def ask(number: int, sid: str, goal: str) -> dict[str, Any]:
+            params = {"sessionId": sid, "prompt": [{"type": "text", "text": goal}]}
+            send({"id": number, "method": "session/prompt", "params": params})
+            request = await receive(method="session/request_permission")
+            assert goal in request["params"]["toolCall"]["title"]
+            return request
+
+        def allow(request: dict[str, Any]) -> None:
+            send({"id": request["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}})
+
+        async def until(condition: Callable[[], bool]) -> None:
+            async with asyncio.timeout(40):
+                while not condition():
+                    await asyncio.sleep(0.01)
+
+        serve = asyncio.create_task(transport.serve_forever())
+        send({"id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+        locked, other = await open_session(2, tmp_path / "locked"), await open_session(3, tmp_path / "other")
+        allow(await ask(10, other, "Work"))
+        await until(lambda: started == [other])
+
+        if case != "answered":
+            server.registry.permission_timeout_s = 1.0 if case == "unanswered" else 5.0
+        with _held_audit_lock(tmp_path / "locked", at_most=25.0) as released:
+            request = await ask(11, locked, "First goal")
+            if case != "unanswered":
+                allow(request)
+            await until(recording.is_set)
+            # Let the client's request time out as well.
+            await asyncio.sleep(0.5)
+            send({"method": "session/cancel", "params": {"sessionId": other}})
+            assert (await receive(id=10))["result"]["stopReason"] == "cancelled"
+            assert not released.is_set()
+            assert started == [other]
+            if case != "answered":
+                assert (await receive(id=11))["result"]["stopReason"] == "end_turn"
+                server.registry.permission_timeout_s = 60.0
+                await ask(12, locked, "Next goal")
+                assert not released.is_set()
+
+        if case == "answered":
+            await until(lambda: started == [other, locked])
+        await _recordings_over()
+        decided = AuditLog(audit_dir=tmp_path / "locked" / ".sdd" / "audit").query(event_type="human_approval_decision")
+        assert [event.details["decision"] for event in decided] == ["reject" if case == "unanswered" else "allow"]
+        if case != "answered":
+            # The late record belongs to the first turn. The next one is still asking.
+            queue = runner._active_bridges[locked].queue  # pyright: ignore[reportPrivateUsage]
+            (open_request,) = queue.list_pending(session_id=locked)
+            assert open_request.tool_args == {"goal": "Next goal"}
+            assert started == [other]
+
+        send({"method": "session/cancel", "params": {"sessionId": locked}})
+        assert (await receive(id=11 if case == "answered" else 12))["result"]["stopReason"] == "cancelled"
+        reader.feed_eof()
+        await serve
+        await _recordings_over()
 
     asyncio.run(_run())
