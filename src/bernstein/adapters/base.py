@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from bernstein.core.lineage.artifact_events import ArtifactProductionEvent
     from bernstein.core.lineage.identity import AgentCard
     from bernstein.core.models import AbortReason, ApiTierInfo, ModelConfig
+    from bernstein.core.security.permission_rules import PermissionRule
 
 logger = logging.getLogger(__name__)
 
@@ -857,6 +858,24 @@ class CLIAdapter(ABC):
                 handle.write(json.dumps(record, sort_keys=True) + "\n")
         except Exception:
             logger.debug("system-addendum capability notice could not be recorded", exc_info=True)
+
+    #: True when :meth:`spawn` can make a ``permission_rules:`` deny or ask rule
+    #: stop the agent's tool call. The spawner refuses such rules otherwise.
+    enforces_permission_rules: ClassVar[bool] = False
+
+    #: Rules and project root set by the spawner; ``None`` means a direct caller.
+    _permission_rules: tuple[list[PermissionRule], Path] | None = None
+
+    def set_permission_rules(self, rules: list[PermissionRule], operator_root: Path) -> None:
+        """Hand over the permission rules as read from the operator's project.
+
+        Must be called before :meth:`spawn`.
+
+        Args:
+            rules: Rules in declaration order.
+            operator_root: Project root they were read from.
+        """
+        self._permission_rules = (rules, operator_root)
 
     def set_resource_limits(self, limits: ResourceLimits | None) -> None:
         """Configure OS-level resource limits applied to spawned child processes.

@@ -723,7 +723,7 @@ def bootstrap_from_seed(
     # 0. Pre-startup git hygiene - clean stale worktrees/branches from prior runs
     _run_git_hygiene(workdir)
 
-    check_rules_file(workdir)
+    check_rules_file(workdir, seed.cli)
     preflight_checks(seed.cli, port)
     check_config_paths(seed, workdir)
 
@@ -1572,7 +1572,7 @@ def _bootstrap_from_goal_impl(
         logger.debug("Failed to compute inline goal execution suggestion", exc_info=True)
 
     # Pre-flight: verify rules file, binary, API key, and port before touching anything.
-    check_rules_file(workdir)
+    check_rules_file(workdir, cli)
     with Status("[bold]Running pre-flight checks...[/bold]", console=console):
         preflight_checks(cli, port)
 
