@@ -32,7 +32,12 @@ from bernstein.core.git.git_hygiene import run_hygiene, safe_force_delete_branch
 from bernstein.core.git.git_pr import merge_with_conflict_detection
 from bernstein.core.git.incremental_merge import incremental_merge_files
 from bernstein.core.git.salvage import hidden_edits, preserve_runner_logs
-from bernstein.core.git.worktree import WorktreeManager, WorktreeSetupConfig, write_worktree_lock
+from bernstein.core.git.worktree import (
+    WorktreeManager,
+    WorktreeSetupConfig,
+    preserve_branch_to_graveyard,
+    write_worktree_lock,
+)
 from bernstein.core.git.worktree_claude_md import restore_claude_md, write_claude_md
 from bernstein.core.orchestration.drain import AgentDrainStatus, DrainCoordinator
 from bernstein.core.persistence.disk_retention import prune_old_agent_logs, prune_old_runs, prune_old_wal_files
@@ -333,6 +338,33 @@ def test_no_sweep_removes_a_bare_repository_with_commits(repo: Path, tmp_path: P
     assert _git(bare, "cat-file", "-t", commit) == "commit"
 
 
+@pytest.mark.parametrize("pushed", [True, False])
+@pytest.mark.parametrize("sweep", ["stale", "session", "drain", "spawner", "gc"])
+def test_a_tracked_bare_repository_goes_unless_someone_pushed_to_it(
+    repo: Path, tmp_path: Path, sweep: str, pushed: bool
+) -> None:
+    (repo / ".gitignore").write_text(".sdd/\nfixture.git/\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "ignore")
+    _bare(repo / "fixture.git", repo)
+    _git(repo, "add", "-f", "fixture.git")
+    _git(repo, "commit", "-m", "fixture")
+    worktree = _worktree(repo)
+    bare = worktree / "fixture.git"
+    (bare / "refs" / "heads").mkdir(parents=True, exist_ok=True)  # Git does not track empty directories.
+    if pushed:
+        work = tmp_path / "work"
+        _git(repo, "clone", str(bare), str(work))
+        _git(work, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-m", "only copy")
+        _git(work, "push", "origin", "HEAD:refs/heads/mine")
+        shutil.rmtree(work)
+
+    SWEEPS[sweep](repo)
+
+    assert worktree.exists() == pushed
+    if pushed:
+        assert _git(bare, "log", "-1", "--format=%s", "mine") == "only copy"
+
+
 def _cache_with_a_push(repo: Path, tmp_path: Path, kind: str) -> tuple[Path, str]:
     """A build cache in a worktree. Someone cloned from it and pushed a commit back."""
     cache = _worktree(repo) / ".sdd" / "cache.git"
@@ -473,6 +505,21 @@ def test_a_worktree_goes_only_with_a_copy_when_the_earlier_salvage_cannot_be_kep
     assert _saved(repo, "untracked.json") == {"own.txt": b"new\n"}
 
 
+def test_a_second_branch_in_the_graveyard_keeps_the_first_one(repo: Path) -> None:
+    """A replay uses the name of a session again, and that can be in the same second."""
+    commits, bundles = [], set()
+    for text in ("first", "second", "third"):
+        commits.append(_git(repo, "commit-tree", "-m", text, "HEAD^{tree}"))
+        _git(repo, "branch", "--force", "agent/s-1", commits[-1])
+        for _again in range(2):
+            bundles.add(preserve_branch_to_graveyard(repo, "s-1", now=1_000_000_000))
+
+    kept = _git(repo, "for-each-ref", "--format=%(objectname)", "refs/graveyard/").splitlines()
+    assert sorted(kept) == sorted(commits)
+    heads = [_git(repo, "bundle", "list-heads", str(bundle)).split()[0] for bundle in bundles]
+    assert sorted(heads) == sorted(commits)
+
+
 def test_a_second_rescue_in_a_run_keeps_the_first_one(repo: Path) -> None:
     commits = []
     for text in ("first", "second"):
@@ -517,8 +564,27 @@ def _edited_after_a_run(repo: Path) -> None:
         file.write("my rules\n")
 
 
+def _rules_that_a_filter_hides(repo: Path) -> None:
+    """Git compares what the filter returns, and that is the committed text."""
+    _git(repo, "config", "filter.rules.clean", "echo project rules")
+    _git(repo, "config", "filter.rules.smudge", "cat")
+    (repo / ".gitattributes").write_text("CLAUDE.md filter=rules\n", encoding="utf-8")
+    _git(repo, "add", ".gitattributes")
+    _git(repo, "commit", "-m", "attributes")
+    _rules_edit(repo)
+
+
 @pytest.mark.parametrize(
-    "change", [_rules_edit, _rules_hidden, _rules_staged, _rules_untracked, _own_link, _edited_after_a_run]
+    "change",
+    [
+        _rules_edit,
+        _rules_hidden,
+        _rules_staged,
+        _rules_untracked,
+        _own_link,
+        _edited_after_a_run,
+        _rules_that_a_filter_hides,
+    ],
 )
 def test_an_agent_in_the_main_checkout_does_not_replace_an_edited_claude_md(
     repo: Path, change: Callable[[Path], None], caplog: pytest.LogCaptureFixture
@@ -1744,6 +1810,18 @@ def _moved_away(base: Path, stand_in: Callable[[Path], object]) -> Iterator[None
         away.rename(base)
 
 
+@contextlib.contextmanager
+def _not_mounted(disk: Path) -> Iterator[None]:
+    """Leave the empty directory that is at the place of a disk while it is not mounted."""
+    away = disk.rename(disk.with_name("away"))
+    disk.mkdir()
+    try:
+        yield
+    finally:
+        disk.rmdir()
+        away.rename(disk)
+
+
 OUT_OF_REACH = {
     "locked": lambda base: _locked(base),
     "cannot be entered": lambda base: _locked(base, 0o600),
@@ -1805,6 +1883,25 @@ def test_git_does_not_forget_a_worktree_that_is_only_out_of_reach(repo: Path, wh
 
     assert _git(mine, "rev-parse", "HEAD") == commit
     assert _git(mine, "show", ":local.cfg") == "only staged"
+
+
+@needs_permissions
+@pytest.mark.parametrize("why", ["locked", "disk not mounted"])
+def test_git_does_not_forget_a_worktree_elsewhere_that_may_be_out_of_reach(repo: Path, why: str) -> None:
+    """The one that was deleted is forgotten all the same, or its place could not be used again."""
+    theirs = repo.parent / "disk" / "mine"
+    _git(repo, "worktree", "add", "--detach", str(theirs))
+    _git(theirs, "commit", "--allow-empty", "-m", "on no branch")
+    commit = _git(theirs, "rev-parse", "HEAD")
+    shutil.rmtree(_worktree(repo))
+    kept = _worktree(repo, "s-2")
+
+    with _locked(theirs) if why == "locked" else _not_mounted(theirs.parent):
+        run_hygiene(repo)
+
+    assert _git(theirs, "rev-parse", "HEAD") == commit
+    assert _git(kept, "status", "--porcelain") == ""
+    assert "s-1" not in _git(repo, "worktree", "list")
 
 
 @pytest.mark.parametrize("deleted", ["s-1", "."])
@@ -3090,6 +3187,37 @@ def test_a_worktree_made_inside_ours_is_not_ours(repo: Path) -> None:
 
     assert salvage.made_by_us(ours, "s-1")
     assert not salvage.made_by_us(theirs, "mine")
+
+
+@pytest.mark.parametrize("sweep", [*SWEEPS, "command"])
+def test_an_agent_branch_of_another_session_does_not_make_a_worktree_ours(repo: Path, sweep: str) -> None:
+    theirs = _worktree_of_a_person(repo, linked=False)
+    _git(theirs, "switch", "-c", "agent/of-somebody")
+
+    {**SWEEPS, "command": _cleanup_command}[sweep](repo)
+
+    assert (theirs / "secrets.ignored").read_text(encoding="utf-8") == "only copy\n"
+
+
+@pytest.mark.parametrize("dry", [True, False])
+def test_gc_by_force_leaves_a_worktree_that_a_person_made(repo: Path, dry: bool) -> None:
+    from click.testing import CliRunner
+
+    from bernstein.cli.commands.worktrees_cmd import worktrees_group
+
+    theirs = _worktree_of_a_person(repo, linked=False)
+    ours = _worktree(repo, "s-2")
+    (ours / "own.txt").write_text("not saved\n", encoding="utf-8")
+    (row,) = (row for row in classify_worktrees(repo, measure_size=False) if row.session_id == "s-1")
+
+    args = ["gc", "--workdir", str(repo), "--yes", "--force-unsaved", *(["--dry"] if dry else [])]
+    result = CliRunner().invoke(worktrees_group, args, env={"COLUMNS": "1000"})
+
+    assert result.exit_code == 0, result.output
+    assert f"Preserving {theirs}" in result.output
+    assert ours.exists() == dry
+    assert not reap_worktree(repo, row, force_unsaved=True)
+    assert (theirs / "secrets.ignored").read_text(encoding="utf-8") == "only copy\n"
 
 
 def _start_merge(repo: Path) -> None:

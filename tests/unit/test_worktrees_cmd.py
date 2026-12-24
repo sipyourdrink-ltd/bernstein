@@ -24,6 +24,7 @@ from bernstein.cli.commands.worktrees_cmd import (
     run_gc,
     worktrees_group,
 )
+from bernstein.core.git.salvage import mark_as_ours
 from bernstein.core.security.audit import AuditLog
 from bernstein.core.worktrees.classifier import (
     GC_LOCK_RELPATH,
@@ -590,6 +591,7 @@ def _add_real_worktree(repo_root: Path, session_id: str, *, dirty: bool = False)
         ["git", "-C", str(repo_root), "worktree", "add", "-q", "--detach", str(wt)],
         check=True,
     )
+    mark_as_ours(wt)
     if dirty:
         (wt / "scratch.txt").write_text("uncommitted change")
     return wt

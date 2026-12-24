@@ -27,14 +27,15 @@ shutdown and `worktrees gc` had similar gaps.
   separate repository anywhere in it has changes, stashes or commits that are on no
   remote. A remote inside the same worktree does not count, unless it is a bare
   repository. A clean clone that a build tool made goes with the worktree, also a shallow
-  one. A bare repository with commits keeps the worktree, unless the project tracks it or
-  all of them came from a remote.
+  one. A bare repository with commits keeps the worktree, unless the project tracks every
+  file of it or all of the commits came from a remote.
 - Bernstein looks at a worktree once more right before it deletes it. What you saved
   there while the copy was made or a commit hook ran is saved as well, or the worktree
   stays. A save during the deletion itself can still be lost.
 - A worktree in which files keep changing stays, and is not copied again at every pass.
 - A worktree that stays adds its history to the graveyard once, not at every start.
-- When the graveyard cannot take the commits of an `agent/*` branch, the branch stays.
+- When the graveyard cannot take the commits of an `agent/*` branch, the branch stays. A
+  second entry for a session in the same second no longer replaces the first one.
 - When a session name is used again, its earlier `salvage/<session>` branch is kept as
   `salvage/<session>-earlier-<commit>`, and an earlier rescue ref is not overwritten.
 - When some of the work of an accepted task cannot be committed, or git does not show it,
@@ -48,8 +49,8 @@ shutdown and `worktrees gc` had similar gaps.
   progress in the main checkout. It does not merge there until you are done.
 - Returning taken tickets to the backlog no longer deletes or overwrites another ticket
   with a similar name.
-- `bernstein stop` removes a worktree under `.claude/worktrees` only when it is on an
-  `agent/*` branch.
+- `bernstein stop` removes a worktree under `.claude/worktrees` only when it is on the
+  branch `agent/<name of the directory>`.
 - Worktrees that are kept after a restart move with their git data, and one that a live
   process uses is not moved.
 - An incremental merge refuses to overwrite hidden changes and files that git does not
@@ -69,13 +70,15 @@ shutdown and `worktrees gc` had similar gaps.
   shutdown from telling the agents to save their work.
 - A process that Bernstein may not signal counts as running.
 - `bernstein cleanup` counts only the worktrees it removed and names the others.
-- Bernstein no longer lets git forget worktrees while `.sdd/worktrees`, or one worktree in
-  it, is there but cannot be reached, for example without permission or behind a link to a
-  disk that is not mounted. Staged versions and commits on no branch were lost that way.
+- Bernstein no longer lets git forget a worktree that is there but cannot be reached, for
+  example without permission or behind a link to a disk that is not mounted. Staged versions
+  and commits on no branch were lost that way. Outside the repository a missing directory
+  can be on such a disk too, so git keeps its record until you run `git worktree prune`.
 - A worktree that you made yourself below `.sdd/worktrees`, or in a directory that it
   links to, stays, with the files that `.gitignore` matches. Bernstein now marks the
-  worktrees it makes. One without a mark is removed only when it is on an `agent/*`
-  branch or has Bernstein's exclude list.
+  worktrees it makes. One without a mark is removed only when it is on the
+  `agent/*` or `salvage/*` branch with the name of its directory or has Bernstein's exclude
+  list. `worktrees gc --force-unsaved` leaves the others alone as well.
 
 Files that `.gitignore` matches are still removed together with a worktree of Bernstein. A
 difference only in line endings that `.gitattributes` normalizes does not count as a

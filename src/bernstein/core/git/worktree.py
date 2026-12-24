@@ -876,8 +876,17 @@ def _graveyard_ref_at(repo_root: Path, session_id: str, sha: str) -> str | None:
         timeout=_GRAVEYARD_GIT_TIMEOUT_S,
     )
     # A session name can begin with that of another one, so the rest has to be a time.
-    ours = _re.compile(_re.escape(f"{_GRAVEYARD_REF_PREFIX}{session_id}-") + r"\d{8}T\d{6}Z")
+    ours = _re.compile(_re.escape(f"{_GRAVEYARD_REF_PREFIX}{session_id}-") + r"\d{8}T\d{6}Z(-\d+)?")
     return max((name for name in (refs[0].splitlines() if refs else ()) if ours.fullmatch(name)), default=None)
+
+
+def _free_graveyard_ref(repo_root: Path, bundle_dir: Path, name: str) -> str:
+    """Return a ref for *name* that nothing uses yet: a session can come by here twice in a second."""
+    free, number = name, 1
+    while _resolve_ref(repo_root, f"{_GRAVEYARD_REF_PREFIX}{free}") or (bundle_dir / f"{free}.bundle").exists():
+        number += 1
+        free = f"{name}-{number}"
+    return f"{_GRAVEYARD_REF_PREFIX}{free}"
 
 
 def preserve_branch_to_graveyard(
@@ -931,8 +940,8 @@ def preserve_branch_to_graveyard(
         return None
 
     known = _graveyard_ref_at(repo_root, session_id, sha)
-    ref_name = known or f"{_GRAVEYARD_REF_PREFIX}{session_id}-{_graveyard_timestamp(now)}"
     bundle_dir = repo_root / _GRAVEYARD_DIR_REL
+    ref_name = known or _free_graveyard_ref(repo_root, bundle_dir, f"{session_id}-{_graveyard_timestamp(now)}")
     bundle_path: Path | None = bundle_dir / f"{ref_name.removeprefix(_GRAVEYARD_REF_PREFIX)}.bundle"
     if known is not None and bundle_path.is_file():
         logger.debug("Graveyard skip: %s has %s already", known, sha[:12])
@@ -941,7 +950,8 @@ def preserve_branch_to_graveyard(
     # 1. Create the graveyard ref.
     try:
         update = subprocess.run(
-            ["git", "update-ref", ref_name, sha],
+            # With an empty old value git refuses to replace a ref that someone made meanwhile.
+            ["git", "update-ref", ref_name, sha, sha if known else ""],
             cwd=repo_root,
             capture_output=True,
             text=True,

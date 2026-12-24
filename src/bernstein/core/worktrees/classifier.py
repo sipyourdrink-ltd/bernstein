@@ -36,6 +36,7 @@ from bernstein.core.git.salvage import (
     held_only_here,
     hidden_edits,
     is_registered,
+    made_by_someone_else,
     made_by_us,
     prune_worktrees,
     registered_worktrees,
@@ -684,7 +685,8 @@ def reap_worktree(
         dry_run: When ``True``, no filesystem mutation happens; the
             function returns ``True`` to mirror a real successful reap.
         force_unsaved: Delete the directory even when its work cannot be
-            saved, because the operator asked for that.
+            saved, because the operator asked for that. A checkout that
+            Bernstein did not make stays all the same.
 
     Returns:
         ``True`` when the directory was removed (or would have been in
@@ -715,8 +717,9 @@ def reap_worktree(
             return False
         return True
 
+    force = force_unsaved and not made_by_someone_else(target, worktree.session_id)
     removed = remove_worktree(repo_root, target, worktree.session_id, _delete).removed
-    if not removed and not (force_unsaved and _delete()):
+    if not removed and not (force and _delete()):
         return False
 
     # Best-effort: tell git the worktree is gone.

@@ -264,7 +264,7 @@ def made_by_us(worktree: Path, session_id: str) -> bool:
     """Return True when Bernstein made the worktree at *worktree*; False for one of a person, or when git cannot tell.
 
     The branch alone does not tell: an agent can switch to another one. The exclude list and the
-    branch stand in for the mark in worktrees that an earlier version made.
+    branch of this very session stand in for the mark in worktrees that an earlier version made.
     """
     try:
         git_dir = _git_dir(worktree)
@@ -273,7 +273,13 @@ def made_by_us(worktree: Path, session_id: str) -> bool:
     if any((git_dir / name).is_file() for name in (WORKTREE_MARK_FILENAME, LOCAL_EXCLUDES_FILENAME)):
         return True
     branch, _ = run_git_z(["rev-parse", "--abbrev-ref", "HEAD"], worktree, timeout=10)
-    return bool(branch) and _is_branch_of(session_id, branch[0].removesuffix("\n"))
+    names = {f"{prefix}{session_id}" for prefix in (_AGENT_BRANCH_PREFIX, _SALVAGE_BRANCH_PREFIX)}
+    return bool(branch) and branch[0].removesuffix("\n") in names
+
+
+def made_by_someone_else(path: Path, session_id: str) -> bool:
+    """Return True when *path* is a checkout that Bernstein did not make; False when it is no checkout at all."""
+    return _is_own_checkout(path) and not made_by_us(path, session_id)
 
 
 def _top_level(path: Path) -> Path | None:
@@ -305,34 +311,39 @@ def _is_same_file(one: Path, other: Path) -> bool:
 
 
 def prune_worktrees(repo_root: Path) -> None:
-    """Let git forget the worktrees whose directory is gone, unless one is only out of reach.
+    """Let git forget the worktrees whose directory is gone, but none that may only be out of reach.
 
     Git takes a worktree it cannot look at for a deleted one. It then drops the index and
     HEAD, and with them what is only staged and commits that no branch has.
     """
-    place = _out_of_reach(repo_root / ".sdd" / "worktrees")
-    if place is not None:
-        logger.warning("Not pruning the worktrees of %s: %s cannot be reached", repo_root, place)
+    registered = _registered_places(repo_root)
+    if registered is None:
         return
-    try:
-        run_git(["worktree", "prune"], repo_root, timeout=30, check=True)
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.debug("git worktree prune failed in %s: %s", repo_root, exc)
+    base = repo_root / ".sdd" / "worktrees"
+    ours = [repo_root.resolve(), *([base.resolve()] if _can_enter(base) else [])]
+    unsure = [place for place in registered if _may_be_out_of_reach(place, ours)]
+    commands = [["worktree", "prune"]]
+    if unsure:
+        _report_once(f"Git keeps its record of worktrees that may only be out of reach: {', '.join(map(str, unsure))}")
+        # Without --force: should the directory be back by now, git looks for changes in it.
+        gone = [place for place in registered if place not in unsure and not os.path.lexists(place)]
+        commands = [["worktree", "remove", str(place)] for place in gone]
+    for command in commands:
+        try:
+            run_git(command, repo_root, timeout=30, check=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("git %s failed in %s: %s", " ".join(command), repo_root, exc)
 
 
-def _out_of_reach(base: Path) -> Path | None:
-    """Return *base*, the directory around it or a worktree in it, if it is there but cannot be entered."""
-    for place in (base.parent, base):
-        if not os.path.lexists(place):
-            return None
-        if not _can_enter(place):
-            return place
-    try:
-        with os.scandir(base) as entries:
-            places = [Path(entry.path) for entry in entries if entry.is_symlink() or entry.is_dir()]
-    except OSError:
-        return base
-    return next((place for place in places if not _can_enter(place)), None)
+def _may_be_out_of_reach(place: Path, ours: Iterable[Path]) -> bool:
+    """Return True unless *place* can be entered, or is certainly gone.
+
+    Outside of *ours* a directory that is not there can be on a disk that is not mounted.
+    """
+    nearest = next((part for part in (place, *place.parents) if os.path.lexists(part)), None)
+    if nearest is None or not _can_enter(nearest):
+        return True
+    return nearest != place and not any(place.is_relative_to(directory) for directory in ours)
 
 
 def _can_enter(directory: Path) -> bool:
@@ -400,16 +411,20 @@ def _bare_repository_with_commits(repository: Path, checkout: Path) -> bool:
     """Return True when the bare *repository* in *checkout* may have commits of its own.
 
     A project can also track a bare repository, as a fixture for its tests. Git
-    shows a change to that one like a change to any other file.
+    shows a change to that one like a change to any other file, but an ignore rule
+    can hide the new files of a push.
     """
-    tracked, stderr = run_git_z(
-        ["--literal-pathspecs", "ls-files", "-z", "--", f"{repository.name}/HEAD"],
-        repository.parent,
-        timeout=_SALVAGE_TIMEOUT_S,
+    tracked, untracked = (
+        run_git_z(
+            ["--literal-pathspecs", "ls-files", *others, "-z", "--", name],
+            repository.parent,
+            timeout=_SALVAGE_TIMEOUT_S,
+        )[0]
+        for others, name in (((), f"{repository.name}/HEAD"), (("--others",), repository.name))
     )
-    if tracked is None:
-        raise OSError(f"git could not tell whether {repository} is tracked: {stderr}")
-    if tracked:
+    if tracked is None or untracked is None:
+        raise OSError(f"git could not tell whether {repository} is tracked")
+    if tracked and not untracked:
         return False
     options = (f"--git-dir={repository}", f"--work-tree={checkout}")
     cloned = _commits_of_the_clone(repository, checkout)
@@ -1085,6 +1100,12 @@ def registered_worktrees(repo_root: Path) -> set[Path] | None:
 
     ``None`` when git could not answer, which is not the same as "none".
     """
+    places = _registered_places(repo_root)
+    return None if places is None else {place.resolve() for place in places}
+
+
+def _registered_places(repo_root: Path) -> list[Path] | None:
+    """Return the paths of :func:`registered_worktrees` as git has them, also when a link in them leads nowhere now."""
     # A path may contain a newline, so ask for NUL-ended records.
     records, stderr = run_git_z(["worktree", "list", "--porcelain", "-z"], repo_root, timeout=10)
     if records is None:
@@ -1095,7 +1116,7 @@ def registered_worktrees(repo_root: Path) -> set[Path] | None:
         logger.warning("git could not list the worktrees of %s: %s", repo_root, stderr)
         return None
     # Git prints real paths with forward slashes, whatever link leads to the checkout.
-    return {Path(line.removeprefix("worktree ")).resolve() for line in records if line.startswith("worktree ")}
+    return [Path(line.removeprefix("worktree ")) for line in records if line.startswith("worktree ")]
 
 
 def worktree_directories(base: Path) -> list[Path]:

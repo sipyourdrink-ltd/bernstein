@@ -25,6 +25,7 @@ import click
 from rich.console import Console
 from rich.table import Table
 
+from bernstein.core.git.salvage import made_by_someone_else
 from bernstein.core.process_utils import is_process_alive
 from bernstein.core.worktrees.classifier import (
     GC_LOCK_RELPATH,
@@ -358,7 +359,8 @@ def list_cmd(workdir: Path, as_json: bool, no_size: bool) -> None:
     help=(
         "Also reap worktrees that hold UNSAVED work (a dirty working tree or "
         "commits not merged into the integration branch). Dangerous: this "
-        "destroys the only copy of that work. Requires an extra confirmation."
+        "destroys the only copy of that work. Requires an extra confirmation. "
+        "Worktrees that Bernstein did not make stay."
     ),
 )
 def gc_cmd(workdir: Path, yes: bool, apply_changes: bool, dry: bool, force_unsaved: bool) -> None:
@@ -377,7 +379,8 @@ def gc_cmd(workdir: Path, yes: bool, apply_changes: bool, dry: bool, force_unsav
 
     Worktrees that still hold unsaved work (uncommitted changes or unmerged
     commits) are preserved and reported as safety-skips unless
-    ``--force-unsaved`` is passed. The safety decision - reap or skip - is
+    ``--force-unsaved`` is passed. Worktrees that Bernstein did not make are
+    preserved in any case. The safety decision - reap or skip - is
     recorded in the HMAC-chained audit log during apply, so a skip is never
     silent.
     """
@@ -391,9 +394,11 @@ def gc_cmd(workdir: Path, yes: bool, apply_changes: bool, dry: bool, force_unsav
     # Terminal-state worktrees the classifier vetoed because they hold
     # unsaved work. These never enter ``reapable`` (``is_reapable`` is False).
     unsaved = [r for r in rows if r.has_unsaved_work and r.state is not WorktreeState.ACTIVE]
+    theirs = [r for r in unsaved if made_by_someone_else(r.path, r.session_id)]
+    unsaved = [r for r in unsaved if r not in theirs]
 
     console = Console()
-    if not reapable and not unsaved:
+    if not reapable and not unsaved and not theirs:
         console.print("[green]No reapable worktrees - nothing to do.[/green]")
         return
 
@@ -403,6 +408,8 @@ def gc_cmd(workdir: Path, yes: bool, apply_changes: bool, dry: bool, force_unsav
 
     if reapable:
         console.print(render_worktrees_table(reapable))
+    for row in theirs:
+        console.print(f"[yellow]Preserving[/yellow] {row.path} - Bernstein did not make it")
     if unsaved and not force_unsaved:
         _report_safety_skips(console, unsaved)
     if unsaved and force_unsaved:
@@ -421,7 +428,7 @@ def gc_cmd(workdir: Path, yes: bool, apply_changes: bool, dry: bool, force_unsav
         # Everything reapable was actually an unsaved worktree we are
         # preserving; record the skips for audit and stop.
         try:
-            run_gc(repo_root, [], dry_run=dry_run, skipped=unsaved)
+            run_gc(repo_root, [], dry_run=dry_run, skipped=[*unsaved, *theirs])
         except GcLockError as exc:
             console.print(f"[red]{exc}[/red]")
             raise SystemExit(2) from exc
@@ -448,7 +455,7 @@ def gc_cmd(workdir: Path, yes: bool, apply_changes: bool, dry: bool, force_unsav
             targets,
             dry_run=dry_run,
             force_unsaved=force_unsaved,
-            skipped=[] if force_unsaved else unsaved,
+            skipped=theirs if force_unsaved else [*unsaved, *theirs],
             on_progress=lambda row, removed: _print_reap_progress(console, row, removed, dry_run=dry_run),
         )
     except GcLockError as exc:

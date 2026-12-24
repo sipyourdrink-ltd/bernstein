@@ -259,6 +259,17 @@ def _holds_the_only_copy(path: Path, workdir: Path) -> bool:
         result = subprocess.run(
             command, cwd=checkout, input=content, capture_output=True, timeout=_GIT_COMMAND_TIMEOUT_S, check=True
         )
+        if not path.is_symlink():
+            # A clean filter can turn somebody's own text into the committed one, and no checkout brings it back.
+            restored = subprocess.run(
+                ["git", "cat-file", "--filters", f"--path={path.name}", blob],
+                cwd=checkout,
+                capture_output=True,
+                timeout=_GIT_COMMAND_TIMEOUT_S,
+                check=True,
+            ).stdout
+            if restored.replace(b"\r\n", b"\n") != content.replace(b"\r\n", b"\n"):
+                return True
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         logger.debug("Cannot compare %s with the committed version: %s", path, exc)
         return True
