@@ -461,8 +461,9 @@ class ACPApprovalGateBridge:
                         raise
 
         try:
-            with contextlib.suppress(KeyError, ApprovalNonceExpired):
-                await settle_within_limit(record, name=f"acp-resolve-{pending.id}")
+            await settle_within_limit(record, name=f"acp-resolve-{pending.id}")
+        except (KeyError, ApprovalNonceExpired) as exc:  # no longer pending, already decided or expired
+            logger.warning("ACP permission: the decision on %s was not recorded: %s", pending.id, exc)
         except QueueLockTimeout:
             logger.warning("ACP permission: the decision on %s was not recorded: the queue is locked", pending.id)
         except TimeoutError:
