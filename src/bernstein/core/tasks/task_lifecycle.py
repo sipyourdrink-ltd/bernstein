@@ -1729,6 +1729,9 @@ def retry_or_fail_task(
             # auto-computation in compute_max_turns().
             "max_turns": task.max_turns,
         }
+        # A dropped artifact contract silently becomes code_diff.
+        if is_artifact_mode(task):
+            task_body["artifact_spec"] = task.artifact_spec.to_dict()
         logger.info(
             "retry_or_fail_task: carrying max_turns=%r forward from task %s to retry %d",
             task.max_turns,

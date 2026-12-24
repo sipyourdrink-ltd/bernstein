@@ -139,14 +139,24 @@ def _git(worktree: Path, *args: str) -> tuple[int, str]:
     return done.returncode, done.stdout.strip()
 
 
-def note_worktree_change(spawner: Any, session: AgentSession) -> None:
-    """Keep on *session* whether its worktree changed; to be called before a merge or a cleanup.
+def note_worktree(session: AgentSession, worktree: Path | None) -> None:
+    """Keep on *session* whether *worktree* changed, as git sees it now.
 
-    The first answer stands, because a merge changes it. An agent that ran on
-    another machine is not judged by its local worktree.
+    A change that was seen stands, because a merge hides it. "No change" does
+    not: an agent with several tasks can still commit after one of them was
+    looked at, so it is read again as long as the worktree exists. After the
+    worktree is gone the last reading stands. An agent that ran on another
+    machine is not judged by its local worktree.
     """
-    if session.worktree_changed is None and session.runtime_backend == "local":
-        session.worktree_changed = worktree_changed(spawner.get_worktree_path(session.id))
+    if session.worktree_changed is True or session.runtime_backend != "local":
+        return
+    if worktree is not None and worktree.is_dir():
+        session.worktree_changed = worktree_changed(worktree)
+
+
+def note_worktree_change(spawner: Any, session: AgentSession) -> None:
+    """Call :func:`note_worktree` for the worktree *spawner* holds for *session*."""
+    note_worktree(session, spawner.get_worktree_path(session.id))
 
 
 def agent_of(orch: Any, task_id: str) -> AgentSession | None:
@@ -164,7 +174,10 @@ def agent_of(orch: Any, task_id: str) -> AgentSession | None:
 
 def changed_nothing(orch: Any, task: Task, session: AgentSession | None) -> bool:
     """Return whether *task* had to change files and git is sure that *session* did not."""
-    if session is None or session.worktree_changed is not False:
+    if session is None:
+        return False
+    note_worktree_change(orch._spawner, session)
+    if session.worktree_changed is not False:
         return False
     return must_change_files(task, getattr(orch, "_latest_tasks_by_id", {}).values())
 

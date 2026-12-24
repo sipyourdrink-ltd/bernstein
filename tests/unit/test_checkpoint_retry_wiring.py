@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
+from bernstein.core.tasks.artifacts import ArtifactSpec
 from bernstein.core.tasks.checkpoint_retry import (
     record_task_checkpoint,
     workspace_hash,
@@ -64,6 +65,7 @@ class _Task:
         self.metadata: dict[str, Any] = {}
         self.retry_count = 0
         self.max_retries = 3
+        self.artifact_spec = ArtifactSpec()
         self.retry_delay_s = 0.0
         self.terminal_reason = None
         self.deadline = None

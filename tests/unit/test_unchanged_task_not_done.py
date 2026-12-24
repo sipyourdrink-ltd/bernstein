@@ -14,6 +14,7 @@ import io
 import json
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -28,8 +29,11 @@ from rich.console import Console
 
 from bernstein.cli.status import render_status, render_status_plain
 from bernstein.core.agents import agent_lifecycle
+from bernstein.core.agents.spawner_merge import merge_and_cleanup_worktree
 from bernstein.core.routes.status_dashboard import _status_task_items
 from bernstein.core.tasks import task_lifecycle
+from bernstein.core.tasks.artifacts import ArtifactKind, ArtifactSpec
+from bernstein.core.tasks.unchanged_work import changed_nothing
 
 SESSION_ID = "A-1"
 NO_CHANGES = "without changing anything"
@@ -84,22 +88,45 @@ class _Spawner:
         self.checkout = checkout
         self.paths = {SESSION_ID: worktree} if worktree is not None else {}
         self.merged: list[str] = []
+        self.before_merge: Callable[[], None] = lambda: None
+        self.during_merge: Callable[[], None] = lambda: None
 
     def get_worktree_path(self, session_id: str) -> Path | None:
         return self.paths.get(session_id)
 
-    def reap_completed_agent(self, session: AgentSession, *, skip_merge: bool = False, **_: Any) -> Any:
-        if skip_merge or session.id not in self.paths:
-            return None
-        _git(self.checkout, "merge", "--no-ff", "--no-edit", f"agent/{session.id}")
-        self.merged.append(session.id)
+    def review_protected_change(self, session: AgentSession, **_: Any) -> None:
+        """Nothing protected is touched; the agent may still be at work meanwhile."""
+        self.before_merge()
+
+    def reap_completed_agent(
+        self, session: AgentSession, *, skip_merge: bool = False, defer_cleanup: bool = False
+    ) -> Any:
+        return merge_and_cleanup_worktree(
+            session,
+            skip_merge,
+            defer_cleanup=defer_cleanup,
+            worktree_paths=self.paths,
+            worktree_roots={},
+            worktree_managers={self.checkout.resolve(): SimpleNamespace(cleanup=self.cleanup_worktree)},
+            merge_locks={},
+            warm_pool_entries={},
+            warm_pool=None,
+            workdir=self.checkout,
+            merge_worktree_branch_fn=self._merge,
+        )
+
+    def _merge(self, session_id: str, *_: Any, **__: Any) -> Any:
+        self.during_merge()
+        _git(self.checkout, "merge", "--no-ff", "--no-edit", f"agent/{session_id}")
+        self.merged.append(session_id)
         return SimpleNamespace(
             success=True, conflicting_files=[], merge_commit=_git(self.checkout, "rev-parse", "HEAD")
         )
 
     def cleanup_worktree(self, session_id: str) -> None:
-        path = self.paths.pop(session_id, None)
-        if path is not None and (path / ".git").is_file():
+        self.paths.pop(session_id, None)
+        path = self.checkout / ".sdd" / "worktrees" / session_id
+        if (path / ".git").is_file():
             _git(self.checkout, "worktree", "remove", "--force", str(path))
 
 
@@ -193,6 +220,7 @@ def _no_global_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
     collector.task_metrics = {}
     collector.agent_metrics = {}
     monkeypatch.setattr(task_lifecycle, "get_collector", lambda *_, **__: collector)
+    monkeypatch.setenv("BERNSTEIN_ALLOW_MERGE_TO_DEFAULT_BRANCH", "1")
 
 
 def _process(orch: Any, *tasks: Task) -> TickResult:
@@ -288,6 +316,72 @@ def test_two_tasks_of_one_agent_share_its_change(checkout: Path, worktree: Path,
     result = _process(_orch(checkout, _session("T-1", "T-2"), worktree, _TaskServer(*tasks)), *tasks)
 
     assert result.verified == ["T-1", "T-2"]
+
+
+@pytest.mark.parametrize("when", ["before_merge", "during_merge", None])
+def test_the_second_task_is_judged_on_what_was_merged(
+    checkout: Path, worktree: Path, make_task: Any, when: str | None
+) -> None:
+    """The first task needs no diff. The agent may commit the second one before the merge that follows it.
+
+    ``during_merge`` is an agent that outlived its reap: the reading taken before
+    the merge is already past.
+    """
+    first = make_task(id="T-1", task_type=TaskType.RESEARCH, status=TaskStatus.DONE)
+    second = make_task(id="T-2", status=TaskStatus.DONE)
+    server = _TaskServer(first, second)
+    orch = _orch(checkout, _session("T-1", "T-2"), worktree, server)
+    if when:
+        setattr(orch._spawner, when, lambda: _commit(worktree, "second.py"))
+
+    assert _process(orch, first).verified == ["T-1"]
+    assert orch._spawner.merged == [SESSION_ID]
+    assert not worktree.exists()
+    orch._spawner.before_merge = lambda: None
+
+    result = _process(orch, second)
+
+    assert (checkout / "second.py").exists() is bool(when)
+    assert result.verified == (["T-2"] if when else [])
+    assert bool(server.posted("/tasks/T-2/fail")) is not bool(when)
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_an_earlier_no_change_answer_is_read_again(
+    checkout: Path, worktree: Path, make_task: Any, merged: bool
+) -> None:
+    """A commit made since counts; one that is merged already leaves nothing git can tell."""
+    session = _session("T-1")
+    orch = _orch(checkout, session, worktree, _TaskServer())
+    task = make_task(id="T-1", status=TaskStatus.DONE)
+    assert changed_nothing(orch, task, session)
+
+    _commit(worktree, "late.py")
+    if merged:
+        _git(checkout, "merge", "--no-ff", "--no-edit", f"agent/{SESSION_ID}")
+
+    assert not changed_nothing(orch, task, session)
+    assert session.worktree_changed is (None if merged else True)
+
+
+def test_a_retried_artifact_task_keeps_its_contract(checkout: Path, worktree: Path, make_task: Any) -> None:
+    task = make_task(id="T-1", status=TaskStatus.DONE)
+    task.artifact_spec = ArtifactSpec(kind=ArtifactKind.REPORT)
+    server = _TaskServer(task)
+    orch = _orch(checkout, _session("T-1"), worktree, server)
+
+    task_lifecycle.retry_or_fail_task(
+        "T-1",
+        "agent died",
+        client=orch._client,
+        server_url="http://server",
+        max_task_retries=2,
+        retried_task_ids=set(),
+        tasks_snapshot={"done": [task]},
+    )
+
+    [retry] = server.posted("/tasks")
+    assert retry["artifact_spec"] == task.artifact_spec.to_dict()
 
 
 # --- tasks that may end without a diff ------------------------------------

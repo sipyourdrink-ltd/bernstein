@@ -1293,7 +1293,7 @@ class AgentSession:
 
     # Whether git saw a change in this agent's worktree, read before the merge
     # and the cleanup take the evidence away (#8472). None: not read, or git
-    # could not tell. Set by ``tasks.unchanged_work.note_worktree_change``.
+    # could not tell. Set by ``tasks.unchanged_work.note_worktree``.
     worktree_changed: bool | None = None
 
     # Spawn-time prompt budget measurement (#4377). Stamped before the

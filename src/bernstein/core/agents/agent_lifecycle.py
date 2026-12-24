@@ -2358,7 +2358,6 @@ def _handle_orphan_no_signals(
     clean_exit = session.exit_code == 0
     # Outweighs both counts above: the files are read from the agent's own log,
     # and commits can cancel each other out (#8472).
-    note_worktree_change(orch._spawner, session)
     no_change = changed_nothing(orch, task, session)
 
     if files_changed > 0 and not no_change:
