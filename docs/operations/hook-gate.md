@@ -117,10 +117,34 @@ any of them releases the same pending.
 The waiting hook, the command line and the server are separate processes, so
 the hook re-reads the resolution file four times a second. The first published
 decision stands: a later resolver, the timeout and the sweeper neither replace
-it nor add a second audit record. The hook accepts only a complete record of
-the same call with a named principal. It treats any other content as no
-decision, and the call is denied when the wait ends. The file is not signed,
-so whoever can write to `.sdd/runtime/approvals` can decide a pending call.
+it nor add a second audit record.
+
+Each resolution file is signed, because agents can write to
+`.sdd/runtime/approvals`. The key is derived from the audit master key, which
+is stored outside the project. The signature covers the decision, the
+principal, the time, the tool name, the arguments and the request it answers.
+
+A file that is unsigned, altered or made for another request is never an
+approval. As in the task approval gates, it counts as a rejection:
+
+- A waiting call is refused at once. The refusal is recorded under
+  `system:approval-queue/unverified-file` with the source `unverified-file`,
+  not under the name in the file.
+- A surface that already lists the request can still decide it. Whichever
+  signed decision is published first stands.
+- The refused file is kept as `<approval-id>.resolved.json.unverified`.
+
+Files written before resolutions were signed also load as rejections. They are
+left unchanged and never reopen a request.
+
+A process running as the same OS user can read the audit key, so it can sign a
+decision deliberately. The signature stops writes that only create, edit or
+copy a file.
+
+The hook runs in the agent's environment, which does not inherit
+`BERNSTEIN_AUDIT_KEY_PATH` or `XDG_STATE_HOME`. If you use either to move the
+audit key, the hook does not find the key that signed the decision and refuses
+the call.
 
 ### Who resolved it
 

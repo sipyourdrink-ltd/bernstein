@@ -1,8 +1,10 @@
 ## Tool-call approvals from another process reach the waiting call
 
-A tool call waiting for approval did not see a decision made by another
-process, such as `bernstein approve-tool`. It was refused when the wait ended,
-and the timeout replaced the operator's decision and added a contradictory
-audit record. The waiting call now picks up such a decision, and the first
-published decision stands. A resolution file that is damaged or describes a
-different call is never treated as an approval.
+A tool call waiting for approval now picks up a decision made by another
+process, such as `bernstein approve --tool`. The first published decision
+stands, and a later timeout neither replaces it nor adds an audit record.
+
+Resolution files are signed with a key derived from the audit key. A file that
+is unsigned, altered or made for another request is refused, and the refusal is
+not recorded as a person's decision. Files written by earlier versions are
+unsigned, so they load as rejections.
