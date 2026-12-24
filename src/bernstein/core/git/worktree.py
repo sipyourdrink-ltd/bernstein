@@ -909,8 +909,9 @@ def preserve_branch_to_graveyard(
     A worktree that has to stay comes by here on every start. When the
     graveyard already has the same commit of the session, nothing is added.
 
-    On any failure the function logs a warning and returns ``None`` - the
-    caller must not treat graveyard preservation as a hard prerequisite.
+    On any failure the function logs a warning and returns ``None``. The ref can
+    be there even so, when only the bundle failed. Before a caller deletes the
+    branch, it has to check with :func:`_graveyard_ref_at`.
 
     Args:
         repo_root: Repository root directory.
@@ -1462,7 +1463,10 @@ class WorktreeManager:
         #     commits reachable from no other branch, rescue them to
         #     ``refs/graveyard/<sid>-<ts>`` + a bundle. Gated on the same flag
         #     as the uncommitted salvage; a merged branch (the success path)
-        #     reports zero orphan commits and is deleted as before.
+        #     reports zero orphan commits and is deleted as before. When the
+        #     rescue fails, the branch is the only name those commits have, so
+        #     it stays.
+        keep_branch = False
         if self._salvage_on_cleanup:
             try:
                 orphan = _count_orphan_commits(self.repo_root, branch_name)
@@ -1473,7 +1477,10 @@ class WorktreeManager:
                         orphan if orphan > 0 else "an unknown number of",
                     )
                     preserve_branch_to_graveyard(self.repo_root, session_id, branch=branch_name)
+                    tip = _resolve_ref(self.repo_root, f"refs/heads/{branch_name}")
+                    keep_branch = tip is None or _graveyard_ref_at(self.repo_root, session_id, tip) is None
             except Exception as exc:  # defensive - never let preservation block cleanup
+                keep_branch = True
                 logger.warning(
                     "Committed-work graveyard preservation crashed for %s (continuing cleanup): %s",
                     session_id,
@@ -1485,13 +1492,16 @@ class WorktreeManager:
         #    branch no longer exists; branch_delete will report "not found"
         #    which we already swallow below.
         try:
-            result = branch_delete(self.repo_root, branch_name)
-            if not result.ok and "not found" not in result.stderr:
-                logger.warning(
-                    "git branch -D failed for %s: %s",
-                    branch_name,
-                    result.stderr.strip(),
-                )
+            if keep_branch:
+                logger.warning("Keeping branch %s: its commits could not be saved elsewhere", branch_name)
+            else:
+                result = branch_delete(self.repo_root, branch_name)
+                if not result.ok and "not found" not in result.stderr:
+                    logger.warning(
+                        "git branch -D failed for %s: %s",
+                        branch_name,
+                        result.stderr.strip(),
+                    )
         except Exception as exc:
             logger.warning("Failed to delete branch %s: %s", branch_name, exc)
 

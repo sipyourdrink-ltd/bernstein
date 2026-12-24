@@ -109,6 +109,8 @@ def test_force_unmerged_true_deletes_unmerged_branch(tmp_path: Path) -> None:
             GitResult(0, "agent/unmerged\n", ""),
             # ancestry probe -> not merged
             GitResult(1, "", ""),
+            # no rescue ref of that name yet
+            GitResult(1, "", ""),
             # rescue ref update
             GitResult(0, "", ""),
             # forced delete
@@ -119,9 +121,10 @@ def test_force_unmerged_true_deletes_unmerged_branch(tmp_path: Path) -> None:
 
     assert deleted == 1
     assert skipped == 0
-    assert mock_run_git.call_args_list[2].args[0][0] == "update-ref"
-    assert mock_run_git.call_args_list[2].args[0][1].startswith("refs/rescue/")
-    assert mock_run_git.call_args_list[3].args[0] == ["branch", "-D", "agent/unmerged"]
+    assert mock_run_git.call_args_list[2].args[0][0] == "rev-parse"
+    assert mock_run_git.call_args_list[3].args[0][0] == "update-ref"
+    assert mock_run_git.call_args_list[3].args[0][1].startswith("refs/rescue/")
+    assert mock_run_git.call_args_list[4].args[0] == ["branch", "-D", "agent/unmerged"]
 
 
 def test_failed_rescue_ref_refuses_to_delete_unmerged_branch(tmp_path: Path) -> None:
@@ -132,6 +135,8 @@ def test_failed_rescue_ref_refuses_to_delete_unmerged_branch(tmp_path: Path) -> 
             GitResult(0, "agent/unmerged\n", ""),
             # ancestry probe -> not merged
             GitResult(1, "", ""),
+            # no rescue ref of that name yet
+            GitResult(1, "", ""),
             # rescue ref update FAILS (e.g. namespace collision or disk full)
             GitResult(1, "", "fatal: cannot lock ref"),
         ],
@@ -140,9 +145,9 @@ def test_failed_rescue_ref_refuses_to_delete_unmerged_branch(tmp_path: Path) -> 
 
     assert deleted == 0
     assert skipped == 1
-    # Exactly 3 git calls: list, ancestry, failed update-ref (never executes branch -D)
-    assert len(mock_run_git.call_args_list) == 3
-    assert mock_run_git.call_args_list[2].args[0][0] == "update-ref"
+    # Exactly 4 git calls: list, ancestry, ref lookup, failed update-ref (never executes branch -D)
+    assert len(mock_run_git.call_args_list) == 4
+    assert mock_run_git.call_args_list[3].args[0][0] == "update-ref"
 
 
 def test_delete_mix_of_branches(tmp_path: Path) -> None:

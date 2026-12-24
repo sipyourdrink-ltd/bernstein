@@ -321,6 +321,12 @@ def safe_force_delete_branch(
     if not merged:
         eff_run_id = run_id or _resolve_run_id(workdir)
         rescue_ref = f"refs/rescue/{eff_run_id}/{branch}"
+        # A session name can come back within a run, and then the ref has the work of the earlier one.
+        if (
+            run_git(["rev-parse", "--verify", "--quiet", rescue_ref], workdir, timeout=10).ok
+            and not run_git(["merge-base", "--is-ancestor", rescue_ref, branch], workdir, timeout=10).ok
+        ):
+            rescue_ref = f"{rescue_ref}-{time.time_ns()}"
         update_res = run_git(["update-ref", rescue_ref, branch], workdir, timeout=10)
         if not update_res.ok:
             logger.warning(

@@ -177,8 +177,10 @@ def test_salvage_logs_each_branch_step(
     should_push = options.get("push", True)
     assert [cmd[0] for cmd in commands[:4]] == ["diff", "diff", "rev-parse", "add"]
     assert "commit" in commands[4]
-    assert commands[5] == ["branch", "-M", branch]
-    assert commands[6:] == ([["push", "--set-upstream", "origin", branch]] if should_push else [])
+    # Is there an earlier salvage under that name? Not here.
+    assert commands[5] == ["for-each-ref", "--format=%(objectname) %(refname)", f"refs/heads/{branch}"]
+    assert commands[6] == ["branch", "-M", branch]
+    assert commands[7:] == ([["push", "--set-upstream", "origin", branch]] if should_push else [])
     assert result.salvaged is True
     assert result.branch == branch
     assert result.branch_pushed is (should_push and push_result.ok)

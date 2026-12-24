@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import subprocess
 from typing import TYPE_CHECKING, Literal
@@ -166,6 +167,10 @@ def write_claude_md(
 ) -> Path:
     """Write a task-specific CLAUDE.md to the worktree root.
 
+    An agent can also run in the project's own checkout. When the file there
+    holds something that is not committed, it stays as it is, and the agent
+    goes without its own version: the prompt carries the tasks as well.
+
     Args:
         worktree_path: Root of the agent's git worktree.
         tasks: Tasks assigned to this agent.
@@ -188,6 +193,13 @@ def write_claude_md(
     )
 
     claude_md_path = worktree_path / "CLAUDE.md"
+    if _holds_the_only_copy(claude_md_path, workdir):
+        logger.warning(
+            "Not writing the agent's CLAUDE.md for %s: %s has changes that are not committed",
+            session_id,
+            claude_md_path,
+        )
+        return claude_md_path
     try:
         # A repo may track CLAUDE.md as a symlink to its real instruction file
         # (``CLAUDE.md -> AGENTS.md``). Writing through the link would truncate
@@ -212,6 +224,45 @@ def write_claude_md(
     _mark_claude_md_skip_worktree(worktree_path)
 
     return claude_md_path
+
+
+def _holds_the_only_copy(path: Path, workdir: Path) -> bool:
+    """Tell whether the ``CLAUDE.md`` at *path* may hold something that is neither committed nor ours.
+
+    The file is compared with the commit itself, because ``git status`` does not
+    show a change to a file with the skip-worktree or assume-unchanged bit.
+    """
+    if not os.path.lexists(path) or claude_md_origin(path) == "generated":
+        return False
+    checkout = path.parent
+    try:
+        original = workdir / path.name
+        # ``worktree_setup.copy_files`` can have put a copy of the project's own file here.
+        if (
+            path.is_file()
+            and original.is_file()
+            and not path.samefile(original)
+            and path.read_bytes() == original.read_bytes()
+        ):
+            return False
+        committed, _ = run_git_z(["ls-tree", "-z", "HEAD", "--", path.name], checkout, timeout=_GIT_COMMAND_TIMEOUT_S)
+        if not committed:
+            return True
+        mode, _, blob = committed[0].split("\t", 1)[0].split()
+        if path.is_symlink() != (mode == "120000"):
+            return True
+        if path.is_symlink():
+            # Git stores where the link leads. ``hash-object`` would follow it.
+            command, content = ["git", "hash-object", "--stdin"], os.fsencode(os.readlink(path))
+        else:
+            command, content = ["git", "hash-object", "--stdin", f"--path={path.name}"], path.read_bytes()
+        result = subprocess.run(
+            command, cwd=checkout, input=content, capture_output=True, timeout=_GIT_COMMAND_TIMEOUT_S, check=True
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        logger.debug("Cannot compare %s with the committed version: %s", path, exc)
+        return True
+    return result.stdout.decode().strip() != blob
 
 
 def _seal(content: str) -> str:

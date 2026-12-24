@@ -379,9 +379,13 @@ def _repository_with_unsaved_work(checkout: Path) -> str | None:
     every directory. Raises when one cannot be read.
     """
     for root, dirs, files in os.walk(checkout, onerror=_raise):
+        place = Path(root)
+        if place != checkout and "HEAD" in files and "objects" in dirs and "refs" in dirs:
+            if _bare_repository_with_commits(place, checkout):
+                return place.relative_to(checkout).as_posix()
+            dirs.remove("objects")
         if ".git" not in dirs and ".git" not in files:
             continue
-        place = Path(root)
         if place != checkout and _may_hold_unsaved_work(place, checkout):
             return place.relative_to(checkout).as_posix()
         module = _submodule_not_set_up(place) or _submodule_history_with_commits(place)
@@ -390,6 +394,51 @@ def _repository_with_unsaved_work(checkout: Path) -> str | None:
         if ".git" in dirs:
             dirs.remove(".git")
     return None
+
+
+def _bare_repository_with_commits(repository: Path, checkout: Path) -> bool:
+    """Return True when the bare *repository* in *checkout* may have commits of its own.
+
+    A project can also track a bare repository, as a fixture for its tests. Git
+    shows a change to that one like a change to any other file.
+    """
+    tracked, stderr = run_git_z(
+        ["--literal-pathspecs", "ls-files", "-z", "--", f"{repository.name}/HEAD"],
+        repository.parent,
+        timeout=_SALVAGE_TIMEOUT_S,
+    )
+    if tracked is None:
+        raise OSError(f"git could not tell whether {repository} is tracked: {stderr}")
+    if tracked:
+        return False
+    options = (f"--git-dir={repository}", f"--work-tree={checkout}")
+    cloned = _commits_of_the_clone(repository, checkout)
+    return _has_commits_of_its_own(checkout, "HEAD", "--all", inside=checkout, options=options, known=cloned)
+
+
+def _commits_of_the_clone(repository: Path, checkout: Path) -> list[str]:
+    """Return the commits that a bare *repository* got from a remote that stays, when it was cloned.
+
+    A bare clone has no remote-tracking branches. Its branches look the same as
+    those that someone pushed to it. But a clone writes all of them to
+    ``packed-refs`` and then writes ``HEAD``. A push writes a file for each, and
+    whatever packs those later leaves a ``packed-refs`` that is newer. A fetch
+    can write ``HEAD`` again. After one, only ``FETCH_HEAD`` counts.
+    """
+    remotes, _ = run_git_z([f"--git-dir={repository}", "remote", "-v"], checkout, timeout=_SALVAGE_TIMEOUT_S)
+    sources = [
+        line.partition("\t")[2].removesuffix(" (fetch)")
+        for line in "".join(remotes or []).split("\n")
+        if line.endswith(" (fetch)")
+    ]
+    if not sources or not all(_exists_outside(source, repository, checkout) for source in sources):
+        return []
+    packed = repository / "packed-refs"
+    if (repository / "FETCH_HEAD").exists() or not packed.exists():
+        return []
+    if packed.stat().st_mtime_ns > (repository / "HEAD").stat().st_mtime_ns:
+        return []
+    return [line.partition(" ")[0] for line in packed.read_text("utf-8", "surrogateescape").splitlines()]
 
 
 def _submodule_not_set_up(checkout: Path) -> str | None:
@@ -443,7 +492,9 @@ def _may_hold_unsaved_work(repository: Path, checkout: Path) -> bool:
     return _unfinished(repository) is not None
 
 
-def _has_commits_of_its_own(repository: Path, *revisions: str, inside: Path, options: tuple[str, ...] = ()) -> bool:
+def _has_commits_of_its_own(
+    repository: Path, *revisions: str, inside: Path, options: tuple[str, ...] = (), known: Iterable[str] = ()
+) -> bool:
     """Return True when *revisions* may lead to a commit that exists only in the checkout *inside*.
 
     A commit on a branch of a remote exists there too, unless the remote is a
@@ -451,7 +502,8 @@ def _has_commits_of_its_own(repository: Path, *revisions: str, inside: Path, opt
     commit ID, no branch names the commit that is checked out, but git notes
     what it fetched. A clone can also have tags that are on no branch of its
     remote. Nothing tells those from a tag that someone made here, so they count
-    only when every commit made or merged here is known from elsewhere.
+    only when every commit made or merged here is known from elsewhere. The
+    caller can name more commits that are *known* to exist elsewhere.
     """
 
     def _ask(*command: str) -> list[str] | None:
@@ -489,7 +541,7 @@ def _has_commits_of_its_own(repository: Path, *revisions: str, inside: Path, opt
     if not _unknown_to(elsewhere, revisions):
         return False
     only_from_outside = not going
-    fetched: list[str] = []
+    fetched = [*known]
     for line in _lines_of("FETCH_HEAD"):
         commit, _, note = line.partition("\t")
         if _exists_outside(note.partition("\t")[2], repository, inside):
@@ -855,7 +907,8 @@ def _try_salvage_branch(
        leave an audit marker when the diff is trivial).
     3. Rename the current branch ref to ``salvage/<id>`` via
        ``git branch -M`` so the worktree's agent branch becomes the
-       salvage branch (the worktree is about to be removed anyway).
+       salvage branch (the worktree is about to be removed anyway). An
+       earlier salvage under that name first gets a name of its own.
     4. If enabled, push ``salvage/<id>`` to the remote (best-effort),
        unless the branch changes protected files.
 
@@ -941,6 +994,11 @@ def _try_salvage_branch(
     logger.info("salvage step 2/4 ok (git commit %r): session=%s", msg, session_id)
 
     # 3. Rename current branch to salvage/<id>.
+    problem = _keep_earlier_salvage(worktree_path, branch)
+    if problem is not None:
+        logger.warning("salvage step 3/4 FAILED (%s): session=%s worktree=%s", problem, session_id, worktree_path)
+        errors.append(problem)
+        return None, False, errors
     rename_r = run_git(["branch", "-M", branch], worktree_path, timeout=_SALVAGE_TIMEOUT_S)
     if not rename_r.ok:
         logger.warning(
@@ -961,6 +1019,29 @@ def _try_salvage_branch(
     # 4. Push best-effort.
     pushed, push_errors = push_salvage_branch(repo_root, branch, session_id)
     return branch, pushed, [*errors, *push_errors]
+
+
+def _keep_earlier_salvage(worktree_path: Path, branch: str) -> str | None:
+    """Give the commits on an existing *branch* another name, unless ``HEAD`` has them. Return what went wrong."""
+    name = f"refs/heads/{branch}"
+    found = run_git(
+        ["for-each-ref", "--format=%(objectname) %(refname)", name], worktree_path, timeout=_SALVAGE_TIMEOUT_S
+    )
+    if not found.ok:
+        return f"git for-each-ref {name}: {found.stderr.strip()}"
+    # The pattern also finds branches below that name.
+    earlier = next((line.split()[0] for line in found.stdout.splitlines() if line.split()[1] == name), None)
+    if earlier is None:
+        return None
+    if run_git(["merge-base", "--is-ancestor", earlier, "HEAD"], worktree_path, timeout=_SALVAGE_TIMEOUT_S).ok:
+        return None
+    kept = f"{branch}-earlier-{earlier}"
+    # The name says which commit it is, so it can be there already only for the same one.
+    result = run_git(["update-ref", f"refs/heads/{kept}", earlier], worktree_path, timeout=_SALVAGE_TIMEOUT_S)
+    if not result.ok:
+        return f"git update-ref {kept}: {result.stderr.strip()}"
+    logger.warning("An earlier salvage was on %s. It is on %s now", branch, kept)
+    return None
 
 
 def push_salvage_branch(repo_root: Path, branch: str, session_id: str) -> tuple[bool, list[str]]:

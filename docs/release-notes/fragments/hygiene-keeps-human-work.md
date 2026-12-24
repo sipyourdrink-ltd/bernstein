@@ -10,6 +10,8 @@ shutdown and `worktrees gc` had similar gaps.
   while another version is staged or in conflict. If a killed run of an older version
   left its `CLAUDE.md` in the checkout, there is no hash, so it stays too. The log then
   gives the command that restores yours.
+- An agent that runs in the main checkout, without a worktree, no longer replaces a
+  `CLAUDE.md` with changes that are not committed. It then works from its prompt alone.
 - A directory that git does not list is removed only when it holds nothing but runner
   state, which moves to `.sdd/runtime/salvage/`.
 - Changes hidden by `skip-worktree` or `assume-unchanged` are salvaged before a
@@ -25,12 +27,16 @@ shutdown and `worktrees gc` had similar gaps.
   separate repository anywhere in it has changes, stashes or commits that are on no
   remote. A remote inside the same worktree does not count, unless it is a bare
   repository. A clean clone that a build tool made goes with the worktree, also a shallow
-  one.
+  one. A bare repository with commits keeps the worktree, unless the project tracks it or
+  all of them came from a remote.
 - Bernstein looks at a worktree once more right before it deletes it. What you saved
   there while the copy was made or a commit hook ran is saved as well, or the worktree
   stays. A save during the deletion itself can still be lost.
 - A worktree in which files keep changing stays, and is not copied again at every pass.
 - A worktree that stays adds its history to the graveyard once, not at every start.
+- When the graveyard cannot take the commits of an `agent/*` branch, the branch stays.
+- When a session name is used again, its earlier `salvage/<session>` branch is kept as
+  `salvage/<session>-earlier-<commit>`, and an earlier rescue ref is not overwritten.
 - When some of the work of an accepted task cannot be committed, or git does not show it,
   the task is not recorded as merged, and its progress log says what is missing. State
   that an adapter keeps below `.sdd/` or in the local settings of Claude Code does not
