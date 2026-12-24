@@ -105,6 +105,12 @@ SEEDED_SCREENS: dict[str, str] = {
 #: Shared dimensions for all published renders, at one device pixel per CSS pixel.
 VIEWPORT = {"width": 1440, "height": 900}
 
+#: Draw text with grey antialiasing on every platform. Chromium on a Linux
+#: runner defaults to subpixel (LCD) text, which edges each glyph in colour:
+#: thousands of fringe colours that then compete with the interface's own
+#: colours for the 256 palette entries :func:`optimize` keeps.
+CHROMIUM_ARGS = ["--disable-lcd-text"]
+
 #: The SPA polls after mount, so a screenshot taken at "network idle" can still
 #: catch a spinner. This is the settle margin on top of it.
 SETTLE_MS = 2_500
@@ -449,13 +455,21 @@ def optimize(png: Path) -> None:
     """Palette-quantise *png* in place when Pillow is available.
 
     These are flat UI surfaces; 256 colours reproduce them with no visible
-    difference at roughly half the bytes. Best-effort on purpose: the capture
+    difference at roughly half the bytes. Maximum coverage rather than
+    Pillow's default median cut: median cut shares out the palette by pixel
+    count, so a status dot of a few dozen pixels gets no entry and turns grey.
+    K-means then refines the entries until every pixel keeps its entry, so the
+    flat surfaces do not pick up a tint. Best-effort on purpose: the capture
     must not fail on an interpreter without Pillow.
     """
     try:
         from PIL import Image
 
-        quantised = Image.open(png).convert("RGB").quantize(colors=256, dither=Image.Dither.NONE)
+        quantised = (
+            Image.open(png)
+            .convert("RGB")
+            .quantize(colors=256, method=Image.Quantize.MAXCOVERAGE, kmeans=1, dither=Image.Dither.NONE)
+        )
         quantised.save(png, optimize=True)
     except (ImportError, OSError):
         return
@@ -538,7 +552,7 @@ def capture(screens: dict[str, str], base: str, token: str, staging: Path | None
             target = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=ASSET_DIR, prefix=".staging-")))
         else:
             target = staging
-        browser = playwright.chromium.launch(headless=True)
+        browser = playwright.chromium.launch(headless=True, args=CHROMIUM_ARGS)
         try:
             page = browser.new_page(viewport=VIEWPORT, device_scale_factor=1, color_scheme="light")
             _authenticate(page, base, token)
@@ -583,7 +597,7 @@ def capture_seeded(
             target = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=ASSET_DIR, prefix=".staging-")))
         else:
             target = staging
-        browser = playwright.chromium.launch(headless=True)
+        browser = playwright.chromium.launch(headless=True, args=CHROMIUM_ARGS)
         try:
             page = browser.new_page(viewport=VIEWPORT, device_scale_factor=1, color_scheme="light")
             _authenticate(page, base, token)

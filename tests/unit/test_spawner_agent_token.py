@@ -116,14 +116,16 @@ def test_render_auth_section_preserves_absolute_path(tmp_path: Path) -> None:
 
 
 def test_render_auth_section_mentions_env_fallback(tmp_path: Path) -> None:
-    """The auth section advertises ``BERNSTEIN_AUTH_TOKEN`` as a fallback.
+    """The auth section advertises ``BERNSTEIN_AGENT_TOKEN`` as a fallback.
 
     Even if the token file is unreadable (filesystem race, permission
     change, missing parent dir) the agent must have a documented second
-    channel - env var inheritance via the env_isolation allowlist.
+    channel - its own token in the environment. The operator token is not
+    in the agent's environment, so the section must not name it.
     """
     section = _render_auth_section(tmp_path / "token")
-    assert "BERNSTEIN_AUTH_TOKEN" in section
+    assert "$BERNSTEIN_AGENT_TOKEN" in section
+    assert "BERNSTEIN_AUTH_TOKEN" not in section
 
 
 def test_render_auth_section_includes_authorization_header_example(tmp_path: Path) -> None:

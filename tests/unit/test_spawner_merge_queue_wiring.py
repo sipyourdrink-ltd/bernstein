@@ -20,6 +20,26 @@ from bernstein.core.merge_queue import MergeQueue
 
 from bernstein.core.agents.spawner_merge import _do_merge
 
+# Upper limit for anything another thread has to do, in seconds. Every wait
+# returns as soon as that thread gets there, so a passing run never spends it.
+# It has to be generous: a worker can run a dozen git commands before it gets to
+# the merge function, and a busy machine can take many seconds over them.
+_WAIT_S = 60.0
+
+# How long a queued merge is watched while it has to stay out, in seconds.
+# Being held back leaves no sign, so a passing run spends all of it. A queue
+# that let the merge through would normally have it running within a small part
+# of it. On a very busy machine the watch can miss that, but it does not fail a
+# queue that works.
+_HELD_S = 1.0
+
+
+def _wait_for_depth(q: MergeQueue, depth: int) -> None:
+    """Return once ``depth`` jobs are queued, or when ``_WAIT_S`` is over."""
+    deadline = time.monotonic() + _WAIT_S
+    while q.snapshot()["depth"] < depth and time.monotonic() < deadline:
+        time.sleep(0.005)
+
 
 def _make_session(session_id: str, task_id: str = "T-1") -> Any:
     """Build a minimal duck-typed AgentSession stub for _do_merge."""
@@ -48,8 +68,8 @@ class _RecordingMergeFn:
     def __call__(self, session_id: str, repo_root: Path) -> Any:
         self.calls.append(session_id)
         self.in_flight.set()
-        # Wait for the test to release us (bounded so a hang fails fast).
-        self.release.wait(timeout=2.0)
+        # Wait for the test to release us (bounded so a hang still ends).
+        self.release.wait(timeout=_WAIT_S)
 
         class _Result:
             success = True
@@ -80,19 +100,21 @@ def test_do_merge_with_queue_enqueues_and_processes() -> None:
 
         t = threading.Thread(target=run)
         t.start()
-        # Wait until the merge function is inside its critical section.
-        assert fn.in_flight.wait(timeout=2.0)
+        try:
+            # Wait until the merge function is inside its critical section.
+            assert fn.in_flight.wait(timeout=_WAIT_S)
 
-        snap = q.snapshot()
-        # While the merge is held, the job is still in the queue (submit()
-        # only pops it on exit) and is_merging should be True.
-        assert snap["depth"] == 1
-        assert snap["jobs"][0]["session_id"] == "backend-abc"
-        assert snap["is_merging"] is True
-
-        # Release and let the worker finish.
-        fn.release.set()
-        t.join(timeout=5.0)
+            snap = q.snapshot()
+            # While the merge is held, the job is still in the queue (submit()
+            # only pops it on exit) and is_merging should be True.
+            assert snap["depth"] == 1
+            assert snap["jobs"][0]["session_id"] == "backend-abc"
+            assert snap["is_merging"] is True
+        finally:
+            # Release the worker and let it finish while safe_push is still
+            # patched, also after a failed assertion.
+            fn.release.set()
+            t.join(timeout=_WAIT_S)
         assert not t.is_alive()
 
     assert fn.calls == ["backend-abc"]
@@ -137,8 +159,11 @@ def test_concurrent_do_merges_serialize_via_queue_fifo() -> None:
 
     # First-started fn holds the lock until we release it; second fn is fast.
     blocking_fn = _RecordingMergeFn()
+    b_entered = threading.Event()
 
     def fast_fn(session_id: str, repo_root: Path) -> Any:
+        b_entered.set()
+
         class _Result:
             success = False
             conflicting_files: list[str] = []
@@ -169,26 +194,30 @@ def test_concurrent_do_merges_serialize_via_queue_fifo() -> None:
         )
 
         ta.start()
-        # Ensure A is inside its merge before B enqueues.  This pins down
-        # the enqueue order so FIFO is meaningful.
-        assert blocking_fn.in_flight.wait(timeout=2.0)
-        # Queue should show A pending and currently merging.
-        snap = q.snapshot()
-        assert snap["depth"] == 1
-        assert snap["is_merging"] is True
-        tb.start()
-        # Give B a moment to enqueue behind A.
-        time.sleep(0.05)
-        snap = q.snapshot()
-        # Now both A and B are queued, A at the head.
-        assert snap["depth"] == 2
-        assert snap["jobs"][0]["session_id"] == "agent-A"
-        assert snap["jobs"][1]["session_id"] == "agent-B"
-
-        # Release A; B should run only after A exits the submit block.
-        blocking_fn.release.set()
-        ta.join(timeout=5.0)
-        tb.join(timeout=5.0)
+        try:
+            # Ensure A is inside its merge before B enqueues.  This pins down
+            # the enqueue order so FIFO is meaningful.
+            assert blocking_fn.in_flight.wait(timeout=_WAIT_S)
+            # Queue should show A pending and currently merging.
+            snap = q.snapshot()
+            assert snap["depth"] == 1
+            assert snap["is_merging"] is True
+            tb.start()
+            # Give B the time it needs to enqueue behind A.
+            _wait_for_depth(q, 2)
+            snap = q.snapshot()
+            # Now both A and B are queued, A at the head.
+            assert snap["depth"] == 2
+            assert snap["jobs"][0]["session_id"] == "agent-A"
+            assert snap["jobs"][1]["session_id"] == "agent-B"
+            # B must not start its merge while A is still inside its own.
+            assert not b_entered.wait(timeout=_HELD_S)
+        finally:
+            # Release A, also after a failed assertion; B should run only
+            # after A exits the submit block.
+            blocking_fn.release.set()
+            ta.join(timeout=_WAIT_S)
+        tb.join(timeout=_WAIT_S)
         assert not ta.is_alive()
         assert not tb.is_alive()
 

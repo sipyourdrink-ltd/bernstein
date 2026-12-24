@@ -400,9 +400,10 @@ notification as `{"notifications": [{"task_id": "...", "title": "..."}],
 `{"notifications": [], "timed_out": true}`. The 1-60 second deadline covers
 connection setup and reading together; schema execution budget is 65 seconds.
 HTTP/auth failures return the usual tool error. It forwards the task-server
-credential from `BERNSTEIN_AUTH_TOKEN`, exactly as other MCP tools do. On the
-remote facade this is the configured backend credential, not the remote
-client's transport bearer credential.
+credential from the environment, exactly as other MCP tools do:
+`BERNSTEIN_AGENT_TOKEN` in an agent's session, `BERNSTEIN_AUTH_TOKEN`
+otherwise. On the remote facade this is the configured backend credential, not
+the remote client's transport bearer credential.
 
 Disconnect, cancellation, deadline and server shutdown end the subscription.
 Call again to listen further; there is no background listener and no automatic

@@ -16,8 +16,8 @@ almost always a missing or stripped bearer token on the manager's `POST
 
 | What | Where | Lifetime |
 |------|-------|----------|
-| Per-session bearer (zero-trust) | `.sdd/runtime/agent_tokens/{session_id}.token` (mode `0600`) | 4 h (task-scoped) |
-| Legacy fallback bearer | `BERNSTEIN_AUTH_TOKEN` env var | Process lifetime |
+| Per-session bearer (zero-trust) | `.sdd/runtime/agent_tokens/{session_id}.token` (mode `0600`) and `BERNSTEIN_AGENT_TOKEN` in the agent's environment | 4 h, or the agent's time limit plus 1 h if that is longer |
+| Operator bearer (legacy) | `BERNSTEIN_AUTH_TOKEN` env var of the operator's processes | Process lifetime |
 | Agent JWT signing key | Out-of-workdir Ed25519 key (`$BERNSTEIN_AGENT_JWT_SIGNING_KEY_PATH`, else beside `$BERNSTEIN_AUDIT_KEY_PATH` / XDG state dir, mode `0600`) via `KMSAdapter`; public key published at `/.well-known/agent.json/keys` | Until rotated or replaced |
 | Legacy HS256 migration secret | `BERNSTEIN_AUTH_JWT_SECRET` (deprecated; verifies pre-existing unexpired HS256 credentials only, removed one minor release later) | Migration window only |
 | Identity record (role, permissions, scope) | `.sdd/auth/agent_identities/{session_id}.json`, MAC'd with a key derived from the install audit key | Until revoked or the token expires |
@@ -38,14 +38,14 @@ server to register them - that request goes through the same auth
 middleware as any other write call (`SSOAuthMiddleware` in
 `src/bernstein/core/security/auth_middleware.py`).
 
-Three credential paths exist; the manager may use whichever the orchestrator
-provisions:
+The server accepts three credential paths; a spawned agent uses the first:
 
 1. **Per-session zero-trust JWT** (default). Issued at spawn time, written to
-   a `0600` file inside `.sdd/runtime/agent_tokens/`, scoped to the manager's
-   task IDs.
-2. **Legacy static bearer**. Set via `BERNSTEIN_AUTH_TOKEN`; propagated to
-   the agent subprocess through the env isolation allowlist.
+   a `0600` file inside `.sdd/runtime/agent_tokens/`, exported to the agent as
+   `BERNSTEIN_AGENT_TOKEN`, scoped to the manager's task IDs.
+2. **Legacy static bearer**. Set via `BERNSTEIN_AUTH_TOKEN`. It opens every
+   route for every task, so it stays with the processes the operator runs: the
+   CLI, the server, the orchestrator and `bernstein worker`.
 3. **Disabled** (`BERNSTEIN_AUTH_DISABLED=1`). Every request passes through;
    the middleware logs a one-shot SECURITY warning on startup.
 
@@ -63,7 +63,7 @@ provisions:
        │ .sdd/runtime/agent_tokens/{sid}.token           │ add Bearer header
        │                                                 │
        │ build_filtered_env() →                          ▼
-       │   BERNSTEIN_AUTH_TOKEN if set            ┌──────────────────────┐
+       │   BERNSTEIN_AGENT_TOKEN                  ┌──────────────────────┐
        │   BERNSTEIN_HOOK_SECRET                  │ POST /tasks          │
        │                                          │ Authorization: ...   │
        ▼                                          └──────────┬───────────┘
@@ -77,8 +77,8 @@ Source pointers (read these if you need to debug from code):
 
 | File | What it does |
 |------|--------------|
-| `src/bernstein/core/agents/spawner_core.py` (`_issue_agent_token`, `_render_auth_section`) | Mints the per-session JWT, writes it `0600`, injects path into the manager prompt. |
-| `src/bernstein/adapters/env_isolation.py` (`_BASE_ALLOWLIST`) | Allowlist for cross-process env inheritance. Contains `BERNSTEIN_AUTH_TOKEN`, `BERNSTEIN_HOOK_SECRET`, `BERNSTEIN_AUTH_DISABLED`, and the Cloudflare Access service-token pair `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` (central behind Access, see `docs/operations/cluster-mode.md`). |
+| `src/bernstein/core/agents/spawner_core.py` (`_issue_agent_token`, `_render_auth_section`) | Mints the per-session JWT, writes it `0600`, injects path into the manager prompt, hands the token to the environment the adapter builds. |
+| `src/bernstein/adapters/env_isolation.py` (`_BASE_ALLOWLIST`) | Allowlist for cross-process env inheritance. Contains `BERNSTEIN_HOOK_SECRET`, `BERNSTEIN_AUTH_DISABLED`, and the Cloudflare Access service-token pair `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` (central behind Access, see `docs/operations/cluster-mode.md`). `build_filtered_env` adds the agent's own `BERNSTEIN_AGENT_TOKEN`, derives a hook secret when none is configured, and always leaves `BERNSTEIN_AUTH_TOKEN` out. |
 | `src/bernstein/core/security/auth.py` (`AuthService`, `create_jwt`, `verify_jwt`) | JWT mint/verify (HS256), legacy bearer constant-time compare. |
 | `src/bernstein/core/security/auth_middleware.py` (`SSOAuthMiddleware`, `auth_disabled_via_opt_out`) | Server-side gate. Implements the three-strategy chain (SSO JWT → agent JWT → legacy bearer). |
 | `src/bernstein/core/server/server_app.py` (`create_app`) | Resolves `BERNSTEIN_AUTH_TOKEN` at boot, wires `legacy_auth_token` and `AgentIdentityStore` into middleware. |
@@ -108,23 +108,38 @@ Source pointers (read these if you need to debug from code):
   picks for the caller, to `task_ids`. An empty list means "all tasks" only
   for the `manager` role (the run-root identity); a token of any other role
   with an empty list reaches no task.
-- **Expiry**: 4 h for task-scoped tokens (default 14400 s); 24 h
-  for unrestricted (manager / orchestrator) tokens.
+- **Expiry**: 4 h for task-scoped tokens (default 14400 s), or the agent's
+  time limit plus 1 h if that is longer; 24 h for unrestricted (manager /
+  orchestrator) tokens.
 - **Revocation**: deleted from disk and revoked in `AgentIdentityStore` when
-  the agent is reaped.
+  the orchestrator or `bernstein worker` sees the agent exit during a run, or
+  stops it. The token works until it expires if the agent never started, if it
+  ends while the run shuts down, or if that process dies first.
 - **How the agent finds it**: the absolute path is interpolated into the
   manager's prompt via `_render_auth_section` (see
   `spawner_core.py:200`). The agent is instructed to read the file and add
-  `Authorization: Bearer $(cat <path>)` to every task server request.
+  `Authorization: Bearer $(cat <path>)` to every task server request. The same
+  token is in its environment as `BERNSTEIN_AGENT_TOKEN`; `bernstein task
+  complete` and the MCP bridge present that one before any other. An agent run
+  through a sandbox session gets the path only.
 
 ### Legacy static bearer
 
 - **Env var**: `BERNSTEIN_AUTH_TOKEN`.
 - **Read by server at**: `create_app()` in `server_app.py` (line ~909).
-- **Read by agent**: present in `build_filtered_env()`'s `_BASE_ALLOWLIST`
-  (`env_isolation.py:121`) so subprocesses inherit it automatically.
-- **When used**: backwards compatibility for deployments that pre-date the
-  per-session JWT flow.
+- **Read by agent**: no. `build_filtered_env()` leaves it out whatever an
+  adapter asks for. One exception: `bernstein worker` hands its own bearer
+  token to its agents as `BERNSTEIN_AGENT_TOKEN`, unless you start it with
+  `--withhold-agent-token` (see
+  [cluster mode](../operations/cluster-mode.md)).
+- **Not a sandbox**: `.sdd/runtime/auth.token` is readable to every process of
+  the same OS user, agents included. Only a container that mounts the agent's
+  worktree, not the whole workspace, hides it.
+- **Hook events**: agents sign them with `BERNSTEIN_HOOK_SECRET`, or with a
+  secret derived from this token when none is configured. All agents of a run
+  share it. It signs events for any session and opens no other route.
+- **When used**: by the operator's own processes, and by deployments that
+  pre-date the per-session JWT flow.
 
 ### Signing key and identity records
 
@@ -222,10 +237,9 @@ prompt - grep the prompt log for `Task Server Authentication`).
    - should be `-rw-------` and non-empty.
 2. Confirm the manager prompt contains the auth section:
    `grep -A4 "Task Server Authentication" .sdd/runtime/hooks/manager-*.jsonl`.
-3. As a temporary workaround, set `BERNSTEIN_AUTH_TOKEN` before
-   `bernstein run` so the legacy fallback path activates - it is inherited
-   through the env allowlist regardless of whether the per-session token
-   reaches the agent prompt.
+3. Confirm the manager's environment has `BERNSTEIN_AGENT_TOKEN` (see
+   [below](#6-what-does-the-manager-subprocess-have-in-its-environment)). It
+   holds the same token and works even when the prompt section is missing.
 
 ### Symptom 2 - Auth accidentally left disabled
 
@@ -371,9 +385,9 @@ tr '\0' '\n' < /proc/"$PID"/environ | grep -E "BERNSTEIN_"
 # On macOS (requires sudo): ps eww -p "$PID"
 ```
 
-Expected for legacy-bearer mode: `BERNSTEIN_AUTH_TOKEN=…` is present.
-Expected for per-session JWT mode: `BERNSTEIN_AUTH_TOKEN` may be absent -
-the agent is meant to read the `.token` file path from its prompt.
+Expected: `BERNSTEIN_AGENT_TOKEN=…` is present and `BERNSTEIN_AUTH_TOKEN` is
+absent. If neither is there, issuing the token failed at spawn: look for
+`Zero-trust token issuance failed` in the orchestrator log.
 
 ---
 

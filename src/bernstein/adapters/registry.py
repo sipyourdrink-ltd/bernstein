@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import difflib
 import inspect
 import logging
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
 from bernstein.adapters.agy import AgyAdapter
 from bernstein.adapters.aichat import AIChatAdapter
@@ -515,6 +516,37 @@ def _registered_adapter_name(name: str) -> str | None:
     if name == "generic" or name in _ADAPTERS:
         return name
     return None
+
+
+def closest_adapter_name(cli_name: str, accepted: Iterable[str] | None = None) -> str | None:
+    """Return the adapter name that *cli_name* resembles, else ``None``.
+
+    For a hint in a message about a name that was not found. It only reads what is
+    registered at that moment, so the hint must be a question: *cli_name* can be the
+    name or an alias of an adapter whose plugin is not loaded, or an alias that an
+    adapter computes. A removed adapter is not misspelt and gets no hint.
+
+    Args:
+        cli_name: The name that was not found.
+        accepted: The only names to suggest, for a caller that does not accept every
+            registered adapter.
+    """
+    given = cli_name.strip().lower()
+    adapters = dict(_ADAPTERS)
+    known = {"generic", *adapters, *_REMOVED_ADAPTERS, *_PROVIDER_ALIAS_TABLE}
+    for entry in adapters.values():
+        # Computing the aliases of a plugin could fail, or keep them before a lookup asks for them.
+        provides = inspect.getattr_static(entry, "provides", None)
+        if isinstance(provides, (tuple, list, set, frozenset)):
+            known.update(alias.strip().lower() for alias in provides if isinstance(alias, str))
+    if given in known:
+        return None
+    # A lookup compares in lower case, so it does not find a name with a capital letter.
+    names = {name for name in adapters if name == name.lower() and name not in _NON_AGENT_STUBS} | {"auto"}
+    if accepted is not None:
+        names.intersection_update(accepted)
+    matches = difflib.get_close_matches(given, sorted(names), n=1)
+    return matches[0] if matches else None
 
 
 def adapter_name_for_provider(provider_name: str | None, model: str) -> str | None:

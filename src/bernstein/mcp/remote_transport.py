@@ -35,6 +35,7 @@ from bernstein.core.protocols.mcp.stateless_core import (
     legacy_session_header_value,
     months_since_deprecation,
 )
+from bernstein.core.run_auth_token import auth_token_from_env
 from bernstein.mcp.approval_gate import (
     completion_refusal_payload,
     is_approvable,
@@ -251,7 +252,7 @@ def _constant_time_eq(left: str, right: str) -> bool:
 
 def _task_server_auth_headers() -> dict[str, str]:
     """Return task-server auth headers when a bearer token is configured."""
-    token = os.environ.get("BERNSTEIN_AUTH_TOKEN", "")
+    token = auth_token_from_env()
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 

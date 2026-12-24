@@ -159,13 +159,16 @@ List tasks waiting for **human approval** before starting or after verification.
 
 The pre-spawn gate writes `.sdd/runtime/approvals/<task_id>.pending`.
 When the orchestrator is configured for post-completion review, it parks
-verified tasks under `.sdd/runtime/pending_approvals/<task_id>.json`.
+verified tasks under `.sdd/runtime/pending_approvals/<task_id>.json`. A task
+that changes [protected files](../../operations/security-and-identity.md#protected-files)
+is parked there in every approval mode. Its `prompt` field names the commit and the files.
 
 JSON output mode (`--json` on the root) returns an object with
-`approval_pending` and `spawn_pending` arrays:
+`approval_pending` and `spawn_pending` arrays. This script approves everything
+except changes to protected files:
 
 ```bash
-bernstein --json pending | jq -r '.spawn_pending[].task_id' | while read tid; do
+bernstein --json pending | jq -r '.spawn_pending[] | select(.prompt == null) | .task_id' | while read tid; do
   bernstein approve "$tid"
 done
 ```

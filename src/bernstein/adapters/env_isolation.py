@@ -17,11 +17,20 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from bernstein.core.run_auth_token import (
+    AGENT_TOKEN_ENV,
+    HOOK_SECRET_ENV,
+    OPERATOR_TOKEN_ENV,
+    derive_hook_secret,
+)
+
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Generator, Iterable, Mapping
 
     from bernstein.core.credential_scoping import AgentCredentialPolicy
     from bernstein.core.secrets import SecretsConfig
@@ -118,17 +127,16 @@ _BASE_ALLOWLIST: frozenset[str] = frozenset(
         "NODE_PATH",
         # --- Bernstein hook auth ---
         # Spawned agents post tool events to ``/hooks/{session_id}`` signed
-        # with HMAC-SHA256 keyed by BERNSTEIN_HOOK_SECRET (falling back to
-        # BERNSTEIN_AUTH_TOKEN - see adapters/claude.py:568 and
-        # core/routes/hooks.py:60). Without these in the allowlist the
-        # agent's env has an empty secret, openssl HMACs over "", the server
-        # rejects every hook POST with 401, and the orchestrator can't see
-        # heartbeats/completion markers until the watchdog fires (up to
-        # 120s after work actually finished).  These are NOT provider
-        # credentials - they're the agent's own return channel, so passing
-        # them through the allowlist is safe.
-        "BERNSTEIN_AUTH_TOKEN",
-        "BERNSTEIN_HOOK_SECRET",
+        # with HMAC-SHA256 keyed by BERNSTEIN_HOOK_SECRET. Without a secret
+        # openssl HMACs over "", the server rejects every hook POST with 401,
+        # and the orchestrator can't see heartbeats/completion markers until
+        # the watchdog fires (up to 120s after work actually finished). When
+        # the operator configured none, build_filtered_env() derives one.
+        #
+        # BERNSTEIN_AUTH_TOKEN is deliberately absent: it opens every route
+        # for every task. The agent gets BERNSTEIN_AGENT_TOKEN instead, which
+        # reaches only its own tasks (see use_agent_token()).
+        HOOK_SECRET_ENV,
         # ``BERNSTEIN_AUTH_DISABLED`` must propagate so the agent's hook
         # runner skips signing in dev mode (server likewise skips HMAC
         # verification).  Without it the agent signs while the server
@@ -146,8 +154,8 @@ _BASE_ALLOWLIST: frozenset[str] = frozenset(
         # central server is published behind Cloudflare Access, the agent's
         # CLI calls back to it (``bernstein task complete``) must clear the
         # edge too, or they get a 403 before the bearer is even checked.
-        # Same trust class as BERNSTEIN_AUTH_TOKEN: they only open the path to
-        # the server this agent already reports to.
+        # They only open the path to the server this agent already reports to;
+        # the server still decides what the agent's own token may do.
         "CF_ACCESS_CLIENT_ID",
         "CF_ACCESS_CLIENT_SECRET",
         # ``BERNSTEIN_RUN_ID`` (wave 3, per-agent instrumentation) is set by
@@ -245,6 +253,45 @@ def _is_embedded_teams_gate(key: str) -> bool:
     return any(key.endswith(suffix) for suffix in _EMBEDDED_TEAMS_DENY_SUFFIXES)
 
 
+# The token of the agent being spawned. Adapters build their environment deep
+# inside ``spawn()``, so the spawner hands the token over through the context of
+# the call: concurrent spawns run in separate threads and never see each
+# other's.
+_agent_token: ContextVar[str] = ContextVar("bernstein_agent_token", default="")
+
+
+@contextmanager
+def agent_token_scope() -> Generator[None]:
+    """Bound one spawn, so its agent token never reaches the next agent."""
+    previous = _agent_token.set("")
+    try:
+        yield
+    finally:
+        _agent_token.reset(previous)
+
+
+def use_agent_token(token: str) -> None:
+    """Give *token* to the environments built in the current :func:`agent_token_scope`."""
+    _agent_token.set(token)
+
+
+def _set_bernstein_credentials(env: dict[str, str], source_env: Mapping[str, str]) -> None:
+    """Leave *env* with the agent's own token and a hook secret, never the operator token.
+
+    Runs after every other source of variables (allowlist, ``extra_keys``,
+    secrets provider), so none of them can bring the operator token back.
+    """
+    env.pop(OPERATOR_TOKEN_ENV, None)
+    token = _agent_token.get()
+    if token:
+        env[AGENT_TOKEN_ENV] = token
+    else:
+        env.pop(AGENT_TOKEN_ENV, None)
+    operator_token = source_env.get(OPERATOR_TOKEN_ENV, "").strip()
+    if operator_token and not env.get(HOOK_SECRET_ENV, "").strip():
+        env[HOOK_SECRET_ENV] = derive_hook_secret(operator_token)
+
+
 def record_embedded_teams_opt_in(
     *,
     adapter: str,
@@ -317,6 +364,10 @@ def build_filtered_env(
     so each agent only inherits the credential env vars it is
     authorised to see. If no ``credential_policy`` is
     supplied the module-level default is consulted.
+
+    ``BERNSTEIN_AUTH_TOKEN`` is never included, whatever ``extra_keys`` or the
+    secrets provider say. Inside an :func:`agent_token_scope` the result carries
+    the spawned agent's own token as ``BERNSTEIN_AGENT_TOKEN``.
 
     Args:
         extra_keys: Additional variable names to include beyond the base
@@ -437,4 +488,5 @@ def build_filtered_env(
     if not _embedded_teams_opt_in(source_env):
         env = {k: v for k, v in env.items() if not _is_embedded_teams_gate(k)}
 
+    _set_bernstein_credentials(env, source_env)
     return env
