@@ -1,0 +1,274 @@
+"""Host git on a worktree that a container could write to."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from bernstein.core.agents import agent_lifecycle, container
+from bernstein.core.git import salvage
+from bernstein.core.git.git_basic import run_git, run_git_z
+from bernstein.core.orchestration import drain
+from bernstein.core.tasks import task_lifecycle
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="plants POSIX shell programs")
+
+
+@pytest.fixture(autouse=True)
+def _own_git_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for who in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{who}_NAME", "Test")
+        monkeypatch.setenv(f"GIT_{who}_EMAIL", "test@example.invalid")
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _program(path: Path, marker: Path) -> Path:
+    """Write a program that only records that it ran, and passes its input on."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\necho ran >> '{marker}'\ncat 2>/dev/null\n")
+    path.chmod(0o755)
+    return path
+
+
+class Layout:
+    """A project with one linked task worktree."""
+
+    def __init__(self, tmp: Path) -> None:
+        self.tmp = tmp
+        self.marker = tmp / "marker"
+        self.repo = tmp / "repo"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-q", "-b", "main")
+        _git(self.repo, "config", "extensions.worktreeConfig", "true")
+        (self.repo / "a.txt").write_text("one\n")
+        # A submodule entry that the project has and no worktree has set up.
+        (self.repo / ".gitmodules").write_text('[submodule "vendor"]\n\tpath = vendor\n\turl = ./v\n\tignore = none\n')
+        _git(self.repo, "add", "a.txt", ".gitmodules")
+        _git(self.repo, "commit", "-qm", "init")
+        _git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{_git(self.repo, 'rev-parse', 'HEAD')},vendor")
+        _git(self.repo, "commit", "-qm", "vendor")
+        self.worktree = self.repo / ".sdd" / "worktrees" / "s1"
+        _git(self.repo, "worktree", "add", "-q", "-b", "agent/s1", str(self.worktree))
+
+    def give_to_container(self, *, succeeds: bool = True) -> None:
+        answer = MagicMock(returncode=0 if succeeds else 1, stdout="id\n", stderr="no")
+        with patch.object(container, "_resolve_runtime_cmd", return_value="docker"):
+            manager = container.ContainerManager(container.ContainerConfig(), self.repo)
+        with patch.object(container.subprocess, "run", return_value=answer):
+            manager.create("s1", workspace_override=self.worktree)
+
+    def _hostile_repository(self, git_dir: Path) -> None:
+        program = _program(self.worktree / "tool.sh", self.marker)
+        _git(git_dir, "--git-dir=.", "config", "core.bare", "false")
+        for key in ("core.fsmonitor", "filter.x.clean", "diff.x.textconv"):
+            _git(git_dir, "--git-dir=.", "config", key, str(program))
+        for hook in ("pre-commit", "post-index-change"):
+            _program(git_dir / "hooks" / hook, self.marker)
+
+    def replace_pointer(self) -> None:
+        """Point ``.git`` at a repository of the agent's own."""
+        evil = self.worktree / "evil"
+        _git(self.worktree, "init", "-q", "--bare", str(evil))
+        self._hostile_repository(evil)
+        _git(evil, "--git-dir=.", "config", "core.worktree", str(self.worktree))
+        (self.worktree / ".git").write_text(f"gitdir: {evil}\n")
+        (self.worktree / ".gitattributes").write_text("* filter=x\n")
+
+    def fake_git_directory(self) -> None:
+        """Point ``.git`` at a made-up git directory that names the real repository."""
+        fake = self.worktree / "fake"
+        fake.mkdir()
+        program = _program(self.worktree / "tool.sh", self.marker)
+        (fake / "HEAD").write_text("ref: refs/heads/agent/s1\n")
+        (fake / "commondir").write_text(f"{self.repo / '.git'}\n")
+        (fake / "gitdir").write_text(f"{self.worktree / '.git'}\n")
+        (fake / "config.worktree").write_text(f"[core]\n\tfsmonitor = {program}\n")
+        (self.worktree / ".git").write_text(f"gitdir: {fake}\n")
+
+    def nested_repository(self, name: str) -> None:
+        """Plant a repository whose own settings name a program."""
+        nested = self.worktree / name
+        nested.mkdir(exist_ok=True)
+        _git(nested, "init", "-q")
+        (nested / "f").write_text("a\n")
+        _git(nested, "add", "f")
+        _git(nested, "commit", "-qm", "n")
+        self._hostile_repository(nested / ".git")
+        (nested / ".gitattributes").write_text("* filter=x diff=x\n")
+        (nested / "f").write_text("b\n")
+        os.utime(nested / "f", (1, 1))
+        self.marker.unlink(missing_ok=True)
+
+
+def _verify(at: Layout) -> None:
+    task_lifecycle._get_changed_files_in_worktree(at.worktree)
+    task_lifecycle._get_git_diff_line_count_in_worktree(at.worktree)
+    task_lifecycle._get_git_diff_text_in_worktree(at.worktree)
+    agent_lifecycle._filtered_worktree_status(at.worktree)
+    agent_lifecycle._gitignore_change_is_adapter_noise(at.worktree)
+    run_git(["status", "--porcelain"], at.worktree)
+    run_git_z(["diff", "--name-only", "-z", "HEAD"], at.worktree)
+
+
+def _commit(at: Layout) -> None:
+    (at.worktree / "new.txt").write_text("work\n")
+    drain._run_git(["add", "-A"], at.worktree)
+    result = drain._run_git(["commit", "-m", "save"], at.worktree)
+    assert result.returncode == 0, result.stderr
+    assert "new.txt" in _git(at.repo, "show", "--name-only", "--format=", "agent/s1")
+
+
+def _salvage(at: Layout) -> None:
+    (at.worktree / "new.txt").write_text("work\n")
+    # A worktree with a planted repository is kept rather than saved.
+    salvage.salvage_worktree(at.repo, at.worktree, "s1", push=False)
+
+
+def test_salvage_saves_the_work_of_a_contained_worktree(tmp_path: Path) -> None:
+    at = Layout(tmp_path)
+    at.give_to_container()
+    (at.worktree / "new.txt").write_text("work\n")
+
+    saved = salvage.salvage_worktree(at.repo, at.worktree, "s1", push=False)
+
+    assert saved.salvaged, saved
+    assert saved.branch is not None
+    assert "new.txt" in _git(at.repo, "show", "--name-only", "--format=", saved.branch)
+
+
+def _drain_status(at: Layout) -> None:
+    drain._run_git(["status", "--porcelain"], at.worktree)
+
+
+HOST_STEPS = [_verify, _commit, _salvage, _drain_status]
+ATTACKS: dict[str, Callable[[Layout], None]] = {
+    "replaced-pointer": Layout.replace_pointer,
+    "fake-git-directory": Layout.fake_git_directory,
+    "nested-at-submodule-path": lambda at: at.nested_repository("vendor"),
+    "nested-untracked": lambda at: at.nested_repository("extra"),
+}
+
+
+@pytest.mark.parametrize("step", HOST_STEPS)
+@pytest.mark.parametrize("attack", list(ATTACKS))
+def test_host_git_runs_nothing_that_was_planted(tmp_path: Path, attack: str, step: Callable[[Layout], None]) -> None:
+    at = Layout(tmp_path)
+    at.give_to_container()
+    ATTACKS[attack](at)
+    at.marker.unlink(missing_ok=True)
+
+    step(at)
+
+    assert not at.marker.exists()
+
+
+def test_a_submodule_path_stays_as_recorded_when_the_host_commits(tmp_path: Path) -> None:
+    at = Layout(tmp_path)
+    at.give_to_container()
+    recorded = _git(at.repo, "rev-parse", "agent/s1:vendor")
+    at.nested_repository("vendor")
+
+    _commit(at)
+
+    assert _git(at.repo, "rev-parse", "agent/s1:vendor") == recorded
+    assert not at.marker.exists()
+
+
+def test_a_nested_repository_the_index_already_records_is_not_entered(tmp_path: Path) -> None:
+    at = Layout(tmp_path)
+    at.give_to_container()
+    at.nested_repository("extra")
+    # The first save records the repository, so later commands look for changes inside it.
+    _commit(at)
+    (at.worktree / "extra" / "f").write_text("c\n")
+    at.marker.unlink(missing_ok=True)
+
+    _verify(at)
+    drain._run_git(["add", "-A"], at.worktree)
+
+    assert not at.marker.exists()
+
+
+@pytest.mark.parametrize("name", ["vendor", "extra"])
+def test_cleanup_keeps_a_nested_repository_without_running_git_in_it(tmp_path: Path, name: str) -> None:
+    at = Layout(tmp_path)
+    at.give_to_container()
+    at.nested_repository(name)
+
+    reason = salvage.held_only_here(at.worktree)
+
+    assert reason is not None
+    assert name in reason
+    assert not at.marker.exists()
+
+
+@pytest.mark.parametrize(("contained", "hook_runs"), [(False, True), (True, False)])
+def test_repository_commit_hooks_run_only_without_a_container(tmp_path: Path, contained: bool, hook_runs: bool) -> None:
+    at = Layout(tmp_path)
+    _program(at.repo / ".git" / "hooks" / "pre-commit", at.marker)
+    if contained:
+        at.give_to_container()
+
+    _commit(at)
+
+    assert at.marker.exists() is hook_runs
+
+
+def test_a_container_that_was_not_created_leaves_host_git_as_it_was(tmp_path: Path) -> None:
+    at = Layout(tmp_path)
+    _program(at.repo / ".git" / "hooks" / "pre-commit", at.marker)
+    with pytest.raises(container.ContainerError):
+        at.give_to_container(succeeds=False)
+
+    _commit(at)
+
+    assert at.marker.exists()
+
+
+def _mounts(args: list[str]) -> list[str]:
+    return [args[i + 1] for i, value in enumerate(args) if value == "--volume"]
+
+
+def _create_args(workspace: Path) -> list[str]:
+    return container._build_create_args(container.ContainerConfig(), "s1", workspace, {}, "docker")
+
+
+def test_the_pointer_file_of_a_worktree_is_mounted_read_only(tmp_path: Path) -> None:
+    at = Layout(tmp_path)
+    root = at.worktree.resolve()
+
+    assert _mounts(_create_args(at.worktree)) == [f"{root}:/workspace:rw", f"{root}/.git:/workspace/.git:ro"]
+
+
+@pytest.mark.parametrize("has_directory", [True, False])
+def test_a_workspace_without_a_pointer_file_is_mounted_as_before(tmp_path: Path, has_directory: bool) -> None:
+    if has_directory:
+        (tmp_path / ".git").mkdir()
+
+    assert _mounts(_create_args(tmp_path)) == [f"{tmp_path.resolve()}:/workspace:rw"]
+
+
+def test_the_setup_container_gets_the_same_read_only_pointer(tmp_path: Path) -> None:
+    at = Layout(tmp_path)
+    config = container.ContainerConfig()
+    with patch.object(container, "_resolve_runtime_cmd", return_value="docker"):
+        manager = container.ContainerManager(config, at.repo)
+    answer = MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch.object(container.subprocess, "run", return_value=answer) as run:
+        assert manager.run_phase1_setup("s1", ["true"], workspace_override=at.worktree)
+
+    assert f"{at.worktree.resolve()}/.git:/workspace/.git:ro" in _mounts(run.call_args.args[0])
