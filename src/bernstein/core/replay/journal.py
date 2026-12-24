@@ -1107,7 +1107,9 @@ class EventJournal:
             except UnsafeJournalError:
                 raise
             except OSError as exc:
-                logger.warning("EventJournal: failed to write event %r: %s", event, exc)
+                logger.error("EventJournal: failed to write event %r: %s", event, exc)
+                self._write_failed = exc
+                self._lost_events = getattr(self, "_lost_events", 0) + 1
                 # The cache is deliberately left alone. A failed append either
                 # wrote nothing - in which case it is still correct - or left
                 # bytes behind, and an append cannot shrink a file, so those
@@ -1116,6 +1118,7 @@ class EventJournal:
                 # already covers, and mutation-testing confirms no behaviour
                 # distinguishes the two.
                 return
+            self._write_failed = None
             if self._strict_identity:
                 self._verified_inode = inode
             self._count_cache = self._cache_after_append(prior, pre_token, len(encoded))
