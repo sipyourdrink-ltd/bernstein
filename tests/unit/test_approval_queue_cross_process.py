@@ -352,10 +352,12 @@ async def test_timeout_denies_while_the_rejection_cannot_finish(
     waiting = _open(tmp_path)
     pending = _push(waiting)
     release = threading.Event()
+    lock_wait_over = threading.Event()
     record = queue_module._record_human_approval_decision
 
     def stuck(*args: Any, **kwargs: Any) -> None:
-        release.wait(timeout=60)
+        release.wait(timeout=30)
+        lock_wait_over.set()
         record(*args, **kwargs)
 
     monkeypatch.setattr(queue_module, "_record_human_approval_decision", stuck)
@@ -363,6 +365,8 @@ async def test_timeout_denies_while_the_rejection_cannot_finish(
     try:
         with pytest.raises(ApprovalTimeoutError):
             await asyncio.wait_for(waiting.wait_for(pending.id, timeout_seconds=0), timeout=10)
+        # The denial came first. On the event loop it would come after the wait.
+        assert not lock_wait_over.is_set()
     finally:
         release.set()
     # The queue is free again once the thread is done.
@@ -385,10 +389,11 @@ def test_lock_is_taken_again_when_its_file_was_replaced(tmp_path: Path, monkeypa
         return taken
 
     monkeypatch.setattr(queue_module, "_try_lock_fd", lock_then_lose_the_file)
-    monkeypatch.setattr(queue_module, "LOCK_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(queue_module, "LOCK_WAIT_SECONDS", 5)
     with queue_module._exclusive(lock):
         assert len(attempts) == 2
         monkeypatch.setattr(queue_module, "_try_lock_fd", try_lock)
+        monkeypatch.setattr(queue_module, "LOCK_WAIT_SECONDS", 0.2)
         with pytest.raises(TimeoutError), queue_module._exclusive(lock):
             pass
 
