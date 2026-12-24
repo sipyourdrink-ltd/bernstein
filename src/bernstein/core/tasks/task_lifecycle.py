@@ -57,6 +57,7 @@ from bernstein.core.replay.review_board import (
 from bernstein.core.router import RouterError
 from bernstein.core.rule_enforcer import RulesConfig, load_rules_config, run_rule_enforcement
 from bernstein.core.security.quarantine import is_transient_host_failure
+from bernstein.core.security.sanitize import sanitize_log
 from bernstein.core.spawn_analyzer import SpawnAnalyzer, SpawnFailureAnalysis
 from bernstein.core.tasks.artifact_completion import is_artifact_mode, verify_task_completion
 from bernstein.core.tasks.auto_spawn_guard import AutoSpawnGuard, meta_task_kind
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
     from pathlib import Path
 
+    from bernstein.core.git.protected_changes import ProtectedChange
     from bernstein.core.git_ops import MergeResult
     from bernstein.core.traces import AgentTrace
     from bernstein.core.wal import WALWriter
@@ -2819,10 +2821,13 @@ def claim_and_spawn_batches(
         # Pre-flight: auto-decompose large tasks before claiming.
         # Creates a lightweight manager task that breaks the large task into
         # 3-5 atomic subtasks; the original stays open until subtasks complete.
-        # Respects auto_decompose config - disabled by default.
+        # Respects auto_decompose config - disabled by default. A task that
+        # resumes a preserved worktree continues work already on its branch,
+        # which splitting it would abandon.
         if (
             getattr(orch._config, "auto_decompose", False)
             and len(batch) == 1
+            and batch[0].id not in orch._preserved_worktrees
             and should_auto_decompose(
                 batch[0],
                 orch._decomposed_task_ids,
@@ -3494,6 +3499,15 @@ _GATE_REPAIR_INSTRUCTION = (
     "Make the existing tests and lint pass. Do not rewrite the feature. Keep the diff as small as possible."
 )
 
+#: Stands between the task's own description and the gate output. The repair
+#: normally resumes the finished branch, but a later attempt of the same task
+#: (or an orchestrator restart, which clears old worktrees) starts from main.
+_GATE_REPAIR_CONTEXT = (
+    "## The previous attempt failed the merge gate\n"
+    "An agent already finished the task above. Continue from its work on this branch. "
+    "If the branch does not contain that work, do the task first."
+)
+
 #: How much of the real gate output the repair goal keeps. The tail is what
 #: a human would scroll to first -- the actual assertion/error, not the
 #: framework preamble above it.
@@ -3546,12 +3560,19 @@ def _maybe_schedule_gate_repair(
     branch before the caller falls through to the existing fail/quarantine
     path (issue #4463).
 
-    Creates exactly one new task whose description is
+    Creates exactly one new task whose description ends with
     :func:`_build_gate_repair_goal` and whose metadata is pre-seeded with
     ``gate_repair_attempted=True`` -- so if *that* task's own quality gate
     also fails, this function sees the flag already set and declines a
     second repair, falling through to the caller's normal reopen/permanent-
-    fail handling exactly as it runs today. The failing worktree is
+    fail handling exactly as it runs today.
+
+    The repair is the next retry of *task*, not a task beside it. It carries
+    the same fields and lineage a retry does, so the retry pass leaves the
+    failed original alone (:func:`note_queued_retries`), the retry budget
+    keeps counting, a success releases the tasks that depend on the
+    original, and an attempt that has to start from main still knows the
+    whole task. The failing worktree is
     preserved (``orch._preserved_worktrees``) so the repair task's next
     claim resumes it via ``spawn_for_resume`` instead of starting a fresh
     branch from main.
@@ -3576,16 +3597,37 @@ def _maybe_schedule_gate_repair(
         logger.warning("gate_repair: task=%s action=skip reason=no_server_url", task.id)
         return None
 
-    goal = _build_gate_repair_goal(qg_result)
     body: dict[str, Any] = {
-        "title": f"[GATE-REPAIR] {task.title[:80]}",
-        "description": goal,
+        # Unchanged, as on every retry: quarantine and the duplicate-agent
+        # check compare titles.
+        "title": task.title,
+        "description": f"{task.description}\n\n{_GATE_REPAIR_CONTEXT}\n\n{_build_gate_repair_goal(qg_result)}",
         "role": task.role,
         "priority": max(1, task.priority - 1),
-        "scope": "small",
-        "complexity": "medium",
+        "scope": task.scope.value,
+        "dispatch_tier": task.dispatch_tier.value,
+        "complexity": task.complexity.value,
+        "estimated_minutes": task.estimated_minutes,
+        "task_type": task.task_type.value,
+        "model": task.model,
+        "effort": task.effort,
+        "deadline": task.deadline,
+        "retry_count": task.retry_count + 1,
+        "max_retries": task.max_retries,
+        "retry_delay_s": task.retry_delay_s,
+        "max_output_tokens": task.max_output_tokens,
+        "max_turns": task.max_turns,
+        "meta_messages": list(task.meta_messages),
+        "depends_on": task.depends_on,
         "owned_files": task.owned_files,
-        "metadata": {"gate_repair_of": task.id, "gate_repair_attempted": True},
+        "completion_signals": [{"type": s.type, "value": s.value} for s in task.completion_signals],
+        "metadata": {
+            **task.metadata,
+            "original_task_id": _lineage_id(task),
+            "retry_of": task.id,
+            "gate_repair_of": task.id,
+            "gate_repair_attempted": True,
+        },
     }
     try:
         resp = orch._client.post(f"{server_url}/tasks", json=body)
@@ -3893,12 +3935,23 @@ def _evaluate_approval_gate(
             session.id,
         )
         return True
-    if orch._approval_gate is None:
-        return False
-
+    gate = orch._approval_gate
     try:
-        override_mode, timeout_s = _resolve_approval_workflow(orch, task)
-        approval_result = orch._approval_gate.evaluate(
+        override_mode, timeout_s = (None, None) if gate is None else _resolve_approval_workflow(orch, task)
+        mode = None if gate is None else override_mode or gate.mode
+        # Asked in every mode, and before a pull request publishes the branch.
+        answer = orch._spawner.review_protected_change(session, for_push=mode == "pr")
+        if answer is False:
+            logger.warning(
+                "approval_decision: task=%s session=%s decision=held -- a change to protected files was not approved, "
+                "skipping merge",
+                task.id,
+                session.id,
+            )
+            return True
+        if gate is None or (answer is True and mode == "review"):
+            return False
+        approval_result = gate.evaluate(
             task,
             session_id=session.id,
             override_mode=override_mode,
@@ -3920,7 +3973,8 @@ def _evaluate_approval_gate(
                 )
             return True
         if not approval_result.approved:
-            _create_approval_pr(orch, task, session, completion_data)
+            commit = orch._spawner.commit_to_push(session.id)
+            _create_approval_pr(orch, task, session, completion_data, commit=commit)
             return True
     except Exception:
         logger.exception(
@@ -3932,6 +3986,47 @@ def _evaluate_approval_gate(
         )
         return True
     return False
+
+
+def ask_about_protected_change(orch: Any, change: ProtectedChange) -> bool:
+    """Put a change to protected files to a person and wait for the answer.
+
+    The question joins the review queue (``bernstein pending``, ``approve``,
+    ``reject``) whatever approval mode the run uses. No answer in time is a
+    refusal.
+    """
+    from bernstein.core.approval import ApprovalGate, ApprovalMode
+
+    task = _task_of_change(orch, change)
+    names = ", ".join(sanitize_log(name) for name in change.files)
+    question = f"Commit {change.commit[:12]} changes protected files: {names}"
+    orch._notify(
+        event="task.approval_needed",
+        title=f"Approval required: {task.title}",
+        body=f"Task {task.id} waits for a decision. {question}.",
+        task_id=task.id,
+    )
+    workflow = getattr(orch._config, "approval_workflow", None)
+    gate = orch._approval_gate or ApprovalGate(mode=ApprovalMode.REVIEW, workdir=orch._workdir)
+    result = gate.evaluate(
+        task,
+        session_id=change.session_id,
+        diff=change.diff,
+        prompt=question,
+        override_mode=ApprovalMode.REVIEW,
+        timeout_s=float(workflow.timeout_hours * 3600) if workflow is not None and workflow.enabled else None,
+    )
+    return result.approved
+
+
+def _task_of_change(orch: Any, change: ProtectedChange) -> Task:
+    try:
+        resp = orch._client.get(f"{orch._config.server_url}/tasks/{change.task_id}")
+        resp.raise_for_status()
+        return Task.from_dict(resp.json())
+    except Exception as exc:
+        logger.warning("Asking about task %s without its title: %s", change.task_id, exc)
+        return Task(id=change.task_id, title=change.task_id, description="", role="")
 
 
 def _resolve_approval_workflow(orch: Any, task: Task) -> tuple[Any, float | None]:
@@ -3971,6 +4066,8 @@ def _create_approval_pr(
     task: Task,
     session: AgentSession,
     completion_data: CompletionData | None,
+    *,
+    commit: str = "",
 ) -> None:
     """Create a PR for approval-gate PR mode.
 
@@ -4001,6 +4098,7 @@ def _create_approval_pr(
         model=session.model_config.model,
         cost_usd=cost_usd,
         test_summary=test_summary,
+        commit=commit,
     )
     if pr_url:
         logger.info("Approval gate: PR created for task %s: %s", task.id, pr_url)

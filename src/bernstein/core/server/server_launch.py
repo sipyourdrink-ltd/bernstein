@@ -19,6 +19,7 @@ import httpx
 
 from bernstein.core.process_utils import is_process_alive
 from bernstein.core.router import TierAwareRouter, load_providers_from_yaml
+from bernstein.core.run_auth_token import AGENT_TOKEN_ENV
 from bernstein.core.runtime_state import rotate_log_file
 from bernstein.core.seed import SeedConfig, seed_to_initial_task
 from bernstein.core.server.orphan_watchdog import configure_orphan_watchdog
@@ -665,6 +666,9 @@ def _resolve_bind_host() -> str:
 def _resolve_auth_token(workdir: Path | None = None) -> str | None:
     """Resolve the Bearer token used by bootstrap to talk to its own server.
 
+    An agent that starts a server of its own is that server's operator, so the
+    token issued to it by the outer server is dropped here.
+
     Precedence:
         1. Explicit ``BERNSTEIN_AUTH_TOKEN`` env var (operator-configured).
         2. Auto-generated token (mints a bearer stored under ``.sdd/runtime``
@@ -687,6 +691,7 @@ def _resolve_auth_token(workdir: Path | None = None) -> str | None:
     Returns:
         The resolved Bearer token, or ``None`` when auth is disabled.
     """
+    os.environ.pop(AGENT_TOKEN_ENV, None)
     existing = os.environ.get("BERNSTEIN_AUTH_TOKEN")
     if existing:
         return existing

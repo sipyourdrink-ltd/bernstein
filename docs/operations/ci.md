@@ -590,6 +590,14 @@ Every workflow triggering on `pull_request` declares a `concurrency`
 group keyed on the PR, and every one of them cancels a superseded
 pull-request run. There are no exceptions.
 
+Within a single workflow run, the quorum dispatcher waits for a newer
+attempt of the preceding check to finish before requesting another rerun
+on the same pull request. It defers the remaining requests for that PR if
+the head changes, a lookup or request fails, or nine polls cannot confirm
+completion. A lost response still counts toward the sweep's 12-request
+limit because GitHub may already have queued the rerun. Separate review
+and sweep workflows can still overlap.
+
 `codeql.yml` limits cancellation to `pull_request`: its main-branch runs stay
 alive. `ci.yml` additionally cancels superseded ordinary pushes to `main` by
 putting them in one branch-wide group. Release pushes whose head commit starts

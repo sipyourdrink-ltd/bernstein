@@ -31,13 +31,14 @@ import stat
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from bernstein.core.git.git_basic import run_git
+from bernstein.core.git.salvage import preserve_runner_logs
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -208,18 +209,24 @@ def _clean_stale_worktrees(workdir: Path) -> int:
 
     # Get list of git-tracked worktrees
     result = run_git(["worktree", "list", "--porcelain"], workdir, timeout=10)
-    tracked_paths: set[str] = set()
-    if result.ok:
-        for line in result.stdout.splitlines():
-            if line.startswith("worktree "):
-                tracked_paths.add(line.split(" ", 1)[1])
+    if not result.ok:
+        # Without the list every directory would look stale, live agents' included.
+        logger.warning("Not removing stale worktrees, git could not list them: %s", result.stderr.strip())
+        return 0
+    # Git prints real paths with forward slashes, whatever link leads to the checkout.
+    tracked_paths = {
+        Path(line.removeprefix("worktree ")).resolve()
+        for line in result.stdout.splitlines()
+        if line.startswith("worktree ")
+    }
 
     cleaned = 0
     for entry in worktree_dir.iterdir():
         if not entry.is_dir():
             continue
-        if str(entry) not in tracked_paths:  # noqa: SIM102
+        if entry.resolve() not in tracked_paths:
             # Stale directory - not tracked by git
+            preserve_runner_logs(workdir, entry, entry.name)
             if _rmtree_windows_safe(entry):
                 cleaned += 1
                 logger.debug("Removed stale worktree dir: %s", entry.name)

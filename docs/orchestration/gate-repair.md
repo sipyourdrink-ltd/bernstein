@@ -16,11 +16,11 @@ being thrown away.
 
 | Step | Outcome |
 |---|---|
-| Gate fails, no prior repair attempt on this task | One repair task is created. Its description is the tail (~40 lines) of the real gate output plus "make the existing tests and lint pass; do not rewrite the feature; keep the diff as small as possible". The failing worktree is preserved so the repair task resumes the same branch instead of starting a fresh one from main. |
+| Gate fails, no prior repair attempt on this task | One repair task is created. Its description is the task's own description, then the tail (~40 lines) of the real gate output plus "make the existing tests and lint pass; do not rewrite the feature; keep the diff as small as possible". The failing worktree is preserved so the repair task resumes the same branch instead of starting a fresh one from main. Periodic worktree cleanup skips it until then. |
 | Repair agent starts | It takes the preserved worktree over under its own session name: the worktree moves to `.sdd/worktrees/<session>` and its branch is renamed to `agent/<session>`, uncommitted files included. Those are the names the merge, the merge gates and cleanup look up, so the repair is gated on its own work and merged from its own branch. Crash-recovery resumes take a preserved worktree over the same way. If the agent fails to start, the worktree goes back to its old name, so the next attempt still finds it. |
-| Repair task's own gate check passes | The branch proceeds through the normal gate/merge path -- no special-casing, it is just a task that passed. |
-| Repair task's own gate check also fails | No second repair is scheduled (the repair task's metadata already carries `gate_repair_attempted`); it goes through the existing reopen/permanent-fail budget unchanged. |
-| Original (pre-repair) task | Failed with a reason pointing at the repair task id, so the same failure never runs through the generic reopen budget *and* the repair task concurrently. |
+| Repair task's own gate check passes | The branch proceeds through the normal gate/merge path -- no special-casing, it is just a task that passed. Tasks that depend on the original can start. |
+| Repair task's own gate check also fails | No second repair is scheduled (the repair task's metadata already carries `gate_repair_attempted`); it goes through the existing reopen/permanent-fail budget. An attempt after that starts from main and still has the whole task description. |
+| Original (pre-repair) task | Failed with a reason pointing at the repair task id. The repair is its next retry: it has the same title, `retry_of` and `original_task_id` in its metadata, and `retry_count` one higher. The original is therefore not retried beside its repair, also after an orchestrator restart, and the repair uses one attempt of the retry budget. |
 
 ## Configuration
 
@@ -56,3 +56,8 @@ gate_repair_enabled: true
 - the switch, off via config or the env override, disables scheduling.
 - `_reap_and_cleanup_session` preserves the worktree when a repair was
   scheduled, and still cleans up when one was not.
+- against a real task server: the failed task is not retried beside its
+  repair, the repair's success releases dependent tasks, and a failed repair
+  spends the original's retry budget.
+- periodic cleanup keeps the worktree a repair is waiting for, and a task that
+  resumes a worktree is not split into subtasks.

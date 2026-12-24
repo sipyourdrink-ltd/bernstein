@@ -105,6 +105,7 @@ def _check_binary(cli: str, *, env: Mapping[str, str] | None = None) -> None:
     Raises:
         SystemExit: If the binary is not found.
     """
+    from bernstein.adapters.registry import closest_adapter_name
     from bernstein.cli.errors import BernsteinError
 
     binary = _resolve_cli_binary(cli)
@@ -113,10 +114,11 @@ def _check_binary(cli: str, *, env: Mapping[str, str] | None = None) -> None:
     path_val = env.get("PATH") if env is not None else None
     if shutil.which(binary, path=path_val) is None:
         hint = _CLI_INSTALL_HINT.get(cli, f"See documentation for {binary!r}")
+        closest = closest_adapter_name(cli)
         BernsteinError(
             what=f"{binary!r} not found in PATH",
             why=f"The {cli} CLI adapter is required but not installed",
-            fix=f"Install: {hint}",
+            fix=f"Did you mean {closest!r}? If not, install: {hint}" if closest else f"Install: {hint}",
         ).print()
         raise SystemExit(1)
 
@@ -532,6 +534,36 @@ def check_adapter_configured(
 
     console.print(NO_ADAPTER_CONFIGURED, style="bold red", markup=False, highlight=False)
     raise SystemExit(1)
+
+
+def check_rules_file(workdir: Path) -> None:
+    """Refuse to start a run whose ``.bernstein/rules.yaml`` has a mistake in it.
+
+    The merge step blocks on such a file, so every agent of the run would do its
+    work, bill for it, and then be held for the same reason.
+
+    Args:
+        workdir: Project root.
+
+    Raises:
+        SystemExit: With every mistake printed, when the file has any.
+    """
+    from rich.markup import escape
+
+    from bernstein.cli.errors import BernsteinError, ExitCode, handle_cli_error
+    from bernstein.core.security.rule_enforcer import load_rules_config
+
+    config = load_rules_config(workdir)
+    if config is None or not config.problems:
+        return
+    raise handle_cli_error(
+        BernsteinError(
+            what="Rules in .bernstein/rules.yaml cannot be enforced as written",
+            why=escape("\n    ".join(["", *config.problems])),
+            fix="Correct the file, then start the run again",
+            exit_code=ExitCode.CONFIG,
+        )
+    )
 
 
 def _routing_note(agent_count: int) -> str:

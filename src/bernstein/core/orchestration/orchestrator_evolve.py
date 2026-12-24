@@ -492,6 +492,7 @@ def evolve_auto_commit(orch: Any) -> bool:
     """
     import subprocess
 
+    from bernstein.core.git.protected_changes import ChangeUnreadableError, changed_files, commit_of
     from bernstein.core.git_ops import (
         checkout_discard,
         conventional_commit,
@@ -500,6 +501,7 @@ def evolve_auto_commit(orch: Any) -> bool:
         status_porcelain,
     )
     from bernstein.core.quality.run_config_gate import check_commit
+    from bernstein.core.security.protected_paths import protected_paths
 
     try:
         changed = status_porcelain(orch._workdir)
@@ -537,6 +539,13 @@ def evolve_auto_commit(orch: Any) -> bool:
             logger.error("Evolve: refusing to push - %s", run_config_verdict.details)
             return False
 
+        # The push sends every commit origin/main lacks, so each of them counts.
+        remote_main = commit_of(orch._workdir, "refs/remotes/origin/main")
+        held = protected_paths(changed_files(orch._workdir, "HEAD", base=remote_main or "HEAD~1"))
+        if held:
+            logger.error("Evolve: refusing to push - needs a person's approval: %s", ", ".join(held))
+            return False
+
         safe_push(orch._workdir, "main")
         logger.info("Evolve: auto-committed and pushed changes")
 
@@ -548,7 +557,7 @@ def evolve_auto_commit(orch: Any) -> bool:
 
         return True
 
-    except (subprocess.TimeoutExpired, OSError) as exc:
+    except (subprocess.TimeoutExpired, OSError, ChangeUnreadableError) as exc:
         logger.warning("Evolve: auto-commit failed: %s", exc)
         return False
 

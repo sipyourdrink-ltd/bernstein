@@ -49,6 +49,7 @@ from bernstein.core.orchestration.preflight import (
     _claude_has_oauth_session,
     _codex_has_auth,
     check_adapter_configured,
+    check_rules_file,
     gemini_has_auth,
     preflight_checks,
     resolve_effective_cli,
@@ -707,7 +708,7 @@ def bootstrap_from_seed(
             Bernstein instance is already running in this directory.
     """
     overrides = _launch_overrides(cli=cli, model=model, cells=cells)
-    seed = overrides.apply(parse_seed(seed_path))
+    seed = overrides.apply(parse_seed(seed_path, workdir=workdir))
 
     # Singleton guard: prevent two instances on the same workdir
     _acquire_pid_lock(workdir)
@@ -722,6 +723,7 @@ def bootstrap_from_seed(
     # 0. Pre-startup git hygiene - clean stale worktrees/branches from prior runs
     _run_git_hygiene(workdir)
 
+    check_rules_file(workdir)
     preflight_checks(seed.cli, port)
     check_config_paths(seed, workdir)
 
@@ -1522,7 +1524,9 @@ def _bootstrap_from_goal_impl(
     """
     seed_path = resolve_launch_seed(workdir, seed_path)
     overrides = _launch_overrides(cli=cli, model=model, cells=cells, goal=goal, from_plan=from_plan)
-    policy = parse_seed(seed_path, from_plan=from_plan) if seed_path is not None else SeedConfig(goal=goal)
+    policy = (
+        parse_seed(seed_path, from_plan=from_plan, workdir=workdir) if seed_path is not None else SeedConfig(goal=goal)
+    )
     seed = overrides.apply(policy)
     cli, model, cells = seed.cli, seed.model, seed.cells
     _acquire_pid_lock(workdir)
@@ -1567,7 +1571,8 @@ def _bootstrap_from_goal_impl(
     except Exception:
         logger.debug("Failed to compute inline goal execution suggestion", exc_info=True)
 
-    # Pre-flight: verify binary, API key, and port before touching anything.
+    # Pre-flight: verify rules file, binary, API key, and port before touching anything.
+    check_rules_file(workdir)
     with Status("[bold]Running pre-flight checks...[/bold]", console=console):
         preflight_checks(cli, port)
 

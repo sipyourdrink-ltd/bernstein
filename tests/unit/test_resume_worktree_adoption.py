@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import subprocess
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from bernstein.core.models import Complexity, Scope, Task, TaskStatus, TaskType
 from bernstein.core.spawner import AgentSpawner
 from bernstein.core.worktree import WorktreeError, WorktreeManager
 
+from bernstein.adapters.aider import AiderAdapter
 from bernstein.adapters.base import CLIAdapter, SpawnError, SpawnResult
 from bernstein.core.agents.spawner_merge import merge_worktree_branch
 
@@ -176,3 +177,73 @@ class TestSpawnForResume:
         # The next resume attempt still finds the worktree where it was preserved.
         assert (preserved / "wip.txt").exists()
         assert _git(preserved, "rev-parse", "--abbrev-ref", "HEAD") == "agent/backend-aaa"
+
+
+def test_each_spawn_and_resume_receives_only_its_own_tasks_declared_files(repo: Path) -> None:
+    adapter = AiderAdapter()
+    spawner = AgentSpawner(adapter=adapter, templates_dir=repo.parent / "templates", workdir=repo, default_model="m")
+    first, second = _make_task(), _make_task()
+    first.owned_files = ["a.py"]
+    second.id, second.title, second.owned_files = "T-002", "Another task", ["b.py"]
+    started = SpawnResult(pid=42, proc=None, log_path=None)
+
+    with patch.object(AiderAdapter, "spawn", autospec=True, return_value=started) as spawn:
+        spawner.spawn_for_tasks([first])
+        assert spawn.call_args.kwargs["owned_files"] == ["a.py"]
+        spawner.spawn_for_tasks([second])
+        assert spawn.call_args.kwargs["owned_files"] == ["b.py"]
+
+        assert spawner._worktree_mgr is not None
+        preserved = _agent_worktree(spawner._worktree_mgr, "backend-aaa")
+        spawner.spawn_for_resume([first], worktree_path=preserved, changed_files=[])
+        assert spawn.call_args.kwargs["owned_files"] == ["a.py"]
+
+
+def test_a_task_that_declares_no_files_leaves_the_adapters_default(repo: Path) -> None:
+    spawner = AgentSpawner(
+        adapter=AiderAdapter(),
+        templates_dir=repo.parent / "templates",
+        workdir=repo,
+        default_model="m",
+        enable_caching=False,
+    )
+    task = _make_task()
+    task.owned_files = []
+    started = SpawnResult(pid=42, proc=None, log_path=None)
+    with patch.object(AiderAdapter, "spawn", autospec=True, return_value=started) as spawn:
+        spawner.spawn_for_tasks([task])
+        first = spawn.call_args.kwargs
+        assert spawner._worktree_mgr is not None
+        preserved = _agent_worktree(spawner._worktree_mgr, "backend-aaa")
+        spawner.spawn_for_resume([task], worktree_path=preserved, changed_files=[])
+        resumed = spawn.call_args.kwargs
+    assert resumed["session_id"] != first["session_id"]
+    assert "owned_files" not in first
+    assert "owned_files" not in resumed
+
+
+def test_a_positional_only_owned_files_parameter_is_not_passed_by_keyword(repo: Path) -> None:
+    received: list[dict[str, object]] = []
+
+    def spawn(self: AiderAdapter, owned_files: object = None, /, **kwargs: object) -> SpawnResult:
+        received.append(kwargs)
+        return SpawnResult(pid=42, proc=None, log_path=None)
+
+    spawner = AgentSpawner(
+        adapter=AiderAdapter(),
+        templates_dir=repo.parent / "templates",
+        workdir=repo,
+        default_model="m",
+        enable_caching=False,
+    )
+    task = _make_task()
+    task.owned_files = ["a.py"]
+    with patch.object(AiderAdapter, "spawn", spawn):
+        spawner.spawn_for_tasks([task])
+        first_spawns = len(received)
+        assert spawner._worktree_mgr is not None
+        preserved = _agent_worktree(spawner._worktree_mgr, "backend-aaa")
+        spawner.spawn_for_resume([task], worktree_path=preserved, changed_files=[])
+
+    assert 0 < first_spawns < len(received)  # both paths reached the adapter
+    assert all("owned_files" not in kwargs for kwargs in received)

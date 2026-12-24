@@ -340,7 +340,7 @@ edits regardless of role" - Bernstein has a layered policy engine
 records in this precedence order (`policy_engine.py:29-36`):
 
 1. **DENY** - mandatory block, bypass-immune.
-2. **IMMUNE** - safety-critical paths (e.g. `.git`, key files), bypass-immune.
+2. **IMMUNE** - [protected files](#protected-files), bypass-immune.
 3. **SAFETY** - secret detection, bypass-immune.
 4. **ASK** - requires human approval (surfaces in `/approvals/queue`).
 5. **ALLOW** - permitted to proceed.
@@ -351,6 +351,50 @@ integration in `policy_engine.py`. The engine is also where command
 allowlists (`command_allowlist.py`), DLP scanning (`dlp_scanner.py`,
 `dlp_scanner_v2.py`), and PII output gates (`pii_output_gate.py`) plug
 in.
+
+### Protected files
+
+Some files decide how later work is checked, or belong to the run itself.
+Agent work that changes one of them waits for a person in every approval
+mode, `auto` included:
+
+| Files | What they hold |
+|---|---|
+| `.bernstein/` | project rules, always-allow rules, run configuration |
+| `.github/` | CI workflows |
+| `bernstein.yaml`, `bernstein.yml`, `.mcp.json`, `.claude/mcp.json` | run configuration |
+| `.sdd/`, `.git/` | state of the run and of the repository |
+| `.bashrc`, `.bash_profile`, `.zshrc`, `.profile` | shell startup |
+
+A renamed file counts under both names, and letter case is ignored. The list
+is in `core/security/protected_paths.py`.
+
+`bernstein pending` names the task, the commit and its protected files. Read
+the change with `git diff HEAD...<commit>`, then answer with
+`bernstein approve` or `bernstein reject`. The answer covers the whole commit,
+its other files included; work added later is asked about again.
+
+The run waits for your answer and starts nothing else meanwhile. Without an
+answer in time (one hour, or `timeout_hours` of an approval workflow) the
+work is not merged, and its commits are kept under `refs/graveyard/` or on a
+local `salvage/<id>` branch. The task stays `done`.
+
+In `pr` mode the question comes before the branch is pushed, because a pushed
+workflow can run at once. For the same reason cleanup does not push a
+`salvage/<id>` branch that changes such files.
+
+Three paths do not ask:
+
+- A local merge always refuses to add or change run configuration and `.sdd/`.
+- `bernstein stop` leaves a branch with such a change unmerged.
+- Evolve mode commits it to your local branch but does not push it. The next
+  push of that branch, yours or Bernstein's, takes the commit along.
+
+The hold is on the merge, so it needs worktrees, which are on by default.
+Without them an agent edits your checkout directly. A cluster worker hands its
+work over by pushing the agent's branch, and nobody is asked before that push.
+A process that runs as your OS user can also sign an approval itself: see
+[decision records](../reference/cli/task-lifecycle.md#decision-records).
 
 ### Multi-tenant isolation
 

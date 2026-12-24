@@ -63,7 +63,7 @@ from bernstein.core.context_degradation_detector import (
     ContextDegradationDetector,
 )
 from bernstein.core.context_recommendations import RecommendationEngine
-from bernstein.core.cost.budget_actions import BudgetAction, BudgetPolicy, apply_policy
+from bernstein.core.cost.budget_actions import BudgetAction, BudgetActionResult, BudgetPolicy, apply_policy
 from bernstein.core.cost_tracker import CostTracker
 from bernstein.core.defaults import ORCHESTRATOR
 from bernstein.core.dep_validator import DependencyValidator
@@ -174,6 +174,7 @@ from bernstein.core.skills.provenance import record_usage
 from bernstein.core.slo import SLOTracker, apply_error_budget_adjustments, error_budget_from_task_board
 from bernstein.core.task_grouping import compact_small_tasks
 from bernstein.core.task_lifecycle import (
+    ask_about_protected_change,
     auto_decompose_task,
     claim_and_spawn_batches,
     collect_completion_data,
@@ -185,6 +186,7 @@ from bernstein.core.task_lifecycle import (
     retry_or_fail_task,
     should_auto_decompose,
 )
+from bernstein.core.tasks.lifecycle import LANE_FINISHED_STATUSES
 from bernstein.core.token_monitor import check_token_growth
 from bernstein.core.wal import WALEntry, WALReader, WALRecovery, WALWriter
 from bernstein.core.wal_replay import WALReplayEngine
@@ -907,6 +909,8 @@ class Orchestrator:
                 if _approval_mode != ApprovalMode.AUTO
                 else None
             )
+        # In every mode, "auto" included, a change to protected files waits for a person.
+        self._spawner.set_protected_change_reviewer(lambda change: ask_about_protected_change(self, change))
 
         # Manager queue review: trigger after N completions/failures or stall.
         self._completions_since_review: int = 0
@@ -1403,24 +1407,34 @@ class Orchestrator:
     def _evaluate_budget_policy(self, tasks: list[Task]) -> Any | None:
         """Evaluate the budget policy for this tick and apply model downgrades.
 
-        When ``budget_usd`` is 0 (unlimited) the policy is not evaluated and
-        ``None`` is returned. Otherwise the policy is evaluated against the
-        current spend ratio; on ``DOWNGRADE_MODEL`` the task model fields are
-        rewritten in place so downstream spawn code picks up the cheaper
-        tier. Transitions between actions emit a single notification so the
-        operator is warned on escalation without log spam.
+        A reached hard cap (``--hard-budget``) is an ``ABORT`` on its own:
+        neither the soft budget nor the policy rules can lift it. Below the
+        hard cap, a ``budget_usd`` of 0 (unlimited) means the policy is not
+        evaluated and ``None`` is returned. Otherwise the policy is evaluated
+        against the current spend ratio; on ``DOWNGRADE_MODEL`` the task model
+        fields are rewritten in place so downstream spawn code picks up the
+        cheaper tier. Transitions between actions emit a single notification
+        so the operator is warned on escalation without log spam.
 
         Args:
             tasks: Ready tasks eligible for spawn this tick.
 
         Returns:
-            The :class:`BudgetActionResult` produced by
-            :func:`apply_policy`, or ``None`` when no budget is configured.
+            The :class:`BudgetActionResult` to act on, or ``None`` when no
+            soft budget is configured and no hard cap is reached.
         """
-        if self._cost_tracker.budget_usd <= 0:
+        tracker = self._cost_tracker
+        if tracker.hard_cap_reached:
+            result = BudgetActionResult(
+                action=BudgetAction.ABORT,
+                threshold_pct=1.0,
+                percentage_used=tracker.spent_usd / tracker.hard_budget_usd,
+                message=f"Hard budget of ${tracker.hard_budget_usd:.2f} reached; aborting run.",
+            )
+        elif tracker.budget_usd <= 0:
             return None
-        status = self._cost_tracker.status()
-        result = apply_policy(self._budget_policy, status.percentage_used, tasks=tasks)
+        else:
+            result = apply_policy(self._budget_policy, tracker.status().percentage_used, tasks=tasks)
         if result.action != self._last_budget_action:
             logger.info(
                 "Budget policy transition: %s -> %s at %.1f%% spend (threshold %.0f%%) - %s",
@@ -2144,22 +2158,24 @@ class Orchestrator:
             )
             result.cost_dispatch_halt = cost_dispatch_halt.decision_hash
         elif budget_decision is not None and budget_decision.action == BudgetAction.ABORT:
-            _bs = self._cost_tracker.status()
+            _spent_usd = self._cost_tracker.spent_usd
+            _cap_usd = self._cost_tracker.stop_cap_usd
             logger.warning(
                 "Budget exhausted - $%.2f spent of $%.2f budget. "
-                "Fix: increase budget with --budget N or wait for running tasks to complete",
-                _bs.spent_usd,
-                _bs.budget_usd,
+                "Fix: increase budget with %s N or wait for running tasks to complete",
+                _spent_usd,
+                _cap_usd,
+                "--hard-budget" if self._cost_tracker.hard_cap_reached else "--budget",
             )
             self._notify(
                 "budget.exhausted",
                 "Budget cap reached",
-                f"Spending cap of ${_bs.budget_usd:.2f} reached. "
-                f"${_bs.spent_usd:.2f} spent ({_bs.percentage_used * 100:.0f}%). "
+                f"Spending cap of ${_cap_usd:.2f} reached. "
+                f"${_spent_usd:.2f} spent ({budget_decision.percentage_used * 100:.0f}%). "
                 "Agent spawning paused.",
-                budget_usd=round(_bs.budget_usd, 2),
-                spent_usd=round(_bs.spent_usd, 4),
-                percent_used=round(_bs.percentage_used * 100, 1),
+                budget_usd=round(_cap_usd, 2),
+                spent_usd=round(_spent_usd, 4),
+                percent_used=round(budget_decision.percentage_used * 100, 1),
             )
             # ABORT used to only skip spawn, so in-flight agents
             # kept draining budget until they completed on their own.  Now
@@ -2192,15 +2208,13 @@ class Orchestrator:
             with contextlib.suppress(Exception):
                 from bernstein.core.git_hygiene import run_hygiene
 
-                active_ids = {s.id for s in self._agents.values() if s.status != "dead"}
-                run_hygiene(self._workdir, active_session_ids=active_ids)
+                run_hygiene(self._workdir, active_session_ids=self._worktree_holders(tasks_by_status))
 
         # 4x-ii. Periodic worktree garbage collection
         # Gated behind _run_slow - worktree GC is IO-heavy.
         if _run_slow:
             try:
-                active_ids = {s.id for s in self._agents.values() if s.status != "dead"}
-                cleaned = self._spawner.prune_orphan_worktrees(active_ids)
+                cleaned = self._spawner.prune_orphan_worktrees(self._worktree_holders(tasks_by_status))
                 if cleaned:
                     logger.info("Periodic worktree GC: cleaned %d orphan worktree(s)", cleaned)
             except Exception as exc:
@@ -4411,6 +4425,20 @@ class Orchestrator:
         """Delegate to task_lifecycle.process_completed_tasks."""
         process_completed_tasks(self, done_tasks, result)
 
+    def _worktree_holders(self, tasks_by_status: Mapping[str, list[Task]]) -> set[str]:
+        """Session ids whose worktree and branch the periodic cleanup must keep.
+
+        Live agents, plus finished ones whose preserved worktree is waiting
+        for the agent that resumes it (crash recovery, gate repair). Once the
+        task it is kept for has finished, no agent will: a crashed task is
+        failed and retried under a new id.
+        """
+        live = {s.id for s in self._agents.values() if s.status != "dead"}
+        finished = {t.id for status in LANE_FINISHED_STATUSES for t in tasks_by_status.get(status.value, [])}
+        return live | {
+            worktree.name for task_id, worktree in self._preserved_worktrees.items() if task_id not in finished
+        }
+
     def _maybe_retry_task(self, task: Task) -> bool:
         """Delegate to task_lifecycle.maybe_retry_task."""
         session = self._find_session_for_task(task.id)
@@ -4803,10 +4831,10 @@ class Orchestrator:
         # First transition: SHUTDOWN everyone and emit the exhaust event.
         if self._budget_stop_fired_at is None:
             self._budget_stop_fired_at = time.time()
-            reason = (
-                f"budget exhausted: ${status.spent_usd:.4f} of ${status.budget_usd:.2f} "
-                f"({status.percentage_used * 100:.1f}%)"
-            )
+            # should_stop is only True with a positive cap, so this cannot divide by zero.
+            cap_usd = self._cost_tracker.stop_cap_usd
+            percent_used = status.spent_usd / cap_usd * 100
+            reason = f"budget exhausted: ${status.spent_usd:.4f} of ${cap_usd:.2f} ({percent_used:.1f}%)"
             logger.warning(
                 "Budget kill-switch fired - sending SHUTDOWN to %d live agent(s); SIGKILL after %ds grace period",
                 len(live_sessions),
@@ -4817,22 +4845,21 @@ class Orchestrator:
                     self._send_shutdown_signals(reason)
             self._post_bulletin(
                 "alert",
-                f"budget.exhaust: ${status.spent_usd:.4f}/${status.budget_usd:.2f} "
-                f"({status.percentage_used * 100:.1f}%); "
+                f"budget.exhaust: ${status.spent_usd:.4f}/${cap_usd:.2f} ({percent_used:.1f}%); "
                 f"SHUTDOWN sent to {len(live_sessions)} agent(s)",
             )
             self._notify(
                 "budget.exhaust",
                 "Budget exhausted - terminating agents",
                 (
-                    f"Spent ${status.spent_usd:.4f} of ${status.budget_usd:.2f} "
-                    f"({status.percentage_used * 100:.1f}%). SHUTDOWN sent to "
+                    f"Spent ${status.spent_usd:.4f} of ${cap_usd:.2f} "
+                    f"({percent_used:.1f}%). SHUTDOWN sent to "
                     f"{len(live_sessions)} in-flight agent(s); SIGKILL after "
                     f"{self._cost_tracker.kill_grace_period_s}s grace."
                 ),
-                budget_usd=round(status.budget_usd, 4),
+                budget_usd=round(cap_usd, 4),
                 spent_usd=round(status.spent_usd, 6),
-                percent_used=round(status.percentage_used * 100, 2),
+                percent_used=round(percent_used, 2),
                 live_agents=len(live_sessions),
                 grace_period_s=int(self._cost_tracker.kill_grace_period_s),
             )
@@ -5081,7 +5108,9 @@ class Orchestrator:
         - Dead/gone agent: retry immediately via ``_retry_or_fail_task``.
           The agent is confirmed gone (not tracked, or marked dead), so
           waiting for a timeout is pointless.
-        - Live but slow agent: fail after ``stale_claim_timeout_s``.
+        - Live agent: keep the claim for the agent's own runtime budget,
+          which the reaper extends or ends. Fail only once
+          ``stale_claim_timeout_s`` has passed after that budget ran out.
 
         Args:
             claimed_tasks: Tasks with status "claimed" from the current tick.
@@ -5129,11 +5158,14 @@ class Orchestrator:
                     )
                 continue
 
-            # Agent is alive but the claim may be stale (slow agent).
-            if task.id in self._task_to_session:
+            # Agent is alive but the claim may be stale. The timeout counts from
+            # the end of the agent's budget: this check runs before the reaper in
+            # the tick, and the reaper may still extend that budget.
+            if agent is not None:
                 claim_epoch = task.claimed_at if task.claimed_at is not None else task.created_at
                 age_s = now - claim_epoch
-                if age_s < timeout:
+                budget_s = agent.timeout_s if agent.timeout_s is not None else self._config.max_agent_runtime_s
+                if min(age_s, now - agent.spawn_ts - budget_s) < timeout:
                     continue
 
                 try:
@@ -5141,7 +5173,10 @@ class Orchestrator:
                         self._client,
                         self._config.server_url,
                         task.id,
-                        reason=f"Stale claim: task stuck in claimed state for {age_s / 60:.0f}m with no live agent",
+                        reason=(
+                            f"Stale claim: task still claimed after {age_s / 60:.0f}m, "
+                            f"past the {budget_s / 60:.0f}m runtime budget of agent {agent_id}"
+                        ),
                     )
                     released += 1
                     logger.warning(

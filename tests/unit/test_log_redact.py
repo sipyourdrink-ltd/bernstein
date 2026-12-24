@@ -14,7 +14,8 @@ from __future__ import annotations
 import logging
 
 import pytest
-from bernstein.core.log_redact import (
+
+from bernstein.core.observability.log_redact import (
     PiiRedactingFilter,
     install_pii_filter,
     redact_pii,
@@ -85,6 +86,51 @@ class TestRedactCreditCard:
 
     def test_sequential_digits_are_not_treated_as_a_card(self) -> None:
         assert redact_pii("order 1234567890123456") == "order 1234567890123456"
+
+
+class TestRedactIBAN:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            # Synthetic ZZ values exercise checksums, not national account formats.
+            ("ZZ56A0B1C2D3E4F5G6H7A0", "[REDACTED]"),
+            ("ZZ56 A0B1 C2D3 E4F5 G6H7 A0 NEXT", "[REDACTED] NEXT"),
+            ("(ZZ56A0B1C2D3E4F5G6H7A0).", "([REDACTED])."),
+            ("ZZ00A0B1C2D3E4F5G6H7A0 ZZ56A0B1C2D3E4F5G6H7A0", "ZZ00A0B1C2D3E4F5G6H7A0 [REDACTED]"),
+            ("ZZ47 A0B1 C2D3 E4F5 ZZ97 A0B1 C2D3 E4F", "[REDACTED] [REDACTED]"),
+            ("ZZ47 A0B1 C2D3 E4F5 ZZ62 A0B1 C2D3 E4F5 G", "[REDACTED] [REDACTED]"),
+            ("ZZ60 CRVL UXFX KK37 A52E ZZ68 O8CC URMN LNCW G0EZ WZYM B", "[REDACTED] [REDACTED]"),
+            ("test+ZZ56A0B1C2D3E4F5G6H7A0@example.test", "[REDACTED]"),
+            ("ZZ16 ABCD WXYZ 4111 1111 1111 1111", "[REDACTED]"),
+            # The phone rule also matches the final three groups. Mask the union.
+            ("ZZ49 8601 1117 947 2024 ref", "[REDACTED] ref"),
+        ],
+    )
+    def test_checksum_boundaries_and_overlaps(self, value: str, expected: str) -> None:
+        assert redact_pii(value) == expected
+        assert redact_sensitive_text(value) == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "ZZ57A0B1C2D3E4F5G6H7A0",
+            "AZZ56A0B1C2D3E4F5G6H7A0",
+            "ZZ56A0B1C2D3E4F5G6H7A0X",
+            "ZZ82A0B1C2D3E4",
+            "ZZ13A0B1C2D3E4F5G6H7A0B1C2D3E4F5G6H",
+        ],
+    )
+    def test_invalid_or_embedded_value_survives(self, value: str) -> None:
+        assert redact_pii(value) == value
+
+    def test_credentials_containing_an_iban(self) -> None:
+        iban = "ZZ56A0B1C2D3E4F5G6H7A0"
+        credential = f"sk-1234_{iban}_more"
+        assert redact_pii(credential) == "sk-1234_[REDACTED]_more"
+        assert redact_sensitive_text(credential) == "[REDACTED]"
+        value = f"prefix_{iban}_suffix"
+        assert redact_sensitive_text(f"Authorization: Bearer {value}") == "Authorization: Bearer [REDACTED]"
+        assert redact_sensitive_text(f'api_token="{value}"') == 'api_token="[REDACTED]"'
 
 
 class TestRedactMultiple:
