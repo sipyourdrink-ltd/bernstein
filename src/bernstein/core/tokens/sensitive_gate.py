@@ -104,6 +104,10 @@ _KEY_RULE_IDS = {ANTHROPIC_KEY: "content.anthropic-key", OPENAI_PROJECT_KEY: "co
 _MOST_OVERLAPS = 16
 _PEM_HEADER = r"-----BEGIN [A-Z][A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
 _PEM_FOOTER = r"-----END [A-Z][A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+#: Matches up to the end of the last footer. No complete block ends below it, and the rule
+#: for those would read from each header there to the end of the text, in quadratic time.
+#: The match is from the end, so it also sees a footer that shares dashes with another one.
+_UP_TO_LAST_FOOTER = re.compile(r".*" + _PEM_FOOTER, re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -355,8 +359,10 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
     findings: list[GateFinding] = []
 
     complete_pem_spans: list[tuple[int, int]] = []
+    last_footer = _UP_TO_LAST_FOOTER.match(text)
+    pem_stop = last_footer.end() if last_footer else 0
     for rule in _CONTENT_RULES + _PATH_RULES + _extra_rules(config):
-        for match in rule.pattern.finditer(text):
+        for match in rule.pattern.finditer(text, 0, pem_stop if rule.rule_id == _PEM_RULE_ID else len(text)):
             start, end = match.span(rule.group)
             findings.append(
                 GateFinding(
@@ -411,10 +417,11 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
     # a cut-off key inside the block of another key: lines of it can stand below that block.
     # A log can have lost what tells that they are a key, so a header without a footer and
     # with another label than the block is no name of it in a message, but refuses as well.
-    same = {
-        label: _outermost([span for span in complete_pem_spans if labels.get(span[0]) == label])
-        for label in {labels[start] for start, _ in alone}
-    }
+    labelled: dict[str, list[tuple[int, int]]] = {labels[start]: [] for start, _ in alone}
+    for span in complete_pem_spans:
+        if span[0] in labels and labels[span[0]] in labelled:
+            labelled[labels[span[0]]].append(span)
+    same = {label: _outermost(spans) for label, spans in labelled.items()}
     # A label of more than one word, such as that of a PGP key, is not one of
     # ``private_keys``. Without a footer of its own such a header refuses in any block.
     closing = {match[0]: match.start() for match in re.finditer(_PEM_FOOTER, text)}
