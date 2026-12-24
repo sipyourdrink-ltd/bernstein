@@ -214,6 +214,9 @@ _SANDBOX_AUDIT_LOCK = threading.Lock()
 _POST_EXIT_TIMEOUT_S = 1.0
 # How long a kill may wait for a sandboxed agent's commits.
 _KILL_SYNC_BACK_LIMIT_S = 3
+# How long a sandboxed agent whose task is complete gets to exit by itself
+# before its exec is stopped. The same wind-down an idle agent is given.
+_COMPLETION_EXIT_GRACE_S = 30.0
 _STOP_FINISH_REASONS = ("kill_requested", "kill_requested_after_abort")
 
 
@@ -2894,6 +2897,7 @@ class AgentSpawner:
         defer_cleanup: bool = False,
     ) -> MergeResult | None:
         """Terminate and wait on the subprocess for a completed agent."""
+        self._stop_completed_sandbox_exec(session.id)
         # Recycled and dead agents are merged from here without an approval step.
         refused = not skip_merge and self.review_protected_change(session) is False
         retain_output = isinstance(session.model_call_id, str) and bool(session.model_call_id)
@@ -7838,6 +7842,35 @@ class AgentSpawner:
             resource_id=sbx_session.session_id,
             details={"session_id": sbx_session.session_id, "agent_session_id": session_id},
         )
+
+    def _stop_completed_sandbox_exec(self, session_id: str) -> None:
+        """Stop the per-spawn sandbox of a completed agent that has not exited.
+
+        An agent that exits within the grace is left to the exec-done
+        callback, which keeps its log and all of its commits. One that does
+        not is stopped like a killed agent, since nothing would watch it once
+        its session is marked dead. A shared session is not touched.
+
+        Args:
+            session_id: Agent session identifier.
+        """
+        handle = self._sandbox_exec_handles.get(session_id)
+        sbx_session = self._sandbox_owned_sessions.get(session_id)
+        if handle is None or sbx_session is None:
+            return
+        concurrent.futures.wait([handle.future], timeout=_COMPLETION_EXIT_GRACE_S)
+        if handle.future.done() or not handle.teardown_claim.acquire(blocking=False):
+            return
+        logger.warning(
+            "Sandbox agent %s is still running %d s after its task completed; stopping it",
+            session_id,
+            _COMPLETION_EXIT_GRACE_S,
+        )
+        try:
+            cancel_session_exec(handle)
+            self._sync_back_killed_sandbox(sbx_session, session_id)
+        finally:
+            self._destroy_sandbox_session(session_id)
 
     def _sync_back_killed_sandbox(self, sbx_session: SandboxSession, session_id: str) -> None:
         """Retrieve a killed agent's new commits, waiting only a short time.

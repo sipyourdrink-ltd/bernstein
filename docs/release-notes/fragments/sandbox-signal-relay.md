@@ -26,7 +26,9 @@ seconds and then removes the container anyway. The sandbox's exec time limit
 for an agent used to be 30 minutes, whatever runtime the run allowed it. In a
 single-cell run with the default sandbox settings it now falls after that
 runtime, so Bernstein's own timeout stops the agent first. Multi-cell runs
-have no such timeout and keep the 30 minute limit. When an agent does run into the
+have no such timeout and keep the 30 minute limit. An agent whose task is
+complete but which has not exited 30 seconds later is now stopped, after its
+commits are fetched. When an agent does run into the
 sandbox's exec time limit, its container is killed, then started again for the
 fetch, and removed afterwards; the agent's exec is not started again. Changes
 that were never committed are lost with the container. Containers still left

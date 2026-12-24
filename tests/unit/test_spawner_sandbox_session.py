@@ -1113,6 +1113,46 @@ def test_kill_destroys_the_sandbox_when_the_cancel_fails(tmp_path: Path, monkeyp
     assert backend.destroyed == [session_obj.session_id]
 
 
+def test_completed_agent_that_does_not_exit_is_stopped_after_its_commits_are_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing watches a completed agent, so its sandbox does not outlive the reap."""
+    monkeypatch.setattr(spawner_core, "_COMPLETION_EXIT_GRACE_S", 0.2, raising=False)
+    spawner, agent_session, backend, session_obj, host = _spawn_in_clone(tmp_path, monkeypatch, "S-78")
+    handle = spawner._sandbox_exec_handles["S-78"]  # pyright: ignore[reportPrivateUsage]
+    _git(["commit", "-q", "--allow-empty", "-m", "completed work"], tmp_path / "clone")
+    try:
+        spawner.reap_completed_agent(agent_session, skip_merge=True)
+
+        assert backend.destroyed == [session_obj.session_id]
+        assert _synced_subjects(host, "S-78").splitlines()[0] == "completed work"
+        _wait_until(handle.future.done)
+        assert handle.future.cancelled()
+        assert session_obj.bundle_calls == 1
+    finally:
+        session_obj.agent_exits.set()
+
+
+def test_completed_agent_that_exits_in_time_is_not_cut_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent still finishing keeps its own exit, fetch and log."""
+    spawner, agent_session, backend, session_obj, host = _spawn_in_clone(tmp_path, monkeypatch, "S-79")
+    handle = spawner._sandbox_exec_handles["S-79"]  # pyright: ignore[reportPrivateUsage]
+    _git(["commit", "-q", "--allow-empty", "-m", "completed work"], tmp_path / "clone")
+    timer = threading.Timer(0.3, session_obj.agent_exits.set)
+    timer.start()
+    try:
+        spawner.reap_completed_agent(agent_session, skip_merge=True)
+
+        assert handle.future.done()
+        assert not handle.future.cancelled()
+        _wait_until(lambda: backend.destroyed)
+        assert _synced_subjects(host, "S-79").splitlines()[0] == "completed work"
+        assert backend.destroyed == [session_obj.session_id]
+    finally:
+        timer.cancel()
+        session_obj.agent_exits.set()
+
+
 def test_cancel_tolerates_an_exec_that_just_ended(tmp_path: Path) -> None:
     """The exec's loop can close between the check and the cancel."""
     loop = asyncio.new_event_loop()
