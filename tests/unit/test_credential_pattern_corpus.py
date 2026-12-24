@@ -469,7 +469,7 @@ def test_the_first_line_of_an_encrypted_key_looks_like_words_above_a_named_heade
 def test_the_end_of_a_key_on_one_line_looks_like_words_below_a_named_footer(tail: str) -> None:
     rng = random.Random(_SEED)
     end = _header("", "END")
-    text = " ".join([_header(""), "MIIEvQIBADANBgkqhkiG9w0BAQEF", _rand(rng, _B64, 28), "expected", end, tail, end])
+    text = " ".join([_header(""), "MIIEvQIBADANBgkqhkiG9w0BAQEF", _rand(rng, _B64, 92), "expected", end, tail, end])
     for out in (post_tool_enforcement.redact_tool_output(text + " done"), _compaction(text + " done").text):
         assert tail not in out
         assert out.endswith("] done")
@@ -491,6 +491,315 @@ def test_other_base64_that_starts_like_an_openssh_key_is_no_key(joint: str) -> N
     assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header("OPENSSH "), "[REDACTED]")
     plain = text.replace("OPENSSH ", "")
     assert _compaction(plain).text == plain
+
+
+_PROSE = "Жди: e\u0301, עברית. Продолжение отчёта."
+
+
+def _digest(name: str) -> str:
+    return base64.b64encode(hashlib.new(name, b"release").digest()).decode()
+
+
+#: What a page can show between a header and a footer that it names. None is a key.
+_FRAGMENTS = {
+    "format identifier": credential_patterns._OPENSSH,
+    "part of the format identifier": credential_patterns._OPENSSH[:12],
+    "encryption fields": f"Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,{'0A' * 16}",
+    "fields and a word": f"DEK-Info: AES-256-CBC,{'0A' * 16}\n\nInternationalization",
+    "fields and a link": f"DEK-Info: AES-256-CBC,{'0A' * 16}\n\nSee https://example.test/v2/EncryptionGuide",
+    "file name": base64.b64encode(b"openssh-key-format.txt").decode(),
+    "MD5": _digest("md5"),
+    "SHA-1": _digest("sha1"),
+    "SHA-256": _digest("sha256"),
+    "SHA-512": _digest("sha512"),
+    "named SHA-384": "integrity sha384-" + _digest("sha384"),
+    "hexadecimal checksum": hashlib.sha512(b"release").hexdigest(),
+    "public keys": "\n".join(
+        f"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{_digest('sha256')[:43]} host{n}" for n in range(3)
+    ),
+}
+
+
+@pytest.mark.parametrize("label", ["", "RSA "])
+@pytest.mark.parametrize("above", ["", credential_patterns._OPENSSH, f"DEK-Info: AES-256-CBC,{'0A' * 16}"])
+@pytest.mark.parametrize("fragment", _FRAGMENTS)
+def test_prose_between_a_named_header_and_footer_stays_without_enough_of_a_key(
+    label: str, above: str, fragment: str
+) -> None:
+    """A page can name both and show a short part of the format, a checksum or a file name between them."""
+    cipher = base64.b64encode((10).to_bytes(4) + b"aes256-ctr" + bytes(3)).decode()
+    shown = "\n".join([above, _PROSE, _FRAGMENTS[fragment], _PROSE])
+    text = f"Expected {_header(label)}\n{shown}\nand {_header(label, 'END')} here.\nA cipher name: {cipher}"
+    out = post_tool_enforcement.redact_tool_output(text)
+    assert out.count(_PROSE) == 2
+    assert out.endswith(f"\nand {_header(label, 'END')} here.\nA cipher name: {cipher}")
+    if not label:
+        assert _PROSE in _compaction(text).text or _compaction(text).action == "refused"
+
+
+@pytest.mark.parametrize("label", ["", "RSA "])
+@pytest.mark.parametrize("above", ["", f"The format starts with {credential_patterns._OPENSSH[:12]}"])
+def test_a_header_and_footer_around_a_whole_key_keep_the_prose_between(label: str, above: str) -> None:
+    """The key inside has a header and a footer of its own, so it is no evidence for the outer ones."""
+    pem = _pem(random.Random(_SEED), "EC ")
+    text = f"expected {_header(label)}\n{above}\n{_PROSE}\n{pem}\n{_PROSE}\nand {_header(label, 'END')}"
+    want = text.replace(pem, "[REDACTED]").replace(_header(label), "[REDACTED]")
+    assert post_tool_enforcement.redact_tool_output(text) == want
+
+
+@pytest.mark.parametrize("kind", ["certificate", "request", "revocation list", "public key"])
+def test_a_public_file_behind_an_example_is_no_more_of_its_key(kind: str) -> None:
+    """A page can show a short example, then a certificate, and then name the footer once more."""
+    rng = random.Random(_SEED)
+    key = _rsa_key(2048)
+    public = _public(kind, key) if kind == "public key" else _signed(kind, key)
+    short = _body(rng, "", 1)[0][:40]
+    example = f"{_header()}\n{short}...\n{_header(edge='END')}"
+    text = f"{_PROSE}\n{example}\n{_PROSE}\n{public}\n{_PROSE} {_header(edge='END')}\n{_PROSE}"
+    want = text.replace(f"{_header()}\n{short}", "[REDACTED]")
+    assert post_tool_enforcement.redact_tool_output(text) == want
+
+
+@pytest.mark.parametrize("between", ["--", "...", "[1234 bytes omitted]"])
+@pytest.mark.parametrize("line", ["{0}", "2026-12-24T10:00:{n} app | {0}", "    {0}"])
+def test_the_last_line_of_a_key_cut_in_the_middle_is_removed(between: str, line: str) -> None:
+    """A search or a preview shows only the first and the last lines of a key file."""
+    pem = _rsa_key(2048).private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode().strip().split("\n")
+    shown = [pem[0], pem[1], between, pem[-2], pem[-1]]
+    text = "\n".join(["before", *(line.format(part, n=n) for n, part in enumerate(shown, 10)), "after"])
+    assert _compaction_stops(text, pem[-2])
+    out = post_tool_enforcement.redact_tool_output(text)
+    assert pem[1] not in out
+    assert pem[-2] not in out
+    assert between in out
+    assert out.startswith("before\n") and out.endswith("\nafter")
+
+
+@pytest.mark.parametrize(
+    "above", ["The end of the file is missing.", "0123456789abcdef" * 2, "docs/keys/ServerKeyRotation"]
+)
+def test_other_text_above_the_footer_of_an_example_stays(above: str) -> None:
+    text = "\n".join([_header(), _body(random.Random(_SEED), "", 1)[0], "...", above, _header(edge="END")])
+    assert above in post_tool_enforcement.redact_tool_output(text)
+
+
+@pytest.mark.parametrize(
+    "generate",
+    [
+        pytest.param(lambda: ec.generate_private_key(ec.SECP256R1()), id="p256"),
+        pytest.param(ed25519.Ed25519PrivateKey.generate, id="ed25519"),
+        pytest.param(ed448.Ed448PrivateKey.generate, id="ed448"),
+        pytest.param(x25519.X25519PrivateKey.generate, id="x25519"),
+    ],
+)
+@pytest.mark.parametrize("width", [16, 20, 32, 44, 64])
+def test_a_short_key_with_text_between_its_lines_is_removed(
+    generate: Callable[[], ed25519.Ed25519PrivateKey], width: int
+) -> None:
+    """A key that says it is short needs less than a long one, and its last line can look like a digest."""
+    pem = generate().private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode().strip()
+    above, data, footer = _split(pem, width, wrapped=False)
+    lines = [above[0], *(line for part in data for line in (part, "worker 2 is ready")), footer]
+    out = post_tool_enforcement.redact_tool_output("\n".join(["before", *lines, "after"]))
+    assert out == "before\n[REDACTED]\nafter"
+
+
+def test_a_key_that_ends_behind_the_footer_of_the_key_mixed_into_it_leaves_no_line() -> None:
+    """All long lines of the outer key are inside the inner pair, and only its short last one is behind it."""
+    rng = random.Random(_SEED)
+    outer, inner = _body(rng, "ENCRYPTED ", 3), _body(rng, "", 3)
+    last = _rand(rng, _B64, 10) + "=="
+    mixed = [line for pair in zip(outer, inner, strict=True) for line in pair]
+    lines = [_header("ENCRYPTED "), _header(), *mixed, _header(edge="END"), last, _header("ENCRYPTED ", "END")]
+    out = post_tool_enforcement.redact_tool_output("\n".join(["before", *lines, "after"]))
+    assert out == "before\n[REDACTED]\nafter"
+
+
+def test_a_key_around_two_keys_that_overlap_leaves_no_line() -> None:
+    """The two inner pairs share lines, and counting these twice would hide the data of the outer key."""
+    rng = random.Random(_SEED)
+    outer, first, second = _body(rng, "OPENSSH ", 6), _body(rng, "ENCRYPTED ", 8), _body(rng, "RSA ", 8)
+    lines = [_header("OPENSSH "), *outer[:2], _header("ENCRYPTED "), *first[:2], _header("RSA "), *first[2:]]
+    lines += [_header("ENCRYPTED ", "END"), *second, _header("RSA ", "END"), *outer[2:], _header("OPENSSH ", "END")]
+    out = post_tool_enforcement.redact_tool_output("\n".join(["before", *lines, "after"]))
+    assert not [line for line in [*outer, *first, *second] if line in out]
+    assert out.startswith("before\n[REDACTED]") and out.endswith("[REDACTED]\nafter")
+
+
+@pytest.mark.parametrize("size", [12, 16, 23, 24])
+def test_long_data_below_a_part_of_the_openssh_fixed_text_stays(size: int) -> None:
+    """Enough base64 for a key is not one when the only start of a key is text that all keys share."""
+    data = _rand(random.Random(_SEED), _B64, 200)
+    part = "b3BlbnNzaC1rZXktdjEAAAAA"[:size]
+    text = f"The format, {_header()}\n{part}\n{data}\nExpected {_header(edge='END')} here."
+    assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(), "[REDACTED]")
+    assert _compaction(text).action == "allow"
+
+
+@pytest.mark.parametrize("name", ["md5", "sha1", "sha256"])
+def test_a_checksum_below_shown_encryption_fields_stays(name: str) -> None:
+    text = f"{_header()}\nDEK-Info: AES-256-CBC,{'0A' * 16}\n\n{_digest(name)}\n{_PROSE}"
+    assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(), "[REDACTED]")
+    assert _compaction(text).action == "allow"
+
+
+_DEK = f"DEK-Info: AES-256-CBC,{'0A' * 16}"
+#: The first 32 characters of an unencrypted RSA key, which says that it is long.
+_LONG_START = _BODY_START[""]
+
+
+def _unlike_a_digest(length: int) -> str:
+    """Return base64 of *length* characters that is no word, checksum or digest."""
+    return (_rand(random.Random(_SEED), _B64, length - 2) + "q7")[-length:]
+
+
+def _whole(*between: str, label: str = "") -> bool:
+    """Tell whether all from a header to its footer is taken as a key, with *between* in between."""
+    text = "\n".join([_header(label), *between, _header(label, "END")])
+    return next(iter(private_keys(text))).whole
+
+
+@pytest.mark.parametrize(("size", "whole"), [(99, False), (100, True)])
+def test_a_long_key_takes_100_characters(size: int, whole: bool) -> None:
+    assert _whole(_LONG_START, _unlike_a_digest(size - len(_LONG_START))) is whole
+
+
+@pytest.mark.parametrize(("size", "whole"), [(63, False), (64, True)])
+def test_data_below_an_encryption_field_takes_64_characters(size: int, whole: bool) -> None:
+    assert _whole(_DEK, _unlike_a_digest(size), label="RSA ") is whole
+
+
+@pytest.mark.parametrize(("size", "whole"), [(31, False), (32, True)])
+def test_a_key_that_says_it_has_64_characters_takes_half_of_them(size: int, whole: bool) -> None:
+    start = "MC4CAQAwBQYDK2Vw"
+    assert _whole(start, _unlike_a_digest(size - len(start))) is whole
+
+
+@pytest.mark.parametrize(
+    "shown",
+    [
+        pytest.param(_unlike_a_digest(22) + "==", id="md5 shape"),
+        pytest.param(_unlike_a_digest(27) + "=", id="sha1 shape"),
+        pytest.param(_unlike_a_digest(43) + "=", id="sha256 shape"),
+        pytest.param(_unlike_a_digest(86) + "==", id="sha512 shape"),
+        pytest.param("sha1-" + _unlike_a_digest(30), id="sha1 name"),
+        pytest.param("SHA256:" + _unlike_a_digest(43), id="sha256 name"),
+        pytest.param("sha384-" + _unlike_a_digest(64), id="sha384 name"),
+        pytest.param("ssh-rsa " + _unlike_a_digest(68), id="ssh name"),
+        pytest.param("ecdsa-sha2-nistp256 " + _unlike_a_digest(68), id="ecdsa name"),
+        pytest.param("0123456789abcdef" * 4, id="hexadecimal"),
+        pytest.param("InternationalizationDocumentationReference", id="words"),
+        pytest.param(credential_patterns._OPENSSH, id="openssh fixed text"),
+        pytest.param(_unlike_a_digest(11), id="short runs"),
+    ],
+)
+def test_what_is_no_data_of_a_key_does_not_add_up(shown: str) -> None:
+    assert not _whole(_LONG_START, *[shown] * 12)
+
+
+def test_a_public_key_between_a_header_and_footer_named_below_a_shown_field_stays() -> None:
+    """A field above the first header was only shown, so no key starts below it."""
+    public = ed25519.Ed25519PrivateKey.generate().public_key()
+    block = public.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode().strip()
+    rsa_public = rsa.generate_private_key(65537, 2048).public_key()
+    long_block = rsa_public.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode().strip()
+    for label, shown in itertools.product(["", "RSA "], [block, long_block]):
+        text = f"{_DEK}\nIt starts with {_header(label)}\n{shown}\nand ends with {_header(label, 'END')} here."
+        assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header(label), "[REDACTED]")
+
+
+def test_a_certificate_below_shown_encryption_fields_is_not_their_data() -> None:
+    begin, end = f"{_DASHES}BEGIN CERTIFICATE{_DASHES}", f"{_DASHES}END CERTIFICATE{_DASHES}"
+    block = "\n".join([begin, "MIIDdzCCAl+gAwIBAgIEAgAAuTANBgkqhkiG9w0BAQUF", _unlike_a_digest(44), end])
+    text = f"Expected {_header('RSA ')}\n{_DEK}\n{block}\n{_PROSE}"
+    assert post_tool_enforcement.redact_tool_output(text) == text.replace(_header("RSA "), "[REDACTED]")
+
+
+@pytest.mark.parametrize(
+    "der",
+    [
+        # SEC1 on secp128r1 without the public key: 44 characters, as long as a SHA-256 digest.
+        pytest.param(
+            bytes.fromhex("301e0201010410") + bytes(range(100, 116)) + bytes.fromhex("a00706052b8104001c"), id="44"
+        ),
+        # SEC1 on secp112r1 with the public key: 88 characters, as long as a SHA-512 digest.
+        pytest.param(
+            bytes.fromhex("303e020101040e")
+            + bytes(range(100, 114))
+            + bytes.fromhex("a00706052b81040006a120031e0004")
+            + bytes(range(150, 178)),
+            id="88",
+        ),
+    ],
+)
+def test_a_short_key_behind_a_written_break_is_taken_whole(der: bytes) -> None:
+    text = "\\n".join([_header("EC "), base64.b64encode(der).decode(), _header("EC ", "END")])
+    assert next(iter(private_keys(f'{{"key": "{text}"}}'))).whole
+
+
+def test_a_key_in_json_that_escapes_slashes_leaves_no_line() -> None:
+    rng = random.Random(_SEED)
+    data = "/".join(_rand(rng, string.ascii_letters + string.digits, 9) for _ in range(11))[:108]
+    lines = [_header("EC "), "Proc-Type: 4,ENCRYPTED", _DEK, "", data[:64], data[64:], _header("EC ", "END")]
+    text = json.dumps({"key": "\n".join(lines)}).replace("/", "\\/")
+    assert next(iter(private_keys(text))).whole
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(f"{_header()}\n{_LONG_START[:12]}\n" * 8000 + f"{_header(edge='END')}\n" * 8000, id="nested"),
+        pytest.param(f"{_header()} {_LONG_START[:12]} {_header(edge='END')} " * 32000, id="one line"),
+    ],
+)
+def test_many_headers_with_footers_do_not_take_quadratic_time(text: str) -> None:
+    begin = time.perf_counter()
+    assert any(private_keys(text))
+    assert time.perf_counter() - begin < 10  # under 1 s, and more than 15 s when each pair reads all below it
+
+
+@pytest.mark.parametrize("below", ["", _DEK], ids=["alone", "field below"])
+@pytest.mark.parametrize("label", ["", "RSA "])
+def test_a_key_start_among_words_does_not_give_the_outer_header_the_inner_key(label: str, below: str) -> None:
+    """The outer header gets a footer here, and only the key inside it is data.
+
+    An encryption field below the inner key does not change that.
+    """
+    start = _LONG_START + "InternationalizationDocumentationReferenceConfiguration"
+    pem = _pem(random.Random(_SEED), "EC ")
+    text = f"expected {_header(label)}\n{_PROSE}\n{start}\n{pem}\n{below}\n{_PROSE}\nand {_header(label, 'END')}"
+    assert post_tool_enforcement.redact_tool_output(text).count(_PROSE) == 2
+
+
+def test_the_first_start_of_a_key_sets_how_much_is_enough() -> None:
+    short = "MC4CAQAwBQYDK2VwBCIEI" + _unlike_a_digest(16)
+    assert _whole(short, _LONG_START)
+    assert not _whole(_LONG_START, short)
+
+
+def test_padded_data_longer_than_a_digest_below_encryption_fields_is_removed() -> None:
+    """A legacy key on P-256 without its public part is 88 characters, the length of a SHA-512 digest."""
+    data = _unlike_a_digest(86) + "=="
+    out = post_tool_enforcement.redact_tool_output(f"{_header('EC ')}\n{_DEK}\n\n{data}")
+    assert data[:12] not in out
+
+
+def test_random_and_cut_data_below_a_header_raises_nothing() -> None:
+    """The first bytes of a key are read as DER, so any bytes must be safe to read."""
+    rng = random.Random(_SEED)
+    heads = [b"0", b"0\x80", b"0\x81", b"0\x82\x01", b"0\x83\xff\xff\xff"]
+    fields = [b"", b"\2\1\0", b"\2\1\0\x30", b"\2\1\0\x30\0", b"\2\1\1\x30\x81", b"\2\1\1\x30\x7f\6", b"\x30\0"]
+    samples = [head + field for head in heads for field in fields]
+    samples += [head + rng.choice(fields) + rng.randbytes(rng.randrange(20)) for head in heads for _ in range(400)]
+    for number, raw in enumerate(samples):
+        data = base64.b64encode(raw.ljust(9, rng.choice((b"\0", b"0", b"\x81")))).decode()
+        data = data[: rng.randrange(12, len(data) + 1)] if len(data) > 12 else data
+        label = ("", "RSA ", "ENCRYPTED ", "OPENSSH ")[number % 4]
+        lines = [_header(label), data, *([_header(label, "END")] if number % 3 else [])]
+        text = "\n".join(lines)
+        assert list(private_keys(text))
+        for holds, _ in _CHECKS.values():
+            holds(text)
 
 
 def test_hook_redactor_keeps_the_text_around_a_key() -> None:
@@ -678,6 +987,7 @@ def test_the_name_of_the_openssh_format_between_a_named_header_and_footer_stays(
     lines = [above[0], *(line for part in data for line in (part, "worker 2 is ready")), footer]
     for whole in (lines, [json.dumps({"id": f"{n * 7919:x}", "message": line}) for n, line in enumerate(lines)]):
         out = post_tool_enforcement.redact_tool_output(f"{text}\n" + "\n".join(whole))
+        assert out.startswith(text.replace(_header(label), "[REDACTED]") + "\n")
         assert not [part for part in data[1:-1] if part in out]
 
 

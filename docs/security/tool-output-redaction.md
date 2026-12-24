@@ -28,11 +28,60 @@ AWS access keys, GitHub tokens, Anthropic (`sk-ant-`) and OpenAI project
 `password`/`secret`/`api_key`/`access_token` assignments, SSNs, credit-card
 numbers.
 
-A PEM private key becomes one `[REDACTED]` from its header to its footer. That
-includes what a diff, a log or another program put between its lines. Two keys
-printed at the same time, with their lines mixed, become one `[REDACTED]` from
-the first header to the last footer. When a message next to a key names such a
-header or footer, ordinary lines between the two can go with the key.
+A PEM private key becomes one `[REDACTED]` from its header to its footer when
+enough base64 to be a key stands between the two. That includes what a diff, a
+log or another program put between its lines. Two keys printed at the same time,
+with their lines mixed, become one `[REDACTED]` from the first header to the last
+footer.
+
+Without that much, the header and the footer are treated like a header without a
+footer (see below), and the text between them stays. So a page or a message that
+names both around `...` or around one short example keeps its prose. Several
+examples add up, and so does other base64 next to one: below the start of an
+Ed25519 key, 32 characters are enough.
+
+Enough is 100 characters of base64 (letters, digits, `+` and `/`). A key that
+says in its first bytes that it is shorter than 200 characters, such as an
+Ed25519 key with 64, needs half of its own length. A key in the older encrypted
+format does not say its length: below its `DEK-Info` field, 64 characters are
+enough. The first start of a key or field between the two sets the number, so a
+message inside a short key that shows the start of a long one raises it, and
+lines of the short key can then stay. A `DEK-Info` field above the first header
+of its kind was only shown and does not count. Runs of 12 or more characters are
+counted, except:
+
+- runs that consist mostly of words, unless one is directly below an encryption
+  field;
+- hexadecimal digits of one case, such as checksums and IDs;
+- digests in base64: 24 characters ending in `==`, 28 or 44 ending in `=`, and 88
+  ending in `==`, unless a key starts in the run;
+- what stands directly behind `sha1-`, `sha256-`, `sha384-`, `sha512-` or
+  `SHA256:` (also with the other of `-` and `:`), or behind `ssh-ed25519`,
+  `ssh-rsa` or `ecdsa-sha2-nistp256`, `384` or `521` and a space;
+- the fixed text that every OpenSSH key starts with, or a part of it.
+
+A key with a header and a footer of its own counts for the header around it only
+when that one has data of its own outside the key or an encryption field above
+it, or when the inner pair holds the starts of two keys, as when their lines are
+mixed.
+
+Other base64 still counts, such as a random identifier or a SHA-384 without a
+prefix. When the start of a key or a `DEK-Info` field stands between a header and
+a footer that a text names, and enough base64 with it, the prose between the two
+is removed. That includes a certificate or a public key below a `DEK-Info` line
+that a page shows under the header.
+
+A message can name a footer in the middle of a key, so the key is followed to a
+later footer when more of it stands above that one. What is above the `-----END`
+line of a certificate or a public key is not looked at for this. One that is cut
+off before that line counts like other base64. Lines of a key that another
+program mixed into such a block, after a message that named the footer, can stay.
+
+A line of a short key that consists mostly of words by chance is not counted. In
+narrow lines such a key can then be handled like one without a footer. Nor is a
+line of fewer than 12 characters counted: a 64-character key in the older
+encrypted format, wrapped again at 12 or 15 characters, counts 60 and stays,
+with its footer.
 
 A certificate, a certificate request, a revocation list, a public key or the
 parameters of a curve below a header that a message names stay. So does a PKCS #7
@@ -56,8 +105,8 @@ code breaks it near its start; when the first line was cut behind the fixed text
 and for a cipher that OpenSSH never had. The compaction gate then allows such a
 key below a plain header, and hides or refuses it below a labelled one.
 
-When the footer is missing, the header and the lines of the key that directly
-follow each other are removed. Each of them must have the same text before it
+When the footer is missing, or less than enough of a key stands before it, the
+header and the lines of the key that directly follow each other are removed. Each of them must have the same text before it
 as the first one, except for numbers and for IDs of the same length, and be as
 long. A word before the first line counts as an ID when it has a digit. A
 shorter line of 16 or more characters counts as the last. So below the first
@@ -66,24 +115,25 @@ When the last line shown is a full one, a single word of 16 or more letters and
 digits directly below it that is no longer goes with the key, but a checksum of 32
 or more digits stays. A header that no key follows is replaced alone.
 
-A text can also show the fields of an encrypted key, such as `DEK-Info`, between
-a header and a footer that it names. It stays when no data stands below the
-fields, other than a key with a header of its own. As data count 12 or more
-characters of base64 (letters, digits, `+` and `/`) with a digit, a small and a
-capital letter, unless most of them are in words. Each part of a file path or a URL
-between other characters, such as `.`, `-` or `?`, is read alone. So a random part
-of it looks like data, as do a checksum in base64 and a random identifier. Then all
-from the header to the next footer below the data goes. Without a footer, a first
-line that consists mostly of words stays when no other line of the key directly
-follows it.
+A search or a preview can show only the ends of a key file. So with a footer, the
+one line of base64 directly above it goes too, when it has 16 or more characters,
+is no longer than the first line, has the same text before it and does not consist
+mostly of words (80% or more). Further lines above that one stay.
+
+Below the fields of an encrypted key, such as `DEK-Info`, the first line stays
+when it consists mostly of words and no other line of the key directly follows
+it. Data there of up to 44 characters that ends in `=` is taken for a digest and
+stays too. So an encrypted key on a 112-bit curve without its public part, which
+has 44, stays, with its footer too. The header of a certificate or of another PEM
+block ends the search for that first line.
 
 A key is recognised by its first line. When that line is missing, or shows fewer
 than 12 characters of the key, only the header is replaced, with a footer or
 without. That is so for a key in such short lines, and for output that was wrapped
 again so that the first line of the key breaks near its start. A key in the older
-encrypted format is found by its `DEK-Info` field as well: with a footer, data in
-any line below the field is enough; without one, the first line below the fields
-must have 16 or more characters.
+encrypted format is found by its `DEK-Info` field as well: with a footer, enough of
+the key in any lines below the field removes all up to the footer; without one,
+the first line below the fields must have 16 or more characters.
 
 **Blocking** (execution is refused): output that looks like credential
 exfiltration — `curl`/`wget`/`scp`/`rsync` aimed at a paste or tunnelling host.

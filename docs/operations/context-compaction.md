@@ -78,7 +78,11 @@ gate scans compaction input **before** the summary stage.
   token in ways the gate cannot delimit, so any such hit refuses the whole
   compaction. An unterminated PEM header also refuses; the unlabelled
   `-----BEGIN PRIVATE KEY-----` header counts only when the start of a private
-  key follows it, so text that only names the header is allowed.
+  key follows it, so text that only names the header is allowed. Under that
+  header, a footer does not delimit less than
+  [enough of a key](../security/tool-output-redaction.md#what-it-looks-for),
+  such as a placeholder that shows the first characters of one, and the input is
+  refused.
 - **Hash only, never content.** Findings and audit events carry the
   SHA-256 of the offending span; the span text itself is never stored.
 - **Reactive-path refusals fail fast** with a typed reason instead of
@@ -105,7 +109,8 @@ compaction:
 An allowlist entry is either a rule id (`content.aws-access-key`) or a rule
 id plus the first 8 hex chars of the span hash
 (`content.aws-access-key:1a2b3c4d`). A private key is one finding from its header
-to its footer, also when a message between its lines names a footer. An allowed
+to its footer when [enough of it](../security/tool-output-redaction.md#what-it-looks-for)
+stands between the two, also when a message between its lines names a footer. An allowed
 finding passes together with
 what other rules would redact inside its span. A private key is the exception:
 a log can have put another secret between its lines, and that one is still
