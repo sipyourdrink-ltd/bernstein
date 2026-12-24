@@ -16,7 +16,6 @@ import os
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
@@ -1200,6 +1199,30 @@ def test_cleanup_counts_only_what_it_removed(repo: Path, monkeypatch: pytest.Mon
     assert "s-2" in result.output
 
 
+@pytest.mark.parametrize("base", ["link to itself", "link to nowhere", "regular file"])
+def test_cleanup_claims_nothing_it_could_not_reach(repo: Path, monkeypatch: pytest.MonkeyPatch, base: str) -> None:
+    from click.testing import CliRunner
+
+    from bernstein.cli.commands import maintenance_cmd
+
+    worktrees = _worktree(repo).parent
+    away = worktrees.rename(repo.parent / "away")
+    if base == "regular file":
+        worktrees.write_text("", encoding="utf-8")
+    else:
+        worktrees.symlink_to(worktrees if base == "link to itself" else repo.parent / "not-mounted")
+    monkeypatch.setattr(maintenance_cmd, "_load_task_store", lambda _workdir: None)
+    monkeypatch.setattr(maintenance_cmd, "_active_session_ids", lambda _store: set())
+
+    result = CliRunner().invoke(maintenance_cmd.cleanup_cmd, ["--workdir", str(repo), "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert "Removed 0 inactive worktree(s)" in " ".join(result.output.split())
+    assert (away / "s-1" / ".git").is_file()
+    if base != "link to itself":
+        assert "s-1" in result.output
+
+
 # --- One file, several names ----------------------------------------------------------------
 
 CLEANERS = {
@@ -1827,7 +1850,9 @@ def test_a_worktree_that_a_process_writes_to_is_not_copied(repo: Path, monkeypat
         log.write_bytes(log.read_bytes() + b"line\n")
         os.utime(log, ns=(before + 1_000_000, before + 1_000_000))
 
-    monkeypatch.setattr(salvage, "time", Mock(time=time.time, sleep=_write_a_line))
+    # The clock follows the file, so a slow computer does not make the last line look old.
+    clock = Mock(time=lambda: log.stat().st_mtime_ns / 1e9, sleep=_write_a_line)
+    monkeypatch.setattr(salvage, "time", clock)
 
     for _pass in range(3):
         assert _drain(repo) == 0

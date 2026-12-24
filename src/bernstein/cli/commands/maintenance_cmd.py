@@ -203,7 +203,11 @@ def cleanup_cmd(workdir: Path, yes: bool, force: bool) -> None:
     for session_id in candidates:
         manager.cleanup(session_id)
     # A worktree whose work could not be saved is still there; the log says why.
-    kept = [name for name in candidates if (resolved_workdir / ".sdd" / "worktrees" / name).exists()]
+    # One that cannot be reached, for example on a disk that is not mounted, looks
+    # as if it were gone, but git still lists it.
+    listed = set(manager.list_active())
+    base = resolved_workdir / ".sdd" / "worktrees"
+    kept = [name for name in candidates if name in listed or (base / name).exists()]
 
     hygiene = run_hygiene(
         resolved_workdir,
@@ -219,7 +223,7 @@ def cleanup_cmd(workdir: Path, yes: bool, force: bool) -> None:
         f"preserved {skipped} unmerged branch(es). Git stashes left intact."
     )
     if kept:
-        console.print(f"[yellow]Kept, because their work could not be saved:[/yellow] {', '.join(kept)}")
+        console.print(f"[yellow]Not removed, the log says why:[/yellow] {', '.join(kept)}")
 
 
 @click.command("history")

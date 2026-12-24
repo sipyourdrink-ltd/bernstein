@@ -260,8 +260,12 @@ def same_directory(one: Path, other: Path) -> bool:
 
     macOS stores a letter with an accent as one character or as two, and finds the
     directory under both names. Git there prints the first form, apps write the second.
+    A path that leads nowhere, such as a link to itself, is no directory at all.
     """
-    return one.resolve() == other.resolve() or _is_same_file(one, other)
+    try:
+        return one.resolve() == other.resolve() or _is_same_file(one, other)
+    except (OSError, RuntimeError):  # Python 3.12 raises RuntimeError for a loop of links.
+        return False
 
 
 def _is_same_file(one: Path, other: Path) -> bool:
