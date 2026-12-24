@@ -4974,6 +4974,7 @@ def _record_evolution_completion(
                 # counts into .sdd/metrics/tasks.jsonl alongside cost_usd.
                 tokens_prompt=task_m.tokens_prompt if task_m else 0,
                 tokens_completion=task_m.tokens_completion if task_m else 0,
+                attempt_id=session.id if session else (task.assigned_agent or None),
             )
         except Exception as exc:
             logger.warning("Evolution record_task_completion failed: %s", exc)

@@ -1888,6 +1888,7 @@ def _handle_rate_limit_orphan(
                 provider=session.provider,
                 tokens_prompt=_rl_tokens_in,
                 tokens_completion=_rl_tokens_out,
+                attempt_id=session.id,
             )
         except Exception as exc:
             logger.warning("Evolution record_task_completion for orphan %s failed: %s", task_id, exc)
@@ -2862,6 +2863,7 @@ def handle_orphaned_task(
                 provider=session.provider,
                 tokens_prompt=_orphan_tokens_in,
                 tokens_completion=_orphan_tokens_out,
+                attempt_id=session.id,
             )
         except Exception as exc:
             logger.warning(

@@ -16,6 +16,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from bernstein.cli.helpers import is_json, print_json
+from bernstein.core.cost.attempt_spend import cost_per_accepted_task, unique_attempt_records
 from bernstein.core.observability.metric_collector import iter_metric_files
 
 console = Console()
@@ -547,9 +548,15 @@ def _aggregate(
         }
     )
 
-    # Accumulate all task records so failed attempts are included in total spend (#8478)
+    # Every attempt adds spend; "tasks" counts each task once per model (#8478).
+    seen: set[tuple[str, str]] = set()
     for rec in task_records:
-        _accumulate_record(rows[rec.get("model") or "unknown"], rec)
+        model = rec.get("model") or "unknown"
+        _accumulate_record(rows[model], rec)
+        tid = str(rec.get("task_id") or "")
+        if tid and (model, tid) in seen:
+            rows[model]["tasks"] -= 1
+        seen.add((model, tid))
 
     # api_usage records have labels with provider/model but no token breakdown
     for rec in api_records:
@@ -578,6 +585,7 @@ def _cost_render_json(
     downgrade: tuple[str, float] | None,
     profile_comparisons: list[Any] | None = None,
     profiles_seen: int = 0,
+    accepted_costs: list[dict[str, Any]] | None = None,
 ) -> None:
     """Render cost report as JSON."""
     output: dict[str, Any] = {
@@ -597,6 +605,7 @@ def _cost_render_json(
             for model, v in sorted_models
         ],
         "totals": totals,
+        "cost_per_accepted_task": accepted_costs or [],
         "fast_path": fast_path_savings,
         "savings_vs_opus_usd": round(savings_vs_opus, 6),
         "savings_vs_manual": savings_vs_manual,
@@ -771,7 +780,9 @@ def cost_cmd(
     # Also load archive tasks from .sdd/archive/tasks.jsonl
     sdd_dir = mdir.parent  # .sdd/metrics -> .sdd
     archive_records = _load_archive_tasks(sdd_dir)
-    task_records = archive_records + task_records
+    # Drop repeats before the time filter, so an archive summary never stands in
+    # for attempts that merely fall outside the window (#8478).
+    task_records = unique_attempt_records(task_records, archive_records)
 
     api_records = _load_api_usage_jsonl(mdir)
 
@@ -816,6 +827,7 @@ def cost_cmd(
         totals["avg_duration_s"] = round(total_dur / total_dur_count, 1)
 
     fast_path_savings = _aggregate_fast_path_savings(task_records)
+    accepted_costs = cost_per_accepted_task(task_records)
 
     from bernstein.core.cost import (
         compute_daily_cost,
@@ -886,6 +898,7 @@ def cost_cmd(
             downgrade,
             profile_comparisons,
             profiles_seen,
+            accepted_costs,
         )
         return
 
@@ -951,6 +964,22 @@ def cost_cmd(
     )
 
     console.print(table)
+
+    if accepted_costs:
+        accepted_table = Table(title="Cost per accepted task", header_style="bold cyan", show_lines=False)
+        accepted_table.add_column("Adapter", no_wrap=True)
+        accepted_table.add_column("Model", no_wrap=True)
+        accepted_table.add_column("Accepted", justify="right")
+        accepted_table.add_column("Cost/Accepted", justify="right")
+        for row in accepted_costs:
+            per_task = row["cost_per_accepted_task_usd"]
+            accepted_table.add_row(
+                row["adapter"],
+                row["model"],
+                str(row["accepted_tasks"]),
+                f"${per_task:.4f}" if per_task is not None else "-",
+            )
+        console.print(accepted_table)
 
     # Cache hit rate
     if cache_hit_rate is not None:
