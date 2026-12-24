@@ -199,8 +199,14 @@ def test_an_untampered_fan_out_renders_every_branch_as_ok(sealed: tuple[Path, Pa
     code, output = _run([receipt_path.stem, "--workdir", str(workdir), *_run_id_args()])
     assert code == 0
     assert "FAILED" not in output
+    rows = [line.split() for line in output.splitlines()]
     for session in SESSIONS:
-        assert session in output
+        matches = [row for row in rows if session in row]
+        assert len(matches) == 1
+        row = matches[0]
+        assert row.count(session) == 1
+        assert row[row.index(session) - 1] == "ok"
+        assert row[-2:] == ["run", RUN_IDS[session]]
 
 
 def test_a_branch_with_no_run_id_is_unresolved_rather_than_failing(sealed: tuple[Path, Path, Path]) -> None:

@@ -63,6 +63,36 @@ def test_checkout_advice_tracks_the_actual_default(tmp_path: Path, branch: str) 
     assert "git switch -c bernstein/first-run-2." in checkout_handoff(tmp_path).next_action
 
 
+def test_plain_init_prints_branch_advice_on_master(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bernstein.cli.main import cli
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CODESPACES", raising=False)
+    monkeypatch.delenv("BERNSTEIN_REMOTE_QUICKSTART", raising=False)
+    monkeypatch.setenv("COLUMNS", "100")
+    _git(tmp_path, "init", "-b", "master")
+    _git(
+        tmp_path,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "fixture",
+    )
+
+    result = CliRunner().invoke(cli, ["init"])
+    assert result.exit_code == 0, result.output
+    lines = [line.strip() for line in result.stdout.splitlines()]
+    assert "Working branch: master" in lines
+    command = ["git", "switch", "-c", "bernstein/first-run"]
+    assert any(line.removesuffix(".").split()[-4:] == command for line in lines)
+    branch = subprocess.check_output(["git", "symbolic-ref", "--short", "HEAD"], cwd=tmp_path, text=True)
+    assert branch.strip() == "master"
+
+
 def test_unborn_and_non_git_have_different_repairs(tmp_path: Path) -> None:
     from bernstein.cli.first_run_readiness import checkout_handoff
 
