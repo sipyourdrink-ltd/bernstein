@@ -114,6 +114,14 @@ bernstein approve --tool           # CLI
 ...plus the TUI `ApprovalPanel`, which polls the same queue. Resolving through
 any of them releases the same pending.
 
+The waiting hook, the command line and the server are separate processes, so
+the hook re-reads the resolution file four times a second. The first published
+decision stands: a later resolver, the timeout and the sweeper neither replace
+it nor add a second audit record. The hook accepts only a complete record of
+the same call with a named principal. It treats any other content as no
+decision, and the call is denied when the wait ends. The file is not signed,
+so whoever can write to `.sdd/runtime/approvals` can decide a pending call.
+
 ### Who resolved it
 
 Every resolution names a principal: an identifier, how it was authenticated,
@@ -141,6 +149,9 @@ also requires an `always_allow_promotion` event. If an audit write or the
 final rename fails, the resolver receives an error and the request stays
 pending. Restore storage access before retrying a still-valid request.
 If the wait expires during an outage, the timeout still denies the call.
+A process that dies between the audit entry and the rename leaves an entry
+for a decision that was never published. The request can then be decided
+again, and only the published file says which entry counts.
 
 The agent observes the decision as the hook's exit code: an allow (or an
 always-allow promotion) lets the call proceed, a reject refuses it with the
