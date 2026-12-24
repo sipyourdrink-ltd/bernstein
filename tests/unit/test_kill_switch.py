@@ -310,6 +310,23 @@ class TestCheckBudgetViolations:
         payload = json.loads(kill_file.read_text())
         assert payload["reason"] == "budget_exceeded"
 
+    def test_over_budget_agent_is_stopped_through_the_spawner(self, tmp_path: Path) -> None:
+        session = _make_session("b7", tokens_used=60_001, token_budget=30_000)
+        orch = _make_orch(tmp_path, [session])
+        orch._spawner.get_worktree_path.return_value = None
+        check_budget_violations(orch, _make_result())
+        orch._spawner.kill.assert_called_once_with(session)
+
+    def test_agent_that_could_not_be_stopped_stays_watched(self, tmp_path: Path) -> None:
+        session = _make_session("b8", tokens_used=60_001, token_budget=30_000)
+        orch = _make_orch(tmp_path, [session])
+        orch._spawner.get_worktree_path.return_value = None
+        orch._spawner.kill.side_effect = OSError("no")
+        result = _make_result()
+        check_budget_violations(orch, result)
+        assert session.status != "dead"
+        assert result.reaped == []
+
     def test_dead_session_skipped(self, tmp_path: Path) -> None:
         session = _make_session("b4", tokens_used=999_999, token_budget=1)
         session.status = "dead"
