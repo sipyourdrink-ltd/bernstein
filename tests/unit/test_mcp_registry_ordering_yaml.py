@@ -147,6 +147,29 @@ def test_listing_job_runs_only_when_ready_and_cannot_fail_quietly() -> None:
     assert "if" not in publish
 
 
+def test_a_registry_only_run_survives_the_skipped_jobs_above_it() -> None:
+    """Without ``always()`` the skipped PyPI job would skip both, in a green run."""
+    jobs = _jobs("publish.yml")
+    assert "!inputs.registry_only" in jobs["test"]["if"]
+    for name in (READINESS_JOB, LISTING_JOB):
+        assert jobs[name]["if"].startswith("always() && ")
+
+
+def test_the_step_scripts_get_the_release_they_run_for() -> None:
+    readiness = _jobs("publish.yml")[READINESS_JOB]
+    env = _only_run_step(readiness)["env"]
+    # The input is empty on a tag push, so it needs an explicit fallback.
+    assert env["REGISTRY_ONLY"] == "${{ inputs.registry_only || false }}"
+    assert env["IMAGE_WAIT_SECONDS"] == "${{ inputs.registry_only && '300' || '60' }}"
+    assert 300 + int(env["PYPI_WAIT_SECONDS"]) < readiness["timeout-minutes"] * 60
+
+    request = _jobs("publish-docker.yml")[REQUEST_JOB]
+    env = _only_run_step(request)["env"]
+    assert env["TAG"] == "${{ inputs.tag || github.event.release.tag_name || github.ref_name }}"
+    assert env["GH_REPO"] == "${{ github.repository }}"
+    assert int(env["PYPI_WAIT_SECONDS"]) < request["timeout-minutes"] * 60
+
+
 def test_readiness_is_checked_before_anyone_is_asked_to_approve() -> None:
     jobs = _jobs("publish.yml")
     assert "environment" not in jobs[READINESS_JOB]

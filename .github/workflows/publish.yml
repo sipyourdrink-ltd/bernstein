@@ -761,9 +761,9 @@ jobs:
   # MCP registry listing (#2369). server.json is regenerated from
   # pyproject.toml by scripts/gen_distribution_manifests.py, so the listing
   # cannot drift from the released package version; the version check below
-  # blocks the submission rather than shipping a stale manifest. Registry
-  # submission is not on the release critical path (external review
-  # latency), so a registry outage cannot fail the release itself.
+  # blocks the submission rather than shipping a stale manifest. No other
+  # job waits for the listing, so a registry outage turns this run red
+  # without holding back the other channels.
   publish-mcp-registry:
     name: Publish MCP registry listing
     runs-on: ubuntu-latest
