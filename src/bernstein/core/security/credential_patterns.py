@@ -30,6 +30,9 @@ OPENAI_PROJECT_KEY = re.compile(
     )
 )
 
+#: The two patterns of provider keys. Use ``key_matches``: keys can overlap.
+PROVIDER_KEYS = (ANTHROPIC_KEY, OPENAI_PROJECT_KEY)
+
 #: A PEM private-key header, with or without a label such as ``RSA``.
 PEM_HEADER = r"-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----"
 
@@ -141,13 +144,13 @@ _DIGESTS = {(24, 2), (28, 1), (44, 1), (88, 2)}
 _PUBLIC_NAME = re.compile(r"(?:(?i:sha(?:1|256|384|512))[-:]|(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-nistp[0-9]{3}) )$")
 
 
-def key_matches(text: str) -> Iterator[re.Match[str]]:
-    """Yield every match of the two key patterns in *text*, also one that starts inside another.
+def key_matches(text: str, patterns: tuple[re.Pattern[str], ...] = PROVIDER_KEYS) -> Iterator[re.Match[str]]:
+    """Yield every match of the key *patterns* in *text*, also one that starts inside another.
 
     All checks take their keys from the text as it came: with one key replaced, the
     one that overlaps it is no longer found.
     """
-    for pattern in (ANTHROPIC_KEY, OPENAI_PROJECT_KEY):
+    for pattern in patterns:
         match = pattern.search(text)
         while match:
             yield match
@@ -675,7 +678,10 @@ def private_keys(text: str) -> Iterator[PrivateKey]:
         return left + moved[bisect_left(places, left)], right + moved[bisect_left(places, right)]
 
     for key in _private_keys("".join(parts) + text[pos:]):
-        yield key._replace(header=written(key.header), spans=list(map(written, key.spans)))
+        below = key.first_below
+        if below != sys.maxsize:
+            below += moved[bisect_left(places, below)]
+        yield key._replace(header=written(key.header), spans=list(map(written, key.spans)), first_below=below)
 
 
 def _private_keys(text: str) -> Iterator[PrivateKey]:

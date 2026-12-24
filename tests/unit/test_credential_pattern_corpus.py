@@ -1870,15 +1870,77 @@ def test_many_whole_blocks_do_not_take_quadratic_time(label: str) -> None:
     assert time.perf_counter() - begin < 20  # about 3 s, and about 50 s when each block reads all the others
 
 
-@pytest.mark.parametrize("outer", ["anthropic", "openai-project"])
-def test_an_allowed_provider_key_does_not_let_the_other_kind_pass(outer: str) -> None:
+def _nested(outer: str) -> tuple[str, str]:
+    """Return a key of the kind *outer* and the key of the other kind that is inside it."""
     rng = random.Random(_SEED)
     if outer == "anthropic":
         inner = "sk-" + "proj-" + _rand(rng, _URL, 20) + "T3Blb" + "kFJ" + _rand(rng, _URL, 20)
-        around = "sk-" + "ant-api03-x" + inner + _rand(rng, _URL, 92 - len(inner)) + "AA"
+        return "sk-" + "ant-api03-x" + inner + _rand(rng, _URL, 92 - len(inner)) + "AA", inner
+    inner = "sk-" + "ant-api03-" + _rand(rng, _URL, 51) + "T3Blb" + "kFJ" + _rand(rng, _URL, 34) + "AA"
+    return "sk-" + "proj-" + _rand(rng, _URL, 10) + inner + _rand(rng, _URL, 38), inner
+
+
+def _allow_first(text: str, *extra_deny: str) -> tuple[sensitive_gate.GateFinding, sensitive_gate.GateDecision]:
+    """Return the first hit in *text*, and the decision with an allowlist entry for that one."""
+    config = sensitive_gate.GateConfig(extra_deny=extra_deny)
+    hit = sensitive_gate.scan_for_sensitive_content(text, config=config).findings[0]
+    config = sensitive_gate.GateConfig(extra_deny=extra_deny, allow=(f"{hit.rule_id}:{hit.span_hash[:8]}",))
+    return hit, sensitive_gate.scan_for_sensitive_content(text, config=config)
+
+
+@pytest.mark.parametrize("reported_as", ["content.entropy-assignment", "extra."])
+def test_an_entry_for_a_key_that_another_rule_reports_does_not_let_the_other_kind_pass(reported_as: str) -> None:
+    around, inner = _nested("openai-project")
+    if reported_as == "extra.":
+        hit, decision = _allow_first(f"note {around} end", re.escape(around))
     else:
-        inner = "sk-" + "ant-api03-" + _rand(rng, _URL, 51) + "T3Blb" + "kFJ" + _rand(rng, _URL, 34) + "AA"
-        around = "sk-" + "proj-" + _rand(rng, _URL, 10) + inner + _rand(rng, _URL, 38)
+        hit, decision = _allow_first(f"DEPLOY_TOKEN={around}")
+    assert hit.rule_id.startswith(reported_as)
+    assert decision.action == "redacted"
+    assert inner not in decision.text
+
+
+@pytest.mark.parametrize("outer", ["anthropic", "openai-project"])
+def test_an_extra_rule_for_a_key_does_not_let_it_pass_inside_an_allowed_one(outer: str) -> None:
+    around, inner = _nested(outer)
+    hit, decision = _allow_first(f"note {around} end", re.escape(inner))
+    assert hit.rule_id == f"content.{outer}-key"
+    assert decision.action == "redacted"
+    assert inner not in decision.text
+
+
+def test_an_extra_rule_for_a_block_does_not_let_a_key_inside_it_pass() -> None:
+    rng = random.Random(_SEED)
+    lines = [_header("RSA "), *_body(rng, "RSA ", 4), _header("RSA ", "END")]
+    inner = _FAMILIES["anthropic"](rng)
+    # With its footer named inside, only the shared rule finds the whole block.
+    block = "\n".join([*lines[:2], f"waiting for {_header('RSA ', 'END')} of {inner}", *lines[2:]])
+    hit, decision = _allow_first(f"found\n{block}", re.escape(block))
+    assert hit.rule_id.startswith("extra.")
+    assert decision.action == "redacted"
+    assert inner not in decision.text
+    assert lines[2] in decision.text
+
+
+@pytest.mark.parametrize("plus", ["+", "\\u002b"])
+def test_escapes_above_a_block_do_not_change_what_an_entry_lets_pass(plus: str) -> None:
+    """A header named inside the block has its first key below the footer of the block."""
+    rng = random.Random(_SEED)
+    lines = [_header("EC "), *_body(rng, "EC ", 4), _header("EC ", "END")]
+    block = "\n".join([*lines[:-1], f"expected {_header('RSA ')}", lines[-1]])
+    below = _body(rng, "RSA ")
+    text = "\n".join([plus * 30, block, *below])
+    named = next(key for key in private_keys(text) if key.label == "RSA")
+    assert text[named.first_below :].startswith(below[0])
+    allow = f"content.pem-private-key:{hashlib.sha256(block.encode()).hexdigest()[:8]}"
+    decision = sensitive_gate.scan_for_sensitive_content(text, config=sensitive_gate.GateConfig(allow=(allow,)))
+    assert [hit.rule_id for hit in decision.suppressed] == ["content.pem-private-key"]
+    assert block in decision.text
+
+
+@pytest.mark.parametrize("outer", ["anthropic", "openai-project"])
+def test_an_allowed_provider_key_does_not_let_the_other_kind_pass(outer: str) -> None:
+    around, inner = _nested(outer)
     config = sensitive_gate.GateConfig(allow=(f"content.{outer}-key",))
     decision = sensitive_gate.scan_for_sensitive_content(f"note {around} end", config=config)
     assert [hit.rule_id for hit in decision.suppressed] == [f"content.{outer}-key"]
@@ -1911,8 +1973,51 @@ def test_keys_that_overlap_are_removed_whole(first: str) -> None:
     assert post_tool_enforcement.redact_tool_output(logged) == "the worker printed [REDACTED] before it failed"
     decision = _compaction(logged)
     assert _removed(text, decision.text) and head[:20] not in decision.text
-    report = pii_output_gate.format_findings(pii_output_gate.scan_text(logged))
+    findings = pii_output_gate.scan_text(logged)
+    # Each of the two is a finding: with one of them exempt, the other one still counts.
+    both = {"openai_project": ["anthropic", "openai_project"], "openai_twice": ["openai_project"] * 2}
+    assert [finding.rule for finding in findings] == [f"{kind}_key" for kind in both.get(first, ["anthropic"] * 2)]
+    assert all(finding.block_merge and "***" in finding.redacted_match for finding in findings)
+    report = pii_output_gate.format_findings(findings)
     assert not any(text[i : i + 8] in report for i in range(13, len(text) - 7))
+
+
+@pytest.mark.parametrize("kind", ["anthropic", "openai_project"])
+def test_a_key_that_starts_inside_a_placeholder_is_reported(kind: str) -> None:
+    rng = random.Random(_SEED)
+    if kind == "anthropic":
+        prefix, half = "sk-" + "ant-api03-", _rand(rng, string.ascii_letters, 40)
+        real = prefix + half + "AA" + _rand(rng, string.ascii_letters, 51) + "AA"
+        text = prefix + "x" * 20 + _rand(rng, string.ascii_letters, 20) + real
+    else:
+        middle = "T3Blb" + "kFJ"
+        real = "sk-" + "proj-" + _rand(rng, string.ascii_letters, 20) + middle + _rand(rng, string.ascii_letters, 20)
+        text = "sk-" + "proj-" + "x" * 20 + middle + _rand(rng, string.ascii_letters, 4) + real
+    assert len(list(credential_patterns.key_matches(text))) == 2
+    (finding,) = pii_output_gate.scan_text(f"log {text} end")
+    assert (finding.rule, finding.block_merge) == (f"{kind}_key", True)
+    assert [hit.rule for hit in pii_output_gate.scan_diff(f"+log {text} end")] == [finding.rule]
+    assert incident_synthesizer._redact(f"log {text} end") == "log *** end"
+
+
+@pytest.mark.parametrize("kind", ["anthropic", "openai_project"])
+def test_merge_gate_excerpt_hides_the_line_of_a_private_key(kind: str) -> None:
+    rng = random.Random(_SEED)
+    lines = [_header("RSA "), *_body(rng, "RSA ", 4), _header("RSA ", "END")]
+    mixed = "\n".join([*lines[:2], f"{lines[2]} {_FAMILIES[kind](rng)} {lines[3]}", *lines[4:]])
+    in_diff = "--- a/log\n+++ b/log\n" + "\n".join(f"+{line}" for line in mixed.split("\n"))
+    for findings in (pii_output_gate.scan_text(mixed), pii_output_gate.scan_diff(in_diff)):
+        assert [finding.rule for finding in findings] == ["private_key", f"{kind}_key"]
+        report = pii_output_gate.format_findings(findings)
+        assert not any(line[-4:] in report or line[:4] in report for line in lines[1:4])
+
+
+@pytest.mark.parametrize("kind", ["anthropic", "openai_project"])
+def test_incident_with_a_key_inside_a_private_key_is_kept(kind: str) -> None:
+    rng = random.Random(_SEED)
+    lines = [_header("RSA "), *_body(rng, "RSA ", 4), _header("RSA ", "END")]
+    text = "\n".join(["before", *lines[:2], f"saw {_FAMILIES[kind](rng)}", *lines[2:], "after"])
+    assert incident_synthesizer._redact(text) == "before\n***\nafter"
 
 
 def test_merge_gate_holds_a_real_key_with_four_x_in_it() -> None:

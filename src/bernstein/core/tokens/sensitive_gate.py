@@ -52,7 +52,7 @@ import math
 import re
 from bisect import bisect_right
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -237,6 +237,8 @@ class GateFinding:
         start: Span start offset in the scanned text.
         end: Span end offset in the scanned text.
         delimitable: Whether the span can be safely replaced in place.
+        key_rule: Identifier of the shared key rule for this very span, also when
+            another rule reports it. Empty when the span is no such key.
     """
 
     rule_id: str
@@ -244,6 +246,7 @@ class GateFinding:
     start: int
     end: int
     delimitable: bool
+    key_rule: str = ""
 
 
 @dataclass(frozen=True)
@@ -417,7 +420,8 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
     for rule_id, start, end in shared:
         if (start, end) not in taken:
             findings.append(GateFinding(rule_id, _span_hash(text, start, end), start, end, delimitable=True))
-    return findings
+    kinds = {(start, end): rule_id for rule_id, start, end in shared}
+    return [replace(hit, key_rule=kinds.get((hit.start, hit.end), "")) for hit in findings]
 
 
 def _dedupe_overlaps(findings: list[GateFinding]) -> list[GateFinding]:
@@ -472,13 +476,13 @@ def _covered(finding: GateFinding, allowed: list[GateFinding]) -> bool:
     """Return whether *finding* lies within an *allowed* hit, which then lets it pass too.
 
     A private key covers nothing: a log can have put another secret between its lines.
-    Nor does the hit of one kind of provider key cover a key of the other kind.
+    Nor does the hit of one kind of provider key cover a key of the other kind. Which
+    kind it is does not depend on the rule that reports it.
     """
-    both = set(_KEY_RULE_IDS.values())
     return finding.delimitable and any(
         hit.delimitable
-        and hit.rule_id != _PEM_RULE_ID
-        and {hit.rule_id, finding.rule_id} != both
+        and hit.key_rule != _PEM_RULE_ID
+        and (not hit.key_rule or finding.key_rule in ("", hit.key_rule))
         and hit.start <= finding.start
         and finding.end <= hit.end
         for hit in allowed

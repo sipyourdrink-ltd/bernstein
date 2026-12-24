@@ -33,7 +33,9 @@ from bernstein.core.security.credential_patterns import (
     ANTHROPIC_KEY,
     OPENAI_PROJECT_KEY,
     PEM_HEADER,
+    PROVIDER_KEYS,
     key_matches,
+    private_keys,
 )
 from bernstein.core.security.luhn import luhn_check
 
@@ -350,14 +352,23 @@ def _passes_rule_filters(
 
 def _is_benign(m: re.Match[str], benign: bytearray, benign_key: bytearray) -> bool:
     """Return True if the allowlist exempts a match. *benign_key* is the mask without masking runs."""
-    if m.re is ANTHROPIC_KEY or m.re is OPENAI_PROJECT_KEY:
+    if m.re in PROVIDER_KEYS:
         return _MASKED_KEY.search(m[0]) is not None or _overlaps(m.span(), benign_key)
     return _overlaps(m.span(), benign)
 
 
-def _hide_matches(line: str, matches: Iterable[re.Match[str]]) -> str:
-    """Return *line* with every character of every match replaced by NUL."""
-    chars = list(line)
+def _private_key_mask(text: str) -> bytearray:
+    """Return a mask with ``1`` for every character of *text* that belongs to a PEM private key."""
+    mask = bytearray(len(text))
+    for key in private_keys(text):
+        for start, end in key.spans:
+            mask[start:end] = b"\x01" * (end - start)
+    return mask
+
+
+def _hide_matches(line: str, matches: Iterable[re.Match[str]], private: bytearray) -> str:
+    """Return *line* with NUL for every character of a match or that the mask *private* marks."""
+    chars = ["\0" if marked else char for char, marked in zip(line, private, strict=True)]
     for m in matches:
         chars[m.start() : m.end()] = "\0" * (m.end() - m.start())
     return "".join(chars)
@@ -378,6 +389,7 @@ def _build_redacted_excerpt(hidden: str, m: re.Match[str]) -> str:
 def _scan_line(
     line: str,
     line_num: int,
+    private: bytearray,
     seen_matches: set[tuple[str, int, int, int]],
     allowlist_prefixes: list[str] | None,
     findings: list[SecretFinding],
@@ -392,12 +404,15 @@ def _scan_line(
     second/third secret of the same type.
 
     A match whose span overlaps a benign value (see :func:`_benign_mask`) is
-    skipped; every other match on the line is still reported.
+    skipped; every other match on the line is still reported. So is a provider key
+    that starts inside such a match.
+
+    *private* marks the parts of PEM private keys on the line, which no excerpt shows.
     """
     matches = [
         (rule_label, m, severity, description)
         for rule_label, pattern, severity, description in _SECRET_RULES
-        for m in pattern.finditer(line)
+        for m in (key_matches(line, (pattern,)) if pattern in PROVIDER_KEYS else pattern.finditer(line))
         if _passes_rule_filters(rule_label, m)
     ]
     if not matches:
@@ -408,7 +423,7 @@ def _scan_line(
     if not hits:
         return
     # An exempt match is hidden too: what it takes for a placeholder can be part of a key.
-    hidden = _hide_matches(line, [*(m for _, m, _, _ in matches), *key_matches(line)])
+    hidden = _hide_matches(line, (m for _, m, _, _ in matches), private)
     for rule_label, m, severity, description in hits:
         match_key = (rule_label, line_num, m.start(), m.end())
         if match_key in seen_matches:
@@ -450,8 +465,12 @@ def scan_text(
     findings: list[SecretFinding] = []
     seen_matches: set[tuple[str, int, int, int]] = set()
 
-    for line_num, line in enumerate(text.splitlines(), start=1):
-        _scan_line(line, line_num, seen_matches, allowlist_prefixes, findings)
+    private = _private_key_mask(text)
+    start = 0
+    for line_num, (line, ended) in enumerate(zip(text.splitlines(), text.splitlines(keepends=True), strict=True), 1):
+        on_line = private[start : start + len(line)]
+        _scan_line(line, line_num, on_line, seen_matches, allowlist_prefixes, findings)
+        start += len(ended)
 
     return findings
 
@@ -475,17 +494,18 @@ def scan_diff(
     """
     findings: list[SecretFinding] = []
     seen_matches: set[tuple[str, int, int, int]] = set()
-    diff_line_num = 0
-
-    for raw_line in diff_text.splitlines():
-        diff_line_num += 1
-
-        # Only scan added lines (skip diff headers, context, removals)
-        if not raw_line.startswith("+") or raw_line.startswith("+++"):
-            continue
-
-        line = raw_line[1:]  # strip the leading "+"
-        _scan_line(line, diff_line_num, seen_matches, allowlist_prefixes, findings)
+    # Only scan added lines (skip diff headers, context, removals), without the leading "+"
+    added = [
+        (diff_line_num, raw_line[1:])
+        for diff_line_num, raw_line in enumerate(diff_text.splitlines(), start=1)
+        if raw_line.startswith("+") and not raw_line.startswith("+++")
+    ]
+    private = _private_key_mask("\n".join(line for _, line in added))
+    start = 0
+    for diff_line_num, line in added:
+        on_line = private[start : start + len(line)]
+        _scan_line(line, diff_line_num, on_line, seen_matches, allowlist_prefixes, findings)
+        start += len(line) + 1
 
     return findings
 
