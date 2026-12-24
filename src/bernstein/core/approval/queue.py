@@ -5,7 +5,9 @@ Persists :class:`PendingApproval` entries under
 An in-process :class:`asyncio.Event` per approval id wakes the
 security-layer gate as soon as this process resolves the request. A decision
 another process publishes (web UI, CLI) sets no event here, so a waiter also
-re-reads the resolution file every :data:`PUBLISHED_POLL_SECONDS`.
+re-reads the resolution file every :data:`PUBLISHED_POLL_SECONDS`. Agents
+can write to that directory, so a resolution counts only when its signature
+verifies (:mod:`bernstein.core.approval.resolution_file`).
 
 Resolvers take a lock file in the queue directory while they check for an
 earlier decision, append the audit record and publish, so the first decision
@@ -19,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -31,7 +32,7 @@ import time
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -46,6 +47,16 @@ from bernstein.core.approval.models import (
     ResolvedApproval,
     internal_principal,
 )
+from bernstein.core.approval.resolution_file import (
+    UnverifiedResolutionError,
+    argument_digest,
+    build_resolution_record,
+    read_resolution_file,
+    signing_key,
+    verification_key,
+    verify_resolution,
+)
+from bernstein.core.security.approval_decision import UNVERIFIED_SOURCE, quarantine_decision_file
 from bernstein.core.security.sanitize import sanitize_log
 
 if TYPE_CHECKING:
@@ -74,12 +85,11 @@ TTL_EXPIRY_PRINCIPAL: ApprovalPrincipal = internal_principal("approval-queue/ttl
 #: two server paths produced the rejection.
 SWEEPER_PRINCIPAL: ApprovalPrincipal = internal_principal("approval-queue/sweeper")
 
-#: Principal a resolution sentinel written before principals were captured
-#: rehydrates with. Such a record is genuinely unattributable, so it is loaded
-#: as synthetic rather than guessed at: the terminal state is preserved (an
-#: already-decided approval must not reopen) while the record says plainly that
-#: no principal was captured for it.
-LEGACY_RECORD_PRINCIPAL: ApprovalPrincipal = internal_principal("approval-queue/legacy-record")
+#: Principal of the rejection that stands in for a resolution file whose
+#: signature does not verify, including every file written before resolutions
+#: were signed. Whatever name such a file carries, nobody is known to have
+#: decided.
+UNVERIFIED_FILE_PRINCIPAL: ApprovalPrincipal = internal_principal("approval-queue/unverified-file")
 
 #: Relative directory used for on-disk persistence. All files live under
 #: ``<workdir>/.sdd/runtime/approvals/`` so a single workdir hosts one
@@ -152,56 +162,6 @@ def _exclusive(lock_path: Path) -> Iterator[None]:
                 _unlock_fd(fd)
     finally:
         os.close(fd)
-
-
-def _argument_bytes(tool_args: Any) -> bytes:
-    """Return the canonical encoding of *tool_args* used to digest and compare them.
-
-    ASCII escapes preserve every string accepted by the queue's JSON reader,
-    including legacy unpaired surrogates.
-    """
-    return json.dumps(tool_args, sort_keys=True, separators=(",", ":")).encode("ascii")
-
-
-def _parse_resolution(raw: Any, approval_id: str, pending: PendingApproval | None) -> ResolvedApproval:
-    """Build the resolution of *approval_id* from a decoded resolution file.
-
-    Raises:
-        ValueError: When the content is not a decision on this approval, or
-            records a different tool call from the one in *pending*.
-    """
-    if not isinstance(raw, dict):
-        raise ValueError("resolution is not a JSON object")
-    record = cast("dict[str, Any]", raw)
-    if record.get("approval_id") != approval_id:
-        raise ValueError("resolution names another approval")
-    # Older versions wrote only the decision, so there may be nothing to compare.
-    if (
-        pending is not None
-        and "tool_args" in record
-        and (
-            record.get("tool_name") != pending.tool_name
-            or _argument_bytes(record["tool_args"]) != _argument_bytes(pending.tool_args)
-        )
-    ):
-        raise ValueError("resolution describes another tool call")
-    principal_raw: Any = record.get("principal")
-    try:
-        principal = (
-            ApprovalPrincipal.from_dict(cast("dict[str, Any]", principal_raw))
-            if isinstance(principal_raw, dict)
-            else LEGACY_RECORD_PRINCIPAL
-        )
-    except ValueError as exc:
-        logger.warning("Resolution of %s has an unusable principal: %s", sanitize_log(approval_id), exc)
-        principal = LEGACY_RECORD_PRINCIPAL
-    return ResolvedApproval(
-        approval_id=approval_id,
-        decision=ApprovalDecision(str(record.get("decision", ""))),
-        principal=principal,
-        reason=str(record.get("reason", "")),
-        resolved_at=float(record.get("resolved_at", 0.0)),
-    )
 
 
 def _atomic_write(path: Path, payload: str) -> None:
@@ -288,7 +248,9 @@ class ApprovalQueue:
         absolute path) cannot address files outside the queue directory.
         """
         base = os.path.realpath(self._base_dir)
-        candidate = os.path.realpath(os.path.join(base, f"{approval_id}{suffix}"))
+        # Links are not followed: the path must name the queue's own entry,
+        # not whatever a link planted under that name points to.
+        candidate = os.path.normpath(os.path.join(base, f"{approval_id}{suffix}"))
         if not candidate.startswith(base + os.sep):
             raise ValueError("approval id must resolve inside the queue directory")
         return Path(candidate)
@@ -321,20 +283,35 @@ class ApprovalQueue:
             approval = PendingApproval.from_dict(data)
             self._pending[approval.id] = approval
 
-        for entry in sorted(self._base_dir.glob(f"*{_RESOLVED_SUFFIX}")):
+        resolved_files = sorted(self._base_dir.glob(f"*{_RESOLVED_SUFFIX}"))
+        key = verification_key() if resolved_files else None
+        unverified = 0
+        for entry in resolved_files:
             approval_id = entry.name.removesuffix(_RESOLVED_SUFFIX)
-            # Whatever the content does to the parser, it is not a decision. An
-            # error escaping here would reach the hook gate, which lets a call
-            # through when the queue itself fails.
-            try:
-                raw = json.loads(entry.read_text(encoding="utf-8"))
-                resolution = _parse_resolution(raw, approval_id, self._pending.get(approval_id))
-            except Exception as exc:
-                logger.warning("Skipping unusable resolution %s: %s", entry.name, exc)
-                continue
-            self._resolved[approval_id] = resolution
+            if approval_id not in self._resolved:
+                try:
+                    resolution = verify_resolution(
+                        read_resolution_file(entry), approval_id, pending=self._pending.get(approval_id), key=key
+                    )
+                except UnverifiedResolutionError as exc:
+                    # Refused, as in the task approval gates. The request must
+                    # not reopen, and the file is left as it is.
+                    unverified += 1
+                    logger.debug("Resolution %s is unverified: %s", sanitize_log(entry.name), exc)
+                    resolution = ResolvedApproval(
+                        approval_id=approval_id,
+                        decision=ApprovalDecision.REJECT,
+                        principal=UNVERIFIED_FILE_PRINCIPAL,
+                        reason=f"The resolution file could not be verified: {exc}.",
+                    )
+                except OSError as exc:
+                    logger.warning("Skipping unreadable resolution %s: %s", sanitize_log(entry.name), exc)
+                    continue
+                self._resolved[approval_id] = resolution
             # A crash after publishing the resolution can leave its pending file behind.
             self._pending.pop(approval_id, None)
+        if unverified:
+            logger.warning("Treating %d unverified resolution file(s) as rejections", unverified)
 
     def _decision_lock(self, approval_id: str) -> contextlib.AbstractContextManager[None]:
         """Exclude resolvers in other processes while *approval_id* is decided.
@@ -349,31 +326,23 @@ class ApprovalQueue:
     def _read_published(self, pending: PendingApproval) -> ResolvedApproval | None:
         """Return the decision on disk for *pending*, or ``None`` if there is none.
 
-        Only a complete record of this exact tool call with a named principal
-        counts. Anything else in the file is not a decision.
-
         Raises:
+            UnverifiedResolutionError: When the file is not an authentic
+                decision on this request.
             OSError: When the file exists but cannot be read, so whether a
                 decision was published is unknown.
         """
         try:
-            raw = json.loads(self._resolved_path(pending.id).read_text(encoding="utf-8"))
-            resolution = _parse_resolution(raw, pending.id, pending)
-            if "tool_args" not in raw or resolution.principal == LEGACY_RECORD_PRINCIPAL:
-                raise ValueError("resolution lacks the tool arguments or the principal")
+            content = read_resolution_file(self._resolved_path(pending.id))
         except FileNotFoundError:
             return None
-        except OSError:
-            raise
-        except Exception as exc:
-            logger.debug("Ignoring unusable resolution of %s: %s", sanitize_log(pending.id), exc)
-            return None
-        return resolution
+        return verify_resolution(content, pending.id, pending=pending, key=verification_key())
 
     def _adopt_published(self, approval_id: str) -> ResolvedApproval | None:
         """Return the known decision, taking over one another process published.
 
         Raises:
+            UnverifiedResolutionError: See :meth:`_read_published`.
             OSError: See :meth:`_read_published`.
         """
         with self._lock:
@@ -406,6 +375,9 @@ class ApprovalQueue:
         with self._lock:
             _atomic_write(self._pending_path(approval.id), payload)
             self._pending[approval.id] = snapshot
+            # A decision on an earlier request under this id does not carry over.
+            if self._resolved.pop(approval.id, None) is not None:
+                self._events.pop(approval.id, None)
             self._events.setdefault(approval.id, asyncio.Event())
         logger.info(
             "Queued approval %s for tool=%s session=%s ttl=%ss",
@@ -459,6 +431,8 @@ class ApprovalQueue:
         unchanged. This holds across processes too (web UI + CLI
         acting on the same approval): a decision already published by
         another process stands, and no second audit record is appended.
+        A file that does not verify is not a decision: it is set aside as
+        ``<id>.resolved.json.unverified`` and this decision is published.
 
         Audit and publication errors propagate to the resolver. Until
         publication succeeds the request and its nonce remain pending.
@@ -505,7 +479,10 @@ class ApprovalQueue:
         with self._lock, self._decision_lock(approval_id):
             # An unreadable file raises here: it may hold a decision, so
             # neither the audit log nor the file may be written.
-            existing = self._adopt_published(approval_id)
+            try:
+                existing = self._adopt_published(approval_id)
+            except UnverifiedResolutionError:
+                existing = None
             if existing is not None:
                 # Idempotent for nonce-less internal callers; nonce
                 # replay attempts against an already-resolved approval
@@ -529,17 +506,17 @@ class ApprovalQueue:
                 principal=principal,
                 reason=reason,
             )
-            # Compare the digest with this private record when reviewing the
-            # decision.
-            args_sha256 = hashlib.sha256(_argument_bytes(pending.tool_args)).hexdigest()
             # Stage the private evidence first. Only the final rename makes
             # it visible to queue readers, after every required audit append.
             # An append-only log can retain a partial attempt. Give each
             # attempt its own id so a retry is unambiguous to a reviewer.
             resolved_path = self._resolved_path(approval_id)
             resolution_id = secrets.token_hex(16)
-            record = resolution.to_dict()
-            record.update(tool_name=pending.tool_name, tool_args=pending.tool_args, resolution_id=resolution_id)
+            record = build_resolution_record(resolution, pending, resolution_id=resolution_id, key=signing_key())
+            # Nothing in the slot is a decision by now. Keep it as evidence.
+            if os.path.lexists(resolved_path):
+                logger.warning("Setting aside the resolution file found for %s", sanitize_log(approval_id))
+                quarantine_decision_file(resolved_path)
             with tempfile.TemporaryDirectory(dir=resolved_path.parent, ignore_cleanup_errors=True) as staging:
                 staged = Path(staging) / "decision"
                 _atomic_write(staged, json.dumps(record, indent=2, sort_keys=True))
@@ -547,15 +524,14 @@ class ApprovalQueue:
                     self._audit_dir,
                     approval=pending,
                     resolution_id=resolution_id,
-                    args_sha256=args_sha256,
+                    # Compare it with the private record when reviewing.
+                    args_sha256=argument_digest(pending.tool_args),
                     decision=decision,
                     principal=principal,
                     reason=reason,
                     source=source,
                     channel=channel,
                 )
-                if resolved_path.exists():
-                    logger.warning("Replacing an unusable resolution file for %s", sanitize_log(approval_id))
                 os.replace(staged, resolved_path)
             self._resolved[approval_id] = resolution
             event = self._events.setdefault(approval_id, asyncio.Event())
@@ -585,12 +561,12 @@ class ApprovalQueue:
         """Return the resolution for *approval_id*, or ``None``.
 
         Includes a decision another process published for a request that is
-        pending here. A file that cannot be read is not a decision.
+        pending here. A file that cannot be read or verified is not a decision.
         """
         try:
             return self._adopt_published(approval_id)
-        except OSError as exc:
-            logger.debug("Could not read the resolution of %s: %s", sanitize_log(approval_id), exc)
+        except (OSError, UnverifiedResolutionError) as exc:
+            logger.debug("No usable resolution of %s: %s", sanitize_log(approval_id), exc)
             return None
 
     async def wait_for(
@@ -602,7 +578,9 @@ class ApprovalQueue:
         """Block until the approval is resolved or its TTL expires.
 
         A decision published by another process counts, including one that
-        lands as the wait runs out.
+        lands as the wait runs out. A resolution file that does not verify
+        ends the wait at once with a rejection by
+        :data:`UNVERIFIED_FILE_PRINCIPAL`, as in the task approval gates.
 
         Args:
             approval_id: Id returned by :meth:`push`.
@@ -637,7 +615,14 @@ class ApprovalQueue:
             remaining = max(0.0, deadline - time.monotonic())
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(event.wait(), timeout=min(remaining, PUBLISHED_POLL_SECONDS))
-            resolved = self.get_resolution(approval_id)
+            try:
+                resolved = self._adopt_published(approval_id)
+            except UnverifiedResolutionError as exc:
+                return self._refuse_unverified(pending, exc)
+            except OSError as exc:
+                # It may be a decision that is readable a moment later.
+                logger.debug("Could not read the resolution of %s: %s", sanitize_log(approval_id), exc)
+                resolved = None
             if resolved is not None:
                 return resolved
             if time.monotonic() >= deadline:
@@ -663,6 +648,28 @@ class ApprovalQueue:
         if resolved.principal not in (TTL_EXPIRY_PRINCIPAL, SWEEPER_PRINCIPAL):
             return resolved
         raise ApprovalTimeoutError(reason)
+
+    def _refuse_unverified(self, pending: PendingApproval, cause: UnverifiedResolutionError) -> ResolvedApproval:
+        """Reject *pending* because of the file in its resolution slot.
+
+        :meth:`resolve` looks again under the lock, so a decision that an
+        operator published in the meantime still wins.
+
+        Raises:
+            ApprovalTimeoutError: When the rejection cannot be recorded. The
+                call is denied all the same.
+        """
+        reason = f"The resolution file for approval {pending.id} could not be verified: {cause}."
+        try:
+            return self.resolve(
+                pending.id,
+                ApprovalDecision.REJECT,
+                principal=UNVERIFIED_FILE_PRINCIPAL,
+                reason=reason,
+                source=UNVERIFIED_SOURCE,
+            )
+        except Exception as persist_error:
+            raise ApprovalTimeoutError(f"{reason} Could not record the rejection.") from persist_error
 
     def evict_expired(self, *, now: float | None = None) -> list[str]:
         """Reject every approval whose TTL has lapsed.
