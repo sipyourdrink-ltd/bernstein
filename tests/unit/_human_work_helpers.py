@@ -233,3 +233,10 @@ def repo_with_deps(repo: Path) -> Path:
     (repo / ".gitignore").write_text(".sdd/\ndeps/\n", encoding="utf-8")
     _git(repo, "commit", "-am", "ignore deps")
     return repo
+
+
+CLEANERS = {
+    "hygiene": lambda repo: run_hygiene(repo, full=True),
+    "drain": lambda repo: DrainCoordinator(repo)._clean_runtime(),
+    "hard stop": _hard_stop,
+}
