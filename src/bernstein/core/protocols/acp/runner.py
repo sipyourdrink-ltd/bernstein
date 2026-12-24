@@ -43,7 +43,7 @@ from bernstein.core.approval.models import (
     ResolvedApproval,
     internal_principal,
 )
-from bernstein.core.approval.queue import ApprovalQueue, settle_within_limit
+from bernstein.core.approval.queue import ApprovalQueue, QueueLockTimeout, settle_within_limit
 from bernstein.core.config.platform_compat import IS_WINDOWS, kill_process_group, reap_process_group
 from bernstein.core.protocols.acp.handlers import (
     ACPHandlerRegistry,
@@ -438,7 +438,8 @@ class ACPApprovalGateBridge:
         """Record the answer to *pending* without waiting for a lock on the event loop.
 
         The gate allows the call only once the decision is recorded, and denies
-        it when its own time runs out first.
+        it when its own time runs out first. The client is asked only once, so
+        a busy queue lock is tried again for as long as the gate waits.
         """
         resolve = partial(
             self.queue.resolve,
@@ -450,9 +451,20 @@ class ACPApprovalGateBridge:
             source=source,
             channel=channel,
         )
+
+        def record() -> ResolvedApproval:
+            while True:
+                try:
+                    return resolve()
+                except QueueLockTimeout:
+                    if pending.is_expired() or self._turn_is_ending():
+                        raise
+
         try:
             with contextlib.suppress(KeyError, ApprovalNonceExpired):
-                await settle_within_limit(resolve, name=f"acp-resolve-{pending.id}")
+                await settle_within_limit(record, name=f"acp-resolve-{pending.id}")
+        except QueueLockTimeout:
+            logger.warning("ACP permission: the decision on %s was not recorded: the queue is locked", pending.id)
         except TimeoutError:
             logger.warning("ACP permission: the decision on %s is not recorded yet", pending.id)
 

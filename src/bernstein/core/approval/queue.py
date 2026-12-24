@@ -120,6 +120,10 @@ LOCK_WAIT_SECONDS: float = 10.0
 _LOCK_RETRY_SECONDS = 0.05
 
 
+class QueueLockTimeout(TimeoutError):
+    """Raised when the queue's lock file stays busy. Nothing was recorded."""
+
+
 def _coerce_nonce(value: bytes | bytearray | str) -> bytes | None:
     """Return *value* normalised to raw bytes, or ``None`` if unparseable.
 
@@ -190,7 +194,7 @@ def _exclusive(lock_path: Path) -> Iterator[None]:
     """Hold *lock_path* against every other process and queue instance.
 
     Raises:
-        TimeoutError: When it is not free within :data:`LOCK_WAIT_SECONDS`.
+        QueueLockTimeout: When it is not free within :data:`LOCK_WAIT_SECONDS`.
     """
     deadline = time.monotonic() + LOCK_WAIT_SECONDS
     while True:
@@ -203,7 +207,7 @@ def _exclusive(lock_path: Path) -> Iterator[None]:
             raise
         os.close(fd)
         if time.monotonic() >= deadline:
-            raise TimeoutError(f"{lock_path.name} is held by another process")
+            raise QueueLockTimeout(f"{lock_path.name} is held by another process")
         time.sleep(_LOCK_RETRY_SECONDS)
     try:
         yield
@@ -246,15 +250,23 @@ def _atomic_write(path: Path, payload: str) -> None:
         raise
 
 
+def _log_late_failure(name: str, outcome: Future[Any]) -> None:
+    """Log that the recording thread *name* failed after its waiter had left."""
+    error = outcome.exception()
+    if error is not None:
+        logger.warning("%s failed after the wait for it had ended (%s)", sanitize_log(name), type(error).__name__)
+
+
 async def settle_within_limit[T](record: Callable[[], T], *, name: str) -> T:
     """Run *record*, but stop waiting for it after :data:`SETTLE_LIMIT_SECONDS`.
 
     The queue lock and the audit log's own lock can both be held by another
     process. A daemon thread called *name* waits for them, so that neither the
-    event loop nor the exit of a hook process does. It goes on after the limit.
+    event loop nor the exit of a hook process does. It goes on after the limit,
+    and a failure from then on is logged.
 
     Raises:
-        TimeoutError: When the limit passes first.
+        TimeoutError: When the limit passes first. *record* can raise one too.
     """
     outcome: Future[T] = Future()
     # From here on a cancelled wait leaves the outcome to the thread.
@@ -269,7 +281,16 @@ async def settle_within_limit[T](record: Callable[[], T], *, name: str) -> T:
             outcome.set_result(result)
 
     threading.Thread(target=run, name=name, daemon=True).start()
-    return await asyncio.wait_for(asyncio.wrap_future(outcome), timeout=SETTLE_LIMIT_SECONDS)
+    waiting = asyncio.wrap_future(outcome)
+    try:
+        await asyncio.wait({waiting}, timeout=SETTLE_LIMIT_SECONDS)
+    finally:
+        if not waiting.done():
+            waiting.cancel()
+            outcome.add_done_callback(partial(_log_late_failure, name))
+    if waiting.cancelled():
+        raise TimeoutError(f"{name} is still running")
+    return waiting.result()
 
 
 class ApprovalQueue:
@@ -531,7 +552,7 @@ class ApprovalQueue:
         ``<id>.resolved.json.unverified`` and this decision is published.
 
         Audit and publication errors propagate to the resolver, as does a
-        ``TimeoutError`` when another process keeps the lock. Until
+        :class:`QueueLockTimeout` when another process keeps the lock. Until
         publication succeeds the request and its nonce remain pending.
         The wait for the audit log's own lock has no limit, so on an event
         loop call this through :func:`settle_within_limit`.

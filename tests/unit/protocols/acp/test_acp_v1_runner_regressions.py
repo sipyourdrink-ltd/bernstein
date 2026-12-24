@@ -1836,18 +1836,17 @@ def test_cancel_stops_the_worker_when_a_rejection_cannot_be_recorded(
 
 
 @contextlib.contextmanager
-def _held_audit_lock(workdir: Path, *, at_most: float = 10.0) -> Iterator[threading.Event]:
-    """Hold the audit log's lock as another process would, and yield the event set on release.
+def _held_lock(path: Path, *, at_most: float = 10.0) -> Iterator[threading.Event]:
+    """Hold the lock file at *path* as another process would, and yield the event set on release.
 
     The lock is dropped after *at_most* seconds, so that a wait without a
     limit fails its test instead of hanging it.
     """
     fcntl = pytest.importorskip("fcntl")
-    audit_dir = workdir / ".sdd" / "audit"
-    audit_dir.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     released = threading.Event()
     once = threading.Lock()
-    fd = os.open(audit_dir / ".chain.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
 
     def release() -> None:
         with once:
@@ -1864,6 +1863,11 @@ def _held_audit_lock(workdir: Path, *, at_most: float = 10.0) -> Iterator[thread
     finally:
         timer.cancel()
         release()
+
+
+def _held_audit_lock(workdir: Path, *, at_most: float = 10.0) -> contextlib.AbstractContextManager[threading.Event]:
+    """Hold the lock of the audit log in *workdir*."""
+    return _held_lock(workdir / ".sdd" / "audit" / ".chain.lock", at_most=at_most)
 
 
 async def _recordings_over() -> None:
@@ -2222,3 +2226,96 @@ def test_a_permission_request_under_a_locked_audit_log_stalls_no_session(
         await _recordings_over()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("case", ["lock-freed", "turn-ended"])
+def test_an_answer_outlives_a_busy_queue_lock_while_the_gate_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    """The client is asked once. Its answer is tried again until the lock is free or the turn is over."""
+    from bernstein.core.approval import queue as queue_module
+    from bernstein.core.approval.models import ApprovalDecision, PendingApproval
+    from bernstein.core.protocols.acp import runner as runner_module
+    from bernstein.core.security.audit import AuditLog
+
+    monkeypatch.setenv("BERNSTEIN_AUDIT_KEY_PATH", str(tmp_path / "audit.key"))
+    monkeypatch.setattr(queue_module, "LOCK_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(queue_module, "SETTLE_LIMIT_SECONDS", 1.0)
+    asked: list[str] = []
+
+    async def _requester(_method: str, params: dict[str, Any], _timeout: float | None) -> dict[str, Any]:
+        asked.append(params["toolCall"]["name"])
+        return {"outcome": {"outcome": "selected", "optionId": "allow_once"}}
+
+    async def _run() -> None:
+        registry = build_default_server(server_url=None, adapter_name="mock").registry
+        registry.client_requester = _requester
+        await registry.dispatch(ACPRequestContext("initialize", 1), {"protocolVersion": 1})
+        created = await registry.dispatch(ACPRequestContext("session/new", 2), {"cwd": str(tmp_path), "mcpServers": []})
+        session = await registry.sessions.get(created["sessionId"])
+        assert session is not None
+        bridge = runner_module.ACPApprovalGateBridge(workdir=tmp_path, session=session, registry=registry)
+        pending = bridge.queue.push(
+            PendingApproval(
+                session_id=session.session_id, agent_role="backend", tool_name="Write", tool_args={}, ttl_seconds=10
+            )
+        )
+        gate = asyncio.create_task(bridge.queue.wait_for(pending.id))
+        with _held_lock(bridge.queue.base_dir / ".resolve.lock", at_most=30.0) as released:
+            bridge.start()
+            # Longer than both limits: the lock's own one and the wait of the event loop.
+            await asyncio.sleep(2)
+            assert not gate.done()
+            if case == "turn-ended":
+                gate.cancel()
+                await bridge.reject_all_pending("user cancelled")
+                await _recordings_over()
+                assert not released.is_set()
+        if case == "lock-freed":
+            assert (await gate).decision is ApprovalDecision.ALLOW
+        await bridge.stop()
+        await _recordings_over()
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(_run())
+
+    assert asked == ["Write"]
+    decided = AuditLog(audit_dir=tmp_path / ".sdd" / "audit").query(event_type="human_approval_decision")
+    assert [event.details["decision"] for event in decided] == (["allow"] if case == "lock-freed" else [])
+    assert "is not recorded yet" in caplog.text
+    # The thread says so when it gives up after its waiter has left.
+    gave_up = "after the wait for it had ended (QueueLockTimeout)" in caplog.text
+    assert gave_up == (case == "turn-ended")
+
+
+def test_an_answer_that_was_not_recorded_is_not_reported_as_late(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from bernstein.core.approval import queue as queue_module
+    from bernstein.core.approval.models import ApprovalDecision, PendingApproval, internal_principal
+    from bernstein.core.protocols.acp import runner as runner_module
+    from bernstein.core.protocols.acp.handlers import ACPHandlerRegistry
+
+    monkeypatch.setattr(queue_module, "LOCK_WAIT_SECONDS", 0.2)
+
+    async def _run() -> None:
+        session = ACPSession(session_id="sess-1", cwd=str(tmp_path))
+        bridge = runner_module.ACPApprovalGateBridge(workdir=tmp_path, session=session, registry=ACPHandlerRegistry())
+        pending = bridge.queue.push(
+            PendingApproval(session_id="sess-1", agent_role="backend", tool_name="Write", tool_args={}, ttl_seconds=0)
+        )
+        with _held_lock(bridge.queue.base_dir / ".resolve.lock"):
+            await bridge._record_decision(  # pyright: ignore[reportPrivateUsage]
+                pending,
+                ApprovalDecision.ALLOW,
+                principal=internal_principal("test/client"),
+                reason="",
+                source="acp",
+                channel="acp-stdio",
+            )
+
+    with caplog.at_level(logging.WARNING, logger=runner_module.__name__):
+        asyncio.run(_run())
+
+    assert "was not recorded" in caplog.text
+    assert "is not recorded yet" not in caplog.text

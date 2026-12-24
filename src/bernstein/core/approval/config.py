@@ -21,8 +21,9 @@ DEFAULT_TTL_SECONDS: int = 600
 #: Longest time-to-live that ``bernstein.yaml`` can set: seven days, in seconds.
 MAX_TTL_SECONDS: int = 7 * 24 * 60 * 60
 
-#: How long recording the rejection that ends a wait may take, in seconds. The
-#: waiter is denied when it is not recorded by then.
+#: How long to wait for a decision or a receipt to be recorded, in seconds. The
+#: recording goes on in its thread after that. No call is approved by a decision
+#: that is not recorded.
 SETTLE_LIMIT_SECONDS: int = 15
 
 

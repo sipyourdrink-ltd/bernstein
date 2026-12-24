@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 import threading
@@ -377,6 +378,30 @@ async def test_timeout_denies_while_the_rejection_cannot_finish(
     assert resolution.decision is ApprovalDecision.REJECT
     assert waiting.get_resolution(pending.id) == resolution
     assert [decision for _, decision in _audited(waiting)] == ["reject"]
+
+
+@pytest.mark.asyncio
+async def test_a_recording_that_fails_after_the_limit_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    release = threading.Event()
+
+    def fail_late() -> None:
+        release.wait(timeout=30)
+        raise PermissionError("audit log")
+
+    monkeypatch.setattr(queue_module, "SETTLE_LIMIT_SECONDS", 0.1)
+    with caplog.at_level(logging.WARNING, logger=queue_module.__name__):
+        with pytest.raises(TimeoutError):
+            await queue_module.settle_within_limit(fail_late, name="late-recording")
+        assert caplog.text == ""
+        threads = [thread for thread in threading.enumerate() if thread.name == "late-recording"]
+        release.set()
+        for thread in threads:
+            await asyncio.to_thread(thread.join, 30)
+
+    assert len(threads) == 1
+    assert "late-recording failed after the wait for it had ended (PermissionError)" in caplog.text
 
 
 def test_a_request_pushed_during_a_recording_does_not_inherit_the_decision(
