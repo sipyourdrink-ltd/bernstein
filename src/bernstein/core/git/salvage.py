@@ -58,7 +58,7 @@ from bernstein.core.git.own_files import is_own_file
 from bernstein.core.git.worktree_claude_md import claude_md_origin
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Mapping
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 
     from bernstein.core.git.git_basic import GitResult, TrackedFiles
 
@@ -255,9 +255,29 @@ def _top_level(path: Path) -> Path | None:
     return Path(top[0].removesuffix("\n")).resolve() if top else None
 
 
+def same_directory(one: Path, other: Path) -> bool:
+    """Return True when both paths lead to the same directory, however they are spelled.
+
+    macOS stores a letter with an accent as one character or as two, and finds the
+    directory under both names. Git there prints the first form, apps write the second.
+    """
+    if one.resolve() == other.resolve():
+        return True
+    try:
+        return one.samefile(other)
+    except (OSError, ValueError):
+        return False
+
+
+def is_registered(path: Path, registered: Collection[Path]) -> bool:
+    """Return True when *path* is one of the worktrees that :func:`registered_worktrees` returned."""
+    return path.resolve() in registered or any(same_directory(path, place) for place in registered)
+
+
 def _is_own_checkout(path: Path) -> bool:
     """Return True when git run in *path* answers for *path* and not for a checkout around it."""
-    return _top_level(path) == path.resolve()
+    top = _top_level(path)
+    return top is not None and same_directory(top, path)
 
 
 def _is_worktree_of(repo_root: Path, path: Path) -> bool:
@@ -272,8 +292,8 @@ def _is_worktree_of(repo_root: Path, path: Path) -> bool:
     ]
     if not common[0] or not common[1]:
         return False
-    ours, theirs = (Path(answer[0].removesuffix("\n")).resolve() for answer in common if answer)
-    return ours == theirs and _is_own_checkout(path)
+    ours, theirs = (Path(answer[0].removesuffix("\n")) for answer in common if answer)
+    return same_directory(ours, theirs) and _is_own_checkout(path)
 
 
 def _repository_with_unsaved_work(checkout: Path) -> str | None:
@@ -1000,7 +1020,7 @@ def prepare_removal(
             reason = "it is a link" if registered is not None else "git could not list the worktrees"
         elif any(_is_inside(place, path) for place in copies):
             reason = "a link puts the copies of its work inside it"
-        elif path.resolve() in registered and _is_worktree_of(repo_root, path):
+        elif is_registered(path, registered) and _is_worktree_of(repo_root, path):
             preserve_runner_logs(repo_root, path, session_id)
             if agent_branch_only and not _is_clean_or_on_agent_branch(path, session_id):
                 reason = "it has uncommitted changes and is not on an agent branch"
@@ -1517,7 +1537,7 @@ def save_before_commit(repo_root: Path, worktree_path: Path, session_id: str) ->
         # In a directory that is no worktree, git would commit in the checkout around it.
         if (
             checkout is None
-            or checkout.resolve() not in (registered_worktrees(repo_root) or ())
+            or not is_registered(checkout, registered_worktrees(repo_root) or ())
             or not _is_worktree_of(repo_root, checkout)
         ):
             return _unsaved("it is not a worktree of this repository")
@@ -1540,7 +1560,8 @@ def project_of(worktree_path: Path) -> Path | None:
     if base.name == "worktrees" and base.parent.name == ".sdd":
         return base.parent.parent
     main = Path(output[0].split("\n", 1)[0].removeprefix("worktree "))
-    return worktree_path if _top_level(worktree_path) == main.resolve() else main
+    top = _top_level(worktree_path)
+    return worktree_path if top is not None and same_directory(top, main) else main
 
 
 def left_out_of_the_branch(worktree_path: Path, session_id: str) -> list[str] | None:

@@ -2327,10 +2327,10 @@ def test_a_name_that_is_not_utf8_does_not_stop_the_look_at_worktrees(repo: Path)
 
 
 def test_a_clean_worktree_in_a_directory_that_is_not_utf8_is_seen_as_clean(repo: Path, tmp_path: Path) -> None:
-    odd = tmp_path / os.fsdecode(b"\xe9")
     try:
+        odd = tmp_path / os.fsdecode(b"\xe9")
         odd.mkdir()
-    except OSError:
+    except (OSError, ValueError):
         pytest.skip("this file system takes only UTF-8 names")
     worktree = odd / "s-1"
     _git(repo, "worktree", "add", "--detach", str(worktree))
@@ -2338,6 +2338,25 @@ def test_a_clean_worktree_in_a_directory_that_is_not_utf8_is_seen_as_clean(repo:
     fingerprint = worktree_fingerprint(worktree)
 
     assert (fingerprint.head_sha, fingerprint.dirty) == (_git(repo, "rev-parse", "HEAD"), False)
+
+
+def test_worktrees_below_a_folder_that_a_macos_app_named_are_ours(repo: Path, tmp_path: Path) -> None:
+    """Such a name has "u" and its dots as two characters. Git on macOS prints them as one."""
+    folder = tmp_path / "Mu\u0308ller"
+    folder.mkdir()
+    repo = repo.rename(folder / "app")
+    with_work, clean = _worktree(repo), _worktree(repo, "s-2")
+    (with_work / "new.txt").write_text("work", encoding="utf-8")
+
+    rows = classify_worktrees(repo, measure_size=False)
+
+    assert {row.path.name: row.is_reapable for row in rows} == {"s-1": False, "s-2": True}
+    assert salvage.save_before_commit(repo, with_work, "s-1").salvaged
+    run_hygiene(repo)
+    assert clean.exists(), "hygiene leaves the worktrees that git lists"
+    WorktreeManager(repo).cleanup("s-2")
+    assert with_work.exists()
+    assert not clean.exists()
 
 
 def test_a_process_with_an_odd_argument_does_not_hide_the_agents_from_the_drain(

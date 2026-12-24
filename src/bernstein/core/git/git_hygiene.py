@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from bernstein.core.git.git_basic import run_git, tracked_files
-from bernstein.core.git.salvage import registered_worktrees, remove_worktree, worktree_directories
+from bernstein.core.git.salvage import is_registered, registered_worktrees, remove_worktree, worktree_directories
 from bernstein.core.git.worktree_claude_md import restore_claude_md
 
 if TYPE_CHECKING:
@@ -218,7 +218,7 @@ def _clean_stale_worktrees(workdir: Path, active_session_ids: frozenset[str] | s
 
     cleaned = 0
     for entry in entries:
-        if entry.resolve() in registered:
+        if is_registered(entry, registered):
             continue
         if entry.name in active_session_ids or session_in_use(workdir, entry.name, ignore_own_lock=True):
             continue

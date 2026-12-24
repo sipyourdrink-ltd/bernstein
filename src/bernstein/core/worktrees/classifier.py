@@ -35,8 +35,10 @@ from bernstein.core.git.salvage import (
     files_hidden_by_us,
     held_only_here,
     hidden_edits,
+    is_registered,
     registered_worktrees,
     remove_worktree,
+    same_directory,
     worktree_directories,
 )
 from bernstein.core.git.worktree import session_in_use
@@ -453,7 +455,7 @@ def _is_own_worktree_root(path: Path) -> bool:
     try:
         # A path to compare with ``path``, so it is decoded as Python decodes paths.
         toplevel = os.fsdecode(proc.stdout).rstrip("\r\n")
-        return bool(toplevel) and Path(toplevel).resolve() == path.resolve()
+        return bool(toplevel) and same_directory(Path(toplevel), path)
     except (OSError, ValueError):
         return False
 
@@ -633,7 +635,7 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
         or work of another repository (or could not be probed safely);
         ``False`` only when it is proved clean and fully integrated.
     """
-    if not _is_own_worktree_root(path) or path.resolve() not in (registered_worktrees(repo_root) or set()):
+    if not _is_own_worktree_root(path) or not is_registered(path, registered_worktrees(repo_root) or ()):
         # Cannot trust git output here without leaking the enclosing repo's
         # state; preserve rather than risk a wrong reap.
         return True
