@@ -160,7 +160,7 @@ from bernstein.core.tasks.artifact_completion import needs_git_worktree
 from bernstein.core.team_state import TeamStateStore
 from bernstein.core.traces import AgentTrace, TraceStore, new_trace
 from bernstein.core.worktree import WorktreeError, WorktreeManager, WorktreeSetupConfig
-from bernstein.core.worktree_claude_md import write_claude_md
+from bernstein.core.worktree_claude_md import claude_md_origin, write_claude_md
 from bernstein.plugins.manager import get_plugin_manager
 from bernstein.templates.renderer import TemplateError, render_role_prompt
 
@@ -6563,10 +6563,8 @@ class AgentSpawner:
         entries are what ``_record_spawned_events`` journals as the
         ``context.files_attached`` event next to ``agent_spawned``.
 
-        Returns the declared list so the fresh-spawn path can hand it to
-        ``write_claude_md``. The resume path ignores the return value: it
-        never rewrites the preserved worktree's CLAUDE.md, which still
-        carries the context section the original spawn wrote.
+        Returns the declared list so both paths can hand it to
+        ``write_claude_md``.
         """
         declared = collect_declared_context_files(tasks)
         if declared:
@@ -6723,6 +6721,29 @@ class AgentSpawner:
         for t in tasks:
             if isinstance(t.metadata, dict):
                 t.metadata["injected_skills"] = copy.deepcopy(session.injected_skills)
+
+    def _refresh_resumed_claude_md(
+        self, session: AgentSession, tasks: list[Task], worktree_path: Path, context_files: list[str]
+    ) -> None:
+        """Rewrite an inherited task CLAUDE.md for the resuming session.
+
+        It names the session's tasks and the only branch to work on, and the
+        hand-over renames that branch. Only a file that is still exactly what
+        ``write_claude_md`` made is replaced. Best-effort: never stops a resume.
+        """
+        try:
+            if claude_md_origin(worktree_path / "CLAUDE.md") != "generated":
+                return
+            write_claude_md(
+                worktree_path,
+                tasks,
+                session_id=session.id,
+                role=session.role,
+                workdir=self._workdir,
+                context_files=context_files or None,
+            )
+        except Exception as exc:
+            logger.warning("Failed to rewrite task-specific CLAUDE.md for %s: %s", session.id, exc)
 
     @agent_token_scope()
     def spawn_for_resume(
@@ -6911,12 +6932,10 @@ class AgentSpawner:
 
         # Record declared context on resume exactly like a fresh spawn
         # (#3375): the resumed worker reads its context from the preserved
-        # worktree - the task-specific CLAUDE.md the original spawn wrote
-        # survives the crash, so nothing is rewritten here - but the
-        # attachment set must be re-resolved against that worktree so the
-        # run journal pins the bytes this session actually sees, including
-        # any edits the crashed agent made to the declared files.
-        self._resolve_and_stamp_context_files(session, tasks, worktree_path)
+        # worktree, so the attachment set must be re-resolved against it for
+        # the run journal to pin the bytes this session actually sees,
+        # including any edits the crashed agent made to the declared files.
+        context_files = self._resolve_and_stamp_context_files(session, tasks, worktree_path)
         self._resolve_and_stamp_injected_skills(session, tasks)
         # Issue #1797: rebuild the attachment context from CAS rather than
         # re-reading the operator's files. The crashed agent may have edited
@@ -7007,6 +7026,7 @@ class AgentSpawner:
                     f"Cannot hand preserved worktree {preserved_path} to resume session {session_id}: {exc}"
                 ) from exc
         self._refresh_resumed_skills(session, tasks, worktree_path)
+        self._refresh_resumed_claude_md(session, tasks, worktree_path, context_files)
         from bernstein.core.cost.model_call_ledger import begin_adapter_call, finalize_session_model_call_on_cleanup
 
         try:

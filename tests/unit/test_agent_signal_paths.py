@@ -17,6 +17,7 @@ import pytest
 from bernstein.adapters.skills_injector import inject_skills
 from bernstein.core.agent_signals import AgentSignalManager
 from bernstein.core.agents import spawn_prompt, spawner_core
+from bernstein.core.git.worktree_claude_md import claude_md_origin, write_claude_md
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -109,7 +110,7 @@ def test_spawned_worktree_agent_is_pointed_at_the_run_checkout(
 
 
 @pytest.mark.parametrize("linked", (False, True))
-def test_resumed_agent_skills_name_its_own_session_and_tasks(
+def test_resumed_agent_instructions_name_its_own_session_and_tasks(
     linked: bool, tmp_path: Path, make_task: Callable[..., Task], mock_adapter_factory: Callable[..., MagicMock]
 ) -> None:
     root, worktree = _root_and_worktree(tmp_path, "s-old")
@@ -129,12 +130,25 @@ def test_resumed_agent_skills_name_its_own_session_and_tasks(
         # The first file rewritten, so the second shows a refusal stops nothing.
         completion.unlink()
         completion.symlink_to(outside)
+    claude_md = write_claude_md(
+        worktree,
+        [make_task(id="T-first")],
+        session_id="s-old",
+        role="backend",
+        workdir=root,
+        context_files=["docs/brief.md"],
+    )
+    if linked:
+        claude_md.write_bytes(claude_md.read_bytes() + b"Keep my note.\n")
+    written_first = claude_md.read_bytes()
+    repair = make_task(id="T-repair")
+    repair.metadata["context_files"] = ["docs/brief.md"]
     _write_shutdown(root, "s-old")
     adapter = mock_adapter_factory()
     adapter.name.return_value = "resume-fixture"
     spawner = spawner_core.AgentSpawner(adapter, _TEMPLATES / "roles", root, default_model="mock-model")
 
-    session = spawner.spawn_for_resume([make_task(id="T-repair")], worktree_path=worktree, changed_files=[])
+    session = spawner.spawn_for_resume([repair], worktree_path=worktree, changed_files=[])
 
     shutdown = worktree / _signal_paths(skill.read_text(encoding="utf-8"))["SHUTDOWN"]
     assert shutdown.resolve().parent.name == session.id
@@ -144,7 +158,14 @@ def test_resumed_agent_skills_name_its_own_session_and_tasks(
     assert digests[skill.name] == hashlib.blake2b(skill.read_bytes()).hexdigest()
     if linked:
         assert outside.read_text(encoding="utf-8") == "untouched"
+        assert claude_md.read_bytes() == written_first
         return
+    instructions = claude_md.read_text(encoding="utf-8")
+    assert claude_md_origin(claude_md) == "generated"
+    assert f"`agent/{session.id}`" in instructions
+    assert "(id=T-repair)" in instructions
+    assert "- `docs/brief.md`" in instructions
+    assert "s-old" not in instructions and "T-first" not in instructions
     text = completion.read_text(encoding="utf-8")
     assert "bernstein task complete T-repair " in text
     assert "T-first" not in text
