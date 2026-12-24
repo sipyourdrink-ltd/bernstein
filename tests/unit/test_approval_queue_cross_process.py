@@ -37,6 +37,7 @@ from bernstein.core.approval.queue import UNVERIFIED_FILE_PRINCIPAL, ApprovalQue
 from bernstein.core.approval.resolution_file import (
     UnverifiedResolutionError,
     build_resolution_record,
+    sign_resolution_record,
     signing_key,
     verification_key,
     verify_resolution,
@@ -97,9 +98,8 @@ def _audited(queue: ApprovalQueue) -> list[tuple[str, str]]:
 def _signed(pending: PendingApproval, *, key: bytes | None = None) -> dict[str, Any]:
     """Return the record a resolver publishes when Alice allows *pending*."""
     resolution = ResolvedApproval(approval_id=pending.id, decision=ApprovalDecision.ALLOW, principal=_ALICE)
-    return build_resolution_record(
-        resolution, pending, resolution_id="0" * 32, key=signing_key() if key is None else key
-    )
+    record = build_resolution_record(resolution, pending, resolution_id="0" * 32)
+    return sign_resolution_record(record, signing_key() if key is None else key)
 
 
 def _unsigned(pending: PendingApproval) -> dict[str, Any]:
@@ -252,6 +252,61 @@ def test_overlapping_resolvers_record_one_decision(tmp_path: Path, monkeypatch: 
     assert one.result().principal == _ALICE
     assert _audited(first) == [(_ALICE.identifier, "reject")]
     assert json.loads(_resolved_file(first, pending).read_text())["decision"] == "reject"
+
+
+# ---------------------------------------------------------------------------
+# Nothing on disk proves a decision before it is audited
+# ---------------------------------------------------------------------------
+
+
+def test_nothing_verifies_on_disk_when_the_audit_append_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    queue = _open(tmp_path)
+    pending = _push(queue)
+    signing_key()
+    key = verification_key()
+    assert key is not None
+    staged: list[Path] = []
+
+    def verified() -> list[Path]:
+        found: list[Path] = []
+        for path in queue.base_dir.rglob("*"):
+            if path.is_file() and path.name != queue_module._LOCK_NAME:
+                try:
+                    verify_resolution(path.read_bytes(), pending.id, pending=pending, key=key)
+                except UnverifiedResolutionError:
+                    continue
+                found.append(path)
+        return found
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        staged.extend(queue.base_dir.rglob("decision"))
+        assert verified() == []
+        raise OSError("audit log is unavailable")
+
+    monkeypatch.setattr(queue_module, "_record_human_approval_decision", fail)
+    with pytest.raises(OSError, match="audit log is unavailable"):
+        queue.resolve(pending.id, ApprovalDecision.ALLOW, principal=_ALICE)
+
+    assert len(staged) == 1
+    assert verified() == []
+    assert queue.get(pending.id) is not None
+
+
+def test_slot_that_cannot_be_cleared_fails_before_the_audit_append(tmp_path: Path) -> None:
+    queue = _open(tmp_path)
+    pending = _push(queue)
+    signing_key()
+    slot = _resolved_file(queue, pending)
+    slot.mkdir()
+    aside = slot.with_name(slot.name + ".unverified")
+    aside.mkdir()
+    (aside / "kept").touch()
+
+    with pytest.raises(OSError):
+        queue.resolve(pending.id, ApprovalDecision.ALLOW, principal=_ALICE)
+
+    assert _audited(queue) == []
+    assert queue.get(pending.id) is not None
 
 
 # ---------------------------------------------------------------------------

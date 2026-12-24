@@ -55,6 +55,7 @@ from bernstein.core.approval.resolution_file import (
     argument_digest,
     build_resolution_record,
     read_resolution_file,
+    sign_resolution_record,
     signing_key,
     verification_key,
     verify_resolution,
@@ -563,17 +564,21 @@ class ApprovalQueue:
                 principal=principal,
                 reason=reason,
             )
-            # Stage the private evidence first. Only the final rename makes
-            # it visible to queue readers, after every required audit append.
+            # Stage the private evidence first, to find out whether it can be
+            # written. The signed one reaches the disk only after every required
+            # audit append, so no file proves a decision that is not in the log.
             # An append-only log can retain a partial attempt. Give each
             # attempt its own id so a retry is unambiguous to a reviewer.
             resolved_path = self._resolved_path(approval_id)
             resolution_id = secrets.token_hex(16)
-            record = build_resolution_record(resolution, pending, resolution_id=resolution_id, key=signing_key())
+            record = build_resolution_record(resolution, pending, resolution_id=resolution_id)
+            signed = json.dumps(sign_resolution_record(record, signing_key()), indent=2, sort_keys=True)
             # Nothing in the slot is a decision by now. Keep it as evidence.
             if os.path.lexists(resolved_path):
                 logger.warning("Setting aside the resolution file found for %s", sanitize_log(approval_id))
                 quarantine_decision_file(resolved_path)
+                if os.path.lexists(resolved_path):
+                    raise FileExistsError(errno.EEXIST, "cannot set aside the file in the way", resolved_path.name)
             with tempfile.TemporaryDirectory(dir=resolved_path.parent, ignore_cleanup_errors=True) as staging:
                 staged = Path(staging) / "decision"
                 _atomic_write(staged, json.dumps(record, indent=2, sort_keys=True))
@@ -589,6 +594,7 @@ class ApprovalQueue:
                     source=source,
                     channel=channel,
                 )
+                _atomic_write(staged, signed)
                 os.replace(staged, resolved_path)
             self._resolved[approval_id] = resolution
             event = self._events.setdefault(approval_id, asyncio.Event())

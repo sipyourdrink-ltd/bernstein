@@ -167,9 +167,10 @@ as a person's. The principal is written to the resolution sentinel under
 `.sdd/runtime/approvals` and to the `human_approval_decision` audit-chain
 event, whose actor is the principal's identifier.
 
-The queue stages the private resolution file and appends the audit event
-before publishing the file or notifying a waiter. An always-allow decision
-also requires an `always_allow_promotion` event. If an audit write or the
+The queue stages the resolution without a signature and appends the audit
+event. Only then does it write the signed file, publish it and notify a waiter,
+so no file counts as a decision before the audit log has it. An always-allow
+decision also requires an `always_allow_promotion` event. If an audit write or the
 final rename fails, the resolver receives an error and the request stays
 pending. Restore storage access before retrying a still-valid request.
 If the wait expires during an outage, the timeout still denies the call.

@@ -105,9 +105,12 @@ def build_resolution_record(
     pending: PendingApproval,
     *,
     resolution_id: str,
-    key: bytes,
 ) -> dict[str, Any]:
-    """Return the signed record that publishes *resolution* of *pending*."""
+    """Return the record of *resolution* of *pending*, not signed yet.
+
+    It proves nothing until :func:`sign_resolution_record` completes it, which
+    must wait for the audit entry.
+    """
     record = resolution.to_dict()
     record.update(
         schema=RESOLUTION_SCHEMA,
@@ -116,8 +119,12 @@ def build_resolution_record(
         tool_args=pending.tool_args,
         nonce_sha256=_nonce_digest(pending),
     )
-    record["mac"] = _mac(key, record)
     return record
+
+
+def sign_resolution_record(record: Mapping[str, Any], key: bytes) -> dict[str, Any]:
+    """Return *record* with its MAC under *key*."""
+    return {**record, "mac": _mac(key, record)}
 
 
 def read_resolution_file(path: Path) -> bytes:
