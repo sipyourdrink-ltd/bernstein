@@ -100,8 +100,9 @@ _MOST_WORDS_ABOVE_FOOTER = 0.8
 #: More of a key than a sentence shows of its start. A space can stand where a line ended.
 _BODY = re.compile(rf"{_RUN.pattern} ?{_RUN.pattern}")
 
-#: A line break, real or written as text in JSON or a shell string.
-_BREAK = r"(?:\r?\n|\\+r\\+n|\\+[nr])"
+#: A line break, real or written as text in JSON or a shell string. A written one is read
+#: from its first backslash: from each of a long run of them takes quadratic time.
+_BREAK = r"(?:\r?\n|(?<!\\)(?:\\+r\\+n|\\+[nr]))"
 _LINE_BREAK = re.compile(_BREAK)
 #: Other ends of a line, those of ``str.splitlines``. A run of carriage returns is one
 #: match: read again from each of them, a long one takes quadratic time.
@@ -855,32 +856,53 @@ def _private_keys(text: str) -> Iterator[PrivateKey]:
     beside = _beside(text, markers, footers)
     blocks = set(beside.values())
     closers = {footer.start() for footer in footers.values()}
-    firsts: dict[int, list[tuple[int, int]]] = {}  # the lines of a key, by where it starts
+    # Of the starts of a key that were read and rejected: the index of the next one to read.
+    rejected: dict[bool, dict[int, int]] = {False: {}, True: {}}
+    firsts: dict[tuple[int, int], tuple[re.Pattern[str], list[tuple[int, int]]]] = {}
 
     def start_below(pos: int, stop: int, encrypted: bool) -> tuple[re.Match[str] | None, bool]:
-        """Return where the key between *pos* and *stop* starts, and whether that is its field."""
+        """Return where the key between *pos* and *stop* starts, and whether that is its field.
+
+        Blocks in one another search the same text. A start below the line of *pos* that
+        was rejected is not read again, or that takes quadratic time.
+        """
         cipher = next(_within(ciphers, pos, stop), None)
         if cipher:
             return cipher, True
-        for found in _within(keys[encrypted], pos, stop):
-            if (left := first.get(found.start())) is None or _is_key_below(
-                text, max(left, pos), stop, found, encrypted
-            ):
-                return found, False
-        return None, False
+        places, next_one = keys[encrypted], rejected[encrypted]
+        index = bisect_left(places, pos, key=lambda place: place.start())
+        passed: list[int] = []
+        start = None
+        while index < len(places) and places[index].start() < stop:
+            found = places[index]
+            left = first.get(found.start())
+            below_pos = left is not None and left >= pos
+            if below_pos and index in next_one:
+                passed.append(index)
+                index = next_one[index]
+                continue
+            if left is None or _is_key_below(text, max(left, pos), stop, found, encrypted):
+                start = found
+                break
+            # A footer in what stands before the lines can end the reading, so remember
+            # a start only when a later footer cannot make it read more.
+            if below_pos and _read_on(text, left, stop, found) == _read_on(text, left, len(text), found):
+                passed.append(index)
+            index += 1
+        next_one.update(dict.fromkeys(passed, index))
+        return start, False
 
     def below_footer(pos: int, footer: re.Match[str], encrypted: bool) -> list[tuple[int, int]]:
         """Return what another key printed at the same time left below the *footer* of a block."""
         start, cipher = start_below(pos, footer.start(), encrypted)
         if not start:
             return []
-        if start.start() not in firsts:  # blocks in one another can have the same first line
-            firsts[start.start()] = _cut_off(text, pos, footer.start(), start, cipher)[:1]
-        lines = firsts[start.start()]
-        if not lines:
-            return []
-        below = _next_line(text, pos, start.start())
-        return _lines_below(text, below, footer.end(), _next(at, footer.end()), lines[0])
+        place = (start.start(), _line_start(text, pos, start.start()))
+        if place not in firsts:  # blocks in one another can have the same first line
+            lines = _cut_off(text, pos, footer.start(), start, cipher)[:1]
+            firsts[place] = _next_line(text, pos, start.start()), lines
+        below, lines = firsts[place]
+        return _lines_below(text, below, footer.end(), _next(at, footer.end()), lines[0]) if lines else []
 
     for index, marker in enumerate(markers):
         if marker[1] == "END":

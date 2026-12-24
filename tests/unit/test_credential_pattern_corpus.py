@@ -2358,3 +2358,17 @@ def test_a_header_that_lost_its_footer_to_a_removed_key_drops_the_case() -> None
     lines = [_rand(rng, _B64, 64) for _ in range(12)]
     text = "\n".join([_header("OPENSSH ENCRYPTED "), *lines, _pem(rng)])
     assert incident_synthesizer._redact(text) is None
+
+
+def test_a_long_run_of_backslashes_behind_a_header_does_not_take_quadratic_time() -> None:
+    text = f"the file starts with {_header()} and then " + "\\" * 50_000
+    begin = time.perf_counter()
+    list(private_keys(text))
+    assert time.perf_counter() - begin < 3  # about 10 s when the run is read from each backslash
+
+
+def test_blocks_in_one_another_with_a_header_beside_each_do_not_take_quadratic_time() -> None:
+    lines = [_header(), _header("RSA ")] * 1_000 + [_BODY_START[""][:12]] * 2_000 + [_header("RSA ", "END")] * 1_000
+    begin = time.perf_counter()
+    list(private_keys("\n".join(lines)))
+    assert time.perf_counter() - begin < 3  # about 10 s when each block reads all the starts again

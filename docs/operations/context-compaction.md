@@ -82,14 +82,16 @@ gate scans compaction input **before** the summary stage.
   header, a footer does not delimit less than
   [enough of a key](../security/tool-output-redaction.md#what-it-looks-for),
   such as a placeholder that shows the first characters of one, and the input is
-  refused. So is a key without a footer of its own inside the block of another
-  key, as when two are printed at the same time: the rest of it can stand below
-  that block. That includes a header that stands on its own line like the header
-  of the block, inside the block or directly before it, also when no line of a
-  key follows it, and also when a message in a whole key only quotes the header
-  that way. For the same reason a header with a label and without a footer
-  refuses inside a block with another label, such as the header of a PGP key
-  inside a PEM block.
+  refused. Two keys printed at the same time with one of them cut off can leave
+  lines of the cut key in the output. The gate refuses such input when the two
+  headers, each on its own line, stand on consecutive lines, and when the
+  header of the cut key stands on its own line after at least one line of the
+  other key and above its footer. That was checked with lines that have no
+  prefix or all the same one. A line of other text between the two headers can
+  defeat it. It also refuses a whole key in which a message only quotes a
+  header on a line of its own, below the first line of the key. A header with
+  a label and without a footer refuses inside a block with another label, such
+  as the header of a PGP key inside a PEM block.
 - **Hash only, never content.** Findings and audit events carry the
   SHA-256 of the offending span; the span text itself is never stored.
 - **Reactive-path refusals fail fast** with a typed reason instead of

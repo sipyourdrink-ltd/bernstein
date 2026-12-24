@@ -111,17 +111,15 @@ Each of them must have the same text before it as the first one, except for
 numbers and for IDs of the same length, and be as long. A word before the first
 line counts as an ID when it has a digit. A shorter line of 16 or more
 characters counts as the last. So below the first line, lines of fewer
-characters stay, and so does all below a line of other text. When the footer or
-the whole block of another key stands between the lines, as when two are printed
-at the same time, the search goes on directly below it. A header without a
-footer that stands on its own line like the header of a block, inside the block
-or directly before it, is taken for the header of another key printed at the
-same time, also when no line follows it. Then the lines directly below the
-footer of the block that are shaped like those of its key are removed too; what
-stands below other text there stays. When the last line shown is a full one, a
-single word of 16 or more letters and digits directly below it that is no longer
-goes with the key, but a checksum of 32 or more digits stays. A header that no
-key follows is replaced alone.
+characters stay, and so does all below a line of other text. When the whole
+block of another key stands between the lines of a cut key, the search goes on
+directly below it. Two keys printed at the same time with one of them cut off
+can still leave lines of the cut key in the output. Beside the header of a
+block, a header without a footer can also take lines that follow the footer of
+the block and look like those of its key. When the last line shown is a full
+one, a single word of 16 or more letters and digits directly below it that is no
+longer goes with the key, but a checksum of 32 or more digits stays. A header
+that no key follows is replaced alone.
 
 A search or a preview can show only the ends of a key file. So with a footer, the
 one line of base64 directly above it goes too, when it has 16 or more characters,
