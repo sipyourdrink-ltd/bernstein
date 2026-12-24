@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +31,16 @@ from bernstein.core.approval.models import (
     ApprovalPrincipal,
     ApprovalTimeoutError,
     PendingApproval,
+    ResolvedApproval,
 )
-from bernstein.core.approval.queue import TTL_EXPIRY_PRINCIPAL, ApprovalQueue, promote_to_always_allow
+from bernstein.core.approval.queue import UNVERIFIED_FILE_PRINCIPAL, ApprovalQueue, promote_to_always_allow
+from bernstein.core.approval.resolution_file import (
+    UnverifiedResolutionError,
+    build_resolution_record,
+    signing_key,
+    verification_key,
+    verify_resolution,
+)
 from bernstein.core.security.audit import AuditLog
 
 _ALICE = ApprovalPrincipal(identifier="alice@example.test", auth_method="scoped-token")
@@ -71,19 +82,19 @@ def _audited(queue: ApprovalQueue) -> list[tuple[str, str]]:
     return [(e.details["principal"], e.details["decision"]) for e in events]
 
 
-def _record(pending: PendingApproval, **changes: Any) -> dict[str, Any]:
-    """Return a complete ALLOW record for *pending*, with *changes* applied."""
-    record: dict[str, Any] = {
-        "approval_id": pending.id,
-        "decision": "allow",
-        "principal": _ALICE.to_dict(),
-        "reason": "",
-        "resolved_at": time.time(),
-        "tool_name": pending.tool_name,
-        "tool_args": pending.tool_args,
-        "resolution_id": "0" * 32,
-    }
-    record.update(changes)
+def _signed(pending: PendingApproval, *, key: bytes | None = None) -> dict[str, Any]:
+    """Return the record a resolver publishes when Alice allows *pending*."""
+    resolution = ResolvedApproval(approval_id=pending.id, decision=ApprovalDecision.ALLOW, principal=_ALICE)
+    return build_resolution_record(
+        resolution, pending, resolution_id="0" * 32, key=signing_key() if key is None else key
+    )
+
+
+def _unsigned(pending: PendingApproval) -> dict[str, Any]:
+    """Return a complete ALLOW record as written before records were signed."""
+    record = _signed(pending)
+    for name in ("schema", "nonce_sha256", "mac"):
+        del record[name]
     return record
 
 
@@ -163,13 +174,19 @@ async def test_timeout_does_not_replace_a_published_decision(
     """The decision lands after the waiter's last look and before its rejection."""
     waiting = _open(tmp_path)
     pending = _push(waiting)
-    decided = _open(tmp_path).resolve(pending.id, decision, principal=_ALICE, reason="operator")
-    published = _resolved_file(waiting, pending).read_bytes()
-    monkeypatch.setattr(waiting, "get_resolution", lambda _approval_id: None)
+    operator = _open(tmp_path)
+    reject = waiting.resolve
+    published: list[tuple[ResolvedApproval, bytes]] = []
 
-    assert await waiting.wait_for(pending.id, timeout_seconds=0) == decided
+    def decide_first(*args: Any, **kwargs: Any) -> ResolvedApproval:
+        decided = operator.resolve(pending.id, decision, principal=_ALICE, reason="operator")
+        published.append((decided, _resolved_file(waiting, pending).read_bytes()))
+        return reject(*args, **kwargs)
 
-    assert _resolved_file(waiting, pending).read_bytes() == published
+    monkeypatch.setattr(waiting, "resolve", decide_first)
+    returned = await waiting.wait_for(pending.id, timeout_seconds=0)
+
+    assert published == [(returned, _resolved_file(waiting, pending).read_bytes())]
     assert _audited(waiting) == [(_ALICE.identifier, decision.value)]
 
 
@@ -226,69 +243,165 @@ def test_overlapping_resolvers_record_one_decision(tmp_path: Path, monkeypatch: 
 
 
 # ---------------------------------------------------------------------------
-# A file that is not a decision on this call is never an approval
+# A file that does not prove a decision on this request is never an approval
 # ---------------------------------------------------------------------------
 
-_NOT_A_DECISION: dict[str, Any] = {
-    "empty": b"",
-    "truncated": b'{"decision": "allow", "approval_',
-    "not-utf8": b"\xff\xfe\x00",
-    "null": b"null",
-    "list": b"[]",
-    "too-deep": b"[" * 200_000,
-    "other-approval": {"approval_id": "ap-000000000000"},
-    "other-arguments": {"tool_args": {"command": "make clean"}},
-    "other-tool": {"tool_name": "Write"},
-    "unknown-decision": {"decision": "approved"},
-    "bad-time": {"resolved_at": "yesterday"},
+#: What a resolution slot can hold besides an authentic decision.
+_UNVERIFIED: dict[str, Callable[[PendingApproval], bytes | dict[str, Any]]] = {
+    "empty": lambda _: b"",
+    "truncated": lambda p: json.dumps(_signed(p)).encode()[:-20],
+    "not-utf8": lambda _: b"\xff\xfe\x00",
+    "null": lambda _: b"null",
+    "list": lambda _: b"[]",
+    "too-deep": lambda _: b"[" * 200_000,
+    "no-mac": _unsigned,
+    "decision-only": lambda p: {"approval_id": p.id, "decision": "allow", "resolved_at": 1.0},
+    "wrong-key": lambda p: _signed(p, key=b"k" * 32),
+    "another-request": lambda p: _signed(PendingApproval(tool_name=p.tool_name, tool_args=p.tool_args)),
+    "same-id-another-nonce": lambda p: _signed(replace(p, nonce=b"n" * 16)),
+    "other-arguments": lambda p: _signed(replace(p, tool_args={"command": "make clean"})),
+    "other-tool": lambda p: _signed(replace(p, tool_name="Write")),
 }
 
+_unverified = pytest.mark.parametrize("content", _UNVERIFIED.values(), ids=_UNVERIFIED.keys())
 
-def _write(path: Path, pending: PendingApproval, content: Any) -> None:
-    if isinstance(content, bytes):
-        path.write_bytes(content)
-    else:
-        path.write_text(json.dumps(_record(pending, **content)), encoding="utf-8")
+
+def _plant(path: Path, content: bytes | dict[str, Any]) -> bytes:
+    raw = content if isinstance(content, bytes) else json.dumps(content).encode()
+    path.write_bytes(raw)
+    return raw
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("content", _NOT_A_DECISION.values(), ids=_NOT_A_DECISION.keys())
-async def test_unusable_file_is_not_an_approval(tmp_path: Path, content: Any) -> None:
+@_unverified
+async def test_unverified_file_refuses_the_waiting_call(tmp_path: Path, content: Callable[..., Any]) -> None:
     waiting = _open(tmp_path)
     pending = _push(waiting)
-    _write(_resolved_file(waiting, pending), pending, content)
+    slot = _resolved_file(waiting, pending)
+    raw = _plant(slot, content(pending))
+    assert waiting.get_resolution(pending.id) is None
+
+    resolution = await asyncio.wait_for(waiting.wait_for(pending.id, timeout_seconds=60), timeout=10)
+
+    assert resolution.decision is ApprovalDecision.REJECT
+    assert resolution.principal == UNVERIFIED_FILE_PRINCIPAL
+    assert "could not be verified" in resolution.reason
+    assert _audited(waiting) == [(UNVERIFIED_FILE_PRINCIPAL.identifier, "reject")]
+    # The refusal is published as a signed record, and the file is kept.
+    assert _open(tmp_path).get_resolution(pending.id) == resolution
+    assert slot.with_name(slot.name + ".unverified").read_bytes() == raw
+
+
+@_unverified
+def test_unverified_file_found_at_start_up_is_a_rejection(tmp_path: Path, content: Callable[..., Any]) -> None:
+    """Covers files written before records were signed, whatever they say."""
+    first = _open(tmp_path)
+    pending = _push(first)
+    raw = _plant(_resolved_file(first, pending), content(pending))
 
     reopened = _open(tmp_path)
-    assert reopened.get_resolution(pending.id) is None
-    assert [a.id for a in reopened.list_pending()] == [pending.id]
-    with pytest.raises(ApprovalTimeoutError):
-        await waiting.wait_for(pending.id, timeout_seconds=0.05)
+    loaded = reopened.get_resolution(pending.id)
 
-    assert json.loads(_resolved_file(waiting, pending).read_text())["decision"] == "reject"
-    assert _audited(waiting) == [(TTL_EXPIRY_PRINCIPAL.identifier, "reject")]
+    assert loaded is not None
+    assert (loaded.decision, loaded.principal) == (ApprovalDecision.REJECT, UNVERIFIED_FILE_PRINCIPAL)
+    assert reopened.list_pending() == []
+    assert reopened.resolve(pending.id, ApprovalDecision.ALLOW, principal=_ALICE) == loaded
+    assert _resolved_file(first, pending).read_bytes() == raw
+    assert _audited(first) == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing", ["principal", "tool_args"])
-async def test_incomplete_record_does_not_release_a_waiter(tmp_path: Path, missing: str) -> None:
+async def test_operator_can_decide_over_an_unverified_file(tmp_path: Path) -> None:
     waiting = _open(tmp_path)
     pending = _push(waiting)
-    record = _record(pending)
-    del record[missing]
-    _resolved_file(waiting, pending).write_text(json.dumps(record), encoding="utf-8")
+    operator = _open(tmp_path)
+    slot = _resolved_file(waiting, pending)
+    raw = _plant(slot, _unsigned(pending))
 
-    with pytest.raises(ApprovalTimeoutError):
-        await waiting.wait_for(pending.id, timeout_seconds=0.05)
+    assert [a.id for a in operator.list_pending()] == [pending.id]
+    decided = operator.resolve(pending.id, ApprovalDecision.ALLOW, principal=_BOB, nonce=pending.nonce)
+
+    assert await asyncio.wait_for(waiting.wait_for(pending.id, timeout_seconds=60), timeout=10) == decided
+    assert _audited(waiting) == [(_BOB.identifier, "allow")]
+    assert slot.with_name(slot.name + ".unverified").read_bytes() == raw
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("approval_id", "ap-000000000000"),
+        ("decision", "always"),
+        ("reason", "edited"),
+        ("resolved_at", 1.0),
+        ("principal", _BOB.to_dict()),
+        ("tool_name", "Write"),
+        ("tool_args", {"command": "make clean"}),
+        ("resolution_id", "1" * 32),
+        ("nonce_sha256", "0" * 64),
+        ("extra", True),
+    ],
+)
+def test_signature_covers_every_field(field: str, value: Any) -> None:
+    pending = PendingApproval(tool_name="Bash", tool_args={"command": "make deploy"})
+    record = _signed(pending)
+    key = signing_key()
+    assert verify_resolution(json.dumps(record).encode(), pending.id, pending=pending, key=key).principal == _ALICE
+
+    record[field] = value
+    with pytest.raises(UnverifiedResolutionError, match="bad signature"):
+        verify_resolution(json.dumps(record).encode(), pending.id, pending=None, key=key)
+
+
+def test_decision_is_refused_when_the_audit_key_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    waiting = _open(tmp_path)
+    pending = _push(waiting)
+    _open(tmp_path).resolve(pending.id, ApprovalDecision.ALLOW, principal=_ALICE)
+    missing = tmp_path / "no-key" / "audit.key"
+    monkeypatch.setenv("BERNSTEIN_AUDIT_KEY_PATH", str(missing))
+
+    assert verification_key() is None
+    assert not missing.exists()
+    with pytest.raises(UnverifiedResolutionError, match="audit key is unavailable"):
+        waiting._adopt_published(pending.id)
+    reloaded = _open(tmp_path).get_resolution(pending.id)
+    assert reloaded is not None
+    assert reloaded.decision is ApprovalDecision.REJECT
 
 
 @pytest.mark.asyncio
-async def test_unreadable_file_denies_without_a_second_audit_record(tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", ["directory", "link", "fifo"])
+async def test_slot_that_is_not_a_regular_file_refuses_the_call(tmp_path: Path, kind: str) -> None:
+    waiting = _open(tmp_path)
+    pending = _push(waiting)
+    slot = _resolved_file(waiting, pending)
+    target = waiting.base_dir / "elsewhere"
+    if kind == "directory":
+        slot.mkdir()
+    elif sys.platform == "win32":
+        pytest.skip("needs POSIX file types")
+    elif kind == "link":
+        target.write_text(json.dumps(_signed(pending)), encoding="utf-8")
+        slot.symlink_to(target)
+    else:
+        os.mkfifo(slot)
+
+    resolution = await asyncio.wait_for(waiting.wait_for(pending.id, timeout_seconds=60), timeout=10)
+
+    assert resolution.principal == UNVERIFIED_FILE_PRINCIPAL
+    assert slot.is_file() and not slot.is_symlink()
+    assert target.exists() == (kind == "link")
+
+
+@pytest.mark.asyncio
+async def test_unreadable_file_denies_without_an_audit_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The file may hold a decision, so nothing may be recorded against it."""
     waiting = _open(tmp_path)
     pending = _push(waiting)
-    # Reading a directory as a file fails with an OSError on every platform.
-    _resolved_file(waiting, pending).mkdir()
 
+    def deny(_path: Path) -> bytes:
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(queue_module, "read_resolution_file", deny)
     with pytest.raises(ApprovalTimeoutError) as error:
         await waiting.wait_for(pending.id, timeout_seconds=0)
 
@@ -303,7 +416,7 @@ def test_acp_queue_still_ignores_a_complete_decision_on_disk(tmp_path: Path) -> 
         tmp_path / ".sdd" / "runtime" / "approvals", workdir=tmp_path, wake_event=asyncio.Event()
     )
     pending = _push(queue)
-    _write(_resolved_file(queue, pending), pending, {})
+    _plant(_resolved_file(queue, pending), _signed(pending))
 
     assert queue.get_resolution(pending.id) is None
     assert [a.id for a in queue.list_pending()] == [pending.id]
