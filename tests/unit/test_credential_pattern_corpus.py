@@ -1705,6 +1705,27 @@ def test_openai_project_key_is_removed_whole(before: int, after: int) -> None:
     assert _compaction(f"dir {key}_backup: x").text.endswith("]_backup: x")
 
 
+@pytest.mark.parametrize(
+    "name", ["_backup_of_production_db", "-OLD-KEY-OF-PROD-2026", "_v2_2026_12_24_eu", "_backup_of_prod_x"]
+)
+@pytest.mark.parametrize(("before", "after"), [(20, 20), (58, 58), (58, 74), (74, 58), (74, 74)])
+def test_a_long_name_directly_behind_an_openai_key_stays(before: int, after: int, name: str) -> None:
+    """16 characters of it could be the rest of a longer key, but a key does not look like a name."""
+    rng = random.Random(_SEED)
+    key = "sk-" + "proj-" + _rand(rng, _URL, before) + "T3Blb" + "kFJ" + _rand(rng, _URL, after)
+    assert post_tool_enforcement.redact_tool_output(f"dir {key}{name}: x") == f"dir [REDACTED]{name}: x"
+    assert _compaction(f"dir {key}{name}: x").text.endswith(f"]{name}: x")
+
+
+def test_the_end_of_a_random_openai_key_does_not_look_like_a_name() -> None:
+    rng = random.Random(_SEED)
+    start = "sk-" + "proj-" + _rand(rng, _URL, 74) + "T3Blb" + "kFJ"
+    cut = sum(
+        credential_patterns.OPENAI_PROJECT_KEY.search(start + _rand(rng, _URL, 74)).end() < 164 for _ in range(20_000)
+    )  # type: ignore[union-attr]
+    assert cut <= 3  # 0.5 expected
+
+
 @pytest.mark.parametrize("separator", [" ", ",", "|", '", "', "\t", " or "])
 def test_merge_gate_report_shows_no_part_of_a_neighbouring_key(separator: str) -> None:
     rng = random.Random(_SEED)
@@ -1948,6 +1969,22 @@ def test_an_allowed_provider_key_does_not_let_the_other_kind_pass(outer: str) ->
     assert inner not in decision.text
 
 
+@pytest.mark.parametrize("joint", ["", "_", "-old-"])
+@pytest.mark.parametrize("families", list(itertools.permutations(("anthropic", "openai_project"))))
+def test_an_allowed_provider_key_does_not_let_one_directly_behind_it_pass(
+    families: tuple[str, str], joint: str
+) -> None:
+    rng = random.Random(_SEED)
+    first, second = (_FAMILIES[family](rng) for family in families)
+    kinds = [f"content.{family.replace('_', '-')}-key" for family in families]
+    for allowed, other, hidden in ((kinds[0], kinds[1], second), (kinds[1], kinds[0], first)):
+        config = sensitive_gate.GateConfig(allow=(allowed,))
+        decision = sensitive_gate.scan_for_sensitive_content(f"note {first}{joint}{second} end", config=config)
+        assert decision.action == "redacted"
+        assert other in {hit.rule_id for hit in decision.findings}
+        assert _removed(hidden, decision.text)
+
+
 def _overlapping(rng: random.Random, first: str) -> tuple[str, str]:
     """Return two keys, the second one starting inside the first, and the first."""
     if first == "openai_project":
@@ -2020,6 +2057,25 @@ def test_incident_with_a_key_inside_a_private_key_is_kept(kind: str) -> None:
     assert incident_synthesizer._redact(text) == "before\n***\nafter"
 
 
+@pytest.mark.parametrize("message", ["parser expects {}", "{} is missing", "INFO saw {}, then {}"])
+@pytest.mark.parametrize("label", ["", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED "])
+def test_incident_with_a_footer_named_inside_a_key_leaves_none_of_it(label: str, message: str) -> None:
+    rng = random.Random(_SEED)
+    footer = _header(label, "END")
+    body = _body(rng, label, 4)
+    for at in range(1, 4):
+        lines = [_header(label), *body[:at], message.format(footer, footer), *body[at:], footer]
+        assert incident_synthesizer._redact("\n".join(["before", *lines, "after"])) == "before\n***\nafter"
+
+
+def test_incident_with_a_short_key_around_a_named_footer_leaves_none_of_it() -> None:
+    der = ed25519.Ed25519PrivateKey.generate().private_bytes(Encoding.DER, PrivateFormat.PKCS8, NoEncryption())
+    data = base64.b64encode(der).decode()
+    footer = _header("", "END")
+    text = "\n".join([_header(), data[:32], f"parser expects {footer}", data[32:], footer])
+    assert incident_synthesizer._redact(f"before\n{text}\nafter") == "before\n***\nafter"
+
+
 def test_merge_gate_holds_a_real_key_with_four_x_in_it() -> None:
     rng = random.Random(_SEED)
     key = "sk-" + "ant-api03-xXxX" + _rand(rng, _URL, 89) + "AA"
@@ -2037,11 +2093,49 @@ def test_merge_gate_excerpt_hides_an_exempt_match_next_to_a_key() -> None:
     assert exempt[-8:] not in findings[0].redacted_match
 
 
-def test_the_places_of_the_encryption_fields_are_listed_once() -> None:
-    """A list for each label takes quadratic time with many labels."""
+#: What ends a line, real or as an encoder of JSON writes it.
+_LINE_ENDS = {
+    "carriage return": "\r",
+    "two returns and a line feed": "\r\r\n",
+    "vertical tab": "\v",
+    "form feed": "\f",
+    "record separator": "\x1e",
+    "next line": "\x85",
+    "line separator": "\u2028",
+    "paragraph separator": "\u2029",
+    "written line separator": "\\u2028",
+    "written line feed": "\\u000a",
+    "written return and line feed": "\\u000D\\u000A",
+}
+
+
+@pytest.mark.parametrize("end", _LINE_ENDS)
+@pytest.mark.parametrize("prefix", ["", "worker 1 | "])
+@pytest.mark.parametrize("footer", [False, True])
+def test_a_key_with_other_line_ends_leaves_no_line(end: str, prefix: str, footer: bool) -> None:
+    der = ed25519.Ed25519PrivateKey.generate().private_bytes(Encoding.DER, PrivateFormat.PKCS8, NoEncryption())
+    for lines in (textwrap.wrap(base64.b64encode(der).decode(), 16), _body(random.Random(_SEED), "RSA ")):
+        label = "" if len(lines[0]) == 16 else "RSA "
+        text = [_header(label), *lines, *([_header(label, "END")] if footer else [])]
+        out = post_tool_enforcement.redact_tool_output(
+            _LINE_ENDS[end].join(["one", *(prefix + line for line in text), "two words"])
+        )
+        assert not any(line in out for line in lines)
+        assert out.startswith("one") and out.endswith("two words")
+
+
+@pytest.mark.parametrize("end", ["\r", "\r\r\n", "\u2028"])
+@pytest.mark.parametrize("last", ["", "\n", "x"])
+def test_a_long_run_of_line_ends_does_not_take_quadratic_time(end: str, last: str) -> None:
+    text = f"{_header()}{end * 100_000}{last}"
+    begin = time.perf_counter()
+    list(private_keys(text))
+    assert time.perf_counter() - begin < 3
+
+
+def test_many_labels_with_encryption_fields_do_not_take_quadratic_time() -> None:
     field = f"DEK-Info: AES-128-CBC,{'0A' * 16}"
-    text = "".join(f"{_header(f'L{index} ')}\n{field}\n" for index in range(4))
-    with mock.patch.object(credential_patterns, "_footers", wraps=credential_patterns._footers) as footers:
-        list(private_keys(text))
-    assert footers.call_count == 4
-    assert len({id(call.args[3]) for call in footers.call_args_list}) == 1
+    text = "".join(f"{_header(f'L{index} ')}\n{field}\n" for index in range(16_000))
+    begin = time.perf_counter()
+    assert len(list(private_keys(text))) == 16_000
+    assert time.perf_counter() - begin < 5

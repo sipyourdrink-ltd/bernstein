@@ -50,7 +50,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from bernstein.core.security.credential_patterns import key_matches, replaced
+from bernstein.core.security.credential_patterns import key_matches, private_keys, replaced
 from bernstein.core.security.pii_output_gate import scan_text
 from bernstein.core.tasks.dead_letter_queue import DeadLetterQueue, DLQEntry
 
@@ -730,8 +730,17 @@ def _redact(text: str) -> str | None:
     ``/home/<user>/``, ``/root/<user>/``, ``C:\\Users\\<user>\\``) are
     scrubbed unconditionally: they leak the username into committed public
     YAML and never trip the secret scanner on their own.
+
+    Private keys go first, from the text as it came: a message in a key can name
+    its footer, where the pattern below would end. One without its own footer drops
+    the case, because lines of it can be left that nothing tells from other text.
     """
-    text = _scrub_path_prefix(text)
+    keys = [key for key in private_keys(text) if key.found]
+    whole = [key.spans[0] for key in keys if key.whole]
+    shown = [span for key in keys if not key.whole for span in key.spans]
+    if any(not any(left <= start and end <= right for left, right in whole) for start, end in shown):
+        return None
+    text = _scrub_path_prefix(replaced(text, whole, "***"))
     findings = scan_text(text)
     redacted = text
     if findings:

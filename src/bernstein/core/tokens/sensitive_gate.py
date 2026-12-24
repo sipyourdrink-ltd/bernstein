@@ -421,7 +421,10 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
         if (start, end) not in taken:
             findings.append(GateFinding(rule_id, _span_hash(text, start, end), start, end, delimitable=True))
     kinds = {(start, end): rule_id for rule_id, start, end in shared}
-    return [replace(hit, key_rule=kinds.get((hit.start, hit.end), "")) for hit in findings]
+    # The older rule for Anthropic keys has no end, so its span can reach over a key of the
+    # other kind that follows directly. It still stands for the one kind only.
+    own_kind = {rule_id: rule_id for rule_id in _KEY_RULE_IDS.values()}
+    return [replace(hit, key_rule=kinds.get((hit.start, hit.end), own_kind.get(hit.rule_id, ""))) for hit in findings]
 
 
 def _dedupe_overlaps(findings: list[GateFinding]) -> list[GateFinding]:

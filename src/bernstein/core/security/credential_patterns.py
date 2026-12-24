@@ -22,12 +22,14 @@ if TYPE_CHECKING:
 #: enough to find a key with other text directly before or after it.
 ANTHROPIC_KEY = re.compile(r"sk-ant-[a-z]+[0-9]{2}-[A-Za-z0-9_-]{93}AA")
 #: Only the known lengths, the longer first: with any length, text such as ``_backup``
-#: behind a key would be taken for more of it. Behind a second part of 58 characters,
-#: 16 that follow are still taken: a part of a key must not stay.
+#: behind a key would be taken for more of it. Where a second part of 58 characters or
+#: one of 74 could stand, what the 16 between the two look like decides: with "_" or "-"
+#: first and letters of one case only, they are a name such as ``_backup_of_production``.
+#: Of random parts of 74 characters, one in 38,000 has that.
 OPENAI_PROJECT_KEY = re.compile(
-    r"sk-proj-(?:(?:{0}{{74}}|{0}{{58}})T3BlbkFJ(?:{0}{{74}}|{0}{{58}})|{0}{{20}}T3BlbkFJ{0}{{20}})".format(
-        "[A-Za-z0-9_-]"
-    )
+    r"sk-proj-(?:(?:{0}{{74}}|{0}{{58}})T3BlbkFJ"
+    r"(?:{0}{{58}}(?=[_-](?:[a-z0-9_-]{{15}}|[A-Z0-9_-]{{15}}))|{0}{{74}}|{0}{{58}})"
+    r"|{0}{{20}}T3BlbkFJ{0}{{20}})".format("[A-Za-z0-9_-]")
 )
 
 #: The two patterns of provider keys. Use ``key_matches``: keys can overlap.
@@ -101,8 +103,11 @@ _BODY = re.compile(rf"{_RUN.pattern} ?{_RUN.pattern}")
 #: A line break, real or written as text in JSON or a shell string.
 _BREAK = r"(?:\r?\n|\\+r\\+n|\\+[nr])"
 _LINE_BREAK = re.compile(_BREAK)
-#: "/", "+" and "=" as an encoder of JSON can write them, once or several times.
-_ESCAPED = re.compile(r"(?<!\\)\\++(?:/|u00(?:2[BbFf]|3[Dd]))")
+#: Other ends of a line, those of ``str.splitlines``. A run of carriage returns is one
+#: match: read again from each of them, a long one takes quadratic time.
+_OTHER_BREAK = re.compile(r"(?:\r(?!\n)|[\v\f\x1c-\x1e\x85\u2028\u2029])(?:\r++\n?)?")
+#: "/", "+", "=" and an end of a line as an encoder of JSON can write them, once or several times.
+_ESCAPED = re.compile(r"(?<!\\)\\++(?:/|u(?:00(?:2[BbFf]|3[Dd]|0[AaDd]|85)|202[89]))")
 #: White space, real or written as text.
 _SPACE = re.compile(rf"(?:\s|{_BREAK})*+")
 _NUMBER = re.compile(r"((?<! ) *+[0-9]+)")
@@ -684,8 +689,15 @@ def private_keys(text: str) -> Iterator[PrivateKey]:
         yield key._replace(header=written(key.header), spans=list(map(written, key.spans)), first_below=below)
 
 
+def _line_feeds(match: re.Match[str]) -> str:
+    """Return a match of ``_OTHER_BREAK`` with line feeds, or as one end of a line where it has its own."""
+    size = len(match[0])
+    return f"{' ' * (size - 2)}\r\n" if match[0][-1] == "\n" else "\n" * size
+
+
 def _private_keys(text: str) -> Iterator[PrivateKey]:
     """Yield what ``private_keys`` does, for a *text* with a marker and without escaped base64."""
+    text = _OTHER_BREAK.sub(_line_feeds, text)  # of the same length, so that all places stay
     markers = list(_MARKER.finditer(text))
     # The text is read once, not again below each header.
     ciphers = list(_CIPHER.finditer(text))
