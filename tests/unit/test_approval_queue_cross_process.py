@@ -14,8 +14,9 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -422,6 +423,31 @@ def test_a_request_pushed_during_a_recording_does_not_inherit_the_decision(
 
     assert queue.get_resolution(later.id) is None
     assert queue.get(later.id) == later
+
+
+def test_a_request_pushed_after_the_first_check_is_not_decided_without_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the lock file, another process could record a second decision on it."""
+    queue = _open(tmp_path)
+    request = PendingApproval(session_id="S-1", tool_name="Bash", tool_args={"command": "make deploy"})
+    decision_lock = queue._decision_lock
+
+    @contextmanager
+    def push_after_the_check(approval_id: str) -> Iterator[bool]:
+        with decision_lock(approval_id) as exclusive:
+            queue.push(request)
+            yield exclusive
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "_decision_lock", push_after_the_check)
+        with pytest.raises(KeyError):
+            queue.resolve(request.id, ApprovalDecision.ALLOW, principal=_ALICE)
+
+    assert _audited(queue) == []
+    assert queue.get(request.id) == request
+    assert queue.resolve(request.id, ApprovalDecision.REJECT, principal=_BOB).principal == _BOB
+    assert _audited(queue) == [(_BOB.identifier, "reject")]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="an open file cannot be deleted")

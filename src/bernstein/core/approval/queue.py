@@ -423,16 +423,24 @@ class ApprovalQueue:
         if unverified:
             logger.warning("Treating %d unverified resolution file(s) as rejections", unverified)
 
-    def _decision_lock(self, approval_id: str) -> contextlib.AbstractContextManager[None]:
+    @contextlib.contextmanager
+    def _decision_lock(self, approval_id: str) -> Iterator[bool]:
         """Exclude resolvers in other processes while *approval_id* is decided.
 
         Call with ``self._resolving`` held. An id that is not pending here has
         nothing to publish, so no lock file is touched for it.
+
+        Yields:
+            Whether other processes are excluded. If not, nothing may be
+            decided, even when the id is pushed in the meantime.
         """
         with self._lock:
-            if approval_id not in self._pending:
-                return contextlib.nullcontext()
-        return _exclusive(self._base_dir / _LOCK_NAME)
+            pending = approval_id in self._pending
+        if not pending:
+            yield False
+            return
+        with _exclusive(self._base_dir / _LOCK_NAME):
+            yield True
 
     def _read_published(self, pending: PendingApproval) -> ResolvedApproval | None:
         """Return the decision on disk for *pending*, or ``None`` if there is none.
@@ -584,8 +592,8 @@ class ApprovalQueue:
 
         Raises:
             ApprovalPrincipalRequired: When *principal* is ``None``.
-            KeyError: When *approval_id* has neither a pending entry nor
-                an already-resolved record.
+            KeyError: When *approval_id* had neither a pending entry nor
+                an already-resolved record as the call began.
             ApprovalNonceMismatch: When *nonce* was supplied but does
                 not match the pending approval's nonce.
             ApprovalNonceExpired: When *nonce* was supplied for an
@@ -598,7 +606,7 @@ class ApprovalQueue:
                 f"resolving approval {approval_id!r} requires a principal; "
                 f"source={source!r} names a channel, not who decided",
             )
-        with self._resolving, self._decision_lock(approval_id):
+        with self._resolving, self._decision_lock(approval_id) as exclusive:
             # An unreadable file raises here: it may hold a decision, so
             # neither the audit log nor the file may be written.
             with self._lock:
@@ -609,7 +617,7 @@ class ApprovalQueue:
                     raise
                 except UnverifiedResolutionError:
                     existing = None
-                pending = self._pending.get(approval_id)
+                pending = self._pending.get(approval_id) if exclusive else None
             if existing is not None:
                 # Idempotent for nonce-less internal callers; nonce
                 # replay attempts against an already-resolved approval
