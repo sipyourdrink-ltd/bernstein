@@ -363,8 +363,11 @@ On trigger:
 3. Writes `.sdd/quarantine/{session_id}.json` so the agent's git branch
    is preserved for review (`:75-...`).
 
-The orchestrator picks up `.kill` files via `check_kill_signals()` in
-the `agent_recycling` module on the next tick.
+The orchestrator reads `.kill` files via `check_kill_signals()` in the
+`agent_recycling` module on the next tick. It acts on a file named after an
+agent session, as `POST /agents/{id}/kill` writes it. The monitor's file is
+named after the orchestrator's run, so it is dropped: the monitor records and
+logs, and its stop is not carried out.
 
 **Service-level cascading-failure circuit breaker**
 (`core/observability/cascading_failure_circuit_breaker.py`):

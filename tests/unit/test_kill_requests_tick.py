@@ -8,8 +8,10 @@ from unittest.mock import patch
 import httpx
 import pytest
 from bernstein.core.models import AgentSession, ModelConfig
+from fastapi.testclient import TestClient
 
 from bernstein.core.defaults import ORCHESTRATOR
+from bernstein.core.server.server_app import create_app
 from tests.unit.test_orchestrator import _build_orchestrator
 
 _SID = "backend-0a1b2c3d"
@@ -100,3 +102,22 @@ def test_kill_file_for_an_unknown_session_touches_no_agent(tmp_path: Path) -> No
 
     kill.assert_not_called()
     assert not stale.exists()
+
+
+def test_a_request_to_the_endpoint_stops_the_agent_at_the_next_tick(tmp_path: Path) -> None:
+    orch, session, kill_file = _setup(tmp_path)
+    kill_file.unlink()
+    app = create_app(jsonl_path=tmp_path / ".sdd" / "runtime" / "tasks.jsonl", enforce_loopback_host=False)
+
+    response = TestClient(app).post(f"/agents/{_SID}/kill")
+    assert response.json()["kill_requested"] is True
+    assert kill_file.exists()
+
+    with (
+        patch.object(orch._spawner, "check_alive", side_effect=lambda s: s.status != "dead"),
+        patch.object(orch._spawner, "kill", side_effect=_stop) as kill,
+    ):
+        orch.tick()
+
+    kill.assert_called_once_with(session)
+    assert not kill_file.exists()
