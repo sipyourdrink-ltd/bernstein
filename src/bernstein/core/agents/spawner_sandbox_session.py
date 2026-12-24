@@ -80,9 +80,9 @@ class SandboxExecHandle:
             :attr:`future` for the canonical lifecycle signal.
         started_at: ``time.monotonic()`` snapshot when scheduling
             began. Used to surface duration metrics on completion.
-        sync_back_claim: Taken, and never released, by whichever of the
+        teardown_claim: Taken, and never released, by whichever of the
             exec-done callback and the kill path retrieves the agent's
-            commits, so that only one of them does.
+            commits and destroys its session. The other does neither.
     """
 
     session_id: str
@@ -92,7 +92,7 @@ class SandboxExecHandle:
     loop: asyncio.AbstractEventLoop
     task: asyncio.Task[ExecResult] | None = None
     started_at: float = field(default_factory=time.monotonic)
-    sync_back_claim: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    teardown_claim: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 def _run_session_loop(
@@ -393,7 +393,9 @@ def cancel_session_exec(handle: SandboxExecHandle) -> None:
         # Loop hasn't scheduled the task yet; mark the future cancelled.
         handle.future.cancel()
         return
-    handle.loop.call_soon_threadsafe(task.cancel)
+    # The loop closes when the exec ends on its own in the meantime.
+    with contextlib.suppress(RuntimeError):
+        handle.loop.call_soon_threadsafe(task.cancel)
 
 
 def write_prompt_to_session(

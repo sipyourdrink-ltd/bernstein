@@ -13,6 +13,7 @@ import logging
 import subprocess
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
@@ -924,12 +925,13 @@ def test_signal_relay_refuses_a_directory_outside_the_signal_root(
 
 
 class _RunningAgentSession(_GitBundleSession):
-    """The agent command runs until cancelled; git commands run for real."""
+    """The agent command runs until told to exit; git commands run for real."""
 
     def __init__(self, *, clone_root: Path, bundle_dir: Path) -> None:
         super().__init__(clone_root=clone_root, bundle_dir=bundle_dir)
         self.bundle_calls = 0
         self.hang: threading.Event | None = None
+        self.agent_exits = threading.Event()
 
     async def exec(
         self,
@@ -941,7 +943,9 @@ class _RunningAgentSession(_GitBundleSession):
         stdin: bytes | None = None,
     ) -> ExecResult:
         if cmd[0] != "git":
-            await asyncio.Event().wait()
+            while not self.agent_exits.is_set():
+                await asyncio.sleep(0.005)
+            return ExecResult(exit_code=0, stdout=b"", stderr=b"", duration_seconds=0.0)
         self.bundle_calls += 1
         if self.hang is not None:
             self.hang.wait(10.0)
@@ -1027,3 +1031,92 @@ def test_kill_without_new_commits_leaves_no_refs_and_no_warning(
     assert _synced_subjects(host, "S-72") == ""
     assert "sync-back" not in caplog.text
     assert backend.destroyed == [session_obj.session_id]
+
+
+def test_kill_leaves_a_running_sync_back_its_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent that exited and is then killed keeps its container until its commits are out."""
+    spawner, agent_session, backend, session_obj, host = _spawn_in_clone(tmp_path, monkeypatch, "S-73")
+    _git(["commit", "-q", "--allow-empty", "-m", "finished work"], tmp_path / "clone")
+    session_obj.hang = threading.Event()
+    try:
+        session_obj.agent_exits.set()
+        _wait_until(lambda: session_obj.bundle_calls)
+
+        started = time.monotonic()
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+        assert time.monotonic() - started < 2.0
+        assert agent_session.status == "dead"
+        assert backend.destroyed == []
+    finally:
+        session_obj.hang.set()
+
+    _wait_until(lambda: backend.destroyed)
+    assert _synced_subjects(host, "S-73").splitlines()[0] == "finished work"
+    assert session_obj.bundle_calls == 1
+    assert backend.destroyed == [session_obj.session_id]
+
+
+def test_sandbox_is_destroyed_when_the_sync_back_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The exec-done callback cleans up after its own failure, killed or not."""
+    spawner, agent_session, backend, session_obj, _ = _spawn_in_clone(tmp_path, monkeypatch, "S-74")
+    syncing, release = threading.Event(), threading.Event()
+
+    def _broken_sync(*_args: object, **_kwargs: object) -> None:
+        syncing.set()
+        release.wait(10.0)
+        raise RuntimeError("sync-back broke")
+
+    monkeypatch.setattr(spawner, "_sync_back_sandbox_work", _broken_sync)
+    try:
+        session_obj.agent_exits.set()
+        assert syncing.wait(5.0)
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+        assert backend.destroyed == []
+    finally:
+        release.set()
+    _wait_until(lambda: backend.destroyed)
+    assert backend.destroyed == [session_obj.session_id]
+
+
+def test_kill_after_the_exit_was_handled_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The usual reap of a finished agent neither syncs nor destroys again."""
+    spawner, agent_session, backend, session_obj, _ = _spawn_in_clone(tmp_path, monkeypatch, "S-75")
+    session_obj.agent_exits.set()
+    _wait_until(lambda: backend.destroyed)
+
+    spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+
+    assert session_obj.bundle_calls == 1
+    assert backend.destroyed == [session_obj.session_id]
+    assert agent_session.status == "dead"
+
+
+def test_kill_destroys_the_sandbox_when_the_cancel_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An error while cancelling must not leave the container behind."""
+    spawner, agent_session, backend, session_obj, _ = _spawn_in_clone(tmp_path, monkeypatch, "S-76")
+    handle = spawner._sandbox_exec_handles["S-76"]  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(spawner_core, "cancel_session_exec", MagicMock(side_effect=ValueError("cancel broke")))
+    try:
+        with pytest.raises(ValueError, match="cancel broke"):
+            spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+        assert backend.destroyed == [session_obj.session_id]
+    finally:
+        session_obj.agent_exits.set()
+    _wait_until(handle.future.done)
+    assert backend.destroyed == [session_obj.session_id]
+
+
+def test_cancel_tolerates_an_exec_that_just_ended(tmp_path: Path) -> None:
+    """The exec's loop can close between the check and the cancel."""
+    loop = asyncio.new_event_loop()
+    loop.close()
+    handle = spawner_sandbox_session.SandboxExecHandle(
+        session_id="S-77",
+        backend_name="docker",
+        future=Future(),
+        log_path=tmp_path / "log",
+        loop=loop,
+        task=MagicMock(),
+    )
+    spawner_sandbox_session.cancel_session_exec(handle)

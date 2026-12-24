@@ -2106,8 +2106,8 @@ class AgentSpawner:
         self._sandbox_options: dict[str, Any] = dict(sandbox_options or {})
         self._sandbox_server_port = sandbox_server_port
         # session_id -> per-spawn SandboxSession owned (and destroyed)
-        # by this spawner.  Popped exactly once, by whoever destroys it,
-        # so the exec-done callback and kill() cannot both do so.
+        # by this spawner.  Popped exactly once by _destroy_sandbox_session
+        # so the exec-done callback and kill() cannot double-destroy.
         self._sandbox_owned_sessions: dict[str, SandboxSession] = {}
         # One reachability probe per spawner instance is enough - the
         # answer is a property of the Docker daemon, not of the session.
@@ -7589,14 +7589,17 @@ class AgentSpawner:
                     "agent_session_id": session_id,
                 },
             )
+            if _owned and not _h.teardown_claim.acquire(blocking=False):
+                return  # the kill path retrieves the work and destroys
             # Retrieve committed work from the sandbox-local clone
-            # before the session goes away. Skipped for crashed execs,
-            # where the container state is undefined, and for cancelled
-            # ones, where the kill path does it.
-            if code not in ("cancelled", "error") and _h.sync_back_claim.acquire(blocking=False):
-                self._sync_back_sandbox_work(sbx_session, session_id)
-            if _owned:
-                self._destroy_sandbox_session(session_id)
+            # before the session goes away. Skipped for cancelled or
+            # crashed execs where the container state is undefined.
+            try:
+                if code not in ("cancelled", "error"):
+                    self._sync_back_sandbox_work(sbx_session, session_id)
+            finally:
+                if _owned:
+                    self._destroy_sandbox_session(session_id)
 
         handle.future.add_done_callback(lambda _f: _record_exit())
 
@@ -7711,7 +7714,7 @@ class AgentSpawner:
         self._check_task_server_reachability(sbx_session)
         return sbx_session
 
-    def _destroy_sandbox_session(self, session_id: str, sbx_session: SandboxSession | None = None) -> None:
+    def _destroy_sandbox_session(self, session_id: str) -> None:
         """Destroy the per-spawn sandbox session owned by *session_id*.
 
         Idempotent and race-safe: the owned-session map is popped
@@ -7720,11 +7723,8 @@ class AgentSpawner:
 
         Args:
             session_id: Agent session whose sandbox session should go.
-            sbx_session: The session itself, for a caller that already
-                took it out of the owned-session map.
         """
-        if sbx_session is None:
-            sbx_session = self._sandbox_owned_sessions.pop(session_id, None)
+        sbx_session = self._sandbox_owned_sessions.pop(session_id, None)
         if sbx_session is None:
             return
         try:
@@ -8434,20 +8434,22 @@ class AgentSpawner:
         # future on its owning loop instead.
         sbx_handle = self._sandbox_exec_handles.get(session.id)
         if sbx_handle is not None:
-            # Taken before the cancel, whose exec-done callback would
-            # otherwise destroy the session while its commits are read.
-            owned_session = self._sandbox_owned_sessions.pop(session.id, None)
-            cancel_session_exec(sbx_handle)
             self._sandbox_exec_handles.pop(session.id, None)
+            owned_session = self._sandbox_owned_sessions.get(session.id)
+            if owned_session is None:
+                cancel_session_exec(sbx_handle)
             # Issue #2162: per-spawn sessions are destroyed on kill so a
-            # cancelled agent never leaves its container behind. Nothing
-            # to do when the exec-done callback already destroyed it.
-            if owned_session is not None:
+            # cancelled agent never leaves its container behind. Claimed
+            # before the cancel, which sets off the exec-done callback.
+            elif sbx_handle.teardown_claim.acquire(blocking=False):
                 try:
-                    if sbx_handle.sync_back_claim.acquire(blocking=False):
-                        self._sync_back_killed_sandbox(owned_session, session.id)
+                    cancel_session_exec(sbx_handle)
+                    self._sync_back_killed_sandbox(owned_session, session.id)
                 finally:
-                    self._destroy_sandbox_session(session.id, owned_session)
+                    self._destroy_sandbox_session(session.id)
+            # Otherwise the agent has exited and the callback is still
+            # retrieving its commits. It destroys the session when done;
+            # doing so here would lose them.
             return self._transition_to_dead(
                 session,
                 "kill requested",
