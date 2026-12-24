@@ -2354,7 +2354,27 @@ def test_worktrees_below_a_folder_that_a_macos_app_named_are_ours(repo: Path, tm
     assert salvage.save_before_commit(repo, with_work, "s-1").salvaged
     run_hygiene(repo)
     assert clean.exists(), "hygiene leaves the worktrees that git lists"
-    WorktreeManager(repo).cleanup("s-2")
+    manager = WorktreeManager(repo)
+    assert sorted(manager.list_active()) == ["s-1", "s-2"], "`bernstein cleanup` looks only at these"
+    manager.cleanup("s-2")
+    assert with_work.exists()
+    assert not clean.exists()
+
+
+def test_a_project_path_typed_in_another_form_leads_to_the_same_worktrees(repo: Path, tmp_path: Path) -> None:
+    folder = tmp_path / "Mu\u0308ller"
+    folder.mkdir()
+    repo.rename(folder / "app")
+    typed = tmp_path / "M\u00fcller" / "app"
+    if not typed.exists():
+        pytest.skip("on this file system the two forms are two names")
+    with_work, clean = _worktree(typed), _worktree(typed, "s-2")
+    (with_work / "new.txt").write_text("work", encoding="utf-8")
+
+    rows = classify_worktrees(typed, measure_size=False)
+
+    assert {row.path.name: row.is_reapable for row in rows} == {"s-1": False, "s-2": True}
+    WorktreeManager(typed).cleanup("s-2")
     assert with_work.exists()
     assert not clean.exists()
 

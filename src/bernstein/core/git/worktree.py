@@ -37,6 +37,7 @@ from bernstein.core.git.salvage import (
     SalvageResult,
     push_salvage_branch,
     remove_worktree,
+    same_directory,
     worktree_directories,
 )
 from bernstein.core.git.worktree_isolation import validate_worktree_isolation
@@ -1677,7 +1678,7 @@ class WorktreeManager:
             # Comparing paths rather than strings also makes the ``.name``
             # below provably the session id: once the parent is the base, the
             # name is what ``cleanup`` joins back on.
-            if Path(wt_path).parent == self._base_dir:
+            if same_directory(Path(wt_path).parent, self._base_dir):
                 session_ids.append(Path(wt_path).name)
 
         return session_ids

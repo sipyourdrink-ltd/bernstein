@@ -261,8 +261,10 @@ def same_directory(one: Path, other: Path) -> bool:
     macOS stores a letter with an accent as one character or as two, and finds the
     directory under both names. Git there prints the first form, apps write the second.
     """
-    if one.resolve() == other.resolve():
-        return True
+    return one.resolve() == other.resolve() or _is_same_file(one, other)
+
+
+def _is_same_file(one: Path, other: Path) -> bool:
     try:
         return one.samefile(other)
     except (OSError, ValueError):
@@ -271,7 +273,7 @@ def same_directory(one: Path, other: Path) -> bool:
 
 def is_registered(path: Path, registered: Collection[Path]) -> bool:
     """Return True when *path* is one of the worktrees that :func:`registered_worktrees` returned."""
-    return path.resolve() in registered or any(same_directory(path, place) for place in registered)
+    return path.resolve() in registered or any(_is_same_file(path, place) for place in registered)
 
 
 def _is_own_checkout(path: Path) -> bool:
