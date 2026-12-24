@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -11,7 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from bernstein.core.agents import agent_lifecycle, container
-from bernstein.core.git import salvage
+from bernstein.core.git import agent_worktree, salvage
 from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.git_basic import run_git, run_git_z
 from bernstein.core.orchestration import drain
@@ -25,6 +26,8 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="plants POSIX shell prog
 
 @pytest.fixture(autouse=True)
 def _own_git_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Each test checks the installed git afresh.
+    monkeypatch.setattr(agent_worktree, "_git_checked", False, raising=False)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     for who in ("AUTHOR", "COMMITTER"):
@@ -44,15 +47,36 @@ def _program(path: Path, marker: Path) -> Path:
     return path
 
 
+def _runtime_only(answer: MagicMock):  # type: ignore[no-untyped-def]
+    """Answer for the container runtime and let git run for real."""
+    real = subprocess.run
+
+    def run(args, *rest, **kwargs):  # type: ignore[no-untyped-def]
+        return real(args, *rest, **kwargs) if args[0] == "git" else answer
+
+    return patch.object(container.subprocess, "run", side_effect=run)
+
+
 class Layout:
     """A project with one linked task worktree."""
 
-    def __init__(self, tmp: Path) -> None:
+    def __init__(self, tmp: Path, checkout: str = "plain") -> None:
         self.tmp = tmp
         self.marker = tmp / "marker"
         self.repo = tmp / "repo"
-        self.repo.mkdir()
-        _git(self.repo, "init", "-q", "-b", "main")
+        if checkout == "submodule":
+            # The project is itself a submodule, so its ``.git`` is a file.
+            upstream, outer = tmp / "empty", tmp / "outer"
+            for directory in (upstream, outer):
+                directory.mkdir()
+                _git(directory, "init", "-q", "-b", "main")
+            _git(upstream, "commit", "-qm", "u", "--allow-empty")
+            _git(outer, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "repo")
+            self.repo = outer / "repo"
+        else:
+            self.repo.mkdir()
+            elsewhere = [f"--separate-git-dir={tmp / 'gitdir'}"] if checkout == "separate" else []
+            _git(self.repo, "init", "-q", "-b", "main", *elsewhere)
         _git(self.repo, "config", "extensions.worktreeConfig", "true")
         (self.repo / "a.txt").write_text("one\n")
         # A submodule entry that the project has and no worktree has set up.
@@ -68,7 +92,7 @@ class Layout:
         answer = MagicMock(returncode=0 if succeeds else 1, stdout="id\n", stderr="no")
         with patch.object(container, "_resolve_runtime_cmd", return_value="docker"):
             manager = container.ContainerManager(container.ContainerConfig(), self.repo)
-        with patch.object(container.subprocess, "run", return_value=answer):
+        with _runtime_only(answer):
             manager.create("s1", workspace_override=self.worktree)
 
     def _hostile_repository(self, git_dir: Path) -> None:
@@ -336,9 +360,90 @@ def test_partial_work_is_not_committed_when_it_could_not_be_staged(tmp_path: Pat
     spawner = MagicMock()
     spawner.get_worktree_path.return_value = at.worktree
 
-    agent_lifecycle._save_partial_work(spawner, MagicMock(id="s1", role="backend"))
+    with patch.object(agent_lifecycle.logger, "warning") as warned:
+        agent_lifecycle._save_partial_work(spawner, MagicMock(id="s1", role="backend"))
 
     assert _git(at.repo, "rev-parse", "agent/s1") == before
+    assert any(
+        call.args[0].startswith("git add failed") and "bad.txt" in call.args[2] for call in warned.call_args_list
+    )
+
+
+@pytest.mark.parametrize("checkout", ["separate", "submodule"])
+def test_a_project_that_keeps_its_git_directory_elsewhere_is_protected(tmp_path: Path, checkout: str) -> None:
+    at = Layout(tmp_path, checkout)
+    at.give_to_container()
+    at.nested_repository("vendor", recorded=True)
+
+    done = _wrapped(at, "diff-files")
+
+    assert done.returncode != 0
+    assert not at.marker.exists()
+
+
+def test_a_worktree_without_its_registration_gets_no_container(tmp_path: Path) -> None:
+    at = Layout(tmp_path)
+    (at.repo / ".git" / "worktrees" / "s1" / "gitdir").unlink()
+
+    with pytest.raises(container.ContainerError, match="not registered"):
+        at.give_to_container()
+
+
+def _old_git(at: Layout, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put a ``git`` first on the path that ignores settings given by number, as before 2.31."""
+    shim = at.tmp / "old-git" / "git"
+    shim.parent.mkdir()
+    shim.write_text(f"#!/bin/sh\nunset GIT_CONFIG_COUNT\nexec '{shutil.which('git')}' \"$@\"\n")
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim.parent}{os.pathsep}{os.environ['PATH']}")
+
+
+def test_a_git_that_fails_the_check_gets_no_container(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    at = Layout(tmp_path)
+    with monkeypatch.context() as patched:
+        _old_git(at, patched)
+        with pytest.raises(container.ContainerError, match=r"git version .* 2\.31 or later"):
+            at.give_to_container()
+    assert not (at.repo / ".git" / "worktrees" / "s1" / "bernstein-contained").exists()
+
+    # A failure is not remembered.
+    at.give_to_container()
+
+    assert (at.repo / ".git" / "worktrees" / "s1" / "bernstein-contained").exists()
+
+
+def test_the_check_runs_once_after_it_has_passed(tmp_path: Path) -> None:
+    at = Layout(tmp_path)
+    at.give_to_container()
+
+    with patch.object(agent_worktree, "_stays_out_of_nested_repositories") as check:
+        at.give_to_container()
+
+    check.assert_not_called()
+
+
+def test_settings_inherited_from_a_parent_git_do_not_undo_the_protection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    at = Layout(tmp_path)
+    at.give_to_container()
+    at.nested_repository("vendor", recorded=True)
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.commitGraph'='true'")
+
+    done = _wrapped(at, "diff-files")
+
+    assert done.returncode != 0
+    assert not at.marker.exists()
+
+
+def test_an_empty_mark_is_written_again(tmp_path: Path) -> None:
+    at = Layout(tmp_path)
+    (at.repo / ".git" / "worktrees" / "s1" / "bernstein-contained").write_text("")
+
+    at.give_to_container()
+
+    done = _wrapped(at, "status", "--porcelain")
+    assert done.returncode == 0, done.stderr
 
 
 def _mounts(args: list[str]) -> list[str]:
@@ -371,7 +476,7 @@ def test_the_setup_container_gets_the_same_read_only_pointer(tmp_path: Path) -> 
         manager = container.ContainerManager(config, at.repo)
     answer = MagicMock(returncode=0, stdout="", stderr="")
 
-    with patch.object(container.subprocess, "run", return_value=answer) as run:
+    with _runtime_only(answer) as run:
         assert manager.run_phase1_setup("s1", ["true"], workspace_override=at.worktree)
 
     assert f"{at.worktree.resolve()}/.git:/workspace/.git:ro" in _mounts(run.call_args.args[0])
