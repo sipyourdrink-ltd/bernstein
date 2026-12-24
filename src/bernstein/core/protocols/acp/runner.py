@@ -26,6 +26,7 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -386,15 +387,16 @@ class ACPApprovalGateBridge:
         self._wake_event.set()
         if self.gate_task is not None:
             self.gate_task.cancel()
+        # A late recording can run during the session's next turn, whose
+        # requests it must leave alone.
+        record = partial(self._record_rejections, reason, asked_until=time.time())
         try:
-            await settle_within_limit(
-                partial(self._record_rejections, reason), name=f"acp-reject-{self._session.session_id}"
-            )
+            await settle_within_limit(record, name=f"acp-reject-{self._session.session_id}")
         except TimeoutError:
             logger.warning("ACP cancel: the rejection of pending approvals is still waiting to be recorded")
 
-    def _record_rejections(self, reason: str) -> None:
-        """Reject this session's pending approvals, waiting for any lock on the way.
+    def _record_rejections(self, reason: str, *, asked_until: float) -> None:
+        """Reject what this session asked up to *asked_until*, waiting for any lock on the way.
 
         A rejection that cannot be recorded is logged, not raised, so that the
         other requests are still tried. The request stays pending, and its
@@ -405,6 +407,8 @@ class ACPApprovalGateBridge:
         except OSError as exc:
             logger.warning("ACP cancel: could not re-read pending approvals (%s)", type(exc).__name__)
         for pending in self.queue.list_pending(session_id=self._session.session_id):
+            if pending.created_at > asked_until:
+                continue
             try:
                 self.queue.resolve(
                     pending.id,

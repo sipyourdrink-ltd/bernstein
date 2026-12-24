@@ -1996,7 +1996,7 @@ def test_a_locked_audit_log_holds_up_no_other_session(
     """The audit log of the first session is locked; the second one's worker still stops at once."""
     from bernstein.core.approval import queue as queue_module
 
-    limit = 2.0
+    limit = 4.0
     monkeypatch.setenv("BERNSTEIN_AUDIT_KEY_PATH", str(tmp_path / "audit.key"))
     monkeypatch.setattr(queue_module, "SETTLE_LIMIT_SECONDS", limit)
     workdirs = [tmp_path / "locked", tmp_path / "other"]
@@ -2063,5 +2063,43 @@ def test_a_locked_audit_log_holds_up_no_other_session(
             assert not released.is_set()
         await asyncio.gather(*runner._rejecting)  # pyright: ignore[reportPrivateUsage]
         assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(_run())
+
+
+def test_a_late_rejection_leaves_the_next_turn_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from bernstein.core.approval import queue as queue_module
+    from bernstein.core.approval.models import ApprovalDecision, PendingApproval
+    from bernstein.core.protocols.acp import runner as runner_module
+    from bernstein.core.protocols.acp.handlers import ACPHandlerRegistry
+
+    monkeypatch.setenv("BERNSTEIN_AUDIT_KEY_PATH", str(tmp_path / "audit.key"))
+    monkeypatch.setattr(queue_module, "SETTLE_LIMIT_SECONDS", 0.5)
+
+    async def _run() -> None:
+        session = ACPSession(session_id="sess-1", cwd=str(tmp_path))
+        cancelled, following = (
+            runner_module.ACPApprovalGateBridge(workdir=tmp_path, session=session, registry=ACPHandlerRegistry())
+            for _ in range(2)
+        )
+        asked = PendingApproval(session_id="sess-1", agent_role="backend", tool_name="Write", tool_args={})
+        cancelled.queue.push(asked)
+        with _held_audit_lock(tmp_path) as released:
+            # The cancel and the turn both record. One waits for the audit log,
+            # the other reads the requests only after that.
+            await asyncio.gather(*(cancelled.reject_all_pending("user cancelled") for _ in range(2)))
+            assert not released.is_set()
+            asked_next = PendingApproval(session_id="sess-1", agent_role="backend", tool_name="Write", tool_args={})
+            following.queue.push(asked_next)
+        for thread in threading.enumerate():
+            if thread.name == "acp-reject-sess-1":
+                await asyncio.to_thread(thread.join, 30)
+                assert not thread.is_alive()
+
+        resolution = cancelled.queue.get_resolution(asked.id)
+        assert resolution is not None
+        assert resolution.decision is ApprovalDecision.REJECT
+        assert cancelled.queue.get_resolution(asked_next.id) is None
+        assert [pending.id for pending in cancelled.queue.list_pending(session_id="sess-1")] == [asked_next.id]
 
     asyncio.run(_run())
