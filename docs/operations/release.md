@@ -22,7 +22,7 @@ The major/minor release check requires a successful `CI gate`. It identifies fai
 | `.github/workflows/publish.yml` | Publish | `push` | Builds release distributions, attests `dist/*`, publishes PyPI, npm and Copr RPM packages, and creates or updates the GitHub Release for a `v*` tag. | Dispatches the Docker, Homebrew, and SBOM follow-up workflows after creating the release, because a release created with `GITHUB_TOKEN` emits no `release: published` event. |
 | `.github/workflows/release-major-minor.yml` | Major/Minor Release | `workflow_dispatch` | Manually cuts major or minor releases: checks CI, then bumps the version with `scripts/bump_version.py`. | Opens an `auto/bump-vX.Y.0` PR with auto-merge armed for the merge queue; `.github/workflows/auto-release.yml` tags the merge commit and `.github/workflows/publish.yml` builds, publishes, and creates the release from that tag -- the same chain patch releases use. |
 | `.github/workflows/reconcile-release.yml` | Reconcile release drift | `schedule`, `workflow_dispatch` | Compares `pyproject.toml` against PyPI, Copr, npm, the Homebrew tap, and GitHub Release assets (dist + SBOM) to detect missed publish work. | Opens or updates a `release-drift` issue naming the channels that are behind; fails the run and leaves open issues open when a channel could not be read. |
-| `.github/workflows/publish-docker.yml` | Publish Docker Image | `release`, `workflow_dispatch` | Publishes the GHCR image and image provenance for a released tag. | Dispatched by `publish.yml` after it creates the release; the `release` event covers releases created in the UI. |
+| `.github/workflows/publish-docker.yml` | Publish Docker Image | `release`, `workflow_dispatch` | Publishes the GHCR image and image provenance for a released tag. | Dispatched by `publish.yml` after it creates the release; the `release` event covers releases created in the UI. Dispatches `publish.yml` with `registry_only` when the PyPI package is already live. |
 | `.github/workflows/publish-homebrew.yml` | Publish Homebrew Formula | `release`, `workflow_dispatch` | Updates the Homebrew tap formula for a released version. | Dispatched by `publish.yml` after it creates the release; the `release` event covers releases created in the UI. |
 | `.github/workflows/sbom.yml` | SBOM | `release`, `workflow_dispatch` | Generates SPDX + CycloneDX SBOMs and attaches them to the release that exists for the built ref. | Dispatched by `publish.yml` after it creates the release; the `release` event covers releases created in the UI. |
 
@@ -54,6 +54,28 @@ Copr RPM job: it runs under its own `copr` environment, which carries
 Keeping it off `pypi` means its deployments and failures are recorded apart
 from the PyPI upload, so a Copr build failure does not mark the PyPI
 deployment as failed.
+
+### MCP registry listing order
+
+The MCP registry accepts a listing only when the PyPI package and the Docker
+image it names both exist. They come from separate workflows, so whichever
+lands last submits the listing:
+
+| Last to land | Who submits the listing |
+|---|---|
+| PyPI package | `publish.yml`, after the upload |
+| Docker image | `publish-docker.yml` dispatches `publish.yml` with `registry_only` |
+
+If the image is not there after the PyPI upload, `publish.yml` leaves a notice
+and skips the listing. A `registry_only` run fails when either artifact is
+missing. If both land within a few minutes of each other, the listing can be
+requested twice; the second submission is treated as a success.
+
+To submit a missing listing by hand:
+
+```bash
+gh workflow run publish.yml --ref main -f tag=vX.Y.Z -f registry_only=true
+```
 
 ## Release Milestones
 
