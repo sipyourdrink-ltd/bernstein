@@ -11,6 +11,7 @@ import re
 import string
 import sys
 from bisect import bisect_left
+from functools import cached_property
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
@@ -116,6 +117,8 @@ _NUMBER = re.compile(r"((?<! ) *+[0-9]+)")
 _WORD = re.compile(r"((?<! ) *+[\w-]+)")
 #: How far apart a header and a footer can be in one sentence that names both.
 _SENTENCE = 1000
+#: How far above a footer a short last line of a key is looked for behind another marker.
+_NEAR = 1000
 #: How many numbers the text before a line of a key can have to be compared with that before the next one.
 _MOST_NUMBERS = 1000
 #: What is taken for more of a key: base64 with a number in it that is no checksum,
@@ -208,12 +211,14 @@ def _is_words(data: str, most: float = _MOST_WORDS) -> bool:
     return sum(map(len, _NAME_WORD.findall(data))) >= most * len(data)
 
 
+def _is_more(data: str) -> bool:
+    """Tell whether *data*, a match of ``_MORE``, is no name or path."""
+    return data.endswith("=") or not _is_words(data, _MOST_WORDS_ABOVE_FOOTER)
+
+
 def _has_more(text: str, left: int, right: int) -> bool:
     """Tell whether ``_MORE`` of a key is between *left* and *right*."""
-    return any(
-        found[0].endswith("=") or not _is_words(found[0], _MOST_WORDS_ABOVE_FOOTER)
-        for found in _MORE.finditer(text, left, right)
-    )
+    return any(_is_more(found[0]) for found in _MORE.finditer(text, left, right))
 
 
 def _content(raw: bytes) -> bytes:
@@ -306,7 +311,9 @@ def _in_one_line(text: str, left: int, right: int) -> bool:
     return 0 <= right - left < _SENTENCE and not _LINE_BREAK.search(text, left, right)
 
 
-def _footers(text: str, markers: list[re.Match[str]], starts: list[int], fields: list[int]) -> dict[int, re.Match[str]]:
+def _footers(
+    text: str, markers: list[re.Match[str]], starts: list[int], fields: list[int], rest: _Rest
+) -> dict[int, re.Match[str]]:
     """Return the footers of the headers in *markers* that have one, by the place of the header.
 
     All *markers* have the same label, *starts* are the places where a key with that
@@ -351,7 +358,7 @@ def _footers(text: str, markers: list[re.Match[str]], starts: list[int], fields:
             last = waiting.pop(header)
             del free[start]
         else:
-            more = last is not None and _goes_on(text, done, marker)
+            more = last is not None and rest.goes_on(done, marker)
             behind = named if start >= 0 and named and _in_one_line(text, named.end(), free[start]) else None
             named = None if behind else named
             flat = behind and not _LINE_BREAK.search(text, free[start], right)
@@ -563,23 +570,43 @@ def _beside(text: str, markers: list[re.Match[str]], footers: dict[int, re.Match
     return found
 
 
-def _goes_on(text: str, pos: int, footer: re.Match[str]) -> bool:
-    """Tell whether more of a key stands between *pos* and a *footer*.
+class _Rest:
+    """Tells whether a key goes on below a footer. The *text* is read once for all labels."""
 
-    The last line of a key can be short and have neither a number nor padding. So a
-    line with one word of base64 counts too, when what is around it is the same as
-    around the footer.
-    """
-    right = footer.start()
-    # A certificate or a public key that ends in between is no part of the key.
-    for block in _PUBLIC_END.finditer(text, pos, right):
-        pos = block.end()
-    if _has_more(text, pos, right):
-        return True
-    behind = re.escape(text[footer.end() : footer.end() + 1].strip())
-    ending = rf"[ \t]*{_BREAK}|{behind}" if behind else rf"[ \t]*{_BREAK}"
-    line = re.compile(rf"{_BREAK}{_prefix(text, pos, right)}[A-Za-z0-9+/]+={{0,2}}(?={ending})")
-    return line.search(text, pos, right) is not None
+    def __init__(self, text: str, markers: list[re.Match[str]]) -> None:
+        self._text = text
+        self._markers = [marker.end() for marker in markers]
+
+    @cached_property
+    def _more(self) -> list[int]:
+        """Where more of a key stands, on any line."""
+        return [found.start() for found in _MORE.finditer(self._text) if _is_more(found[0])]
+
+    @cached_property
+    def _public(self) -> list[int]:
+        """Where the certificates and the public keys end."""
+        return [block.end() for block in _PUBLIC_END.finditer(self._text)]
+
+    def goes_on(self, pos: int, footer: re.Match[str]) -> bool:
+        """Tell whether more of a key stands between *pos* and a *footer*.
+
+        The last line of a key can be short and have neither a number nor padding. So a
+        line with one word of base64 counts too, when what is around it is the same as
+        around the footer.
+        """
+        text, right = self._text, footer.start()
+        # A certificate or a public key that ends in between is no part of the key.
+        public = bisect_left(self._public, right + 1)
+        pos = max(pos, self._public[public - 1]) if public else pos
+        if _next(self._more, pos) < right:
+            return True
+        behind = re.escape(text[footer.end() : footer.end() + 1].strip())
+        ending = rf"[ \t]*{_BREAK}|{behind}" if behind else rf"[ \t]*{_BREAK}"
+        line = re.compile(rf"{_BREAK}{_prefix(text, pos, right)}[A-Za-z0-9+/]+={{0,2}}(?={ending})")
+        # Each footer has its own such line. When each reads far up, that takes quadratic time.
+        above = bisect_left(self._markers, right + 1)
+        left = max(pos, self._markers[above - 1]) if above and right - pos > _NEAR else pos
+        return line.search(text, left, right) is not None
 
 
 def _next_line(text: str, pos: int, start: int, breaks: str = "", data: str = _DATA) -> re.Pattern[str]:
@@ -848,9 +875,11 @@ def _private_keys(text: str) -> Iterator[PrivateKey]:
                     continue
             starts[label].append(place)
     footers: dict[int, re.Match[str]] = {}
-    fields = [cipher.start() for cipher in ciphers]  # once: there can be as many labels as fields
+    # Once: there can be as many labels as fields or footers.
+    fields = [cipher.start() for cipher in ciphers]
+    rest = _Rest(text, markers)
     for label, marked in own.items():
-        footers |= _footers(text, marked, sorted(starts[label]), fields)
+        footers |= _footers(text, marked, sorted(starts[label]), fields, rest)
     with_key = _with_key(headers, footers, every, evidence)
     others = {footers[place].start(): footers[place].end() for place in with_key}
     at = [marker.start() for marker in markers]

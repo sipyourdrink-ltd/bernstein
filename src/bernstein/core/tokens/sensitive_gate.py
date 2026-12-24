@@ -99,6 +99,9 @@ _SENSITIVE_NAME_KEYWORDS: tuple[str, ...] = (
 _PEM_RULE_ID = "content.pem-private-key"
 #: The rules that report the keys of the shared patterns.
 _KEY_RULE_IDS = {ANTHROPIC_KEY: "content.anthropic-key", OPENAI_PROJECT_KEY: "content.openai-project-key"}
+#: How many blocks of private keys in a row that overlap each other have a finding each. Each
+#: hash reads the whole block, so the last one of a longer row goes to the end of the row.
+_MOST_OVERLAPS = 16
 _PEM_HEADER = r"-----BEGIN [A-Z][A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
 _PEM_FOOTER = r"-----END [A-Z][A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
 
@@ -325,6 +328,19 @@ def _outermost(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return kept
 
 
+def _joined(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return the *spans* of ``_outermost``, with the rest of a long row that overlaps as one."""
+    kept: list[tuple[int, int]] = []
+    row = 0
+    for start, end in spans:
+        row = row + 1 if kept and start < kept[-1][1] else 1
+        if row > _MOST_OVERLAPS:
+            kept[-1] = (kept[-1][0], end)
+        else:
+            kept.append((start, end))
+    return kept
+
+
 def _end_around(spans: list[tuple[int, int]], pos: int) -> int:
     """Return the furthest end of those of the *spans* that start at *pos* or above, or -1.
 
@@ -383,9 +399,11 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
     # above its first one. A header that text only names has no key below it.
     outer = _outermost(complete_pem_spans)
     keyed = [span for span in outer if span[0] in own]
-    first = {start for start, _ in outer}
-    nested = {(start, _end_around(keyed, start)) for start in below if start not in first}
-    kept = set(outer) | {(start, end) for start, end in nested if below[start] < end}
+    blocks = _joined(outer)
+    first = {start for start, _ in blocks}
+    ends = {start: _end_around(keyed, start) for start in below if start not in first}
+    nested = {(start, end) for start, end in ends.items() if below[start] < end}
+    kept = {*blocks, *nested}
     findings = [hit for hit in findings if hit.rule_id != _PEM_RULE_ID or (hit.start, hit.end) in kept]
     shared = [(_PEM_RULE_ID, *span) for span in sorted(kept)]
 
@@ -447,10 +465,15 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
         shared.append((_KEY_RULE_IDS[match.re], *match.span()))
         rests[match.span()] = match.end() - key_end(match)
     taken = {(finding.start, finding.end) for finding in findings if finding.delimitable}
+    reach = 0  # where the private keys end that are redacted, or that all pass
     for rule_id, start, end in shared:
-        if (start, end) not in taken:
-            hit = GateFinding(rule_id, _span_hash(text, start, end), start, end, delimitable=True)
-            findings.append(replace(hit, rest=rests.get((start, end), 0)))
+        # A key inside such a one goes with it. To hash each of many takes quadratic time.
+        if (start, end) in taken or ((start, end) in nested and end <= reach):
+            continue
+        hit = GateFinding(rule_id, _span_hash(text, start, end), start, end, delimitable=True)
+        if rule_id == _PEM_RULE_ID and (rule_id in config.allow or not _is_suppressed(hit, config.allow)):
+            reach = max(reach, end)
+        findings.append(replace(hit, rest=rests.get((start, end), 0)))
     kinds = {(start, end): rule_id for rule_id, start, end in shared}
     # The older rule for Anthropic keys has no end, so its span can reach over a key of the
     # other kind that follows directly. It still stands for the one kind only.

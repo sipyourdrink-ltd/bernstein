@@ -2007,6 +2007,96 @@ def test_many_whole_blocks_do_not_take_quadratic_time(label: str) -> None:
     assert time.perf_counter() - begin < 20  # about 3 s, and about 50 s when each block reads all the others
 
 
+_MANY_BLOCKS: dict[str, Callable[[int], list[str]]] = {
+    "in one another": lambda n: [_header(), _LONG_START] * n + [_header(edge="END")] * n,
+    "headers named in one": lambda n: [
+        *(_header(), *_body(random.Random(_SEED)), *[f"saw {_header()}"] * n, *_body(random.Random(1))),
+        *[_header(edge="END")] * 2,
+    ],
+    "overlapping": lambda n: [
+        *(line for i in range(n) for line in (_header(f"L{i} "), _LONG_START)),
+        *(_header(f"L{i} ", "END") for i in range(n)),
+    ],
+    "overlapping, with one inside each": lambda n: [
+        *(line for i in range(n) for line in (_header(f"L{i} "), _LONG_START, _header("EC "), _LONG_START)),
+        *(_header(f"L{i} ", "END") for i in range(n)),
+    ],
+}
+
+
+@pytest.mark.parametrize("allow", [(), ("content.pem-private-key",)], ids=["", "allowed"])
+@pytest.mark.parametrize("shape", list(_MANY_BLOCKS))
+def test_the_compaction_gate_does_not_hash_each_of_many_blocks_in_one_another(
+    shape: str, allow: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hashed: list[int] = []
+    real = sensitive_gate._span_hash
+
+    def counted(text: str, start: int, end: int) -> str:
+        hashed.append(end - start)
+        return real(text, start, end)
+
+    monkeypatch.setattr(sensitive_gate, "_span_hash", counted)
+    text = "\n".join(_MANY_BLOCKS[shape](500))
+    decision = sensitive_gate.scan_for_sensitive_content(text, config=sensitive_gate.GateConfig(allow=allow))
+    assert sum(hashed) < 60 * len(text)  # and more than 200 times the text when each block is hashed
+    assert decision.action == "refused" or _LONG_START not in decision.text or allow
+
+
+def test_an_allowed_block_does_not_let_the_next_ones_in_it_pass() -> None:
+    """With an entry for the outer key, and then with one for the first key in it as well."""
+    rng = random.Random(_SEED)
+    keys = [[_header(label), *_body(rng, label)] for label in ("", "RSA ", "EC ")]
+    text = "\n".join(
+        [*(line for key in keys for line in key), *(_header(label, "END") for label in ("EC ", "RSA ", ""))]
+    )
+    allow: tuple[str, ...] = ()
+    for passed in range(3):
+        decision = sensitive_gate.scan_for_sensitive_content(text, config=sensitive_gate.GateConfig(allow=allow))
+        (hit,) = decision.findings
+        assert (hit.start, hit.end) == (text.index(keys[passed][0]), len(text))
+        assert all(line not in decision.text for key in keys[passed:] for line in key)
+        allow += (f"{hit.rule_id}:{hit.span_hash[:8]}",)
+    assert (
+        sensitive_gate.scan_for_sensitive_content(text, config=sensitive_gate.GateConfig(allow=allow)).action == "allow"
+    )
+
+
+def test_a_long_row_of_overlapping_keys_is_removed_whole() -> None:
+    rng = random.Random(_SEED)
+    count = sensitive_gate._MOST_OVERLAPS + 5
+    keys = [[_header(f"L{i} "), *_body(rng)] for i in range(count)]
+    lines = [*(line for key in keys for line in key), *(_header(f"L{i} ", "END") for i in range(count))]
+    decision = _compaction("\n".join(["before", *lines, "after"]))
+    assert len(decision.findings) == sensitive_gate._MOST_OVERLAPS
+    assert not any(line in decision.text for line in lines)
+    assert decision.text.startswith("before\n")
+    assert decision.text.endswith("\nafter")
+
+
+def test_many_labels_with_a_second_footer_do_not_take_quadratic_time() -> None:
+    """Between the two footers of each there is no more of a key, so each looks through all of it."""
+    rng = random.Random(_SEED)
+    keys = [line for i in range(500) for line in (_header(f"L{i} "), *_body(rng))]
+    footers = [_header(f"L{i} ", "END") for i in range(500)]
+    text = "\n".join([*keys, *footers, *["a1 b2 c3 worker finished the step"] * 30_000, *footers])
+    begin = time.process_time()
+    assert len(list(private_keys(text))) == 500
+    assert time.process_time() - begin < 10  # 0.5 s, and more than 100 s when each footer reads it again
+
+
+@pytest.mark.parametrize("far", [0, 200])
+def test_a_key_goes_on_to_its_footer_past_the_marker_of_another_one(far: int) -> None:
+    """A message names the footer of the key, and below the rest of it one names another header."""
+    key = _body(random.Random(_SEED), "RSA ", lines=5)
+    other = [f"saw {_header('EC ')}", *["worker finished the step"] * far]
+    lines = [_header("RSA "), *key[:3], f"saw {_header('RSA ', 'END')}", *key[3:], *other, _header("RSA ", "END")]
+    text = "\n".join(["before", *lines, "after"])
+    assert not any(line in post_tool_enforcement.redact_tool_output(text) for line in key)
+    (found, _) = private_keys(text)
+    assert (found.whole, found.spans) == (True, [(len("before\n"), len(text) - len("\nafter"))])
+
+
 def _nested(outer: str) -> tuple[str, str]:
     """Return a key of the kind *outer* and the key of the other kind that is inside it."""
     rng = random.Random(_SEED)

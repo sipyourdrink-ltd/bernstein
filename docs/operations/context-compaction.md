@@ -123,7 +123,8 @@ to its footer when [enough of it](../security/tool-output-redaction.md#what-it-l
 stands between the two, also when a message between its lines names a footer. When the first header has
 a key of its own, another private key below a header inside the block is a finding
 of its own, which goes to the end of the block, so the entry for the outer one
-does not let it pass. An allowed finding passes together with
+does not let it pass. When more than 16 blocks in a row overlap each other, the
+rest of the row is one finding. An allowed finding passes together with
 what other rules would redact inside its span. A private key is the exception:
 a log can have put another secret between its lines, and that one is still
 redacted. So is an `sk-proj-` key inside an allowed `sk-ant-` one or directly behind
