@@ -65,10 +65,10 @@ after workflow changes merge and opens a squash auto-merge PR when the committed
 | .github/workflows/pr-publish.yml | Publish PR observability and autosync | workflow_run | - | 4 |
 | .github/workflows/pr-queue-hygiene.yml | PR queue hygiene | schedule, workflow_dispatch | {"cancel-in-progress": "false", "group": "pr-queue-hygiene"} | 1 |
 | .github/workflows/project-pulse.yml | Project pulse | workflow_dispatch | {"cancel-in-progress": "false", "group": "project-pulse"} | 1 |
-| .github/workflows/publish-docker.yml | Publish Docker Image | release, workflow_dispatch | {"cancel-in-progress": "false", "group": "publish-docker-${{ github.ref }}"} | 2 |
+| .github/workflows/publish-docker.yml | Publish Docker Image | release, workflow_dispatch | {"cancel-in-progress": "false", "group": "publish-docker-${{ github.ref }}"} | 3 |
 | .github/workflows/publish-extension.yml | Publish VS Code Extension | push, workflow_dispatch | {"cancel-in-progress": "false", "group": "publish-extension-${{ github.ref }}"} | 2 |
 | .github/workflows/publish-homebrew.yml | Publish Homebrew Formula | release, workflow_dispatch | {"cancel-in-progress": "false", "group": "publish-homebrew-${{ github.ref }}"} | 2 |
-| .github/workflows/publish.yml | Publish | push, workflow_dispatch | - | 13 |
+| .github/workflows/publish.yml | Publish | push, workflow_dispatch | - | 14 |
 | .github/workflows/quorum-rerun.yml | quorum rerun | pull_request_review, schedule, workflow_dispatch | {"cancel-in-progress": "false", "group": "quorum-rerun-${{ github.event.pull_request.number \|\| 'sweep' }}"} | 1 |
 | .github/workflows/quorum.yml | quorum | merge_group, pull_request, pull_request_review, workflow_dispatch | {"cancel-in-progress": "true", "group": "quorum-${{ github.event.pull_request.number \|\| inputs.pr \|\| github.event.merge_group.head_ref \|\| github.ref }}"} | 1 |
 | .github/workflows/reconcile-release.yml | Reconcile release drift | schedule, workflow_dispatch | {"cancel-in-progress": "false", "group": "reconcile-release"} | 2 |
@@ -153,10 +153,10 @@ after workflow changes merge and opens a squash auto-merge PR when the committed
 | .github/workflows/pr-publish.yml | autosync<br>comment<br>prepare<br>verify-autosync |
 | .github/workflows/pr-queue-hygiene.yml | hygiene |
 | .github/workflows/project-pulse.yml | pulse: Collect and publish the project pulse |
-| .github/workflows/publish-docker.yml | publish: Build and push image to GHCR<br>trusted-source |
+| .github/workflows/publish-docker.yml | publish: Build and push image to GHCR<br>request-registry-listing: Request the MCP registry listing<br>trusted-source |
 | .github/workflows/publish-extension.yml | publish<br>trusted-source |
 | .github/workflows/publish-homebrew.yml | trusted-source<br>update-formula: Update Homebrew formula |
-| .github/workflows/publish.yml | build: Build<br>dispatch-homebrew: Dispatch Homebrew after PyPI publication<br>github-release: Create GitHub Release<br>protocol-gate: Protocol Compatibility Gate<br>publish: Publish to PyPI<br>publish-copr: Publish RPM to Copr<br>publish-mcp-registry: Publish MCP registry listing<br>publish-npm: Publish npm wrapper<br>rpm-install-smoke: RPM install smoke (${{ matrix.image }})<br>test: Verify tests pass<br>trusted-rpm-source<br>trusted-source<br>version-check: Verify tag matches pyproject.toml |
+| .github/workflows/publish.yml | build: Build<br>dispatch-homebrew: Dispatch Homebrew after PyPI publication<br>github-release: Create GitHub Release<br>protocol-gate: Protocol Compatibility Gate<br>publish: Publish to PyPI<br>publish-copr: Publish RPM to Copr<br>publish-mcp-registry: Publish MCP registry listing<br>publish-npm: Publish npm wrapper<br>registry-readiness: Check the artifacts the MCP registry listing names<br>rpm-install-smoke: RPM install smoke (${{ matrix.image }})<br>test: Verify tests pass<br>trusted-rpm-source<br>trusted-source<br>version-check: Verify tag matches pyproject.toml |
 | .github/workflows/quorum-rerun.yml | rerun |
 | .github/workflows/quorum.yml | quorum: quorum |
 | .github/workflows/reconcile-release.yml | environment-waits: Report environment waits over 24 hours<br>reconcile: Compare pyproject.toml vs published channels |
@@ -241,10 +241,10 @@ after workflow changes merge and opens a squash auto-merge PR when the committed
 | .github/workflows/pr-publish.yml | autosync: {"contents": "read", "pull-requests": "read"}<br>comment: {"pull-requests": "write"}<br>prepare: {"actions": "read", "contents": "read", "pull-requests": "read"}<br>verify-autosync: {"contents": "read"} | BERNSTEIN_AUTOSYNC_TOKEN |
 | .github/workflows/pr-queue-hygiene.yml | workflow: {"contents": "read"}<br>hygiene: {"contents": "read", "issues": "write", "pull-requests": "write"} | GITHUB_TOKEN |
 | .github/workflows/project-pulse.yml | pulse: {"contents": "write", "issues": "write", "pull-requests": "read"} | - |
-| .github/workflows/publish-docker.yml | publish: {"attestations": "write", "contents": "read", "id-token": "write", "packages": "write"}<br>trusted-source: {"contents": "read"} | GITHUB_TOKEN |
+| .github/workflows/publish-docker.yml | publish: {"attestations": "write", "contents": "read", "id-token": "write", "packages": "write"}<br>request-registry-listing: {"actions": "write"}<br>trusted-source: {"contents": "read"} | GITHUB_TOKEN |
 | .github/workflows/publish-extension.yml | workflow: {"contents": "read"}<br>publish: {"contents": "read"}<br>trusted-source: {"contents": "read"} | OPEN_VSX_TOKEN, VS_MARKETPLACE_TOKEN |
 | .github/workflows/publish-homebrew.yml | workflow: {"contents": "read"}<br>trusted-source: {"contents": "read"}<br>update-formula: {"contents": "read"} | HOMEBREW_TAP_TOKEN |
-| .github/workflows/publish.yml | build: {"contents": "read"}<br>dispatch-homebrew: {"actions": "write"}<br>github-release: {"actions": "write", "attestations": "write", "contents": "write", "id-token": "write"}<br>protocol-gate: {"contents": "read"}<br>publish: {"attestations": "write", "contents": "read", "id-token": "write"}<br>publish-copr: {"contents": "read"}<br>publish-mcp-registry: {"contents": "read", "id-token": "write"}<br>publish-npm: {"contents": "read", "id-token": "write"}<br>rpm-install-smoke: {"contents": "read"}<br>test: {"contents": "read"}<br>trusted-rpm-source: {"contents": "read"}<br>trusted-source: {"contents": "read"}<br>version-check: {"contents": "read"} | COPR_CONFIG, GITHUB_TOKEN |
+| .github/workflows/publish.yml | build: {"contents": "read"}<br>dispatch-homebrew: {"actions": "write"}<br>github-release: {"actions": "write", "attestations": "write", "contents": "write", "id-token": "write"}<br>protocol-gate: {"contents": "read"}<br>publish: {"attestations": "write", "contents": "read", "id-token": "write"}<br>publish-copr: {"contents": "read"}<br>publish-mcp-registry: {"contents": "read", "id-token": "write"}<br>publish-npm: {"contents": "read", "id-token": "write"}<br>registry-readiness: {"contents": "read"}<br>rpm-install-smoke: {"contents": "read"}<br>test: {"contents": "read"}<br>trusted-rpm-source: {"contents": "read"}<br>trusted-source: {"contents": "read"}<br>version-check: {"contents": "read"} | COPR_CONFIG, GITHUB_TOKEN |
 | .github/workflows/quorum-rerun.yml | workflow: {"contents": "read"}<br>rerun: {"actions": "write", "contents": "read", "pull-requests": "write"} | GITHUB_TOKEN |
 | .github/workflows/quorum.yml | workflow: {"contents": "read"}<br>quorum: {"contents": "read", "pull-requests": "read"} | GITHUB_TOKEN |
 | .github/workflows/reconcile-release.yml | environment-waits: {"actions": "read", "contents": "read", "deployments": "read", "issues": "write"}<br>reconcile: {"contents": "read", "issues": "write"} | - |

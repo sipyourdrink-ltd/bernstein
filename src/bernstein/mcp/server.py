@@ -93,6 +93,7 @@ from bernstein.core.protocols.mcp.tool_tiers import (
     resolve_active_tier,
     tool_in_tier,
 )
+from bernstein.core.run_auth_token import auth_token_from_env
 from bernstein.mcp.approval_gate import (
     completion_refusal_payload,
     is_approvable,
@@ -151,20 +152,16 @@ _HTTP_TIMEOUT = 5.0
 # that reads either field paces itself the same way.
 _POLL_AFTER_MS = 5000
 
-# Env var holding the bearer token the task server expects when auth is
-# enabled. When unset, MCP tools fall back to sending no Authorization
-# header so the default unauth task-server mode keeps working.
-_AUTH_TOKEN_ENV = "BERNSTEIN_AUTH_TOKEN"
-
 logger = logging.getLogger(__name__)
 
 
 def _auth_headers() -> dict[str, str]:
     """Return the Authorization header for task-server requests, if configured.
 
-    Reads ``BERNSTEIN_AUTH_TOKEN`` from the environment at call time so
-    operators can rotate the token without restarting the MCP server.
-    When the var is missing or empty, returns an empty dict so callers
+    Reads the environment at call time so operators can rotate the token
+    without restarting the MCP server: ``BERNSTEIN_AGENT_TOKEN`` in an agent's
+    session, ``BERNSTEIN_AUTH_TOKEN`` otherwise.
+    When both are missing or empty, returns an empty dict so callers
     continue to work against an unauthenticated task server (the default
     local-dev mode).
 
@@ -172,7 +169,7 @@ def _auth_headers() -> dict[str, str]:
         ``{"Authorization": "Bearer <token>"}`` when the token is set,
         otherwise an empty dict.
     """
-    tok = os.environ.get(_AUTH_TOKEN_ENV, "")
+    tok = auth_token_from_env()
     return {"Authorization": f"Bearer {tok}"} if tok else {}
 
 

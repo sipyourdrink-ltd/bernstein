@@ -79,6 +79,18 @@ console = make_console()
 # ---------------------------------------------------------------------------
 
 
+class AdapterChoice(click.Choice[str]):
+    """``click.Choice`` over adapter names whose error also asks about the closest one."""
+
+    def get_invalid_choice_message(self, value: object, ctx: click.Context | None) -> str:
+        """Append the closest adapter name that this option accepts to Click's message."""
+        from bernstein.adapters.registry import closest_adapter_name
+
+        message = super().get_invalid_choice_message(value, ctx)
+        closest = closest_adapter_name(str(value), self.choices)
+        return f"{message} Did you mean {closest!r}?" if closest else message
+
+
 def adapter_cli_choice() -> click.Choice[str]:
     """Build the ``--cli`` option type from the live adapter registry.
 
@@ -95,7 +107,7 @@ def adapter_cli_choice() -> click.Choice[str]:
     """
     from bernstein.adapters.registry import selectable_adapter_names
 
-    return click.Choice(sorted({*selectable_adapter_names(), "auto"}), case_sensitive=False)
+    return AdapterChoice(sorted({*selectable_adapter_names(), "auto"}), case_sensitive=False)
 
 
 def print_banner() -> None:

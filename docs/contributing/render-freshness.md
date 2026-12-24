@@ -126,7 +126,9 @@ is exactly the rot the gate exists to prevent, so the exemption is closed.
 
 All published web UI renders use the same 1440 by 900 viewport at device
 scale 1 in light mode. Capture runs use temporary demo projects and an
-isolated Bernstein server environment.
+isolated Bernstein server environment. Text is drawn without subpixel (LCD)
+antialiasing and each image is reduced to 256 colours by maximum coverage, so
+small status colours survive the reduction.
 
 When the bundle moves and the renders do not, the check fails and names the
 renders to re-capture. **What this proves:** nobody shipped a UI change while

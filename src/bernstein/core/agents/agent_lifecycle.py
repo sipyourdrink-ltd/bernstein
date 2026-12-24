@@ -620,6 +620,7 @@ def _handle_dead_agent(orch: Any, session: AgentSession, tasks_snapshot: dict[st
         abort_detail=abort_detail,
         finish_reason=session.finish_reason or "agent_exit",
     )
+    orch._spawner.revoke_agent_token(session.id)
     _capture_agent_crash(session, abort_reason, abort_detail)
     _propagate_abort_to_children(orch, session.id)
     if session.role and _is_adapter_failure_exit(session, abort_reason):

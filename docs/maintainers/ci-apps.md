@@ -143,7 +143,7 @@ current repo, so cloning and pushing to `chernistry/homebrew-tap` needs a PAT.
 |---|--------|-------|
 | 1 | Generate a PAT with write access to `chernistry/homebrew-tap` only (fine-grained: **Contents: Read & write**). 90-day expiry. | <https://github.com/settings/personal-access-tokens/new> |
 | 2 | Add the PAT as secret `HOMEBREW_TAP_TOKEN` on the `release-channels` environment. | <https://github.com/sipyourdrink-ltd/bernstein/settings/environments> |
-| 3 | Re-dispatch `publish-homebrew.yml` for the current release. | <https://github.com/sipyourdrink-ltd/bernstein/actions/workflows/publish-homebrew.yml> |
+| 3 | Re-dispatch `publish-homebrew.yml` for the current release and approve its `release-channels` deployment. | <https://github.com/sipyourdrink-ltd/bernstein/actions/workflows/publish-homebrew.yml> |
 | 4 | Verify the tap commit landed. | <https://github.com/chernistry/homebrew-tap/commits/main> |
 
 ### Commands

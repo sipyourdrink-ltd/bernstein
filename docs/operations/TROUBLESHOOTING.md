@@ -318,6 +318,14 @@ Claude Code but are never staged or committed. If you still see this on an
 older Bernstein version, manually run `git rm --cached .claude/skills/bernstein-*.md`
 and add the paths to `.git/info/exclude` to unblock merges.
 
+### 9a. A finished task is not merged and the run waits
+
+**Symptom:** The task is `done`, but its work is not merged and no new agents start. The log says `Approval gate: task <id> pending review`.
+
+**Cause:** The task changes a [protected file](security-and-identity.md#protected-files), such as a CI workflow or `.bernstein/rules.yaml`. Such work waits for you in every approval mode.
+
+**Resolution:** Run `bernstein pending` to see the files and the commit. Read the change with `git diff HEAD...<commit>`, then run `bernstein approve <id>` or `bernstein reject <id>`. After an hour without an answer (or `timeout_hours` of an approval workflow) the run goes on without this work.
+
 ---
 
 ## 10. Config File Errors (bernstein.yaml)

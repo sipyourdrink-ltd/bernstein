@@ -86,6 +86,7 @@ class _Spawner:
         self.paths: dict[str, Path] = {}
         self.reap_calls: list[dict[str, bool]] = []
         self.kill = MagicMock()
+        self.revoke_agent_token = MagicMock()
 
     def get_worktree_path(self, sid: str) -> Path | None:
         path = self.paths.get(sid)
