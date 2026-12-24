@@ -293,9 +293,16 @@ A worktree with uncommitted changes, including changes hidden by `skip-worktree`
 `assume-unchanged`, is saved to `.sdd/runtime/salvage/` before removal, and to a
 `salvage/<session>` branch when it was on an agent branch. It stays when that copy is
 not complete, when git cannot tell what changed, or when it contains a separate
-repository, also in an ignored directory. It also stays when a submodule in it has
-changes or commits that are on no remote, when it is on a detached HEAD with commits
-that are on no branch, and while a merge or rebase in it holds an autostash.
+repository or a submodule with changes or commits that are on no remote, also in an
+ignored directory. A clean clone of a dependency goes with the worktree. A bare
+repository in an ignored directory is not recognized and goes too. The worktree also
+stays when it is on a detached HEAD with commits that are on no branch, and while a
+merge or rebase in it holds an autostash.
+
+Right before the removal Bernstein looks once more, and also saves what somebody saved
+in the worktree in the meantime. When its files keep changing, the worktree stays. A
+file saved while the directory is already being deleted can be lost, as with
+`git worktree remove`.
 
 In the saved directory, `diff.patch` and `staged.patch` are for `git apply`. A patch can
 have other line endings than the file had, so `modified.json` and `untracked.json` keep
@@ -306,14 +313,17 @@ hold. File modes and timestamps of changed files are not kept.
 `bernstein stop` commits the work of agents that were still running, and the cleanup of
 a finished session commits what its agent left. Both write the same copy first, because
 a commit drops what was staged in another version. Without a complete copy they do not
-commit.
+commit. They also do not commit while the changes include a separate repository, or a
+submodule at a commit that is on no remote. For an accepted task, its progress log then
+says what is not merged.
 
 `bernstein stop` also removes worktrees under `.claude/worktrees`, but only those on an
 `agent/*` branch. It moves taken tickets back to `.sdd/backlog/open/`. When another
 version of a ticket is there, the taken one stays in `claimed/`, and the log names it.
 
 While a merge, rebase, cherry-pick or revert is in progress in the main checkout,
-Bernstein does not merge there. The work stays on the branch of the agent.
+Bernstein does not merge there. The work stays on the branch of the agent. Once a
+cleanup has removed that branch, it is under `refs/graveyard/<session>-<time>`.
 
 Background cleanup and `bernstein worktrees gc` leave a worktree alone while another
 live process holds its lock, and while the lock or the PID record cannot be read. The

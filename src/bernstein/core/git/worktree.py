@@ -28,15 +28,15 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from bernstein.core.git.git_basic import run_git, tracked_files
+from bernstein.core.git.git_basic import run_git, run_git_z, tracked_files
 from bernstein.core.git.git_ops import branch_delete, worktree_add, worktree_list, worktree_remove
 from bernstein.core.git.git_pr import _MERGE_DENY_EXACT, _MERGE_DENY_PREFIXES
 from bernstein.core.git.own_files import record_own_file
 from bernstein.core.git.salvage import (
     LOCAL_EXCLUDES_FILENAME,
     SalvageResult,
-    prepare_removal,
     push_salvage_branch,
+    remove_worktree,
     worktree_directories,
 )
 from bernstein.core.git.worktree_isolation import validate_worktree_isolation
@@ -46,8 +46,6 @@ from bernstein.core.platform_compat import IS_WINDOWS, process_alive, robust_rmt
 if TYPE_CHECKING:
     import threading
     from collections.abc import Iterator, Sequence
-
-    from bernstein.core.git.git_basic import GitResult
 
 logger = logging.getLogger(__name__)
 
@@ -866,6 +864,18 @@ def _graveyard_timestamp(now: float | None = None) -> str:
     return _dt.datetime.fromtimestamp(now if now is not None else time.time(), tz=_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
+def _graveyard_ref_at(repo_root: Path, session_id: str, sha: str) -> str | None:
+    """Return the newest graveyard ref of the session that points at *sha*, if any."""
+    refs, _ = run_git_z(
+        ["for-each-ref", f"--points-at={sha}", "--format=%(refname)", _GRAVEYARD_REF_PREFIX],
+        repo_root,
+        timeout=_GRAVEYARD_GIT_TIMEOUT_S,
+    )
+    # A session name can begin with that of another one, so the rest has to be a time.
+    ours = _re.compile(_re.escape(f"{_GRAVEYARD_REF_PREFIX}{session_id}-") + r"\d{8}T\d{6}Z")
+    return max((name for name in (refs[0].splitlines() if refs else ()) if ours.fullmatch(name)), default=None)
+
+
 def preserve_branch_to_graveyard(
     repo_root: Path,
     session_id: str,
@@ -892,6 +902,9 @@ def preserve_branch_to_graveyard(
     (stale) worktree; the graveyard ref already preserves the commits
     so deletion is safe at the later step.
 
+    A worktree that has to stay comes by here on every start. When the
+    graveyard already has the same commit of the session, nothing is added.
+
     On any failure the function logs a warning and returns ``None`` - the
     caller must not treat graveyard preservation as a hard prerequisite.
 
@@ -912,8 +925,13 @@ def preserve_branch_to_graveyard(
         logger.debug("Graveyard skip: branch %s does not resolve", source_branch)
         return None
 
-    ts = _graveyard_timestamp(now)
-    ref_name = f"{_GRAVEYARD_REF_PREFIX}{session_id}-{ts}"
+    known = _graveyard_ref_at(repo_root, session_id, sha)
+    ref_name = known or f"{_GRAVEYARD_REF_PREFIX}{session_id}-{_graveyard_timestamp(now)}"
+    bundle_dir = repo_root / _GRAVEYARD_DIR_REL
+    bundle_path: Path | None = bundle_dir / f"{ref_name.removeprefix(_GRAVEYARD_REF_PREFIX)}.bundle"
+    if known is not None and bundle_path.is_file():
+        logger.debug("Graveyard skip: %s has %s already", known, sha[:12])
+        return bundle_path
 
     # 1. Create the graveyard ref.
     try:
@@ -939,9 +957,7 @@ def preserve_branch_to_graveyard(
         return None
 
     # 2. Export a bundle so commits survive ``git gc``.
-    bundle_dir = repo_root / _GRAVEYARD_DIR_REL
     bundle_dir.mkdir(parents=True, exist_ok=True)
-    bundle_path: Path | None = bundle_dir / f"{session_id}-{ts}.bundle"
     try:
         bundle = subprocess.run(
             ["git", "bundle", "create", str(bundle_path), ref_name],
@@ -1396,40 +1412,22 @@ class WorktreeManager:
         worktree_path = self._base_dir / session_id
         branch_name = f"agent/{session_id}"
 
-        # 0. Keep the runner logs and salvage uncommitted work BEFORE anything
-        #    destructive happens. The logs are copied here, not only by the
-        #    callers, so that no path to cleanup can forget them.
+        # 1. Keep the runner logs, salvage uncommitted work and remove the
+        #    worktree. The logs are copied here, not only by the callers, so that
+        #    no path to cleanup can forget them.
         if self._salvage_on_cleanup and os.path.lexists(worktree_path):
-            self._last_salvage = prepare_removal(self.repo_root, worktree_path, session_id)
-            if self._last_salvage is None:
-                return
 
-        # 1. Remove the worktree. Once the work is committed, git can check
-        #    again and refuse when something was saved there since.
-        try:
-            result: GitResult | None = None
-            if self._last_salvage is not None and not self._last_salvage.leaves_changes:
-                result = worktree_remove(self.repo_root, worktree_path, force=False)
-                if not result.ok and os.path.lexists(worktree_path):
-                    self._push_salvaged(session_id)
-                    self._last_salvage = prepare_removal(self.repo_root, worktree_path, session_id)
-                    if self._last_salvage is None:
-                        return
-                    result = None
-            if result is None:
-                result = worktree_remove(self.repo_root, worktree_path)
-            if "not a working tree" in result.stderr:
-                # An orphan that git does not list. Step 0 has moved out what it held.
-                if self._salvage_on_cleanup and worktree_path.is_dir():
-                    robust_rmtree(worktree_path)
-            elif not result.ok:
-                logger.warning(
-                    "git worktree remove failed for %s: %s",
-                    session_id,
-                    result.stderr.strip(),
-                )
-        except Exception as exc:
-            logger.warning("Failed to remove worktree for %s: %s", session_id, exc)
+            def _delete() -> bool:
+                self._force_remove(session_id, worktree_path)
+                return True  # What is left on failure is handled below.
+
+            outcome = remove_worktree(self.repo_root, worktree_path, session_id, _delete)
+            self._last_salvage = outcome.saved
+            if not outcome.removed:
+                self._push_salvaged(session_id)
+                return
+        else:
+            self._force_remove(session_id, worktree_path)
 
         # 1b. Windows: git can leave the directory behind when a file inside
         # it is still locked (antivirus, indexers, a slow-to-exit child
@@ -1504,6 +1502,19 @@ class WorktreeManager:
         remove_worktree_lock(self.repo_root, session_id)
 
         logger.info("Cleaned up worktree for session %s", session_id)
+
+    def _force_remove(self, session_id: str, worktree_path: Path) -> None:
+        """Remove the worktree with everything in it. Logs a failure and does not raise."""
+        try:
+            result = worktree_remove(self.repo_root, worktree_path)
+            if "not a working tree" in result.stderr:
+                # An orphan that git does not list. Its content has been moved out.
+                if self._salvage_on_cleanup and worktree_path.is_dir():
+                    robust_rmtree(worktree_path)
+            elif not result.ok:
+                logger.warning("git worktree remove failed for %s: %s", session_id, result.stderr.strip())
+        except Exception as exc:
+            logger.warning("Failed to remove worktree for %s: %s", session_id, exc)
 
     def _push_salvaged(self, session_id: str) -> None:
         """Push the salvage branch of the last cleanup step, when there is one and pushing is on."""

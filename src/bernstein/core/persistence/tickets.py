@@ -47,6 +47,8 @@ def move_ticket(ticket: Path, directory: Path, *, rename: bool = False) -> bool:
             if not os.path.lexists(target):
                 ticket.rename(target)
                 return True
+            if target.exists() and target.samefile(ticket):
+                return True  # One of the directories is a link to the other.
             if target.is_file() and filecmp.cmp(ticket, target, shallow=False):
                 ticket.unlink()
                 return True

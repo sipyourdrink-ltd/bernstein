@@ -5673,7 +5673,15 @@ class Orchestrator:
             if (claimed_dir / backlog_file.name).exists():
                 continue
 
-            content = backlog_file.read_text(encoding="utf-8")
+            try:
+                content = backlog_file.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                logger.warning("ingest_backlog: %s is not UTF-8 - skipping", backlog_file.name)
+                self._claim_backlog_file(backlog_file, open_dir, claimed_dir)
+                continue
+            except OSError as exc:
+                logger.warning("ingest_backlog: could not read %s - %s", backlog_file.name, exc)
+                continue
             try:
                 parsed_task = parse_backlog_text(backlog_file.name, content)
             except BacklogParseError as exc:

@@ -33,9 +33,10 @@ from pathlib import Path
 
 from bernstein.core.git.salvage import (
     files_hidden_by_us,
+    held_only_here,
     hidden_edits,
-    prepare_removal,
     registered_worktrees,
+    remove_worktree,
     worktree_directories,
 )
 from bernstein.core.git.worktree import session_in_use
@@ -601,10 +602,13 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
 
     The probe runs git *inside the worktree itself* so the guarantee is
     evaluated per-task git worktree, independently of every other worktree.
-    Two cheap, local, read-only git calls are made:
+    It only reads, and asks nothing over the network:
 
-    1. ``git status --porcelain`` - any tracked or untracked change.
-    2. ``git merge-base --is-ancestor HEAD <integration_branch>`` (with an
+    1. ``git status --porcelain`` - any tracked or untracked change, and the
+       changes that ``git status`` does not show.
+    2. Work inside the directory that is not part of this repository, such as a
+       separate repository with commits of its own.
+    3. ``git merge-base --is-ancestor HEAD <integration_branch>`` (with an
        upstream-ahead fallback) - commits that exist only on this branch.
 
     A worktree whose directory is not its own git top level (git's upward
@@ -621,9 +625,9 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
             merged. Defaults to :data:`DEFAULT_INTEGRATION_BRANCH`.
 
     Returns:
-        ``True`` when the worktree holds uncommitted changes or unmerged
-        commits (or could not be probed safely); ``False`` only when both
-        probes proved the worktree clean and fully integrated.
+        ``True`` when the worktree holds uncommitted changes, unmerged commits
+        or work of another repository (or could not be probed safely);
+        ``False`` only when it is proved clean and fully integrated.
     """
     if not _is_own_worktree_root(path) or path.resolve() not in (registered_worktrees(repo_root) or set()):
         # Cannot trust git output here without leaking the enclosing repo's
@@ -636,6 +640,13 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
         return True
     if hidden_edits(path) != [] or files_hidden_by_us(path) != []:
         # Same rule for changes that ``git status`` does not show.
+        return True
+    try:
+        # The removal asks this too. Then nobody is promised a removal that is refused.
+        if held_only_here(path) is not None:
+            return True
+    except OSError as exc:
+        logger.debug("probe: could not look for other repositories in %s: %s", path, exc)
         return True
 
     unmerged = _git_has_unmerged_commits(path, integration_branch)
@@ -684,14 +695,19 @@ def reap_worktree(
     if session_in_use(repo_root, worktree.session_id):
         logger.warning("reap: keeping %s, a live process uses it", target)
         return False
-    if prepare_removal(repo_root, target, worktree.session_id) is None and not force_unsaved:
-        return False
-    try:
-        shutil.rmtree(target)
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        logger.warning("reap: failed to remove %s: %s", target, exc)
+
+    def _delete() -> bool:
+        try:
+            shutil.rmtree(target)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            logger.warning("reap: failed to remove %s: %s", target, exc)
+            return False
+        return True
+
+    removed = remove_worktree(repo_root, target, worktree.session_id, _delete).removed
+    if not removed and not (force_unsaved and _delete()):
         return False
 
     # Best-effort: tell git the worktree is gone.

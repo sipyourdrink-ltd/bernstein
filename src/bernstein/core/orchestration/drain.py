@@ -26,6 +26,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -39,8 +40,6 @@ from bernstein.core.runtime_state import read_supervisor_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
-
-    from bernstein.core.git.salvage import SalvageResult
 
 logger = logging.getLogger(__name__)
 
@@ -675,42 +674,34 @@ class DrainCoordinator:
             for entry in worktree_directories(wt_dir):
                 if wt_dir.parent.name == ".claude" and not _is_on_agent_branch(entry):
                     continue
-                saved = self._save_before_removal(entry)
-                if saved is None:
-                    self._left_in_place.append(entry.relative_to(self._workdir).as_posix())
-                    continue
-                if await self._try_remove_worktree(entry, saved):
+                if self._save_and_remove(entry):
                     count += 1
                     if wt_dir.parent.name == ".sdd":
                         remove_worktree_lock(self._workdir, entry.name)
         return count
 
-    def _save_before_removal(self, entry: Path) -> SalvageResult | None:
-        """Copy out what only *entry* holds; return ``None`` when it has to stay.
+    def _save_and_remove(self, entry: Path) -> bool:
+        """Copy out what only *entry* holds and remove it, unless it has to stay.
 
         The commit phase covers agents that were alive when the drain began. A
         worktree left by an agent that died earlier still has its runner log
         and uncommitted work inside. As with branches (#4677), work that
         cannot be saved is not deleted.
         """
-        from bernstein.core.git.salvage import prepare_removal
+        from bernstein.core.git.salvage import remove_worktree
 
         # A person can have switched a worktree to a branch of their own.
-        saved = prepare_removal(self._workdir, entry, entry.name, agent_branch_only=True)
-        if saved is not None and saved.branch is not None:
-            self._salvaged.append(saved.branch)
-        return saved
+        outcome = remove_worktree(
+            self._workdir, entry, entry.name, partial(self._force_remove, entry), agent_branch_only=True
+        )
+        if outcome.saved is not None and outcome.saved.branch is not None:
+            self._salvaged.append(outcome.saved.branch)
+        if not outcome.removed:
+            self._left_in_place.append(entry.relative_to(self._workdir).as_posix())
+        return outcome.removed
 
-    async def _try_remove_worktree(self, entry: Path, saved: SalvageResult) -> bool:
-        """Try to remove a single worktree with platform-aware retries."""
-        if not saved.leaves_changes:
-            # Git checks again, and refuses when something was saved there since.
-            result = _run_git(["worktree", "remove", str(entry)], cwd=self._workdir)
-            if result.returncode == 0:
-                return True
-            if self._save_before_removal(entry) is None:
-                self._left_in_place.append(entry.relative_to(self._workdir).as_posix())
-                return False
+    def _force_remove(self, entry: Path) -> bool:
+        """Remove a single worktree with everything in it, with platform-aware retries."""
         max_git_attempts = 3 if sys.platform == "win32" else 1
         for attempt in range(max_git_attempts):
             result = _run_git(
@@ -720,7 +711,7 @@ class DrainCoordinator:
             if result.returncode == 0:
                 return True
             if attempt < max_git_attempts - 1:
-                await asyncio.sleep(1.0)
+                time.sleep(1.0)
         # Fallback: rm -rf with Windows file-lock handling
         return _rmtree_windows_safe(entry)
 
@@ -952,7 +943,8 @@ class DrainCoordinator:
                 continue
 
             try:
-                content = ticket_path.read_text(encoding="utf-8")
+                # Only a session name is looked for, so the encoding does not matter.
+                content = ticket_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
 

@@ -627,7 +627,10 @@ def _commit_only(workdir: Path, names: list[str], message: str) -> GitResult:
     commit gets an index of its own: HEAD with our entries. Hooks see that one,
     and may change it.
     """
-    staged, stderr = run_git_z(["--literal-pathspecs", "ls-files", "--stage", "-z", "--", *names], workdir)
+    # ``update-index`` reads names from the top of the repository, wherever it runs.
+    staged, stderr = run_git_z(
+        ["--literal-pathspecs", "ls-files", "--full-name", "--stage", "-z", "--", *names], workdir
+    )
     if staged is None:
         return GitResult(returncode=1, stdout="", stderr=stderr)
     with tempfile.TemporaryDirectory(prefix="bernstein-index-") as tmp:

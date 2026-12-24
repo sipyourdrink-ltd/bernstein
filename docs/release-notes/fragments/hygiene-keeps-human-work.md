@@ -21,9 +21,15 @@ shutdown and `worktrees gc` had similar gaps.
   versions that were only staged, both sides of unresolved merge conflicts and the
   exact bytes of changed files. A drain and the cleanup of a finished session write
   this copy before they commit.
-- A worktree also stays when a merge or rebase in it holds an autostash, when a
-  separate repository is in an ignored directory, or when something was saved in it
-  while it was being removed.
+- A worktree also stays when a merge or rebase in it holds an autostash, or when a
+  separate repository in it, also in an ignored directory, has changes or commits that
+  are on no remote. A clean clone that a build tool made goes with the worktree.
+- Bernstein looks at a worktree once more right before it deletes it. What you saved
+  there while the copy was made or a commit hook ran is saved as well, or the worktree
+  stays. A save during the deletion itself can still be lost.
+- A worktree that stays adds its history to the graveyard once, not at every start.
+- When some of the work of an accepted task cannot be committed, the task is not recorded
+  as merged, and its progress log says what is missing.
 - New files that only Bernstein hides from git, such as `.env` or `auth/login.py`, are
   saved with the rest. Files that Bernstein put there are not.
 - Bernstein no longer aborts a merge, rebase, cherry-pick or revert that you have in
@@ -44,7 +50,8 @@ shutdown and `worktrees gc` had similar gaps.
 - Files under `.sdd/runtime` that the repository tracks are not removed, also on a
   hard stop and by the retention of old logs. This holds when the name on disk differs
   in case, or when a directory in the path is a link.
-- A file or directory that cannot be read no longer stops the cleanup. It stays.
+- A file or directory that cannot be read no longer stops the cleanup. It stays. A ticket
+  that is not UTF-8 no longer stops the shutdown or the intake of other tickets.
 - A process that Bernstein may not signal counts as running.
 - `bernstein cleanup` counts only the worktrees it removed and names the others.
 

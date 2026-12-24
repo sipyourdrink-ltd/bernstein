@@ -19,8 +19,8 @@ import subprocess
 from typing import TYPE_CHECKING
 
 from bernstein.core.git.salvage import (
-    prepare_removal,
     preserve_runner_logs,
+    remove_worktree,
     worktree_directories,
 )
 
@@ -145,15 +145,18 @@ def cleanup_worktree(
     else:
         # No manager available -- try manual removal of the directory
         worktree_path = worktree_paths.get(session_id)
-        if (
-            worktree_path is not None
-            and os.path.lexists(worktree_path)
-            and prepare_removal(worktree_root, worktree_path, session_id) is not None
-        ):
-            try:
-                shutil.rmtree(worktree_path)
-            except OSError as exc:
-                logger.warning("Manual worktree removal failed for %s: %s", session_id, exc)
+        if worktree_path is not None and os.path.lexists(worktree_path):
+            path = worktree_path
+
+            def _delete() -> bool:
+                try:
+                    shutil.rmtree(path)
+                except OSError as exc:
+                    logger.warning("Manual worktree removal failed for %s: %s", session_id, exc)
+                    return False
+                return True
+
+            remove_worktree(worktree_root, path, session_id, _delete)
     worktree_paths.pop(session_id, None)
     worktree_roots.pop(session_id, None)
     logger.info("Cleaned up worktree for dead agent %s", session_id)

@@ -20,6 +20,7 @@ import subprocess
 import time
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,8 +31,9 @@ from bernstein.core import heartbeat as heartbeat_protocol  # type: ignore[attr-
 from bernstein.core.cost import price_model_usage
 from bernstein.core.git.salvage import (
     SALVAGE_EXCLUDE_PATHSPECS,
-    main_checkout,
+    left_out_of_the_branch,
     preserve_runner_logs,
+    project_of,
     save_before_commit,
 )
 from bernstein.core.lifecycle import transition_agent
@@ -320,6 +322,7 @@ def _save_partial_work(
     *,
     recorder: Any = None,
     reason: str = "dead_agent",
+    report: Callable[[str], None] | None = None,
 ) -> bool:
     """Commit and merge an accepted attempt's work before worktree destruction.
 
@@ -339,12 +342,16 @@ def _save_partial_work(
     Args:
         recorder: Run journal recorder. When given, a successful salvage
             merge is recorded as ``task_merged`` for every task on the
-            session (#5271); ``None`` records nothing.
+            session (#5271); ``None`` records nothing. When some of the work
+            could not be committed, the merge does not have it and is not
+            recorded.
         reason: Why the merge is a recovery merge, written on the journal
             row. Every production caller passes its own -- ``dead_agent``,
             ``orphan_no_signals``, ``completed``, or the idle reason that
             recycled the agent. The default only serves callers with no
             recorder, where nothing reads it.
+        report: Gets a sentence for the progress log of the tasks when some of
+            the work could not be committed.
 
     Returns:
         True if a WIP commit was created, False otherwise.
@@ -356,9 +363,11 @@ def _save_partial_work(
     wt = str(worktree_path)
     committed = False
     salvaged_commit = ""
+    problem = "git did not commit it"
+    left: list[str] | None = None
     try:
-        main = main_checkout(Path(wt))
-        saved = save_before_commit(main, Path(wt), session.id) if main is not None else None
+        project = project_of(Path(wt))
+        saved = save_before_commit(project, Path(wt), session.id) if project is not None else None
         if saved is not None and saved.salvaged:
             subprocess.run(
                 ["git", "add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS],
@@ -386,6 +395,7 @@ def _save_partial_work(
             )
             if rev_r.returncode == 0:
                 salvaged_commit = rev_r.stdout.strip()
+        left = left_out_of_the_branch(Path(wt), session.id)
     except Exception:
         logger.exception(
             "Partial-work WIP commit failed during reap (session_id=%s role=%s worktree=%s) - reap continues",
@@ -412,8 +422,16 @@ def _save_partial_work(
     if committed:
         logger.info("Saved partial work for agent %s", session.id)
 
+    if left != []:
+        what = ", ".join(left[:5]) + (f" and {len(left) - 5} more" if len(left) > 5 else "") if left else "unknown"
+        logger.warning(
+            "The merge of %s does not have all of its work. Left in %s: %s (%s)", session.id, wt, what, problem
+        )
+        if report is not None:
+            report(f"not merged, left in {wt} or saved under .sdd/runtime/salvage/{session.id}-*: {what} ({problem})")
+
     # If merge succeeded and we have a recorder, record task_merged for all associated tasks
-    if merge_result is not None and getattr(merge_result, "success", False):
+    if left == [] and merge_result is not None and getattr(merge_result, "success", False):
         from bernstein.core.replay.review_board import record_task_merged
 
         merge_commit = getattr(merge_result, "merge_commit", "")
@@ -519,6 +537,15 @@ def _salvage_ref(repo_root: Path, session_id: str) -> tuple[str, str] | None:
     return None
 
 
+def _post_progress(orch: Any, session: AgentSession, message: str) -> None:
+    """Write *message* into the progress log of each task of *session*. Never raises."""
+    for task_id in session.task_ids:
+        try:
+            orch._client.post(f"{orch._config.server_url}/tasks/{task_id}/progress", json={"message": message})
+        except Exception as exc:
+            logger.warning("Progress entry for task %s failed: %s", task_id, exc)
+
+
 def _record_salvage(orch: Any, session: AgentSession, repo_root: Path, *, reason: str) -> None:
     """Record where a dying agent's unmerged work was kept (#6539).
 
@@ -544,13 +571,7 @@ def _record_salvage(orch: Any, session: AgentSession, repo_root: Path, *, reason
             )
         except Exception as exc:
             logger.warning("Journal row for the salvage of task %s failed: %s", task_id, exc)
-        try:
-            orch._client.post(
-                f"{orch._config.server_url}/tasks/{task_id}/progress",
-                json={"message": f"unmerged work kept on {ref} at {sha}"},
-            )
-        except Exception as exc:
-            logger.warning("Progress entry for the salvage of task %s failed: %s", task_id, exc)
+    _post_progress(orch, session, f"unmerged work kept on {ref} at {sha}")
 
 
 def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> None:
@@ -576,7 +597,13 @@ def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> 
         has_worktree = False
     merged = has_worktree and _has_accepted_task(orch, session)
     if merged:
-        _save_partial_work(spawner, session, recorder=getattr(orch, "_recorder", None), reason=reason)
+        _save_partial_work(
+            spawner,
+            session,
+            recorder=getattr(orch, "_recorder", None),
+            reason=reason,
+            report=partial(_post_progress, orch, session),
+        )
     elif has_worktree:
         try:
             spawner.reap_completed_agent(session, skip_merge=True, defer_cleanup=True)
