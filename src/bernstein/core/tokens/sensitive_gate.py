@@ -350,6 +350,9 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
                 complete_pem_spans.append((start, end))
 
     headers = {match.span() for match in _PEM_UNTERMINATED_RULE.pattern.finditer(text)}
+    cut: set[tuple[int, int]] = set()  # the headers of keys without a footer of their own
+    alone: set[tuple[int, int]] = set()  # those with a label and neither a footer nor a key below them
+    labels: dict[int, str] = {}  # by the place of the header
     own: set[int] = set()  # where the headers are that have a key below them
     below: dict[int, int] = {}  # the place of the first key below each header, by that of the header
     # The rules above cover a header with a label up to the next footer, which can be
@@ -358,12 +361,15 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
     # without a footer it refuses the input.
     for key in private_keys(text):
         below[key.header[0]] = key.first_below
+        labels[key.header[0]] = key.label
         if key.found:
             own.add(key.header[0])
         if key.whole:
             complete_pem_spans.append(key.spans[0])
         elif key.found:
-            headers.add(key.header)
+            (headers if key.closed else cut).add(key.header)
+        elif not key.closed and key.header in headers:
+            alone.add(key.header)
     # A message in a key can name its footer, and then the rule above ends there. One hit
     # is reported for the whole key, so that an allowlist entry for it lets the key pass.
     # Where a block has a key of its own, a key that starts below another header in it has
@@ -378,9 +384,17 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
     findings = [hit for hit in findings if hit.rule_id != _PEM_RULE_ID or (hit.start, hit.end) in kept]
     shared = [(_PEM_RULE_ID, *span) for span in sorted(kept)]
 
-    # PEM headers not inside a complete block are unterminated -> refuse.
-    for start, end in sorted(headers):
-        if end > _end_around(outer, start):  # not inside a complete block
+    # PEM headers not inside a complete block are unterminated -> refuse. So is one with
+    # a cut-off key inside the block of another key: lines of it can stand below that block.
+    # A log can have lost what tells that they are a key, so a header without a footer and
+    # with another label than the block is no name of it in a message, but refuses as well.
+    same = {
+        label: _outermost([span for span in complete_pem_spans if labels.get(span[0]) == label])
+        for label in {labels[start] for start, _ in alone}
+    }
+    for start, end in sorted(headers | cut):
+        around = same[labels[start]] if (start, end) in alone else outer
+        if (start, end) in cut or end > _end_around(around, start):
             findings.append(
                 GateFinding(
                     rule_id=_PEM_UNTERMINATED_RULE.rule_id,
@@ -475,20 +489,28 @@ def _redact(text: str, findings: list[GateFinding]) -> str:
     return "".join(parts) + text[pos:]
 
 
-def _covered(finding: GateFinding, allowed: list[GateFinding]) -> bool:
-    """Return whether *finding* lies within an *allowed* hit, which then lets it pass too.
+def _reach(allowed: list[GateFinding]) -> dict[str, list[tuple[int, int]]]:
+    """Return the outermost spans of the *allowed* hits that let what lies within them pass, by kind of key.
 
     A private key covers nothing: a log can have put another secret between its lines.
-    Nor does the hit of one kind of provider key cover a key of the other kind. Which
-    kind it is does not depend on the rule that reports it.
+    """
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for hit in allowed:
+        if hit.delimitable and hit.key_rule != _PEM_RULE_ID:
+            spans.setdefault(hit.key_rule, []).append((hit.start, hit.end))
+    return {kind: _outermost(found) for kind, found in spans.items()}
+
+
+def _covered(finding: GateFinding, reach: dict[str, list[tuple[int, int]]]) -> bool:
+    """Return whether *finding* lies within an allowed hit, which then lets it pass too.
+
+    *reach* is that of ``_reach``. The hit of one kind of provider key does not cover a key
+    of the other kind. Which kind it is does not depend on the rule that reports it.
     """
     return finding.delimitable and any(
-        hit.delimitable
-        and hit.key_rule != _PEM_RULE_ID
-        and (not hit.key_rule or finding.key_rule in ("", hit.key_rule))
-        and hit.start <= finding.start
-        and finding.end <= hit.end
-        for hit in allowed
+        finding.end <= _end_around(spans, finding.start)
+        for kind, spans in reach.items()
+        if not kind or finding.key_rule in ("", kind)
     )
 
 
@@ -518,7 +540,8 @@ def scan_for_sensitive_content(text: str, *, config: GateConfig | None = None) -
     allowed: list[GateFinding] = []
     for finding in _one_per_span(_collect_raw_findings(text, config)):
         (allowed if _is_suppressed(finding, config.allow) else hits).append(finding)
-    active = _dedupe_overlaps([hit for hit in hits if not _covered(hit, allowed)])
+    reach = _reach(allowed)
+    active = _dedupe_overlaps([hit for hit in hits if not _covered(hit, reach)])
     suppressed = _dedupe_overlaps(allowed)
 
     if not active:

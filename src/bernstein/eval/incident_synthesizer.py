@@ -736,11 +736,9 @@ def _redact(text: str) -> str | None:
     the case, because lines of it can be left that nothing tells from other text.
     """
     keys = [key for key in private_keys(text) if key.found]
-    whole = [key.spans[0] for key in keys if key.whole]
-    shown = [span for key in keys if not key.whole for span in key.spans]
-    if any(not any(left <= start and end <= right for left, right in whole) for start, end in shown):
+    if not all(key.whole for key in keys):
         return None
-    text = _scrub_path_prefix(replaced(text, whole, "***"))
+    text = _scrub_path_prefix(replaced(text, [key.spans[0] for key in keys], "***"))
     findings = scan_text(text)
     redacted = text
     if findings:

@@ -82,7 +82,10 @@ gate scans compaction input **before** the summary stage.
   header, a footer does not delimit less than
   [enough of a key](../security/tool-output-redaction.md#what-it-looks-for),
   such as a placeholder that shows the first characters of one, and the input is
-  refused.
+  refused. So is a key without a footer of its own inside the block of another
+  key, as when two are printed at the same time: the rest of it can stand below
+  that block. For the same reason a header without a footer refuses inside a
+  block with another label.
 - **Hash only, never content.** Findings and audit events carry the
   SHA-256 of the offending span; the span text itself is never stored.
 - **Reactive-path refusals fail fast** with a typed reason instead of

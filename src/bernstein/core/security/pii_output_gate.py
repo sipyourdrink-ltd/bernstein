@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from typing import TYPE_CHECKING
@@ -88,6 +89,8 @@ BLOCKING_PII_RULES: frozenset[str] = frozenset({"ssn", "credit_card_number"})
 # Each rule: (label, compiled_pattern, severity, description)
 # Patterns are designed for low false-positive rates on code diffs.
 
+_PRIVATE_KEY_RULE = ("private_key", re.compile(PEM_HEADER), "high", "Private key (PEM format)")
+
 _SECRET_RULES: list[tuple[str, re.Pattern[str], str, str]] = [
     # --- Cloud provider keys ---
     (
@@ -130,12 +133,7 @@ _SECRET_RULES: list[tuple[str, re.Pattern[str], str, str]] = [
         "Stripe API key",
     ),
     # --- Generic secrets ---
-    (
-        "private_key",
-        re.compile(PEM_HEADER),
-        "high",
-        "Private key (PEM format)",
-    ),
+    _PRIVATE_KEY_RULE,
     (
         "generic_api_key",
         re.compile(r"""(?i)(?:api_?key|api_secret|(?:access|auth|secret)_token)\s*[=:]\s*["']([\w\-/.+=]{16,})["']"""),
@@ -441,6 +439,28 @@ def _scan_line(
         seen_matches.add(match_key)
 
 
+def _scan_lines(numbered: list[tuple[int, str]], allowlist_prefixes: list[str] | None) -> list[SecretFinding]:
+    """Scan lines, each with its number and its end, and return the findings in the order of the lines."""
+    findings: list[SecretFinding] = []
+    seen_matches: set[tuple[str, int, int, int]] = set()
+    text = "".join(ended for _, ended in numbered)
+    private = _private_key_mask(text)
+    starts: list[int] = []
+    start = 0
+    for line_num, ended in numbered:
+        line = ended.splitlines()[0]
+        _scan_line(line, line_num, private[start : start + len(line)], seen_matches, allowlist_prefixes, findings)
+        starts.append(start)
+        start += len(ended)
+    # The header of a private key can have a line end in place of a space.
+    rule_label, pattern, severity, description = _PRIVATE_KEY_RULE
+    for m in pattern.finditer(text):
+        if len(m[0].splitlines()) > 1:
+            line_num = numbered[bisect_right(starts, m.start()) - 1][0]
+            findings.append(SecretFinding(rule_label, severity, line_num, "***", description, block_merge=True))
+    return sorted(findings, key=lambda finding: finding.line_number)
+
+
 def scan_text(
     text: str,
     *,
@@ -462,17 +482,8 @@ def scan_text(
     if _matches_ignore_path(path, ignore_paths):
         return []
 
-    findings: list[SecretFinding] = []
-    seen_matches: set[tuple[str, int, int, int]] = set()
-
-    private = _private_key_mask(text)
-    start = 0
-    for line_num, (line, ended) in enumerate(zip(text.splitlines(), text.splitlines(keepends=True), strict=True), 1):
-        on_line = private[start : start + len(line)]
-        _scan_line(line, line_num, on_line, seen_matches, allowlist_prefixes, findings)
-        start += len(ended)
-
-    return findings
+    numbered = list(enumerate(text.splitlines(keepends=True), start=1))
+    return _scan_lines(numbered, allowlist_prefixes)
 
 
 def scan_diff(
@@ -492,22 +503,15 @@ def scan_diff(
     Returns:
         List of SecretFinding objects found in added lines.
     """
-    findings: list[SecretFinding] = []
-    seen_matches: set[tuple[str, int, int, int]] = set()
-    # Only scan added lines (skip diff headers, context, removals), without the leading "+"
+    # Only scan added lines (skip diff headers, context, removals), without the leading "+".
+    # Only a line feed ends a line of a diff: the text of one can have other line ends in it.
     added = [
-        (diff_line_num, raw_line[1:])
-        for diff_line_num, raw_line in enumerate(diff_text.splitlines(), start=1)
+        (diff_line_num, part)
+        for diff_line_num, raw_line in enumerate(diff_text.split("\n"), start=1)
         if raw_line.startswith("+") and not raw_line.startswith("+++")
+        for part in f"{raw_line[1:]}\n".splitlines(keepends=True)
     ]
-    private = _private_key_mask("\n".join(line for _, line in added))
-    start = 0
-    for diff_line_num, line in added:
-        on_line = private[start : start + len(line)]
-        _scan_line(line, diff_line_num, on_line, seen_matches, allowlist_prefixes, findings)
-        start += len(line) + 1
-
-    return findings
+    return _scan_lines(added, allowlist_prefixes)
 
 
 def format_findings(findings: list[SecretFinding]) -> str:

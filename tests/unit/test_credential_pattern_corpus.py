@@ -1695,35 +1695,62 @@ def test_text_directly_behind_a_key_stays(family: str, suffix: str) -> None:
     assert post_tool_enforcement.redact_tool_output(f"slot {key}{suffix} is free") == f"slot [REDACTED]{suffix} is free"
 
 
-@pytest.mark.parametrize(("before", "after"), [(20, 20), (58, 58), (58, 74), (74, 58), (74, 74)])
-def test_openai_project_key_is_removed_whole(before: int, after: int) -> None:
-    rng = random.Random(_SEED)
-    key = "sk-" + "proj-" + _rand(rng, _URL, before) + "T3Blb" + "kFJ" + _rand(rng, _URL, after)
+def _openai_key(size: int, rng: random.Random, after: int = 0) -> str:
+    """Return a key with *size* characters before the marker and as many, or *after*, behind it."""
+    return "sk-" + "proj-" + _rand(rng, _URL, size) + "T3Blb" + "kFJ" + _rand(rng, _URL, after or size)
+
+
+@pytest.mark.parametrize(("before", "after"), [(58, 74), (74, 58)])
+def test_an_openai_key_with_parts_of_two_lengths_is_removed_whole(before: int, after: int) -> None:
+    key = _openai_key(before, random.Random(_SEED), after)
+    assert post_tool_enforcement.redact_tool_output(f"use {key} for now") == "use [REDACTED] for now"
+
+
+@pytest.mark.parametrize("size", [20, 58, 74])
+def test_openai_project_key_is_removed_whole(size: int) -> None:
+    key = _openai_key(size, random.Random(_SEED))
     assert post_tool_enforcement.redact_tool_output(f"use {key} for now") == "use [REDACTED] for now"
     # Text such as ``_backup`` is in the alphabet of a key.
     assert post_tool_enforcement.redact_tool_output(f"dir {key}_backup: x") == "dir [REDACTED]_backup: x"
     assert _compaction(f"dir {key}_backup: x").text.endswith("]_backup: x")
 
 
-@pytest.mark.parametrize(
-    "name", ["_backup_of_production_db", "-OLD-KEY-OF-PROD-2026", "_v2_2026_12_24_eu", "_backup_of_prod_x"]
-)
-@pytest.mark.parametrize(("before", "after"), [(20, 20), (58, 58), (58, 74), (74, 58), (74, 74)])
-def test_a_long_name_directly_behind_an_openai_key_stays(before: int, after: int, name: str) -> None:
-    """16 characters of it could be the rest of a longer key, but a key does not look like a name."""
-    rng = random.Random(_SEED)
-    key = "sk-" + "proj-" + _rand(rng, _URL, before) + "T3Blb" + "kFJ" + _rand(rng, _URL, after)
+_NAMES = ("_backup_of_production_db", "-OLD-KEY-OF-PROD-2026", "_v2_2026_12_24_eu", "_example_of_a_test_key")
+
+
+@pytest.mark.parametrize("name", _NAMES)
+@pytest.mark.parametrize("size", [20, 74])
+def test_a_long_name_directly_behind_an_openai_key_stays(size: int, name: str) -> None:
+    key = _openai_key(size, random.Random(_SEED))
     assert post_tool_enforcement.redact_tool_output(f"dir {key}{name}: x") == f"dir [REDACTED]{name}: x"
     assert _compaction(f"dir {key}{name}: x").text.endswith(f"]{name}: x")
 
 
-def test_the_end_of_a_random_openai_key_does_not_look_like_a_name() -> None:
-    rng = random.Random(_SEED)
-    start = "sk-" + "proj-" + _rand(rng, _URL, 74) + "T3Blb" + "kFJ"
-    cut = sum(
-        credential_patterns.OPENAI_PROJECT_KEY.search(start + _rand(rng, _URL, 74)).end() < 164 for _ in range(20_000)
-    )  # type: ignore[union-attr]
-    assert cut <= 3  # 0.5 expected
+@pytest.mark.parametrize("name", _NAMES)
+def test_what_can_be_the_rest_of_a_longer_openai_key_goes_with_it(name: str) -> None:
+    """Behind 58 characters, 16 more can be the end of one of 74, and no part of a word is left alone."""
+    key = _openai_key(58, random.Random(_SEED))
+    assert post_tool_enforcement.redact_tool_output(f"dir {key}{name}: x") == "dir [REDACTED]: x"
+    assert _compaction(f"dir {key}{name}: x").text.endswith("]: x")
+    assert [hit.rule for hit in pii_output_gate.scan_text(f"dir {key}{name}: x")] == ["openai_project_key"]
+
+
+@pytest.mark.parametrize("end", ["_abcdefghijklmno", "-ABCDEFGHIJKLMNO", "_2026_12_24_1011"])
+def test_the_end_of_an_openai_key_that_looks_like_a_name_is_hidden(end: str) -> None:
+    key = _openai_key(74, random.Random(_SEED))[: -len(end)] + end
+    text = f"the worker printed {key} before it failed"
+    for out in (post_tool_enforcement.redact_tool_output(text), _compaction(text).text):
+        assert end[-4:] not in out
+    assert end[1:5] not in pii_output_gate.format_findings(pii_output_gate.scan_text(text))
+    assert incident_synthesizer._redact(text) == "the worker printed *** before it failed"
+
+
+def test_a_row_of_openai_keys_does_not_take_quadratic_time() -> None:
+    row = _openai_key(58, random.Random(_SEED)) * 8000
+    begin = time.perf_counter()
+    whole = post_tool_enforcement.redact_tool_output(row) == "[REDACTED]" * 8000
+    assert whole  # not compared in the assertion, which would explain a difference for minutes
+    assert time.perf_counter() - begin < 10  # below 1 s
 
 
 @pytest.mark.parametrize("separator", [" ", ",", "|", '", "', "\t", " or "])
@@ -1877,8 +1904,81 @@ def test_an_allowed_key_does_not_let_another_one_inside_it_pass(outer: str, insi
     allow = f"content.pem-private-key:{hashlib.sha256(text.encode()).hexdigest()[:8]}"
     decision = sensitive_gate.scan_for_sensitive_content(text, config=sensitive_gate.GateConfig(allow=(allow,)))
     assert [hit.rule_id for hit in decision.suppressed] == ["content.pem-private-key"]
+    if _header("EC ", "END") not in text:  # lines of the inner key can stand anywhere
+        assert decision.action == "refused"
+        return
     assert decision.action == "redacted"
     assert not any(line in decision.text for line in key[1:])
+
+
+@pytest.mark.parametrize("prefixes", [("", ""), ("worker 1: ", "worker 2: ")])
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_cut_off_key_that_goes_on_below_the_footer_of_another_one(nested: bool, prefixes: tuple[str, str]) -> None:
+    """The rest of it stands alone there, and only the lines above tell that it is a key."""
+    rng = random.Random(_SEED)
+    key = [f"{prefixes[0]}{line}" for line in (_header("RSA "), *_body(rng, "RSA ", lines=5))]
+    first = f"{prefixes[1]}{_header()}"
+    rest = [f"{prefixes[1]}MC4CAQAwBQYDK2VwBCIEI{_rand(rng, _B64, 43)}", f"{prefixes[1]}{_header(edge='END')}"]
+    lines = [*key[:2], first, *rest, *key[2:]] if nested else [first, *key[:2], *rest, *key[2:]]
+    text = "\n".join(["before", *lines, "after"])
+    out = post_tool_enforcement.redact_tool_output(text)
+    assert not any(line.removeprefix(prefixes[0]) in out for line in key)
+    assert out.startswith("before\n")
+    assert out.endswith("\nafter")
+    assert _compaction(text).action == "refused"
+    assert incident_synthesizer._redact(text) is None
+
+
+@pytest.mark.parametrize("fields", [_FIELD_LINES, ()], ids=["encrypted", "first line lost"])
+@pytest.mark.parametrize("outer", ["", "RSA "])
+def test_a_header_of_another_key_without_a_footer_refuses_the_input(outer: str, fields: tuple[str, ...]) -> None:
+    """The log lost what tells that the lines below the block are the rest of a key."""
+    rng = random.Random(_SEED)
+    key = _body(rng, "EC ", lines=5)
+    start = "MC4CAQAwBQYDK2VwBCIEI" if not outer else "MIIEpAIBAAKCAQEA"
+    block = [_header(outer), start + _rand(rng, _B64, 43), _header("EC "), *fields, _LOG_LINE, *key[1:3]]
+    text = "\n".join([*block, _header(outer, "END"), *key[3:]])
+    assert _compaction(text).action == "refused"
+
+
+@pytest.mark.parametrize("outer", ["", "RSA ", "EC "])
+def test_a_message_in_a_key_that_names_its_own_header_leaves_one_hit(outer: str) -> None:
+    rng = random.Random(_SEED)
+    start = "MC4CAQAwBQYDK2VwBCIEI" if not outer else "MIIEpAIBAAKCAQEA"
+    lines = [start + _rand(rng, _B64, 43), f"saw {_header(outer)}", _rand(rng, _B64, 64)]
+    decision = _compaction("\n".join([_header(outer), *lines, _header(outer, "END")]))
+    assert (decision.action, len(decision.findings)) == ("redacted", 1)
+
+
+@pytest.mark.parametrize("space", ["\n", "\r\n", "\r", "\v", "\f", "\x85", "\u2028", "\u2029"])
+def test_the_merge_gate_finds_a_header_with_a_line_end_in_it(space: str) -> None:
+    header = _header().replace("BEGIN ", f"BEGIN{space}")
+    text = f"one\ntwo {header}\nMC4CAQAwBQYDK2VwBCIEI\nlast"
+    assert [(hit.rule, hit.line_number, hit.block_merge) for hit in pii_output_gate.scan_text(text)] == [
+        ("private_key", 2, True)
+    ]
+    diff = "@@ -1 +1,4 @@\n" + "\n".join(f"+{line}" for line in text.split("\n"))
+    assert [(hit.rule, hit.line_number, hit.block_merge) for hit in pii_output_gate.scan_diff(diff)] == [
+        ("private_key", 3, True)
+    ]
+
+
+def test_the_merge_gate_reads_an_added_line_to_its_line_feed() -> None:
+    key = _FAMILIES["anthropic"](random.Random(_SEED))
+    for space in ("\r", "\f", "\u2028"):
+        assert [hit.line_number for hit in pii_output_gate.scan_diff(f" old\n+progress{space}{key}\n")] == [2]
+
+
+def test_many_allowed_hits_do_not_take_quadratic_time() -> None:
+    config = sensitive_gate.GateConfig(
+        extra_deny=("KEEP", "HIDE", r"(?s)<<.*>>"), allow=(f"extra.{hashlib.sha256(b'KEEP').hexdigest()[:8]}",)
+    )
+    text = "<<" + "KEEP HIDE\n" * 16_000 + ">>"
+    begin = time.perf_counter()
+    decision = sensitive_gate.scan_for_sensitive_content(text, config=config)
+    assert time.perf_counter() - begin < 10  # below 1 s, and about 40 s when each hit reads all the allowed ones
+    assert decision.action == "redacted"
+    assert "HIDE" not in decision.text
 
 
 @pytest.mark.parametrize("label", ["", "RSA "])

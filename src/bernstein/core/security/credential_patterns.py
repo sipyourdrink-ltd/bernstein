@@ -21,14 +21,13 @@ if TYPE_CHECKING:
 #: middle of an OpenAI key. Branch names and placeholders have neither. That is
 #: enough to find a key with other text directly before or after it.
 ANTHROPIC_KEY = re.compile(r"sk-ant-[a-z]+[0-9]{2}-[A-Za-z0-9_-]{93}AA")
-#: Only the known lengths, the longer first: with any length, text such as ``_backup``
-#: behind a key would be taken for more of it. Where a second part of 58 characters or
-#: one of 74 could stand, what the 16 between the two look like decides: with "_" or "-"
-#: first and letters of one case only, they are a name such as ``_backup_of_production``.
-#: Of random parts of 74 characters, one in 38,000 has that.
+#: Only the known lengths: with any length, text such as ``_backup`` behind a key would
+#: be taken for more of it. Both parts of a key are as long. Behind two of 58 characters,
+#: 16 or more can still be the rest of one of 74, so all goes up to the end of the word,
+#: or to the next key: reading a row of keys to its end from each takes quadratic time.
 OPENAI_PROJECT_KEY = re.compile(
-    r"sk-proj-(?:(?:{0}{{74}}|{0}{{58}})T3BlbkFJ"
-    r"(?:{0}{{58}}(?=[_-](?:[a-z0-9_-]{{15}}|[A-Z0-9_-]{{15}}))|{0}{{74}}|{0}{{58}})"
+    r"sk-proj-(?:{0}{{74}}T3BlbkFJ(?:{0}{{74}}|{0}{{58}})"
+    r"|{0}{{58}}T3BlbkFJ{0}{{58}}(?:(?:(?!sk-proj-){0}){{16,}}+)?"
     r"|{0}{{20}}T3BlbkFJ{0}{{20}})".format("[A-Za-z0-9_-]")
 )
 
@@ -183,6 +182,9 @@ class PrivateKey(NamedTuple):
     found: bool
     #: Whether all from the header to its footer is the key.
     whole: bool
+    #: Whether it has a footer at all, also one with too little of a key above it, or
+    #: none when that is the next marker.
+    closed: bool
     #: What to hide: all of a whole key. Otherwise the header and the lines of
     #: the key.
     spans: list[tuple[int, int]]
@@ -520,6 +522,20 @@ def _next_line(text: str, pos: int, start: int, breaks: str = "", data: str = _D
     return re.compile(rf"(?:(?:[ \t]*{_BREAK}|[^\n]*+\n){_prefix(text, pos, start)}){breaks}{data}")
 
 
+def _lines_below(
+    text: str, below: re.Pattern[str], left: int, stop: int, first: tuple[int, int]
+) -> list[tuple[int, int]]:
+    """Return the lines from *left* on that match *below* and are as long as the *first*, and a shorter last one."""
+    width = first[1] - first[0]
+    lines: list[tuple[int, int]] = []
+    while (line := below.match(text, left, stop)) and len(line[1]) <= width:
+        lines.append(line.span(1))
+        left = line.end(1)
+        if len(line[1]) < width:
+            break
+    return lines
+
+
 def _cut_off(text: str, pos: int, stop: int, start: re.Match[str], cipher: bool) -> list[tuple[int, int]]:
     """Return the lines of a key without a footer, between its header and *stop*.
 
@@ -538,14 +554,8 @@ def _cut_off(text: str, pos: int, stop: int, start: re.Match[str], cipher: bool)
     else:
         first = _FIRST_LINE.match(text, start.start(), stop)
         lines = [first.span()] if first else []
-    while lines:
-        width = lines[0][1] - lines[0][0]
-        line = below.match(text, lines[-1][1], stop)
-        if line is None or len(line[1]) > width:
-            break
-        lines.append(line.span(1))
-        if len(line[1]) < width:
-            break
+    if lines:
+        lines += _lines_below(text, below, lines[0][1], stop, lines[0])
     data = "".join(text[left:right] for left, right in lines)
     digest = data.endswith("=") and len(data) <= _DIGEST_AT_MOST
     return [] if _OPENSSH.startswith(data) or (cipher and (digest or _is_words(data))) else lines
@@ -660,7 +670,8 @@ def private_keys(text: str) -> Iterator[PrivateKey]:
     With its own footer and enough base64 for a key between the two, all of that is
     taken as the key, so text that a log puts between its lines goes too. Two keys
     that were printed at the same time overlap. Any other header counts as one
-    without a footer: its key ends at the next header or footer.
+    without a footer: its key ends at the next header or footer, or goes on below
+    the footer when that is of another key.
     """
     if not _MARKER.search(text):
         return
@@ -769,13 +780,15 @@ def _private_keys(text: str) -> Iterator[PrivateKey]:
     for label, marked in own.items():
         footers |= _footers(text, marked, sorted(starts[label]), fields)
     with_key = _with_key(headers, footers, every, evidence)
+    others = {footers[place].start(): footers[place].end() for place in with_key}
+    at = [marker.start() for marker in markers]
     for index, marker in enumerate(markers):
         if marker[1] == "END":
             continue
         label, header = marker[2] or "", marker.span()
         below = _next(places_of_starts, header[1])
         if header[0] in with_key:
-            yield PrivateKey(label, header, True, True, [(header[0], footers[header[0]].end())], below)
+            yield PrivateKey(label, header, True, True, True, [(header[0], footers[header[0]].end())], below)
             continue
         encrypted = label == "ENCRYPTED"
         stop = markers[index + 1].start() if index + 1 < len(markers) else len(text)
@@ -794,10 +807,17 @@ def _private_keys(text: str) -> Iterator[PrivateKey]:
         if start and lines and footer and footer.start() == stop:
             width = lines[0][1] - lines[0][0]
             lines += _above_footer(text, header[1], start.start(), width, lines[-1][1], stop)
+        # A key printed at the same time can end between the lines of this one, or stand there whole.
+        other = others.get(footers[stop].start() if stop in with_key else stop) if lines else None
+        if start and other is not None:
+            below_other = _next_line(text, header[1], start.start())
+            lines += _lines_below(text, below_other, other, _next(at, other), lines[0])
         spans = [header]
         for line in lines:
             if _SPACE.fullmatch(text, spans[-1][1], line[0]):
                 spans[-1] = (spans[-1][0], line[1])
             else:
                 spans.append(line)
-        yield PrivateKey(label, header, bool(lines), False, spans, below)
+        after = markers[index + 1] if index + 1 < len(markers) else None
+        named = not lines and after is not None and after[1] == "END" and after[2] == marker[2]
+        yield PrivateKey(label, header, bool(lines), False, named or footer is not None, spans, below)

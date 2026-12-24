@@ -111,7 +111,9 @@ as the first one, except for numbers and for IDs of the same length, and be as
 long. A word before the first line counts as an ID when it has a digit. A
 shorter line of 16 or more characters counts as the last. So below the first
 line, lines of fewer characters stay, and so does all below a line of other text.
-When the last line shown is a full one, a single word of 16 or more letters and
+When the footer or the whole block of another key stands between the lines, as when
+two are printed at the same time, the search goes on directly below it. When the
+last line shown is a full one, a single word of 16 or more letters and
 digits directly below it that is no longer goes with the key, but a checksum of 32
 or more digits stays. A header that no key follows is replaced alone.
 
