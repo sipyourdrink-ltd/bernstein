@@ -33,6 +33,7 @@ import time
 from concurrent.futures import Future
 from copy import deepcopy
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -70,7 +71,7 @@ from bernstein.core.security.approval_decision import (
 from bernstein.core.security.sanitize import sanitize_log
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 if sys.platform == "win32":
     import msvcrt
@@ -243,6 +244,32 @@ def _atomic_write(path: Path, payload: str) -> None:
         with contextlib.suppress(OSError):
             Path(tmp_name).unlink()
         raise
+
+
+async def settle_within_limit[T](record: Callable[[], T], *, name: str) -> T:
+    """Run *record*, but stop waiting for it after :data:`SETTLE_LIMIT_SECONDS`.
+
+    The queue lock and the audit log's own lock can both be held by another
+    process. A daemon thread called *name* waits for them, so that neither the
+    event loop nor the exit of a hook process does. It goes on after the limit.
+
+    Raises:
+        TimeoutError: When the limit passes first.
+    """
+    outcome: Future[T] = Future()
+    # From here on a cancelled wait leaves the outcome to the thread.
+    outcome.set_running_or_notify_cancel()
+
+    def run() -> None:
+        try:
+            result = record()
+        except BaseException as exc:
+            outcome.set_exception(exc)
+        else:
+            outcome.set_result(result)
+
+    threading.Thread(target=run, name=name, daemon=True).start()
+    return await asyncio.wait_for(asyncio.wrap_future(outcome), timeout=SETTLE_LIMIT_SECONDS)
 
 
 class ApprovalQueue:
@@ -732,31 +759,17 @@ class ApprovalQueue:
     ) -> ResolvedApproval:
         """Record the rejection that ends a wait, within :data:`SETTLE_LIMIT_SECONDS`.
 
-        The queue lock and the audit log's own lock can both be held by
-        another process. A daemon thread waits for them, so that neither this
-        wait nor the exit of a hook process does. If the rejection is recorded
-        after the limit, it is still the same rejection. The thread holds
-        ``self._lock``, so other users of this instance wait until it is done.
+        If the rejection is recorded after the limit, it is still the same
+        rejection. The recording thread holds ``self._lock``, so other users of
+        this instance wait until it is done.
 
         Raises:
             TimeoutError: When the limit passes first.
         """
-        outcome: Future[ResolvedApproval] = Future()
-        # From here on a cancelled wait leaves the outcome to the thread.
-        outcome.set_running_or_notify_cancel()
-
-        def record() -> None:
-            try:
-                resolution = self.resolve(
-                    pending.id, ApprovalDecision.REJECT, principal=principal, reason=reason, source=source
-                )
-            except BaseException as exc:
-                outcome.set_exception(exc)
-            else:
-                outcome.set_result(resolution)
-
-        threading.Thread(target=record, name=f"reject-{pending.id}", daemon=True).start()
-        return await asyncio.wait_for(asyncio.wrap_future(outcome), timeout=SETTLE_LIMIT_SECONDS)
+        reject = partial(
+            self.resolve, pending.id, ApprovalDecision.REJECT, principal=principal, reason=reason, source=source
+        )
+        return await settle_within_limit(reject, name=f"reject-{pending.id}")
 
     async def _refuse_unverified(self, pending: PendingApproval, cause: UnverifiedResolutionError) -> ResolvedApproval:
         """Reject *pending* because of the file in its resolution slot.

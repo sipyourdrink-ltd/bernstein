@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -62,6 +62,9 @@ from bernstein.core.protocols.acp.transport import StdioAcpTransport, dispatch_f
 from bernstein.core.replay.journal import EventJournal, load_events
 from bernstein.core.tasks.models import ModelConfig, TaskStatus
 from bernstein.core.tasks.task_store_core import TaskStore
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1829,3 +1832,156 @@ def test_cancel_stops_the_worker_when_a_rejection_cannot_be_recorded(
     assert sorted(tried) == sorted(pending)
     assert reaped == [worker]
     assert all(approval_id in caplog.text for approval_id in pending)
+
+
+@contextlib.contextmanager
+def _held_audit_lock(workdir: Path, *, at_most: float = 10.0) -> Iterator[threading.Event]:
+    """Hold the audit log's lock as another process would, and yield the event set on release.
+
+    The lock is dropped after *at_most* seconds, so that a wait without a
+    limit fails its test instead of hanging it.
+    """
+    fcntl = pytest.importorskip("fcntl")
+    audit_dir = workdir / ".sdd" / "audit"
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    released = threading.Event()
+    once = threading.Lock()
+    fd = os.open(audit_dir / ".chain.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+
+    def release() -> None:
+        with once:
+            if not released.is_set():
+                released.set()
+                os.close(fd)
+
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    timer = threading.Timer(at_most, release)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield released
+    finally:
+        timer.cancel()
+        release()
+
+
+def test_cancel_stops_the_worker_before_it_waits_for_the_audit_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bernstein.core.approval import queue as queue_module
+    from bernstein.core.approval.models import ApprovalDecision, PendingApproval
+    from bernstein.core.protocols.acp import runner as runner_module
+    from bernstein.core.protocols.acp.handlers import ACPHandlerRegistry
+
+    monkeypatch.setenv("BERNSTEIN_AUDIT_KEY_PATH", str(tmp_path / "audit.key"))
+    monkeypatch.setattr(queue_module, "SETTLE_LIMIT_SECONDS", 0.5)
+    worker = _ActiveWorker(adapter=GeminiAdapter(), proc=None, pid=0)
+    reaped: list[_ActiveWorker | None] = []
+
+    async def _run() -> None:
+        registry = ACPHandlerRegistry()
+        session = ACPSession(session_id="sess-1", cwd=str(tmp_path))
+        bridge = runner_module.ACPApprovalGateBridge(workdir=tmp_path, session=session, registry=registry)
+        pending = bridge.queue.push(
+            PendingApproval(session_id="sess-1", agent_role="backend", tool_name="Write", tool_args={})
+        )
+        runner = EmbeddedOrchestratorRunner(registry=registry)
+        runner._active_bridges["sess-1"] = bridge  # pyright: ignore[reportPrivateUsage]
+        runner._set_active_worker("sess-1", worker)  # pyright: ignore[reportPrivateUsage]
+        with _held_audit_lock(tmp_path) as released:
+
+            def reap(stopped: _ActiveWorker | None) -> None:
+                assert not released.is_set()
+                reaped.append(stopped)
+
+            monkeypatch.setattr(runner_module, "_reap_worker", reap)
+            assert await runner.cancel_session("sess-1", "user cancelled")
+            assert reaped == [worker]
+            assert not released.is_set()
+        # The rejection was only late: it is recorded once the lock is free.
+        resolution = await asyncio.to_thread(bridge.queue.get_resolution, pending.id)
+        assert resolution is not None
+        assert resolution.decision is ApprovalDecision.REJECT
+        assert resolution.reason == "user cancelled"
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("cancel_frame", [True, False], ids=["cancel-frame", "cancel-event-only"])
+@pytest.mark.parametrize("worker_runs", [False, True], ids=["awaiting-permission", "worker-running"])
+def test_cancelled_turn_ends_while_the_audit_log_is_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_runs: bool, cancel_frame: bool
+) -> None:
+    """Neither the turn nor its permission watcher waits on the event loop for the lock."""
+    from bernstein.core.approval import queue as queue_module
+    from bernstein.core.approval.models import ApprovalDecision, PendingApproval
+    from bernstein.core.protocols.acp import runner as runner_module
+
+    monkeypatch.setenv("BERNSTEIN_AUDIT_KEY_PATH", str(tmp_path / "audit.key"))
+    monkeypatch.setattr(queue_module, "SETTLE_LIMIT_SECONDS", 0.5)
+    worker = _ActiveWorker(adapter=GeminiAdapter(), proc=None, pid=0)
+    started: list[str] = []
+    reaped: list[_ActiveWorker | None] = []
+
+    async def _run() -> None:
+        unanswered = asyncio.Event()
+
+        async def _worker(session: ACPSession, prompt: str, _workdir: Path, cancel: asyncio.Event) -> str:
+            started.append(prompt)
+            sid = session.session_id
+            runner._set_active_worker(sid, worker)  # pyright: ignore[reportPrivateUsage]
+            runner._active_bridges[sid].queue.push(  # pyright: ignore[reportPrivateUsage]
+                PendingApproval(session_id=sid, agent_role="backend", tool_name="Write", tool_args={})
+            )
+            await cancel.wait()
+            return "stopped"
+
+        async def _requester(_method: str, _params: dict[str, Any], _timeout: float | None) -> dict[str, Any]:
+            if worker_runs and not started:
+                return {"outcome": {"outcome": "selected", "optionId": "allow_once"}}
+            unanswered.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        registry = build_default_server(server_url=None, adapter_name="mock").registry
+        runner = EmbeddedOrchestratorRunner(registry=registry, worker_executor=_worker)
+        registry.prompt_runner = runner.run_prompt
+        registry.task_canceller = runner.cancel_session
+        registry.client_requester = _requester
+        await registry.dispatch(ACPRequestContext("initialize", 1), {"protocolVersion": 1})
+        created = await registry.dispatch(ACPRequestContext("session/new", 2), {"cwd": str(tmp_path), "mcpServers": []})
+        sid = created["sessionId"]
+        turn = asyncio.create_task(
+            registry.dispatch(
+                ACPRequestContext("session/prompt", 3),
+                {"sessionId": sid, "prompt": [{"type": "text", "text": "Edit"}]},
+            )
+        )
+        await asyncio.wait_for(unanswered.wait(), timeout=30)
+        queue = runner._active_bridges[sid].queue  # pyright: ignore[reportPrivateUsage]
+        (pending,) = queue.list_pending(session_id=sid)
+
+        with _held_audit_lock(tmp_path) as released:
+
+            def reap(stopped: _ActiveWorker | None) -> None:
+                assert not released.is_set()
+                reaped.append(stopped)
+
+            monkeypatch.setattr(runner_module, "_reap_worker", reap)
+            if cancel_frame:
+                await registry.dispatch(ACPRequestContext("session/cancel", None), {"sessionId": sid})
+            else:
+                session = await registry.sessions.get(sid)
+                assert session is not None
+                assert session.request_cancel()
+            outcome = await turn
+            assert not released.is_set()
+
+        assert outcome["stopReason"] == "cancelled"
+        assert len(started) == int(worker_runs)
+        assert reaped == ([worker] if worker_runs else [])
+        resolution = await asyncio.to_thread(queue.get_resolution, pending.id)
+        assert resolution is not None
+        assert resolution.decision is ApprovalDecision.REJECT
+
+    asyncio.run(_run())
