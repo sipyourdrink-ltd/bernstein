@@ -276,9 +276,10 @@ def test_encryption_fields_named_above_the_first_header_stay(label: str, closed:
 
 def test_a_line_with_very_many_numbers_is_not_made_a_pattern() -> None:
     """A pattern with 25,000 numbers takes seconds to compile."""
-    text = "\n" + "word 12 " * 1001
-    assert credential_patterns._prefix(text, 0, len(text)) == "(?!)"
-    assert re.fullmatch(credential_patterns._prefix(text, 0, len(text) - 8), text[1:-8])
+    line = "word 12 " * 1001
+    text, start = f"\n{line}\n{line}", len(line) + 1
+    assert credential_patterns._prefix(text, 0, start) == "(?!)"
+    assert re.fullmatch(credential_patterns._prefix(text, 0, start - 8), line[:-8])
 
 
 @pytest.mark.parametrize("label", ["", "RSA "])
@@ -1641,6 +1642,18 @@ def test_many_spaces_before_a_key_do_not_stall_the_redactor() -> None:
     lines = _pem(random.Random(_SEED)).split("\n")
     text = "\n".join([lines[0], *(" " * 20_000 + line for line in lines[1:-1])])
     assert not [line for line in lines[1:-1] if line in post_tool_enforcement.redact_tool_output(text)]
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("last", ["", "END"])
+def test_a_long_line_before_a_key_does_not_stall_the_redactor(last: str) -> None:
+    """No line below has room for that text, so no pattern is made of it."""
+    data = _body(random.Random(_SEED), lines=1)[0]
+    footer = [_header().replace("BEGIN", last)] * 2 if last else []
+    text = "\n".join([_header(), "x " * 2_000_000 + data, *footer])
+    begin = time.process_time()
+    assert data not in post_tool_enforcement.redact_tool_output(text)
+    assert time.process_time() - begin < 7  # less than 1 s, and 15 s when a pattern is made of it
 
 
 @pytest.mark.timeout(20)

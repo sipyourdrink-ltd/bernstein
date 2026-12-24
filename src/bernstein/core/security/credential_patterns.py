@@ -501,17 +501,26 @@ def _before(part: str) -> str:
     return rf"(?>{' ' * (len(part) - len(word))}[\w-]{{{len(word)}}}(?![\w-])|{same})"
 
 
-def _like(part: str) -> str:
+def _like(part: str, room: int) -> str:
     """Return a pattern for a *part* of a line that another line can have too.
 
-    Each number in it takes time to compile, so where there are too many, nothing matches.
+    *room* is how many characters the text has where that line can be. A number can
+    be as short as one digit there, and all else is as long. A *part* that is longer
+    matches nothing, and a pattern of megabytes takes many seconds to compile. So
+    does one with many numbers: where there are too many, nothing matches.
     """
-    return "".join(map(_before, _WORD.split(part))) if len(_NUMBER.findall(part)) <= _MOST_NUMBERS else "(?!)"
+    numbers = _NUMBER.findall(part)
+    least = len(part) - sum(map(len, numbers)) + len(numbers)
+    return "(?!)" if least > room or len(numbers) > _MOST_NUMBERS else "".join(map(_before, _WORD.split(part)))
 
 
-def _prefix(text: str, pos: int, start: int) -> str:
-    """Return a pattern for the text before *start* on its line, but not above *pos*, on another line."""
-    return _like(text[_line_start(text, pos, start) : start])
+def _prefix(text: str, pos: int, start: int, above: bool = False) -> str:
+    """Return a pattern for the text before *start* on its line, but not above *pos*, on another line.
+
+    That line is below *start*, or *above* its line and below *pos*.
+    """
+    left = _line_start(text, pos, start)
+    return _like(text[left:start], left - pos if above else len(text) - start)
 
 
 def _own_line(text: str, pos: int, marker: re.Match[str], stop: int) -> tuple[int, str, str, int] | None:
@@ -543,7 +552,8 @@ def _beside(text: str, markers: list[re.Match[str]], footers: dict[int, re.Match
     ]
 
     def alike(one: tuple[int, str, str, int], other: tuple[int, str, str, int]) -> bool:
-        return all(re.fullmatch(_like(part), same) for part, same in zip(one[1:3], other[1:3], strict=True))
+        parts = zip(one[1:3], other[1:3], strict=True)
+        return all(re.fullmatch(_like(part, len(same)), same) for part, same in parts)
 
     under: dict[int, int] = {}  # by the index of a header: that of the block directly below it
     for index in range(len(markers) - 2, -1, -1):
@@ -602,7 +612,7 @@ class _Rest:
             return True
         behind = re.escape(text[footer.end() : footer.end() + 1].strip())
         ending = rf"[ \t]*{_BREAK}|{behind}" if behind else rf"[ \t]*{_BREAK}"
-        line = re.compile(rf"{_BREAK}{_prefix(text, pos, right)}[A-Za-z0-9+/]+={{0,2}}(?={ending})")
+        line = re.compile(rf"{_BREAK}{_prefix(text, pos, right, above=True)}[A-Za-z0-9+/]+={{0,2}}(?={ending})")
         # Each footer has its own such line. When each reads far up, that takes quadratic time.
         above = bisect_left(self._markers, right + 1)
         left = max(pos, self._markers[above - 1]) if above and right - pos > _NEAR else pos
