@@ -11,11 +11,13 @@ cat {{WAKEUP_FILE}} 2>/dev/null
 cat {{SHUTDOWN_FILE}} 2>/dev/null
 ```
 
-If **SHUTDOWN** exists: commit any in-progress work and exit immediately:
+An empty or missing file means no signal.
+
+If **SHUTDOWN** has content: commit any in-progress work and exit immediately:
 
 ```bash
 git add -A && git commit -m "[WIP] work in progress" 2>/dev/null || true
 exit 0
 ```
 
-If **WAKEUP** exists: read its contents, address the concern described, then continue your work.
+If **WAKEUP** has content: read its contents, address the concern described, then continue your work.

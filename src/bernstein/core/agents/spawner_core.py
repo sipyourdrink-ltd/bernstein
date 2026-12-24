@@ -713,12 +713,13 @@ def _render_signal_check(session_id: str, workdir: Path | None = None) -> str:
         f"cat {wakeup} 2>/dev/null\n"
         f"cat {shutdown} 2>/dev/null\n"
         "```\n"
-        "If **SHUTDOWN** exists:\n"
+        "An empty or missing file means no signal.\n"
+        "If **SHUTDOWN** has content:\n"
         "```bash\n"
         'git add -A && git commit -m "[WIP] <task title>" 2>/dev/null || true\n'
         "exit 0\n"
         "```\n"
-        "If **WAKEUP** exists: read it, address the concern, then continue working.\n"
+        "If **WAKEUP** has content: read it, address the concern, then continue working.\n"
     )
 
 
