@@ -143,6 +143,11 @@ def _write_mark(git_dir: Path) -> Path | None:
     return mark if current is None else None
 
 
+def _older_than_2_31(version: str) -> bool:
+    found = re.search(r"(\d+)\.(\d+)", version)
+    return found is not None and (int(found[1]), int(found[2])) < (2, 31)
+
+
 def _stays_out_of_nested_repositories(scratch: Path) -> bool:
     """Try the protection on a throwaway repository made in *scratch*.
 
@@ -170,12 +175,13 @@ def _stays_out_of_nested_repositories(scratch: Path) -> bool:
     registered = main / ".git" / "worktrees" / "worktree"
     _write_mark(registered)
 
-    def wrapped(*args: str) -> int:
-        prepared, extra = agent_git(args, worktree)
-        return subprocess.run(["git", *prepared], cwd=worktree, capture_output=True, timeout=30, **extra).returncode
+    def wrapped(*args: str, check: bool = False) -> int:
+        # The same clean environment: what this process inherited must not decide the outcome.
+        prepared, extra = agent_git(args, worktree, env)
+        command = ["git", *prepared]
+        return subprocess.run(command, cwd=worktree, capture_output=True, check=check, timeout=30, **extra).returncode
 
-    if wrapped("status", "--porcelain") != 0:
-        return False
+    wrapped("status", "--porcelain", check=True)
 
     setup(scratch, "init", "-q", "--template=", str(nested))
     (nested / "file").write_text("a\n")
@@ -210,12 +216,12 @@ def _check_git() -> None:
             passed = _stays_out_of_nested_repositories(Path(os.path.realpath(scratch)))
     except (OSError, subprocess.SubprocessError) as exc:
         detail = getattr(exc, "stderr", None) or exc
+        if isinstance(detail, bytes):
+            detail = detail.decode(errors="replace").strip()
         raise OSError(f"could not check that host git is safe to use with {version}: {detail}") from exc
     if not passed:
-        raise OSError(
-            f"{version} does not keep host git out of nested repositories in a container worktree; "
-            "git 2.31 or later is needed"
-        )
+        advice = "; install git 2.31 or later" if _older_than_2_31(version) else ""
+        raise OSError(f"{version} does not keep host git out of nested repositories in a container worktree{advice}")
     _git_checked = True
 
 

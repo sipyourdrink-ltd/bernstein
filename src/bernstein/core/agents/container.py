@@ -236,6 +236,14 @@ class ContainerError(Exception):
     """Raised when a container operation fails."""
 
 
+class WorkspaceProtectionError(RuntimeError):
+    """Raised when a workspace must not be given to a container.
+
+    Deliberately not a :class:`ContainerError`: callers answer that one by
+    running the agent with less isolation, and this one has to stop the spawn.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Runtime command builder
 # ---------------------------------------------------------------------------
@@ -317,7 +325,10 @@ def _mark_workspace(workspace: Path) -> Path | None:
     try:
         return mark_contained(workspace)
     except OSError as exc:
-        raise ContainerError(f"Could not mark {workspace} as given to a container: {exc}") from exc
+        raise WorkspaceProtectionError(
+            f"Refusing to give {workspace} to a container, because host git could not be protected: {exc}. "
+            "No agent was started. Fix this, or turn container isolation off on purpose."
+        ) from exc
 
 
 def _build_create_args(
@@ -460,6 +471,7 @@ class ContainerManager:
 
         Raises:
             ContainerError: If container creation fails.
+            WorkspaceProtectionError: If the workspace must not be given to a container.
         """
         workspace = workspace_override or self._workdir
         container_env = env or {}

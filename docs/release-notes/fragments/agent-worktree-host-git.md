@@ -10,8 +10,9 @@ salvage branch or patch, and the work stays in the worktree. Agents without a
 container work as before.
 
 Container isolation now needs a git that passes a check of this protection,
-which Bernstein runs when it first gives a worktree to a container (git 2.31 or
-later is needed). If the check fails, or the worktree is not registered with a
-repository above it, no container is started and the reason is logged. The
-agent then runs without a container, recorded as an isolation downgrade; where
-the container runtime was named with `--sandbox`, the spawn fails instead.
+which Bernstein runs when it first gives a worktree to a container (git older
+than 2.31 does not pass). If the check fails, the worktree is not registered
+with a repository above it, or the protection cannot be written, the agent does
+not start: its task fails with the reason and is not retried. Bernstein does not
+run that agent without a container instead. Install git 2.31 or later, or turn
+container isolation off on purpose.

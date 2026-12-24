@@ -23,6 +23,7 @@ import httpx
 from bernstein.adapters.base import AdapterCooldownError
 from bernstein.core import defaults as _defaults
 from bernstein.core.agent_log_aggregator import AgentLogAggregator
+from bernstein.core.agents.container import WorkspaceProtectionError
 from bernstein.core.agents.spawn_errors import ModelNotConfiguredError
 from bernstein.core.completion_budget import CompletionBudget
 from bernstein.core.context import append_decision
@@ -3382,6 +3383,9 @@ def claim_and_spawn_batches(
                         )
                     except Exception as fail_exc:
                         logger.warning("Could not mark task %s as failed: %s", task.id, fail_exc)
+                if isinstance(exc, WorkspaceProtectionError):
+                    # No agent ran, and a retry would be refused the same way.
+                    orch._retried_task_ids.update(task.id for task in batch)
                 orch._spawn_failures.pop(batch_key, None)
                 spawn_failure_history.pop(batch_key, None)
                 continue

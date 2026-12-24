@@ -54,7 +54,12 @@ from bernstein.core.agents.attachment_dispatch import (
     rebuild_context_for_resume,
     stamp_dispatch,
 )
-from bernstein.core.agents.container import ContainerConfig, ContainerError, ContainerManager
+from bernstein.core.agents.container import (
+    ContainerConfig,
+    ContainerError,
+    ContainerManager,
+    WorkspaceProtectionError,
+)
 from bernstein.core.agents.context_attachments import (
     collect_declared_context_files,
     resolve_context_attachments,
@@ -6372,6 +6377,17 @@ class AgentSpawner:
                         except RoleAdapterDenied:
                             self._release_warm_pool_slot(session_id)
                             raise
+                        except WorkspaceProtectionError as exc:
+                            # Nothing was started, so this is no failure of the
+                            # adapter or provider, and another one would not help.
+                            if _spawn_call_record is not None and isinstance(getattr(self, "_workdir", None), Path):
+                                finalize_session_model_call_on_cleanup(
+                                    self._workdir / ".sdd",
+                                    session,
+                                    error=f"{type(exc).__name__}: {exc}",
+                                )
+                            self._release_warm_pool_slot(session_id)
+                            raise
                         except Exception as exc:
                             if _spawn_call_record is not None and isinstance(getattr(self, "_workdir", None), Path):
                                 finalize_session_model_call_on_cleanup(
@@ -7066,7 +7082,8 @@ class AgentSpawner:
 
         Builds the adapter command, then runs it inside a container
         managed by the ContainerManager.  Falls back to direct subprocess
-        spawn if container creation fails.
+        spawn if container creation fails, but not when the workspace must not
+        be given to a container: :class:`WorkspaceProtectionError` passes on.
 
         Args:
             session_id: Agent session ID.
