@@ -1,13 +1,20 @@
-## Agents in a Docker sandbox receive their signals
+## Agents in containers receive their signals
 
 With `--sandbox docker` each agent works in a clone inside its container, so
 the `WAKEUP` and `SHUTDOWN` files written under the run's checkout never
 reached it and it was stopped without a chance to commit. Those two files are
-now copied into the agent's own sandbox while it runs. No new directory is
-mounted. A signal that is withdrawn becomes an empty file there, and agents
-are now told to act on a signal file only when it has content. Agents in
-containers started through the Podman or Docker command line, and agents
-behind a runtime bridge, are not changed by this.
+now copied into the agent's own sandbox while it runs; no directory is mounted
+for this. A signal that is withdrawn becomes an empty file there, and agents
+are now told to act on a signal file only when it has content.
+
+Containers started through the Podman or Docker command line (`--sandbox
+podman`, a `sandbox` section used without `--sandbox`, or `--container`) had
+the same gap. Each now mounts its own session's signal directory, read-only, so
+signals are visible as they are written. Other sessions' directories are not
+added. An agent cannot delete a file there. The default mounts still do not
+include the repository's git directory, so this does not by itself let an agent
+in such a container commit; its files stay in the worktree on the host when the
+container is removed. Agents behind a runtime bridge are not changed.
 
 What an agent has committed to a branch in its Docker sandbox is fetched into
 `refs/remotes/sandbox/<session>/` when it exits, and now also when Bernstein

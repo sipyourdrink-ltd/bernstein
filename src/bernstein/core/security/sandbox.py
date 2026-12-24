@@ -202,6 +202,7 @@ def spawn_in_sandbox(
     workdir: Path,
     log_path: Path | None = None,
     network_mode_override: NetworkMode | None = None,
+    extra_mounts: tuple[MountSpec, ...] = (),
 ) -> tuple[ContainerManager, ContainerHandle]:
     """Spawn a process inside a Docker or Podman sandbox.
 
@@ -214,6 +215,7 @@ def spawn_in_sandbox(
         workdir: Workspace mounted into the sandbox.
         log_path: Optional path for container log capture.
         network_mode_override: Optional runtime network override.
+        extra_mounts: Mounts for this session only.
 
     Returns:
         Tuple of the manager instance and created container handle.
@@ -229,6 +231,7 @@ def spawn_in_sandbox(
         workspace_override=workdir,
         log_path=log_path,
         network_mode_override=network_mode_override,
+        extra_mounts=extra_mounts,
     )
     return manager, handle
 

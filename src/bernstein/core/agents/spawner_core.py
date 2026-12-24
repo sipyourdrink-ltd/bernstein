@@ -55,7 +55,7 @@ from bernstein.core.agents.attachment_dispatch import (
     rebuild_context_for_resume,
     stamp_dispatch,
 )
-from bernstein.core.agents.container import ContainerConfig, ContainerError, ContainerManager
+from bernstein.core.agents.container import ContainerConfig, ContainerError, ContainerManager, MountSpec
 from bernstein.core.agents.context_attachments import (
     collect_declared_context_files,
     resolve_context_attachments,
@@ -155,6 +155,7 @@ from bernstein.core.security.executor_admission import (
     AdmissionSubject,
 )
 from bernstein.core.security.external_policy_hook import HookRequest, HookVerdict, PolicyHookRegistry
+from bernstein.core.security.path_containment import PathContainmentError, contained_path
 from bernstein.core.security.role_adapter_policy import RoleAdapterDenied, enforce_for_workdir
 from bernstein.core.tasks.artifact_completion import needs_git_worktree
 from bernstein.core.team_state import TeamStateStore
@@ -2468,6 +2469,41 @@ class AgentSpawner:
         if self._in_process is not None and self._backend == AgentBackend.IN_PROCESS:
             return True
         return self._sandbox is None and self._container_mgr is None and not self._sandbox_session_routing_active()
+
+    def _signal_mounts(self, session_id: str, spawn_cwd: Path) -> tuple[MountSpec, ...]:
+        """Return the mount that lets a containerized agent read its signals.
+
+        Signals are written under the run's checkout, while the container
+        mounts the agent's own directory at ``/workspace`` and reads them
+        relative to it. Only this session's directory is mounted, read-only,
+        so the agent can neither see other sessions' signals nor plant a link
+        where the orchestrator writes.
+
+        Args:
+            session_id: Agent session identifier.
+            spawn_cwd: Host directory mounted at ``/workspace``.
+
+        Returns:
+            One read-only mount, or nothing when the run's checkout itself is
+            the workspace or the directory cannot be prepared.
+        """
+        if spawn_cwd.resolve() == self._workdir.resolve():
+            return ()
+        relative = PurePosixPath(".sdd", "runtime", "signals")
+        try:
+            source = contained_path(self._workdir / relative, session_id, label="session id")
+            source.mkdir(parents=True, exist_ok=True)
+            # Create the mount point too: a runtime running as root would
+            # otherwise leave root-owned directories in the workspace. The
+            # containment check keeps a link in the workspace from moving it.
+            contained_path(spawn_cwd, *relative.parts, session_id, label="signal mount point").mkdir(
+                parents=True, exist_ok=True
+            )
+        except (PathContainmentError, OSError) as exc:
+            logger.warning("Agent %s will not receive signals in its container: %s", session_id, exc)
+            return ()
+        target = PurePosixPath("/workspace") / relative / session_id
+        return (MountSpec(host_path=str(source), container_path=str(target), read_only=True),)
 
     def cleanup_worktree(self, session_id: str) -> None:
         """Remove the worktree and branch for a dead agent session.
@@ -7212,6 +7248,7 @@ class AgentSpawner:
                 workspace_override=spawn_cwd,
                 log_path=log_path,
                 network_mode_override=phase2_network_override,
+                extra_mounts=self._signal_mounts(session_id, spawn_cwd),
             )
             session.container_id = handle.container_id
             session.isolation = IsolationMode.CONTAINER.value
@@ -7317,6 +7354,7 @@ class AgentSpawner:
                 env=sandbox_env,
                 workdir=spawn_cwd,
                 log_path=log_path,
+                extra_mounts=self._signal_mounts(session_id, spawn_cwd),
             )
         except ContainerError as exc:
             explicit_runtime = self._explicit_container_runtime()
