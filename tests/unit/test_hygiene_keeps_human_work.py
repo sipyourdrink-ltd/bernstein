@@ -2316,7 +2316,7 @@ def test_a_name_that_is_not_utf8_does_not_stop_the_look_at_worktrees(repo: Path)
     _worktree(repo, "s-2")
     blob = _git(worktree, "rev-parse", "HEAD:.gitignore")
     # Only in the index: macOS does not take the name for a file.
-    entry = f"100644 {blob}\t".encode() + b"caf\xe9.txt\0"
+    entry = f"100644 {blob}\t".encode() + b"\xe9.txt\0"
     subprocess.run(["git", "update-index", "-z", "--index-info"], cwd=worktree, input=entry, check=True)
 
     rows = classify_worktrees(repo, measure_size=False)
@@ -2331,7 +2331,7 @@ def test_a_process_with_an_odd_argument_does_not_hide_the_agents_from_the_drain(
 ) -> None:
     """Any program on the computer can have such an argument; the agents still have to hear that they must save."""
     listing = tmp_path / "listing"
-    listing.write_bytes(b"4000001 play caf\xe9.mp3\n" + f"4000002 agent {repo}/.sdd/worktrees/s-1\n".encode())
+    listing.write_bytes(b"4000001 play \xe9.mp3\n" + f"4000002 agent {repo}/.sdd/worktrees/s-1\n".encode())
     fake = tmp_path / "bin" / "ps"
     fake.parent.mkdir()
     fake.write_text(f"#!/bin/sh\ncat '{listing}'\n")
