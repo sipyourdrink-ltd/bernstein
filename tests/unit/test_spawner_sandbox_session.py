@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from bernstein.core.models import AgentSession, IsolationMode, ModelConfig, OrchestratorConfig
 from bernstein.core.spawner import AgentSpawner
@@ -35,6 +36,8 @@ from bernstein.core.sandbox.backend import ExecResult, SandboxSession
 from bernstein.core.sandbox.backends.docker import DockerSandboxSession
 from bernstein.core.sandbox.selector import SandboxSelectionError
 from bernstein.core.security.audit import AuditLog
+from tests.unit.test_batch_agent_reap import _Server
+from tests.unit.test_orchestrator import _build_orchestrator
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -1150,6 +1153,38 @@ def test_completed_agent_that_exits_in_time_is_not_cut_off(tmp_path: Path, monke
         assert backend.destroyed == [session_obj.session_id]
     finally:
         timer.cancel()
+        session_obj.agent_exits.set()
+
+
+def test_two_task_sandbox_agent_is_stopped_only_after_the_second_is_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(spawner_core, "_COMPLETION_EXIT_GRACE_S", 0.2, raising=False)
+    spawner, agent_session, backend, session_obj, host = _spawn_in_clone(tmp_path, monkeypatch, "S-80")
+    handle = spawner._sandbox_exec_handles["S-80"]  # pyright: ignore[reportPrivateUsage]
+    server = _Server(T_1="done", T_2="claimed")
+    orch = _build_orchestrator(tmp_path / "orch", httpx.MockTransport(server.handler))
+    orch._spawner = spawner
+    agent_session.task_ids = ["T-1", "T-2"]
+    orch._agents[agent_session.id] = agent_session
+    for task_id in agent_session.task_ids:
+        orch._task_to_session[task_id] = agent_session.id
+
+    _git(["commit", "-q", "--allow-empty", "-m", "first task"], tmp_path / "clone")
+    try:
+        for _ in range(12):
+            orch.tick()
+        assert not handle.future.done()
+        assert backend.destroyed == []
+
+        _git(["commit", "-q", "--allow-empty", "-m", "second task"], tmp_path / "clone")
+        server.statuses["T-2"] = "done"
+        orch.tick()
+
+        assert backend.destroyed == [session_obj.session_id]
+        assert _synced_subjects(host, "S-80").splitlines()[0] == "second task"
+        _wait_until(handle.future.done)
+    finally:
         session_obj.agent_exits.set()
 
 
