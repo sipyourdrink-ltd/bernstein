@@ -22,12 +22,14 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
-from bernstein.core.models import AgentSession, IsolationMode, ModelConfig
+from bernstein.core.models import AgentSession, IsolationMode, ModelConfig, OrchestratorConfig
 from bernstein.core.spawner import AgentSpawner
 
 from bernstein.adapters.base import CLIAdapter, SpawnResult
 from bernstein.core.agents import spawner_core, spawner_sandbox_session
 from bernstein.core.agents.agent_signals import AgentSignalManager, agent_signal_file
+from bernstein.core.orchestration.multi_cell import MultiCellOrchestrator
+from bernstein.core.orchestration.orchestrator import Orchestrator
 from bernstein.core.sandbox import WorkspaceManifest
 from bernstein.core.sandbox.backend import ExecResult, SandboxSession
 from bernstein.core.sandbox.backends.docker import DockerSandboxSession
@@ -1326,8 +1328,12 @@ def _agent_exec_limit(
     budget_s: int,
     manifest_limit_s: int | None = None,
     backend_name: str = "docker",
+    driver: type[Orchestrator] | type[MultiCellOrchestrator] | None = Orchestrator,
 ) -> int | None:
-    """The exec limit of the agent command in one per-spawn session."""
+    """The exec limit of the agent command in one per-spawn session.
+
+    *driver* is built around the spawner the way a run builds it.
+    """
     backend = _FakeBackend(tmp_path)
     session_obj = _LimitRecordingSession(backend_name=backend_name, root=tmp_path)
     session_obj.agent_limits = []
@@ -1338,6 +1344,8 @@ def _agent_exec_limit(
 
     monkeypatch.setattr(backend, "create", _create)
     spawner, adapter = _build_spawner_with_backend(tmp_path, backend=backend)
+    if driver is not None:
+        driver(OrchestratorConfig(server_url="http://testserver"), spawner, tmp_path)
     if manifest_limit_s is not None:
         manifest = WorkspaceManifest(root=str(tmp_path), timeout_seconds=manifest_limit_s)
         monkeypatch.setattr(spawner, "_sandbox_manifest_factory", lambda: manifest)
@@ -1368,6 +1376,14 @@ def test_agent_exec_limit_is_later_than_the_runtime_budget(
 ) -> None:
     """The orchestrator's own limit acts first; the exec limit only backs it up."""
     assert _agent_exec_limit(tmp_path, monkeypatch, budget_s=budget_s) == limit_s
+
+
+@pytest.mark.parametrize("driver", [MultiCellOrchestrator, None])
+def test_agent_exec_limit_is_kept_where_nothing_reaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver: type[MultiCellOrchestrator] | None
+) -> None:
+    """Multi-cell and bare spawners have no other stop for a hung agent."""
+    assert _agent_exec_limit(tmp_path, monkeypatch, budget_s=1800, driver=driver) is None
 
 
 def test_agent_exec_limit_set_in_the_manifest_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

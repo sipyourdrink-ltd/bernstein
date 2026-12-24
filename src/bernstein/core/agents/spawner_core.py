@@ -1951,6 +1951,8 @@ class AgentSpawner:
         # current tuning-backed orchestrator value. Orchestrator owners wire
         # their concrete config after construction via set_max_agent_runtime_s.
         self._max_agent_runtime_s = int(_defaults.ORCHESTRATOR.max_agent_runtime_s)
+        # Off unless a driver that enforces runtime budgets opts in.
+        self._runtime_budget_enforced = False
         self._adapter_cache: dict[str, CLIAdapter] = {}
         self._templates_dir = templates_dir
         self._workdir = workdir
@@ -2572,6 +2574,14 @@ class AgentSpawner:
     def set_max_agent_runtime_s(self, max_agent_runtime_s: int) -> None:
         """Wire in the orchestrator's upward-only runtime floor."""
         self._max_agent_runtime_s = int(max_agent_runtime_s)
+
+    def set_runtime_budget_enforced(self) -> None:
+        """Say that the driver of this spawner reaps agents past their budget.
+
+        Only then may a sandboxed agent command be given a longer exec limit
+        than its sandbox manifest's default.
+        """
+        self._runtime_budget_enforced = True
 
     def set_run_id(self, run_id: str) -> None:
         """Wire in the orchestrator's run id.
@@ -7770,9 +7780,11 @@ class AgentSpawner:
         step past the most the orchestrator can grant, so it only ends a
         command that nothing else stopped.
 
-        ``None`` keeps the session's own default: for a shared session, for a
-        manifest that sets its own limit, and for other backends, some of which
-        also bound the sandbox's lifetime by the manifest.
+        ``None`` keeps the session's own default: when the driver of this
+        spawner has not said that it enforces runtime budgets, for a shared
+        session, for a manifest that sets its own limit, and for other
+        backends, some of which also bound the sandbox's lifetime by the
+        manifest.
 
         Args:
             sbx_session: The session the command will run in.
@@ -7785,6 +7797,8 @@ class AgentSpawner:
         from bernstein.core.sandbox.manifest import WorkspaceManifest
 
         manifest_limit = self._sandbox_manifest_limits.pop(session.id, None)
+        if not self._runtime_budget_enforced:
+            return None
         if manifest_limit != WorkspaceManifest().timeout_seconds or sbx_session.backend_name != "docker":
             return None
         budget_s = session.timeout_s if session.timeout_s is not None else self._max_agent_runtime_s

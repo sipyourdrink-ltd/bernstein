@@ -23,9 +23,10 @@ What an agent has committed to a branch in its Docker sandbox is fetched into
 stops it. The fetch is best effort. If it is already running when the agent is
 stopped, it is allowed to finish; otherwise the stop waits for it at most three
 seconds and then removes the container anyway. The sandbox's exec time limit
-for an agent used to be 30 minutes, whatever runtime the run allowed it. With
-the default sandbox settings it now falls after that runtime, so Bernstein's
-own timeout stops the agent first. When an agent does run into the
+for an agent used to be 30 minutes, whatever runtime the run allowed it. In a
+single-cell run with the default sandbox settings it now falls after that
+runtime, so Bernstein's own timeout stops the agent first. Multi-cell runs
+have no such timeout and keep the 30 minute limit. When an agent does run into the
 sandbox's exec time limit, its container is killed, then started again for the
 fetch, and removed afterwards; the agent's exec is not started again. Changes
 that were never committed are lost with the container. Containers still left
