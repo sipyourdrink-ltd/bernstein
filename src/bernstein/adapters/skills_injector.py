@@ -501,24 +501,61 @@ def inject_skills(
     return audit_records
 
 
-def refresh_signal_check_skill(
+def refresh_protocol_skills(
     *,
     workdir: Path,
     session_id: str,
+    tasks: list[Task],
     templates_dir: Path,
     signals_workdir: Path | None = None,
-) -> dict[str, str] | None:
-    """Re-render an existing signal-check skill for a new session.
+) -> list[dict[str, str]]:
+    """Re-render the existing protocol skills for a new session and its tasks.
 
-    A resumed agent inherits the worktree of an earlier session, whose copy of
-    the skill names that session's signal files.
+    A resumed agent inherits the worktree of an earlier session, whose copies
+    name that session's signal files and task ids. Only the skills every role
+    gets (:data:`_ALWAYS_INJECT`) are touched, each on its own: one that
+    cannot be rewritten is logged and does not stop the others.
 
     Args:
         workdir: The inherited worktree.
         session_id: The resuming agent's session identifier.
+        tasks: Tasks assigned to the resuming agent.
         templates_dir: Path to ``templates/roles/`` directory.
         signals_workdir: Root the orchestrator writes signals under, see
             :func:`render_skill_template`.
+
+    Returns:
+        One audit record per file written.
+    """
+    records: list[dict[str, str]] = []
+    for template_name in _ALWAYS_INJECT:
+        try:
+            record = _refresh_skill(
+                template_name,
+                workdir=workdir,
+                session_id=session_id,
+                tasks=tasks,
+                templates_dir=templates_dir,
+                signals_workdir=signals_workdir,
+            )
+        except (OSError, ValueError) as exc:
+            _logger.warning("Could not rewrite skill %s for %s: %s", template_name, session_id, exc)
+            continue
+        if record is not None:
+            records.append(record)
+    return records
+
+
+def _refresh_skill(
+    template_name: str,
+    *,
+    workdir: Path,
+    session_id: str,
+    tasks: list[Task],
+    templates_dir: Path,
+    signals_workdir: Path | None,
+) -> dict[str, str] | None:
+    """Re-render one existing skill file.
 
     Returns:
         The audit record for the bytes written, or ``None`` when nothing was
@@ -529,13 +566,12 @@ def refresh_signal_check_skill(
         ValueError: The destination is reached through a symlink or lies
             outside *workdir*.
     """
-    template_name = "bernstein-signal-check.md"
     relpath = f".claude/skills/{template_name}"
-    dest = contained_subpath(workdir, relpath, label="signal-check skill")
+    dest = contained_subpath(workdir, relpath, label="protocol skill")
     # The earlier agent controlled this tree, so a link is refused even when
     # it points back inside it.
     if dest != Path(os.path.realpath(workdir), relpath):
-        msg = f"signal-check skill in {workdir} is reached through a symlink"
+        msg = f"{relpath} in {workdir} is reached through a symlink"
         raise ValueError(msg)
     source_path = templates_dir.parent / "skills" / template_name
     if not dest.is_file() or not source_path.is_file():
@@ -552,6 +588,7 @@ def refresh_signal_check_skill(
     rendered_bytes = render_skill_template(
         sanitized,
         session_id=session_id,
+        tasks=tasks,
         signals_workdir=signals_workdir,
         agent_cwd=workdir,
     ).encode("utf-8")

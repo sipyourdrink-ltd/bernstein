@@ -109,37 +109,43 @@ def test_spawned_worktree_agent_is_pointed_at_the_run_checkout(
 
 
 @pytest.mark.parametrize("linked", (False, True))
-def test_resumed_agent_skill_names_its_own_session(
+def test_resumed_agent_skills_name_its_own_session_and_tasks(
     linked: bool, tmp_path: Path, make_task: Callable[..., Task], mock_adapter_factory: Callable[..., MagicMock]
 ) -> None:
     root, worktree = _root_and_worktree(tmp_path, "s-old")
     inject_skills(
         workdir=worktree,
         role="backend",
-        tasks=[make_task()],
+        tasks=[make_task(id="T-first")],
         session_id="s-old",
         templates_dir=_TEMPLATES / "roles",
         signals_workdir=root,
     )
     skill = worktree / ".claude" / "skills" / "bernstein-signal-check.md"
+    completion = skill.with_name("bernstein-completion-protocol.md")
     outside = tmp_path / "outside.md"
     if linked:
         outside.write_text("untouched", encoding="utf-8")
-        skill.unlink()
-        skill.symlink_to(outside)
+        # The first file rewritten, so the second shows a refusal stops nothing.
+        completion.unlink()
+        completion.symlink_to(outside)
     _write_shutdown(root, "s-old")
     adapter = mock_adapter_factory()
     adapter.name.return_value = "resume-fixture"
     spawner = spawner_core.AgentSpawner(adapter, _TEMPLATES / "roles", root, default_model="mock-model")
 
-    session = spawner.spawn_for_resume([make_task()], worktree_path=worktree, changed_files=[])
+    session = spawner.spawn_for_resume([make_task(id="T-repair")], worktree_path=worktree, changed_files=[])
 
-    if linked:
-        assert outside.read_text(encoding="utf-8") == "untouched"
-        return
     shutdown = worktree / _signal_paths(skill.read_text(encoding="utf-8"))["SHUTDOWN"]
     assert shutdown.resolve().parent.name == session.id
     assert not shutdown.exists()
     assert (root / ".sdd" / "runtime" / "signals" / "s-old" / "SHUTDOWN").is_file()
-    records = [r for r in session.injected_skills if r["template_name"] == skill.name]
-    assert [r["rendered_digest"] for r in records] == [hashlib.blake2b(skill.read_bytes()).hexdigest()]
+    digests = {r["template_name"]: r["rendered_digest"] for r in session.injected_skills}
+    assert digests[skill.name] == hashlib.blake2b(skill.read_bytes()).hexdigest()
+    if linked:
+        assert outside.read_text(encoding="utf-8") == "untouched"
+        return
+    text = completion.read_text(encoding="utf-8")
+    assert "bernstein task complete T-repair " in text
+    assert "T-first" not in text
+    assert digests[completion.name] == hashlib.blake2b(completion.read_bytes()).hexdigest()

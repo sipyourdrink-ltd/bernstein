@@ -40,7 +40,7 @@ from bernstein.adapters.plugin_sdk import (
     ensure_sampling_params_supported,
 )
 from bernstein.adapters.registry import adapter_name_for_provider, get_adapter, registry_name_for
-from bernstein.adapters.skills_injector import inject_skills, refresh_signal_check_skill
+from bernstein.adapters.skills_injector import inject_skills, refresh_protocol_skills
 from bernstein.agents.registry import AgentRegistry, get_registry
 from bernstein.bridges.base import AgentState, AgentStatus, BridgeError, RuntimeBridge, SpawnRequest
 from bernstein.core import defaults as _defaults
@@ -6657,7 +6657,7 @@ class AgentSpawner:
 
         inject_skills() is never called again on resume - the preserved
         worktree already has .claude/skills/ written by the original spawn
-        (only the signal-check skill is re-rendered, after this call).
+        (only the protocol skills are re-rendered, after this call).
         The audit trail is therefore carried from the crashed session's
         task metadata (stamped there by _spawn_for_tasks_internal, see
         :4173) rather than recomputed.
@@ -6700,28 +6700,26 @@ class AgentSpawner:
             if isinstance(t.metadata, dict):
                 t.metadata["injected_skills"] = copy.deepcopy(carried)
 
-    def _refresh_resumed_signal_skill(self, session: AgentSession, tasks: list[Task], worktree_path: Path) -> None:
-        """Point an inherited signal-check skill at the resuming session.
+    def _refresh_resumed_skills(self, session: AgentSession, tasks: list[Task], worktree_path: Path) -> None:
+        """Point the inherited protocol skills at the resuming session and tasks.
 
         The earlier session's signal files are left alone: its process may
-        still be reading them. Best-effort: a failure never stops the resume.
+        still be reading them.
         """
-        try:
-            record = refresh_signal_check_skill(
-                workdir=worktree_path,
-                session_id=session.id,
-                templates_dir=self._templates_dir,
-                # A resumed agent is always started on the host.
-                signals_workdir=self._workdir,
-            )
-        except (OSError, ValueError) as exc:
-            logger.warning("Could not rewrite the signal-check skill for %s: %s", session.id, exc)
+        records = refresh_protocol_skills(
+            workdir=worktree_path,
+            session_id=session.id,
+            tasks=tasks,
+            templates_dir=self._templates_dir,
+            # A resumed agent is always started on the host.
+            signals_workdir=self._workdir,
+        )
+        if not records:
             return
-        if record is None:
-            return
+        rewritten = {r["template_name"] for r in records}
         session.injected_skills = [
-            r for r in session.injected_skills if r.get("template_name") != record["template_name"]
-        ] + [record]
+            r for r in session.injected_skills if r.get("template_name") not in rewritten
+        ] + records
         for t in tasks:
             if isinstance(t.metadata, dict):
                 t.metadata["injected_skills"] = copy.deepcopy(session.injected_skills)
@@ -7008,7 +7006,7 @@ class AgentSpawner:
                 raise SpawnError(
                     f"Cannot hand preserved worktree {preserved_path} to resume session {session_id}: {exc}"
                 ) from exc
-        self._refresh_resumed_signal_skill(session, tasks, worktree_path)
+        self._refresh_resumed_skills(session, tasks, worktree_path)
         from bernstein.core.cost.model_call_ledger import begin_adapter_call, finalize_session_model_call_on_cleanup
 
         try:
