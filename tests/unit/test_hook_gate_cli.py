@@ -32,15 +32,27 @@ from bernstein.core.security.hook_gate import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-#: Holds a lock file until its standard input closes, or for 30 seconds, so that
-#: a check without a limit fails its test instead of hanging it.
+#: Holds a lock file until its standard input closes, or for 30 seconds unless
+#: told otherwise, so that a check without a limit fails its test instead of
+#: hanging it.
 _HOLD_LOCK_SCRIPT = """
 import fcntl, os, select, sys
 
 fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT, 0o600)
 fcntl.flock(fd, fcntl.LOCK_EX)
 print("held", flush=True)
-select.select([sys.stdin], [], [], 30)
+select.select([sys.stdin], [], [], float(sys.argv[2]) if len(sys.argv) > 2 else 30)
+"""
+
+#: The ``bernstein`` command with a shorter limit for recording a decision.
+_SHORT_LIMIT_CLI_SCRIPT = """
+from bernstein.core.approval import config
+
+config.SETTLE_LIMIT_SECONDS = 1
+
+from bernstein.cli.main import cli
+
+cli()
 """
 
 
@@ -225,6 +237,48 @@ def test_decision_does_not_wait_for_a_held_audit_lock(
     assert elapsed < 20
     # The seal was waiting for the lock, so the log must not claim a receipt.
     assert len(still_recording) == 1
+    assert _logged_receipts(tmp_path, "qa-abc12345") == [""]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the audit log takes no file lock on Windows")
+def test_process_exits_with_the_refusal_while_the_audit_lock_is_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The agent runtime reads the exit status of a process, not of a function.
+
+    The thread that records the refusal is still blocked when the interpreter
+    shuts down, so only a real process shows that it exits, and with 2.
+    """
+    _isolate_audit_key(tmp_path, monkeypatch)
+    write_policy(
+        tmp_path, "qa-abc12345", policy_from_task_fields("T-cli-7", owned_files=["src/**"], evidence_producers=[])
+    )
+    lock = tmp_path / ".sdd" / "audit" / ".chain.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+
+    with subprocess.Popen(
+        [sys.executable, "-c", _HOLD_LOCK_SCRIPT, str(lock), "300"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as holder:
+        assert holder.stdin is not None and holder.stdout is not None
+        try:
+            assert holder.stdout.readline().strip() == b"held"
+            options = ["--session", "qa-abc12345", "--event", "PreToolUse", "--workdir", str(tmp_path)]
+            check = subprocess.run(
+                [sys.executable, "-c", _SHORT_LIMIT_CLI_SCRIPT, "hook-gate", "check", *options],
+                input=json.dumps({"tool_name": "Write", "tool_input": {"file_path": "infra/prod.tf"}}),
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            still_held = holder.poll() is None
+        finally:
+            holder.stdin.close()
+            holder.wait(timeout=60)
+
+    assert still_held
+    assert check.returncode == 2, check.stderr
+    assert "out-of-scope" in check.stderr.lower()
     assert _logged_receipts(tmp_path, "qa-abc12345") == [""]
 
 
