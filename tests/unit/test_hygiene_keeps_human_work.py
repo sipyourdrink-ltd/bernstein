@@ -37,7 +37,7 @@ from bernstein.core.git.worktree import WorktreeManager, WorktreeSetupConfig, wr
 from bernstein.core.git.worktree_claude_md import restore_claude_md, write_claude_md
 from bernstein.core.orchestration.drain import AgentDrainStatus, DrainCoordinator
 from bernstein.core.persistence.disk_retention import prune_old_agent_logs, prune_old_runs, prune_old_wal_files
-from bernstein.core.worktrees.classifier import classify_worktrees, reap_worktree
+from bernstein.core.worktrees.classifier import classify_worktrees, reap_worktree, worktree_fingerprint
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -2307,6 +2307,41 @@ def test_a_remote_with_an_odd_address_does_not_stop_the_look_at_worktrees(repo_w
     rows = classify_worktrees(repo_with_deps, measure_size=False)
 
     assert {row.path.name: row.is_reapable for row in rows} == {"s-1": False, "s-2": True, "s-3": True}
+
+
+def test_a_name_that_is_not_utf8_does_not_stop_the_look_at_worktrees(repo: Path) -> None:
+    """An old zip brings such a name, and ``core.quotePath=false`` makes git print it as it is."""
+    _git(repo, "config", "core.quotePath", "false")
+    worktree = _worktree(repo)
+    _worktree(repo, "s-2")
+    blob = _git(worktree, "rev-parse", "HEAD:.gitignore")
+    # Only in the index: macOS does not take the name for a file.
+    entry = f"100644 {blob}\t".encode() + b"caf\xe9.txt\0"
+    subprocess.run(["git", "update-index", "-z", "--index-info"], cwd=worktree, input=entry, check=True)
+
+    rows = classify_worktrees(repo, measure_size=False)
+
+    assert {row.path.name: row.is_reapable for row in rows} == {"s-1": False, "s-2": True}
+    # ``gc --yes`` asks once more for its audit entry.
+    assert worktree_fingerprint(worktree).dirty
+
+
+def test_a_process_with_an_odd_argument_does_not_hide_the_agents_from_the_drain(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any program on the computer can have such an argument; the agents still have to hear that they must save."""
+    listing = tmp_path / "listing"
+    listing.write_bytes(b"4000001 play caf\xe9.mp3\n" + f"4000002 agent {repo}/.sdd/worktrees/s-1\n".encode())
+    fake = tmp_path / "bin" / "ps"
+    fake.parent.mkdir()
+    fake.write_text(f"#!/bin/sh\ncat '{listing}'\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    drain = DrainCoordinator(repo)
+
+    asyncio.run(drain._discover_orphan_agents())
+
+    assert [agent.session_id for agent in drain._agents] == ["orphan-4000002"]
 
 
 def test_a_worktree_that_cannot_be_probed_stays_and_the_others_are_looked_at(

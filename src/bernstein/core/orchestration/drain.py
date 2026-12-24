@@ -878,7 +878,7 @@ class DrainCoordinator:
             return
         if ps_proc.returncode != 0:
             return
-        for line in ps_stdout.decode().splitlines():
+        for line in ps_stdout.decode("utf-8", errors="replace").splitlines():
             parts = line.strip().split(maxsplit=1)
             if len(parts) != 2:
                 continue

@@ -443,6 +443,8 @@ def _is_own_worktree_root(path: Path) -> bool:
             cwd=path,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=_FINGERPRINT_GIT_TIMEOUT_S,
         )
@@ -472,6 +474,8 @@ def _git_head_sha(path: Path) -> str | None:
             cwd=path,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=_FINGERPRINT_GIT_TIMEOUT_S,
         )
@@ -497,6 +501,8 @@ def _git_is_dirty(path: Path) -> bool | None:
             cwd=path,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=_FINGERPRINT_GIT_TIMEOUT_S,
         )
@@ -565,6 +571,8 @@ def _run_probe_git(path: Path, args: list[str]) -> subprocess.CompletedProcess[s
             cwd=path,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=_FINGERPRINT_GIT_TIMEOUT_S,
         )
@@ -716,6 +724,8 @@ def reap_worktree(
             cwd=repo_root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=30,
         )

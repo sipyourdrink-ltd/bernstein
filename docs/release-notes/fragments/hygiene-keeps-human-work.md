@@ -56,8 +56,11 @@ shutdown and `worktrees gc` had similar gaps.
 - Files under `.sdd/runtime` that the repository tracks are not removed, also on a
   hard stop and by the retention of old logs. This holds when the name on disk differs
   in case, or when a directory in the path is a link.
-- A file or directory that cannot be read no longer stops the cleanup. It stays. A ticket
+- A file or directory that cannot be read no longer stops the cleanup. It stays. A file
+  name that is not UTF-8 no longer stops `worktrees gc` and `worktrees list`, and a ticket
   that is not UTF-8 no longer stops the shutdown or the intake of other tickets.
+- A program on the computer with an argument that is not UTF-8 no longer keeps the
+  shutdown from telling the agents to save their work.
 - A process that Bernstein may not signal counts as running.
 - `bernstein cleanup` counts only the worktrees it removed and names the others.
 
