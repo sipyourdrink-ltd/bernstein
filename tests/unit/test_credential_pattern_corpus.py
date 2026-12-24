@@ -1695,11 +1695,14 @@ def test_text_directly_behind_a_key_stays(family: str, suffix: str) -> None:
     assert post_tool_enforcement.redact_tool_output(f"slot {key}{suffix} is free") == f"slot [REDACTED]{suffix} is free"
 
 
-@pytest.mark.parametrize(("before", "after"), [(20, 20), (58, 58), (74, 74), (40, 90)])
+@pytest.mark.parametrize(("before", "after"), [(20, 20), (58, 58), (58, 74), (74, 58), (74, 74)])
 def test_openai_project_key_is_removed_whole(before: int, after: int) -> None:
     rng = random.Random(_SEED)
     key = "sk-" + "proj-" + _rand(rng, _URL, before) + "T3Blb" + "kFJ" + _rand(rng, _URL, after)
     assert post_tool_enforcement.redact_tool_output(f"use {key} for now") == "use [REDACTED] for now"
+    # Text such as ``_backup`` is in the alphabet of a key.
+    assert post_tool_enforcement.redact_tool_output(f"dir {key}_backup: x") == "dir [REDACTED]_backup: x"
+    assert _compaction(f"dir {key}_backup: x").text.endswith("]_backup: x")
 
 
 @pytest.mark.parametrize("separator", [" ", ",", "|", '", "', "\t", " or "])
@@ -1824,3 +1827,116 @@ def test_incident_redaction_drops_a_key_that_another_pattern_masks_in_part(famil
     secret = secret[:30] + digits + secret[30 + len(digits) :]
     assert any(finding.block_merge for finding in pii_output_gate.scan_text(secret))
     assert incident_synthesizer._redact(f"the worker printed {secret} before it failed") is None
+
+
+_FIELD_LINES = ("Proc-Type: 4,ENCRYPTED", f"DEK-Info: AES-128-CBC,{'0A' * 16}", "")
+_LOG_LINE = "2026-12-24 10:11:12 INFO worker heartbeat ok"
+
+#: name -> what follows the header of a key inside another block, from the lines of that key.
+_INNER_KEYS: dict[str, Callable[[list[str]], list[str]]] = {
+    "whole": lambda key: [*key, _header("EC ", "END")],
+    "cut off": lambda key: key,
+    "broken by a log line": lambda key: [*key[:2], _LOG_LINE, *key[2:]],
+    "broken by an empty line": lambda key: [*key[:2], "", *key[2:]],
+    "names its footer": lambda key: [*key[:2], f"saw {_header('EC ', 'END')}", *key[2:]],
+    "short first line": lambda key: [key[0][:16], _LOG_LINE, *key[1:]],
+    "log line below its fields": lambda key: [*_FIELD_LINES, _LOG_LINE, *key[1:]],
+    "footer named above its first line": lambda key: [f"saw {_header('EC ', 'END')}", *key],
+}
+
+
+@pytest.mark.parametrize("inside", list(_INNER_KEYS))
+@pytest.mark.parametrize("outer", ["", "RSA "])
+def test_an_allowed_key_does_not_let_another_one_inside_it_pass(outer: str, inside: str) -> None:
+    rng = random.Random(_SEED)
+    key = _body(rng, "EC ", lines=4)
+    start = "MC4CAQAwBQYDK2VwBCIEI" if not outer else "MIIEpAIBAAKCAQEA"
+    lines = [_header("EC "), *_INNER_KEYS[inside](key)]
+    text = "\n".join([_header(outer), start + _rand(rng, _B64, 43), *lines, _header(outer, "END")])
+    allow = f"content.pem-private-key:{hashlib.sha256(text.encode()).hexdigest()[:8]}"
+    decision = sensitive_gate.scan_for_sensitive_content(text, config=sensitive_gate.GateConfig(allow=(allow,)))
+    assert [hit.rule_id for hit in decision.suppressed] == ["content.pem-private-key"]
+    assert decision.action == "redacted"
+    assert not any(line in decision.text for line in key[1:])
+
+
+@pytest.mark.parametrize("label", ["", "RSA "])
+def test_many_whole_blocks_do_not_take_quadratic_time(label: str) -> None:
+    rng = random.Random(_SEED)
+    start = "MC4CAQAwBQYDK2VwBCIEI" if not label else "MIIEpAIBAAKCAQEA"
+    block = "\n".join([_header(label), start + _rand(rng, _B64, 43), _header(label, "END"), ""])
+    begin = time.perf_counter()
+    assert len(_compaction(block * 32_000).findings) == 32_000
+    assert time.perf_counter() - begin < 20  # about 3 s, and about 50 s when each block reads all the others
+
+
+@pytest.mark.parametrize("outer", ["anthropic", "openai-project"])
+def test_an_allowed_provider_key_does_not_let_the_other_kind_pass(outer: str) -> None:
+    rng = random.Random(_SEED)
+    if outer == "anthropic":
+        inner = "sk-" + "proj-" + _rand(rng, _URL, 20) + "T3Blb" + "kFJ" + _rand(rng, _URL, 20)
+        around = "sk-" + "ant-api03-x" + inner + _rand(rng, _URL, 92 - len(inner)) + "AA"
+    else:
+        inner = "sk-" + "ant-api03-" + _rand(rng, _URL, 51) + "T3Blb" + "kFJ" + _rand(rng, _URL, 34) + "AA"
+        around = "sk-" + "proj-" + _rand(rng, _URL, 10) + inner + _rand(rng, _URL, 38)
+    config = sensitive_gate.GateConfig(allow=(f"content.{outer}-key",))
+    decision = sensitive_gate.scan_for_sensitive_content(f"note {around} end", config=config)
+    assert [hit.rule_id for hit in decision.suppressed] == [f"content.{outer}-key"]
+    assert decision.action == "redacted"
+    assert inner not in decision.text
+
+
+def _overlapping(rng: random.Random, first: str) -> tuple[str, str]:
+    """Return two keys, the second one starting inside the first, and the first."""
+    if first == "openai_project":
+        head = "sk-" + "proj-" + _rand(rng, _URL, 74) + "T3Blb" + "kFJ" + _rand(rng, _URL, 8)
+        return head + _FAMILIES["anthropic"](rng), head
+    if first == "openai_twice":
+        head = "sk-" + "proj-" + _rand(rng, _URL, 20) + "T3Blb" + "kFJ" + _rand(rng, _URL, 4)
+        return head + "sk-" + "proj-" + _rand(rng, _URL, 20) + "T3Blb" + "kFJ" + _rand(rng, _URL, 20), head
+    prefix = "sk-" + "ant-api03-"
+    start = prefix + _rand(rng, string.ascii_letters, 40)
+    body = start[len(prefix) :] + prefix + _rand(rng, string.ascii_letters, 40)
+    head = prefix + body
+    return head + _rand(rng, string.ascii_letters, 93 - len(body)) + "AA" + _rand(
+        rng, string.ascii_letters, 51
+    ) + "AA", head
+
+
+@pytest.mark.parametrize("first", ["openai_project", "openai_twice", "anthropic"])
+def test_keys_that_overlap_are_removed_whole(first: str) -> None:
+    text, head = _overlapping(random.Random(_SEED), first)
+    logged = f"the worker printed {text} before it failed"
+    assert incident_synthesizer._redact(logged) == "the worker printed *** before it failed"
+    assert post_tool_enforcement.redact_tool_output(logged) == "the worker printed [REDACTED] before it failed"
+    decision = _compaction(logged)
+    assert _removed(text, decision.text) and head[:20] not in decision.text
+    report = pii_output_gate.format_findings(pii_output_gate.scan_text(logged))
+    assert not any(text[i : i + 8] in report for i in range(13, len(text) - 7))
+
+
+def test_merge_gate_holds_a_real_key_with_four_x_in_it() -> None:
+    rng = random.Random(_SEED)
+    key = "sk-" + "ant-api03-xXxX" + _rand(rng, _URL, 89) + "AA"
+    assert [finding.rule for finding in pii_output_gate.scan_text(key)] == ["anthropic_key"]
+    assert incident_synthesizer._redact(f"log {key} end") == "log *** end"
+    placeholder = "sk-" + "ant-api03-" + "x" * 93 + "AA"
+    assert pii_output_gate.scan_text(f"ANTHROPIC_API_KEY={placeholder}") == []
+
+
+def test_merge_gate_excerpt_hides_an_exempt_match_next_to_a_key() -> None:
+    rng = random.Random(_SEED)
+    exempt = "gh" + "p_xxxx" + _rand(rng, string.ascii_letters, 36)
+    findings = pii_output_gate.scan_text(f"{exempt}, {_FAMILIES['anthropic'](rng)}")
+    assert [finding.rule for finding in findings] == ["anthropic_key"]
+    assert exempt[-8:] not in findings[0].redacted_match
+
+
+def test_the_places_of_the_encryption_fields_are_listed_once() -> None:
+    """A list for each label takes quadratic time with many labels."""
+    field = f"DEK-Info: AES-128-CBC,{'0A' * 16}"
+    text = "".join(f"{_header(f'L{index} ')}\n{field}\n" for index in range(4))
+    with mock.patch.object(credential_patterns, "_footers", wraps=credential_patterns._footers) as footers:
+        list(private_keys(text))
+    assert footers.call_count == 4
+    assert len({id(call.args[3]) for call in footers.call_args_list}) == 1

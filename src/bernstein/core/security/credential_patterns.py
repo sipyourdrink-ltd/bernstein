@@ -16,15 +16,18 @@ from typing import TYPE_CHECKING, NamedTuple
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-#: The exact shapes, as gitleaks and trufflehog have them: 93 characters and
+#: The fixed parts of the published formats, as gitleaks has them: 93 characters and
 #: ``AA`` after the kind of an Anthropic key, and ``OpenAI`` in base64 in the
 #: middle of an OpenAI key. Branch names and placeholders have neither. That is
 #: enough to find a key with other text directly before or after it.
 ANTHROPIC_KEY = re.compile(r"sk-ant-[a-z]+[0-9]{2}-[A-Za-z0-9_-]{93}AA")
-#: The known lengths come first, so that text directly behind such a key stays.
+#: Only the known lengths, the longer first: with any length, text such as ``_backup``
+#: behind a key would be taken for more of it. Behind a second part of 58 characters,
+#: 16 that follow are still taken: a part of a key must not stay.
 OPENAI_PROJECT_KEY = re.compile(
-    r"sk-proj-(?:{0}{{74}}T3BlbkFJ{0}{{74}}|{0}{{58}}T3BlbkFJ{0}{{58}}|{0}{{20}}T3BlbkFJ{0}{{20}}"
-    r"|{0}{{20,100}}?T3BlbkFJ{0}{{20,}})".format("[A-Za-z0-9_-]")
+    r"sk-proj-(?:(?:{0}{{74}}|{0}{{58}})T3BlbkFJ(?:{0}{{74}}|{0}{{58}})|{0}{{20}}T3BlbkFJ{0}{{20}})".format(
+        "[A-Za-z0-9_-]"
+    )
 )
 
 #: A PEM private-key header, with or without a label such as ``RSA``.
@@ -138,6 +141,30 @@ _DIGESTS = {(24, 2), (28, 1), (44, 1), (88, 2)}
 _PUBLIC_NAME = re.compile(r"(?:(?i:sha(?:1|256|384|512))[-:]|(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-nistp[0-9]{3}) )$")
 
 
+def key_matches(text: str) -> Iterator[re.Match[str]]:
+    """Yield every match of the two key patterns in *text*, also one that starts inside another.
+
+    All checks take their keys from the text as it came: with one key replaced, the
+    one that overlaps it is no longer found.
+    """
+    for pattern in (ANTHROPIC_KEY, OPENAI_PROJECT_KEY):
+        match = pattern.search(text)
+        while match:
+            yield match
+            match = pattern.search(text, match.start() + 1)
+
+
+def replaced(text: str, spans: list[tuple[int, int]], mark: str) -> str:
+    """Return *text* with *mark* for each of the *spans*, and one for those that overlap."""
+    parts: list[str] = []
+    pos = 0
+    for start, end in sorted(spans):
+        if start >= pos:
+            parts += [text[pos:start], mark]
+        pos = max(pos, end)
+    return "".join(parts) + text[pos:]
+
+
 class PrivateKey(NamedTuple):
     """A PEM private-key header in a text, and the key below it if there is one."""
 
@@ -151,6 +178,10 @@ class PrivateKey(NamedTuple):
     #: What to hide: all of a whole key. Otherwise the header and the lines of
     #: the key.
     spans: list[tuple[int, int]]
+    #: Where the first key or encryption field below the header starts, also one
+    #: behind another marker or with too little of it to be found. ``sys.maxsize``
+    #: without one.
+    first_below: int
 
 
 def _is_words(data: str, most: float = _MOST_WORDS) -> bool:
@@ -681,6 +712,7 @@ def _private_keys(text: str) -> Iterator[PrivateKey]:
     starts["ENCRYPTED"] = [found.start() for found in keys[True]]
     every = sorted((*ciphers, *keys[False], *keys[True]), key=lambda found: found.start())
     evidence = _evidence(text, every)
+    places_of_starts = [found.start() for found in every]
     headers = [marker for marker in markers if marker[1] == "BEGIN"]
     footed = [marker.start() for marker in markers if marker[1] == "END"]
     opened = [header.start() for header in headers]
@@ -715,15 +747,17 @@ def _private_keys(text: str) -> Iterator[PrivateKey]:
                     continue
             starts[label].append(place)
     footers: dict[int, re.Match[str]] = {}
+    fields = [cipher.start() for cipher in ciphers]  # once: there can be as many labels as fields
     for label, marked in own.items():
-        footers |= _footers(text, marked, sorted(starts[label]), [cipher.start() for cipher in ciphers])
+        footers |= _footers(text, marked, sorted(starts[label]), fields)
     with_key = _with_key(headers, footers, every, evidence)
     for index, marker in enumerate(markers):
         if marker[1] == "END":
             continue
         label, header = marker[2] or "", marker.span()
+        below = _next(places_of_starts, header[1])
         if header[0] in with_key:
-            yield PrivateKey(label, header, True, True, [(header[0], footers[header[0]].end())])
+            yield PrivateKey(label, header, True, True, [(header[0], footers[header[0]].end())], below)
             continue
         encrypted = label == "ENCRYPTED"
         stop = markers[index + 1].start() if index + 1 < len(markers) else len(text)
@@ -748,4 +782,4 @@ def _private_keys(text: str) -> Iterator[PrivateKey]:
                 spans[-1] = (spans[-1][0], line[1])
             else:
                 spans.append(line)
-        yield PrivateKey(label, header, bool(lines), False, spans)
+        yield PrivateKey(label, header, bool(lines), False, spans, below)

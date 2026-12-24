@@ -29,7 +29,12 @@ from dataclasses import dataclass
 from fnmatch import fnmatch
 from typing import TYPE_CHECKING
 
-from bernstein.core.security.credential_patterns import ANTHROPIC_KEY, OPENAI_PROJECT_KEY, PEM_HEADER
+from bernstein.core.security.credential_patterns import (
+    ANTHROPIC_KEY,
+    OPENAI_PROJECT_KEY,
+    PEM_HEADER,
+    key_matches,
+)
 from bernstein.core.security.luhn import luhn_check
 
 if TYPE_CHECKING:
@@ -223,11 +228,9 @@ _ALLOWLIST_PATTERNS: list[re.Pattern[str]] = [
     # a whole marker here, not a prefix inside a host or database token.
     # Fixture values such as ``"your_api_key_here"`` instead use the whole-value
     # prefix pattern below, including with operator-configured prefixes.
-    # ``xxxx`` is a masking run and stays loose.
     re.compile(
         r"(?i)(?<![\w\-])(?:placeholder|changeme)(?![\w\-]|\.[\w\-])"
         r"|(?<![\w\-.])your[-_]?api[-_]?key(?![\w\-]|\.[\w\-])"
-        r"|xxxx"
     ),
     # Anchored at both ends like the example domains, so ``localhost-proxy``,
     # ``app_localhost``, ``localhost.prod.internal``, ``10.0.0.0`` (which
@@ -237,6 +240,10 @@ _ALLOWLIST_PATTERNS: list[re.Pattern[str]] = [
     # sitting between ``password`` and some later test-looking value.
     re.compile(r"(?i)password\s*=\s*['\"](?:test|password|changeme|secret|admin)['\"]"),
 ]
+#: ``xxxx`` is a masking run and stays loose. A real Anthropic or OpenAI key can have
+#: four by chance and is long, so only a long run marks one as a placeholder.
+_MASKING_RUN = re.compile(r"(?i)xxxx")
+_MASKED_KEY = re.compile(r"(?i)x{20}")
 _DEFAULT_ALLOWLIST_PREFIXES: tuple[str, ...] = ("FAKE", "TEST", "EXAMPLE", "DUMMY", "PLACEHOLDER", "LOCALHOST")
 
 
@@ -292,7 +299,7 @@ def _looks_like_credit_card(match_text: str) -> bool:
     return luhn_check(digits)
 
 
-def _benign_mask(line: str, allowlist_prefixes: list[str] | None) -> bytearray:
+def _benign_mask(line: str, allowlist_prefixes: list[str] | None, *, masking: bool = True) -> bytearray:
     """Return a per-character mask of *line*: ``1`` where the allowlist marks a benign value.
 
     A match is suppressed only when it overlaps a marked character -- when the
@@ -308,6 +315,8 @@ def _benign_mask(line: str, allowlist_prefixes: list[str] | None) -> bytearray:
     mask = bytearray(len(line))
     matches = [match for pattern in _ALLOWLIST_PATTERNS for match in pattern.finditer(line)]
     matches.extend(_allowlist_prefix_pattern(allowlist_prefixes).finditer(line))
+    if masking:
+        matches.extend(_MASKING_RUN.finditer(line))
     for match in matches:
         start, end = match.span()
         mask[start:end] = b"\x01" * (end - start)
@@ -337,6 +346,13 @@ def _passes_rule_filters(
         if not _has_mixed_case_and_digits(value):
             return False
     return True
+
+
+def _is_benign(m: re.Match[str], benign: bytearray, benign_key: bytearray) -> bool:
+    """Return True if the allowlist exempts a match. *benign_key* is the mask without masking runs."""
+    if m.re is ANTHROPIC_KEY or m.re is OPENAI_PROJECT_KEY:
+        return _MASKED_KEY.search(m[0]) is not None or _overlaps(m.span(), benign_key)
+    return _overlaps(m.span(), benign)
 
 
 def _hide_matches(line: str, matches: Iterable[re.Match[str]]) -> str:
@@ -378,16 +394,21 @@ def _scan_line(
     A match whose span overlaps a benign value (see :func:`_benign_mask`) is
     skipped; every other match on the line is still reported.
     """
-    benign = _benign_mask(line, allowlist_prefixes)
-    hits = [
+    matches = [
         (rule_label, m, severity, description)
         for rule_label, pattern, severity, description in _SECRET_RULES
         for m in pattern.finditer(line)
-        if not _overlaps(m.span(), benign) and _passes_rule_filters(rule_label, m)
+        if _passes_rule_filters(rule_label, m)
     ]
+    if not matches:
+        return
+    benign = _benign_mask(line, allowlist_prefixes)
+    benign_key = _benign_mask(line, allowlist_prefixes, masking=False)
+    hits = [hit for hit in matches if not _is_benign(hit[1], benign, benign_key)]
     if not hits:
         return
-    hidden = _hide_matches(line, (m for _, m, _, _ in hits))
+    # An exempt match is hidden too: what it takes for a placeholder can be part of a key.
+    hidden = _hide_matches(line, [*(m for _, m, _, _ in matches), *key_matches(line)])
     for rule_label, m, severity, description in hits:
         match_key = (rule_label, line_num, m.start(), m.end())
         if match_key in seen_matches:

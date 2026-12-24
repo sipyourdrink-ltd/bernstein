@@ -45,7 +45,7 @@ For the surrounding gate framework (pipeline ordering, `required` vs
 |---|---|---|
 | AWS access/secret key, GCP service-account JSON | high | `AKIA...`, `aws_secret_access_key = "..."` |
 | Platform tokens | high | GitHub (`ghp_`/`gho_`/...), Slack (`xox...`), Stripe (`sk_live_`/`sk_test_`) |
-| Anthropic and OpenAI project keys | high | `sk-ant-api03-...` (95 characters after the kind, the last two `AA`), `sk-proj-...` (with `T3BlbkFJ` in the middle) |
+| Anthropic and OpenAI project keys | high | `sk-ant-api03-...` (95 characters after the kind, the last two `AA`), `sk-proj-...` (58 or 74 characters on each side of `T3BlbkFJ`, or 20 on both) |
 | Private key (PEM) | high | `-----BEGIN ... PRIVATE KEY-----`, with or without a label such as `RSA` |
 | Generic API key / secret / high-entropy assignment | high | `api_key = "..."`, `token: "<24+ mixed-case+digit chars>"` |
 | Hardcoded password, DB/service connection string, bearer token, JWT | high | `password = "..."`, a `postgres://` / `mysql://` / `mongodb://` URL with credentials |
@@ -83,7 +83,8 @@ not detected.
   The bare marker is not a DNS label or part of a host or database token,
   as in `db.your-api-key.prod.internal`, `app_your_api_key`,
   `your_api_key_db` or `your-api-key-2`. Other built-in markers include masking runs of
-  `xxxx`, the hosts
+  `xxxx` (in an `sk-ant-` or `sk-proj-` key only a run of 20: a real key can
+  have four by chance), the hosts
   `localhost`/`127.0.0.1`/`0.0.0.0` (not `localhost-proxy`,
   `localhost.prod.internal`, `app_localhost`, `10.0.0.0` or `127.0.0.10`),
   and password assignments using known test values

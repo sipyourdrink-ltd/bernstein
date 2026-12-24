@@ -18,7 +18,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from bernstein.core.security.credential_patterns import ANTHROPIC_KEY, OPENAI_PROJECT_KEY, private_keys
+from bernstein.core.security.credential_patterns import (
+    ANTHROPIC_KEY,
+    OPENAI_PROJECT_KEY,
+    key_matches,
+    private_keys,
+    replaced,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -132,14 +138,9 @@ def _redact(text: str) -> tuple[str, list[str]]:
     keys = [span for key in private_keys(text) for span in key.spans]
     if keys and "private_key" not in found:
         found.append("private_key")
-
-    parts: list[str] = []
-    pos = 0
-    for start, end in sorted(spans + keys):
-        if start >= pos:
-            parts += [text[pos:start], _REDACTED]
-        pos = max(pos, end)
-    return "".join(parts) + text[pos:], found
+    # One key can start inside another of the same kind.
+    spans += [match.span() for match in key_matches(text)]
+    return replaced(text, spans + keys, _REDACTED), found
 
 
 def run_post_tool_enforcement(

@@ -50,7 +50,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from bernstein.core.security.credential_patterns import ANTHROPIC_KEY, OPENAI_PROJECT_KEY
+from bernstein.core.security.credential_patterns import key_matches, replaced
 from bernstein.core.security.pii_output_gate import scan_text
 from bernstein.core.tasks.dead_letter_queue import DeadLetterQueue, DLQEntry
 
@@ -735,7 +735,7 @@ def _redact(text: str) -> str | None:
     findings = scan_text(text)
     redacted = text
     if findings:
-        keys = {match[0] for pattern in (ANTHROPIC_KEY, OPENAI_PROJECT_KEY) for match in pattern.finditer(text)}
+        keys = {match[0] for match in key_matches(text)}
         for match in _SECRET_REDACTION_RES:
             redacted = match.sub("***", redacted)
         # Digits in a key can look like an SSN. With only those masked, the scanner would
@@ -745,7 +745,7 @@ def _redact(text: str) -> str | None:
         # Masked on their own only: with a part of a longer secret masked, the
         # scanner would no longer see the rest of it.
         if {finding.rule for finding in scan_text(redacted)} <= {"anthropic_key", "openai_project_key"}:
-            redacted = OPENAI_PROJECT_KEY.sub("***", ANTHROPIC_KEY.sub("***", redacted))
+            redacted = replaced(redacted, [match.span() for match in key_matches(redacted)], "***")
         if scan_text(redacted):
             return None
     return redacted

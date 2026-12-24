@@ -50,12 +50,18 @@ import hashlib
 import logging
 import math
 import re
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from bernstein.core.security.credential_patterns import ANTHROPIC_KEY, OPENAI_PROJECT_KEY, private_keys
+from bernstein.core.security.credential_patterns import (
+    ANTHROPIC_KEY,
+    OPENAI_PROJECT_KEY,
+    key_matches,
+    private_keys,
+)
 from bernstein.core.security.sanitize import sanitize_log
 
 if TYPE_CHECKING:
@@ -90,6 +96,8 @@ _SENSITIVE_NAME_KEYWORDS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 
 _PEM_RULE_ID = "content.pem-private-key"
+#: The rules that report the keys of the shared patterns.
+_KEY_RULE_IDS = {ANTHROPIC_KEY: "content.anthropic-key", OPENAI_PROJECT_KEY: "content.openai-project-key"}
 _PEM_HEADER = r"-----BEGIN [A-Z][A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
 _PEM_FOOTER = r"-----END [A-Z][A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
 
@@ -309,6 +317,15 @@ def _outermost(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return kept
 
 
+def _end_around(spans: list[tuple[int, int]], pos: int) -> int:
+    """Return the furthest end of those of the *spans* that start at *pos* or above, or 0.
+
+    The *spans* are those of ``_outermost``, so that of the last such one is the furthest.
+    """
+    index = bisect_right(spans, pos, key=lambda span: span[0]) - 1
+    return spans[index][1] if index >= 0 else 0
+
+
 def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
     """Run every rule over *text* and return all hits (may overlap)."""
     findings: list[GateFinding] = []
@@ -330,29 +347,37 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
                 complete_pem_spans.append((start, end))
 
     headers = {match.span() for match in _PEM_UNTERMINATED_RULE.pattern.finditer(text)}
-    shared: list[tuple[str, int, int]] = []
+    own: set[int] = set()  # where the headers are that have a key below them
+    below: dict[int, int] = {}  # the place of the first key below each header, by that of the header
     # The rules above cover a header with a label up to the next footer, which can be
     # that of another key. A header without a label, or with other white space than one
     # space, counts only when a key follows it: text often just names the first, and
     # without a footer it refuses the input.
     for key in private_keys(text):
-        if not key.whole:
-            if key.found:
-                headers.add(key.header)
-            continue
-        complete_pem_spans.append(key.spans[0])
-        shared.append((_PEM_RULE_ID, *key.spans[0]))
+        below[key.header[0]] = key.first_below
+        if key.found:
+            own.add(key.header[0])
+        if key.whole:
+            complete_pem_spans.append(key.spans[0])
+        elif key.found:
+            headers.add(key.header)
     # A message in a key can name its footer, and then the rule above ends there. One hit
     # is reported for the whole key, so that an allowlist entry for it lets the key pass.
-    complete_pem_spans = _outermost(complete_pem_spans)
-    whole = set(complete_pem_spans)
-    findings = [hit for hit in findings if hit.rule_id != _PEM_RULE_ID or (hit.start, hit.end) in whole]
-    shared = [hit for hit in shared if hit[1:] in whole]
+    # Where a block has a key of its own, a key that starts below another header in it has
+    # a hit of its own, which that entry does not let pass. It goes to the end of the
+    # block: a log line or a message can cut the key short of its last lines, or stand
+    # above its first one. A header that text only names has no key below it.
+    outer = _outermost(complete_pem_spans)
+    keyed = [span for span in outer if span[0] in own]
+    first = {start for start, _ in outer}
+    nested = {(start, _end_around(keyed, start)) for start in below if start not in first}
+    kept = set(outer) | {(start, end) for start, end in nested if below[start] < end}
+    findings = [hit for hit in findings if hit.rule_id != _PEM_RULE_ID or (hit.start, hit.end) in kept]
+    shared = [(_PEM_RULE_ID, *span) for span in sorted(kept)]
 
     # PEM headers not inside a complete block are unterminated -> refuse.
     for start, end in sorted(headers):
-        inside_complete = any(s <= start and end <= e for s, e in complete_pem_spans)
-        if not inside_complete:
+        if end > _end_around(outer, start):  # not inside a complete block
             findings.append(
                 GateFinding(
                     rule_id=_PEM_UNTERMINATED_RULE.rule_id,
@@ -387,8 +412,7 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
 
     # The patterns shared with the other checks come last. What another rule finds on
     # the same span stays with that rule, so that an allowlist entry for it still counts.
-    shared += [("content.anthropic-key", *match.span()) for match in ANTHROPIC_KEY.finditer(text)]
-    shared += [("content.openai-project-key", *match.span()) for match in OPENAI_PROJECT_KEY.finditer(text)]
+    shared += [(_KEY_RULE_IDS[match.re], *match.span()) for match in key_matches(text)]
     taken = {(finding.start, finding.end) for finding in findings if finding.delimitable}
     for rule_id, start, end in shared:
         if (start, end) not in taken:
@@ -448,9 +472,15 @@ def _covered(finding: GateFinding, allowed: list[GateFinding]) -> bool:
     """Return whether *finding* lies within an *allowed* hit, which then lets it pass too.
 
     A private key covers nothing: a log can have put another secret between its lines.
+    Nor does the hit of one kind of provider key cover a key of the other kind.
     """
+    both = set(_KEY_RULE_IDS.values())
     return finding.delimitable and any(
-        hit.delimitable and hit.rule_id != _PEM_RULE_ID and hit.start <= finding.start and finding.end <= hit.end
+        hit.delimitable
+        and hit.rule_id != _PEM_RULE_ID
+        and {hit.rule_id, finding.rule_id} != both
+        and hit.start <= finding.start
+        and finding.end <= hit.end
         for hit in allowed
     )
 
