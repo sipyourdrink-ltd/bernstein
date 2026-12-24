@@ -29,6 +29,7 @@ import httpx
 from bernstein.core import defaults as _defaults
 from bernstein.core import heartbeat as heartbeat_protocol  # type: ignore[attr-defined]  # meta-path redirect
 from bernstein.core.cost import price_model_usage
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.salvage import (
     SALVAGE_EXCLUDE_PATHSPECS,
     left_out_of_the_branch,
@@ -369,29 +370,35 @@ def _save_partial_work(
         project = project_of(Path(wt))
         saved = save_before_commit(project, Path(wt), session.id) if project is not None else None
         if saved is not None and saved.salvaged:
+            git_args, git_env = agent_git(["add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS, *saved.leave_out], wt)
             subprocess.run(
-                ["git", "add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS, *saved.leave_out],
+                ["git", *git_args],
                 cwd=wt,
                 capture_output=True,
                 timeout=10,
+                **git_env,
             )
+            git_args, git_env = agent_git(["commit", "-m", f"[WIP] {session.id} partial work"], wt)
             result = subprocess.run(
-                ["git", "commit", "-m", f"[WIP] {session.id} partial work"],
+                ["git", *git_args],
                 cwd=wt,
                 capture_output=True,
                 timeout=10,
+                **git_env,
             )
             committed = result.returncode == 0
         elif saved is None or saved.had_changes:
             problem = "; ".join(saved.errors) if saved is not None else "git could not list the worktrees"
             logger.warning("Not committing the uncommitted work in %s: %s", wt, problem)
         if committed:
+            git_args, git_env = agent_git(["rev-parse", "HEAD"], wt)
             rev_r = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
+                ["git", *git_args],
                 cwd=wt,
                 capture_output=True,
                 text=True,
                 timeout=10,
+                **git_env,
             )
             if rev_r.returncode == 0:
                 salvaged_commit = rev_r.stdout.strip()
@@ -485,12 +492,14 @@ def _session_repo_root(spawner: Any, session: AgentSession) -> Path | None:
         worktree_path = spawner.get_worktree_path(session.id)
         if worktree_path is None:
             return None
+        git_args, git_env = agent_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], str(worktree_path))
         result = subprocess.run(
-            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             timeout=10,
+            **git_env,
         )
         common_dir = result.stdout.strip()
         return Path(common_dir).parent if result.returncode == 0 and common_dir else None
@@ -3331,14 +3340,16 @@ def _uncommitted_work_paths(worktree_path: Path | None) -> list[str]:
 def _filtered_worktree_status(worktree_path: Path) -> tuple[bool, list[str]]:
     """Read status and drop incidental artifacts, preserving Git failure state."""
     try:
+        git_args, git_env = agent_git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], str(worktree_path))
         result = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
     except Exception:
         return False, []
@@ -3376,14 +3387,16 @@ def _gitignore_change_is_adapter_noise(worktree_path: Path) -> bool:
     Unreadable diffs are not noise: the caller then counts the path.
     """
     try:
+        git_args, git_env = agent_git(["diff", "HEAD", "--unified=0", "--", ".gitignore"], str(worktree_path))
         result = subprocess.run(
-            ["git", "diff", "HEAD", "--unified=0", "--", ".gitignore"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
     except Exception:
         return False
@@ -3416,14 +3429,16 @@ def _has_git_commits_on_branch(worktree_path: Path, since_ts: float) -> bool:
     i.e. its ``spawn_ts``) count as evidence this agent did something.
     """
     try:
+        git_args, git_env = agent_git(["log", "--format=%ct", "main..HEAD"], str(worktree_path))
         result = subprocess.run(
-            ["git", "log", "--format=%ct", "main..HEAD"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
         for line in result.stdout.splitlines():
             line = line.strip()

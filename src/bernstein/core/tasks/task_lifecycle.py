@@ -40,6 +40,7 @@ from bernstein.core.fast_path import (
     get_l1_model_config,
     try_fast_path_batch,
 )
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.merge_preview import (
     MergePreviewConflict,
     MergePreviewError,
@@ -6044,14 +6045,16 @@ def _get_changed_files_in_worktree(worktree_path: Path) -> list[str]:
     import subprocess
 
     try:
+        git_args, git_env = agent_git(["diff", "--name-only", "HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         if result.returncode == 0:
             return [f for f in result.stdout.splitlines() if f.strip()]
@@ -6073,14 +6076,16 @@ def _get_git_diff_line_count_in_worktree(worktree_path: Path) -> int:
     import subprocess
 
     try:
+        git_args, git_env = agent_git(["diff", "--numstat", "HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "diff", "--numstat", "HEAD"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         if result.returncode != 0:
             return 0
@@ -6112,14 +6117,16 @@ def _worktree_fork_point(worktree_path: Path) -> str:
     import subprocess
 
     def _git(*args: str) -> str:
+        git_args, git_env = agent_git(args, worktree_path)
         result = subprocess.run(
-            ["git", *args],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=15,
+            **git_env,
         )
         return result.stdout.strip() if result.returncode == 0 else ""
 
@@ -6152,14 +6159,16 @@ def _get_git_diff_text_in_worktree(worktree_path: Path) -> str:
     import subprocess
 
     try:
+        git_args, git_env = agent_git(["diff", _worktree_fork_point(worktree_path)], worktree_path)
         result = subprocess.run(
-            ["git", "diff", _worktree_fork_point(worktree_path)],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=15,
+            **git_env,
         )
         if result.returncode == 0:
             return result.stdout

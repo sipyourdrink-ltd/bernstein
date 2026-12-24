@@ -45,6 +45,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.persistence.atomic_write import write_atomic_json
 from bernstein.core.security.permissions import AgentPermissions, get_permissions_for_role
 
@@ -543,13 +544,15 @@ def _is_git_worktree(path: Path) -> bool:
 
 def _git_status(worktree: Path) -> str | None:
     try:
+        git_args, git_env = agent_git(["status", "--porcelain"], worktree)
         result = subprocess.run(
-            ["git", "status", "--porcelain"],
+            ["git", *git_args],
             cwd=worktree,
             capture_output=True,
             text=True,
             timeout=10,
             check=False,
+            **git_env,
         )
         if result.returncode != 0:
             return None
@@ -596,13 +599,15 @@ def _dirty_paths(worktree: Path) -> list[str]:
     cannot be hashed. Returns ``[]`` when git cannot describe the directory.
     """
     try:
+        git_args, git_env = agent_git(["status", "--porcelain", "-z", "--untracked-files=all"], worktree)
         result = subprocess.run(
-            ["git", "status", "--porcelain", "-z", "--untracked-files=all"],
+            ["git", *git_args],
             cwd=worktree,
             capture_output=True,
             text=True,
             timeout=30,
             check=False,
+            **git_env,
         )
     except (subprocess.SubprocessError, OSError):
         return []
