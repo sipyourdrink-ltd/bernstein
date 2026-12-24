@@ -8,13 +8,16 @@ reachability probe; those paths are covered here with mocked sessions.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import subprocess
+import tarfile
 import threading
 import time
 from concurrent.futures import Future
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
@@ -27,6 +30,7 @@ from bernstein.core.agents import spawner_core, spawner_sandbox_session
 from bernstein.core.agents.agent_signals import AgentSignalManager, agent_signal_file
 from bernstein.core.sandbox import WorkspaceManifest
 from bernstein.core.sandbox.backend import ExecResult, SandboxSession
+from bernstein.core.sandbox.backends.docker import DockerSandboxSession
 from bernstein.core.sandbox.selector import SandboxSelectionError
 from bernstein.core.security.audit import AuditLog
 
@@ -1120,3 +1124,145 @@ def test_cancel_tolerates_an_exec_that_just_ended(tmp_path: Path) -> None:
         task=MagicMock(),
     )
     spawner_sandbox_session.cancel_session_exec(handle)
+
+
+# ---------------------------------------------------------------------------
+# An exec timeout keeps what the agent had already committed
+# ---------------------------------------------------------------------------
+
+
+class _FakeContainer:
+    """Stand-in for a docker container: killed by the daemon, restartable.
+
+    Git commands run for real in a local clone. Any other command blocks
+    until the container is killed, like an agent that overruns its limit.
+    """
+
+    def __init__(self, *, clone_root: Path, bundle_dir: Path) -> None:
+        self._clone_root = clone_root
+        self._bundle_dir = bundle_dir
+        self.running = True
+        self.removed = False
+        self.start_error: Exception | None = None
+        self.calls: list[str] = []
+        self._killed = threading.Event()
+
+    def exec_run(self, cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        if not self.running:
+            raise RuntimeError("container is not running")
+        if cmd[0] == "mkdir":
+            return SimpleNamespace(exit_code=0, output=b"")
+        if cmd[0] != "git":
+            self._killed.wait(10.0)
+            return SimpleNamespace(exit_code=137, output=(b"", b""))
+        argv = [str(self._bundle_dir / Path(arg).name) if arg.startswith("/tmp/") else arg for arg in cmd]
+        proc = subprocess.run(argv, cwd=self._clone_root, capture_output=True, check=False)
+        return SimpleNamespace(exit_code=proc.returncode, output=(proc.stdout, proc.stderr))
+
+    def put_archive(self, path: str, data: bytes) -> bool:
+        del path, data
+        return True
+
+    def get_archive(self, path: str) -> tuple[list[bytes], None]:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            tf.add(self._bundle_dir / Path(path).name, arcname=Path(path).name)
+        return [buf.getvalue()], None
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+        self.running = False
+        self._killed.set()
+
+    def start(self) -> None:
+        self.calls.append("start")
+        if self.start_error is not None:
+            raise self.start_error
+        self.running = True
+
+    def stop(self, timeout: int = 0) -> None:
+        del timeout
+        self.running = False
+
+    def remove(self, force: bool = False) -> None:
+        del force
+        self.calls.append("remove")
+        self.running = False
+        self.removed = True
+
+
+def _spawn_in_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_id: str
+) -> tuple[AgentSpawner, AgentSession, _FakeContainer, Path]:
+    """Start an agent that has one commit and a one second exec limit."""
+    host, clone, bundles = tmp_path / "host", tmp_path / "clone", tmp_path / "bundles"
+    host.mkdir()
+    bundles.mkdir()
+    _git(["init", "-q", "-b", "main"], host)
+    _git(["commit", "-q", "--allow-empty", "-m", "init"], host)
+    _git(["clone", "-q", str(host), str(clone)], tmp_path)
+    _git(["commit", "-q", "--allow-empty", "-m", "work before the limit"], clone)
+    container = _FakeContainer(clone_root=clone, bundle_dir=bundles)
+    session_obj = DockerSandboxSession(
+        session_id="sbx-timeout", container=container, workdir="/workspace", base_env={}, default_timeout=1
+    )
+    backend = _FakeBackend(clone)
+
+    async def _create(manifest: object, options: dict[str, object] | None = None) -> DockerSandboxSession:
+        del manifest, options
+        return session_obj
+
+    monkeypatch.setattr(backend, "create", _create)
+    spawner, adapter = _build_spawner_with_backend(host, backend=backend)
+    return spawner, _spawn_one(spawner, adapter, session_id), container, host
+
+
+def test_exec_timeout_retrieves_commits_before_destroying_the_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The container an exec timeout killed is restarted for the fetch."""
+    spawner, _, container, host = _spawn_in_container(tmp_path, monkeypatch, "S-80")
+    handle = spawner._sandbox_exec_handles["S-80"]  # pyright: ignore[reportPrivateUsage]
+
+    _wait_until(lambda: container.removed, timeout=10.0)
+
+    assert isinstance(handle.future.exception(), TimeoutError)
+    assert _synced_subjects(host, "S-80").splitlines()[0] == "work before the limit"
+    assert container.calls == ["kill", "start", "remove"]
+    assert not container.running
+
+
+def test_sandbox_is_destroyed_when_the_restart_after_a_timeout_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A daemon that cannot restart the container still gets it removed."""
+    with caplog.at_level(logging.WARNING):
+        spawner, _, container, host = _spawn_in_container(tmp_path, monkeypatch, "S-81")
+        container.start_error = RuntimeError("cannot start")
+        _wait_until(lambda: container.removed, timeout=10.0)
+
+    assert "Sandbox sync-back for S-81 failed: cannot start" in caplog.text
+    assert _synced_subjects(host, "S-81") == ""
+    assert "S-81" not in spawner._sandbox_owned_sessions  # pyright: ignore[reportPrivateUsage]
+
+
+def test_kill_after_an_exec_timeout_retrieves_commits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A kill that gets there before the exit callback restarts the container too."""
+    spawner, agent_session, container, host = _spawn_in_container(tmp_path, monkeypatch, "S-82")
+    handle = spawner._sandbox_exec_handles["S-82"]  # pyright: ignore[reportPrivateUsage]
+    in_callback, release = threading.Event(), threading.Event()
+
+    def _hold_exec_end(*_args: object, **_kwargs: object) -> None:
+        if threading.current_thread().name.startswith("sandbox-exec-"):
+            in_callback.set()
+            release.wait(10.0)
+
+    monkeypatch.setattr(spawner, "_emit_sandbox_audit", _hold_exec_end)
+    try:
+        assert in_callback.wait(10.0)
+        assert handle.future.done()
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+        assert _synced_subjects(host, "S-82").splitlines()[0] == "work before the limit"
+        assert container.calls == ["kill", "start", "remove"]
+    finally:
+        release.set()

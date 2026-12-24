@@ -7631,9 +7631,11 @@ class AgentSpawner:
                 return  # the kill path retrieves the work and destroys
             # Retrieve committed work from the sandbox-local clone
             # before the session goes away. Skipped for cancelled or
-            # crashed execs where the container state is undefined.
+            # crashed execs where the container state is undefined. A
+            # timeout is not one of those: the sandbox can be restarted.
             try:
-                if code not in ("cancelled", "error"):
+                timed_out = getattr(sbx_session, "stopped_by_timeout", False) is True
+                if timed_out or code not in ("cancelled", "error"):
                     self._sync_back_sandbox_work(sbx_session, session_id)
             finally:
                 if _owned:
@@ -7847,6 +7849,9 @@ class AgentSpawner:
         bundle_in_sandbox = f"/tmp/{session_id}.bundle"
         revisions = ["--branches", "--not", "--remotes"] if new_commits_only else ["--all"]
         try:
+            if getattr(sbx_session, "stopped_by_timeout", False) is True:
+                # Only sessions that can be restarted set this flag.
+                asyncio.run(sbx_session.restart_after_timeout())  # pyright: ignore[reportAttributeAccessIssue,reportUnknownArgumentType,reportUnknownMemberType]
             bundle_result = asyncio.run(
                 sbx_session.exec(["git", "bundle", "create", bundle_in_sandbox, *revisions], timeout=timeout_s)
             )

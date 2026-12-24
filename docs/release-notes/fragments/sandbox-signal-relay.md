@@ -22,7 +22,8 @@ What an agent has committed to a branch in its Docker sandbox is fetched into
 `refs/remotes/sandbox/<session>/` when it exits, and now also when Bernstein
 stops it. The fetch is best effort. If it is already running when the agent is
 stopped, it is allowed to finish; otherwise the stop waits for it at most three
-seconds and then removes the container anyway. Changes that were never
-committed are lost with the container, and so are the commits of an agent that
-runs into its own time limit. Containers still left when the run itself ends
-are removed without waiting for a fetch.
+seconds and then removes the container anyway. When an agent runs into the
+sandbox's exec time limit, its container is killed, then started again without
+the agent for the fetch, and removed afterwards. Changes that were never
+committed are lost with the container. Containers still left when the run itself
+ends are removed without waiting for a fetch.
