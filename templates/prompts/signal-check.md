@@ -1,11 +1,9 @@
 # Signal Check Instructions
 
-Every 60 seconds while working, check for orchestrator signal files:
-
-```bash
-cat {WAKEUP_FILE} 2>/dev/null
-cat {SHUTDOWN_FILE} 2>/dev/null
-```
+Every 60 seconds while working, check for your `WAKEUP` and `SHUTDOWN` signal
+files. Run the `cat` commands given in your own instructions: they name your
+session's files, which are under the run's checkout and not necessarily under
+your working directory.
 
 ## If SHUTDOWN exists
 

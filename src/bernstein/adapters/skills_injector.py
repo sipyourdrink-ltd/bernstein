@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shlex
 import subprocess
 from pathlib import Path
@@ -30,6 +31,7 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 import yaml
 
 from bernstein.core.agents.agent_signals import agent_signal_file
+from bernstein.core.persistence.atomic_write import write_atomic_bytes
 from bernstein.core.security.path_containment import (
     PathContainmentError,
     contained_subpath,
@@ -497,6 +499,72 @@ def inject_skills(
     if written_relpaths:
         _exclude_injected_paths(workdir, written_relpaths)
     return audit_records
+
+
+def refresh_signal_check_skill(
+    *,
+    workdir: Path,
+    session_id: str,
+    templates_dir: Path,
+    signals_workdir: Path | None = None,
+) -> dict[str, str] | None:
+    """Re-render an existing signal-check skill for a new session.
+
+    A resumed agent inherits the worktree of an earlier session, whose copy of
+    the skill names that session's signal files.
+
+    Args:
+        workdir: The inherited worktree.
+        session_id: The resuming agent's session identifier.
+        templates_dir: Path to ``templates/roles/`` directory.
+        signals_workdir: Root the orchestrator writes signals under, see
+            :func:`render_skill_template`.
+
+    Returns:
+        The audit record for the bytes written, or ``None`` when nothing was
+        written: no skill file, no template, or the skill is revoked.
+
+    Raises:
+        OSError: The template could not be read or the skill not written.
+        ValueError: The destination is reached through a symlink or lies
+            outside *workdir*.
+    """
+    template_name = "bernstein-signal-check.md"
+    relpath = f".claude/skills/{template_name}"
+    dest = contained_subpath(workdir, relpath, label="signal-check skill")
+    # The earlier agent controlled this tree, so a link is refused even when
+    # it points back inside it.
+    if dest != Path(os.path.realpath(workdir), relpath):
+        msg = f"signal-check skill in {workdir} is reached through a symlink"
+        raise ValueError(msg)
+    source_path = templates_dir.parent / "skills" / template_name
+    if not dest.is_file() or not source_path.is_file():
+        return None
+    if template_name.rsplit(".", 1)[0] in _revoked_skill_ids(workdir):
+        return None
+
+    sanitized = sanitize_skill_body(
+        source_path.read_text(encoding="utf-8"),
+        skill_name=template_name,
+        origin=str(source_path),
+        source_name="templates/skills",
+    )
+    rendered_bytes = render_skill_template(
+        sanitized,
+        session_id=session_id,
+        signals_workdir=signals_workdir,
+        agent_cwd=workdir,
+    ).encode("utf-8")
+    write_atomic_bytes(dest, rendered_bytes, mode=0o644)
+    return {
+        "template_name": template_name,
+        "version": _extract_skill_version(sanitized),
+        "pre_render_digest": hashlib.blake2b(sanitized.encode("utf-8")).hexdigest(),
+        "rendered_digest": hashlib.blake2b(rendered_bytes).hexdigest(),
+        "trigger_source": "role-binding",
+        "status": "injected",
+        "source": "resume-rendered",
+    }
 
 
 def _installed_catalog_skill_ids(workdir: Path) -> list[str]:

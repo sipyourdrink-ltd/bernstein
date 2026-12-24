@@ -7,6 +7,7 @@ resolves them from that agent's working directory.
 
 from __future__ import annotations
 
+import hashlib
 import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -105,3 +106,40 @@ def test_spawned_worktree_agent_is_pointed_at_the_run_checkout(
 
     path = _signal_paths(adapter.spawn.call_args.kwargs["prompt"])["SHUTDOWN"]
     assert "# SHUTDOWN" in (worktree / path).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("linked", (False, True))
+def test_resumed_agent_skill_names_its_own_session(
+    linked: bool, tmp_path: Path, make_task: Callable[..., Task], mock_adapter_factory: Callable[..., MagicMock]
+) -> None:
+    root, worktree = _root_and_worktree(tmp_path, "s-old")
+    inject_skills(
+        workdir=worktree,
+        role="backend",
+        tasks=[make_task()],
+        session_id="s-old",
+        templates_dir=_TEMPLATES / "roles",
+        signals_workdir=root,
+    )
+    skill = worktree / ".claude" / "skills" / "bernstein-signal-check.md"
+    outside = tmp_path / "outside.md"
+    if linked:
+        outside.write_text("untouched", encoding="utf-8")
+        skill.unlink()
+        skill.symlink_to(outside)
+    _write_shutdown(root, "s-old")
+    adapter = mock_adapter_factory()
+    adapter.name.return_value = "resume-fixture"
+    spawner = spawner_core.AgentSpawner(adapter, _TEMPLATES / "roles", root, default_model="mock-model")
+
+    session = spawner.spawn_for_resume([make_task()], worktree_path=worktree, changed_files=[])
+
+    if linked:
+        assert outside.read_text(encoding="utf-8") == "untouched"
+        return
+    shutdown = worktree / _signal_paths(skill.read_text(encoding="utf-8"))["SHUTDOWN"]
+    assert shutdown.resolve().parent.name == session.id
+    assert not shutdown.exists()
+    assert (root / ".sdd" / "runtime" / "signals" / "s-old" / "SHUTDOWN").is_file()
+    records = [r for r in session.injected_skills if r["template_name"] == skill.name]
+    assert [r["rendered_digest"] for r in records] == [hashlib.blake2b(skill.read_bytes()).hexdigest()]
