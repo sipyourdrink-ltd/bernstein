@@ -36,6 +36,7 @@ from bernstein.core.approval.models import (
 from bernstein.core.approval.queue import UNVERIFIED_FILE_PRINCIPAL, ApprovalQueue, promote_to_always_allow
 from bernstein.core.approval.resolution_file import (
     UnverifiedResolutionError,
+    VerificationKeyUnavailableError,
     build_resolution_record,
     sign_resolution_record,
     signing_key,
@@ -428,6 +429,7 @@ async def test_unverified_file_refuses_the_waiting_call(tmp_path: Path, content:
     waiting = _open(tmp_path)
     pending = _push(waiting)
     slot = _resolved_file(waiting, pending)
+    signing_key()  # the refusal is recorded only when there is a key
     raw = _plant(slot, content(pending))
     assert waiting.get_resolution(pending.id) is None
 
@@ -502,20 +504,60 @@ def test_signature_covers_every_field(field: str, value: Any) -> None:
         verify_resolution(json.dumps(record).encode(), pending.id, pending=None, key=key)
 
 
-def test_decision_is_refused_when_the_audit_key_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key_file", [None, b"", b"\n"], ids=["missing", "empty", "blank"])
+async def test_without_a_usable_key_a_decision_is_refused_and_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key_file: bytes | None
+) -> None:
     waiting = _open(tmp_path)
     pending = _push(waiting)
+    late = _open(tmp_path)
     _open(tmp_path).resolve(pending.id, ApprovalDecision.ALLOW, principal=_ALICE)
-    missing = tmp_path / "no-key" / "audit.key"
-    monkeypatch.setenv("BERNSTEIN_AUDIT_KEY_PATH", str(missing))
+    key_dir = tmp_path / "other-key"
+    key_dir.mkdir()
+    if key_file is not None:
+        (key_dir / "audit.key").write_bytes(key_file)
+        (key_dir / "audit.key").chmod(0o600)
+
+    def snapshot() -> dict[str, bytes]:
+        roots = (waiting.base_dir, waiting.audit_dir, key_dir)
+        return {
+            str(path): path.read_bytes()
+            for root in roots
+            for path in root.rglob("*")
+            if path.is_file() and not path.name.endswith(".lock")
+        }
+
+    before = snapshot()
+    with monkeypatch.context() as patch:
+        patch.setenv("BERNSTEIN_AUDIT_KEY_PATH", str(key_dir / "audit.key"))
+        resolution = await asyncio.wait_for(waiting.wait_for(pending.id, timeout_seconds=60), timeout=10)
+        with pytest.raises(VerificationKeyUnavailableError):
+            late.resolve(pending.id, ApprovalDecision.REJECT, principal=_BOB)
+        reloaded = _open(tmp_path).get_resolution(pending.id)
+
+    assert snapshot() == before
+    assert reloaded is not None
+    for refused in (resolution, reloaded):
+        assert (refused.decision, refused.principal) == (ApprovalDecision.REJECT, UNVERIFIED_FILE_PRINCIPAL)
+        assert "BERNSTEIN_AUDIT_KEY_PATH" in refused.reason
+        assert "XDG_STATE_HOME" in refused.reason
+
+
+def test_empty_key_signs_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    queue = _open(tmp_path)
+    pending = _push(queue)
+    empty = tmp_path / "audit.key"
+    empty.touch(mode=0o600)
+    monkeypatch.setenv("BERNSTEIN_AUDIT_KEY_PATH", str(empty))
 
     assert verification_key() is None
-    assert not missing.exists()
-    with pytest.raises(UnverifiedResolutionError, match="audit key is unavailable"):
-        waiting._adopt_published(pending.id)
-    reloaded = _open(tmp_path).get_resolution(pending.id)
-    assert reloaded is not None
-    assert reloaded.decision is ApprovalDecision.REJECT
+    with pytest.raises(RuntimeError, match="empty"):
+        queue.resolve(pending.id, ApprovalDecision.ALLOW, principal=_ALICE)
+
+    assert not _resolved_file(queue, pending).exists()
+    assert not queue.audit_dir.exists()
+    assert queue.get(pending.id) is not None
 
 
 @pytest.mark.asyncio
@@ -525,6 +567,7 @@ async def test_slot_that_is_not_a_regular_file_refuses_the_call(tmp_path: Path, 
     pending = _push(waiting)
     slot = _resolved_file(waiting, pending)
     target = waiting.base_dir / "elsewhere"
+    signing_key()
     if kind == "directory":
         slot.mkdir()
     elif sys.platform == "win32":
@@ -547,6 +590,9 @@ async def test_unreadable_file_denies_without_an_audit_record(tmp_path: Path, mo
     """The file may hold a decision, so nothing may be recorded against it."""
     waiting = _open(tmp_path)
     pending = _push(waiting)
+
+    signing_key()
+    _resolved_file(waiting, pending).touch()
 
     def deny(_path: Path) -> bytes:
         raise PermissionError("in use")

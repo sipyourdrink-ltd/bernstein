@@ -52,6 +52,7 @@ from bernstein.core.approval.models import (
 from bernstein.core.approval.resolution_file import (
     MAX_FILE_BYTES,
     UnverifiedResolutionError,
+    VerificationKeyUnavailableError,
     argument_digest,
     build_resolution_record,
     read_resolution_file,
@@ -218,6 +219,16 @@ def _exclusive(lock_path: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def _unverified_rejection(approval_id: str, cause: UnverifiedResolutionError) -> ResolvedApproval:
+    """Return the rejection that an unverified resolution file stands for."""
+    return ResolvedApproval(
+        approval_id=approval_id,
+        decision=ApprovalDecision.REJECT,
+        principal=UNVERIFIED_FILE_PRINCIPAL,
+        reason=f"The resolution file for approval {approval_id} could not be verified: {cause}.",
+    )
+
+
 def _atomic_write(path: Path, payload: str) -> None:
     """Write *payload* to *path* atomically via ``os.replace``.
 
@@ -355,12 +366,7 @@ class ApprovalQueue:
                     # not reopen, and the file is left as it is.
                     unverified += 1
                     logger.debug("Resolution %s is unverified: %s", sanitize_log(entry.name), exc)
-                    resolution = ResolvedApproval(
-                        approval_id=approval_id,
-                        decision=ApprovalDecision.REJECT,
-                        principal=UNVERIFIED_FILE_PRINCIPAL,
-                        reason=f"The resolution file could not be verified: {exc}.",
-                    )
+                    resolution = _unverified_rejection(approval_id, exc)
                 except OSError as exc:
                     logger.warning("Skipping unreadable resolution %s: %s", sanitize_log(entry.name), exc)
                     continue
@@ -384,16 +390,22 @@ class ApprovalQueue:
         """Return the decision on disk for *pending*, or ``None`` if there is none.
 
         Raises:
+            VerificationKeyUnavailableError: When there is a file but no key
+                to check it with.
             UnverifiedResolutionError: When the file is not an authentic
                 decision on this request.
             OSError: When the file exists but cannot be read, so whether a
                 decision was published is unknown.
         """
+        slot = self._resolved_path(pending.id)
+        if not os.path.lexists(slot):
+            return None
+        key = verification_key()
         try:
-            content = read_resolution_file(self._resolved_path(pending.id))
+            content = b"" if key is None else read_resolution_file(slot)
         except FileNotFoundError:
             return None
-        return verify_resolution(content, pending.id, pending=pending, key=verification_key())
+        return verify_resolution(content, pending.id, pending=pending, key=key)
 
     def _adopt_published(self, approval_id: str) -> ResolvedApproval | None:
         """Return the known decision, taking over one another process published.
@@ -528,6 +540,8 @@ class ApprovalQueue:
                 not match the pending approval's nonce.
             ApprovalNonceExpired: When *nonce* was supplied for an
                 expired, already-resolved or evicted approval.
+            VerificationKeyUnavailableError: When there is a resolution file
+                but no key to check it with.
         """
         if principal is None:
             raise ApprovalPrincipalRequired(
@@ -539,6 +553,9 @@ class ApprovalQueue:
             # neither the audit log nor the file may be written.
             try:
                 existing = self._adopt_published(approval_id)
+            except VerificationKeyUnavailableError:
+                # Not known to be a decision or not, as with an unreadable file.
+                raise
             except UnverifiedResolutionError:
                 existing = None
             if existing is not None:
@@ -644,6 +661,8 @@ class ApprovalQueue:
         lands as the wait runs out. A resolution file that does not verify
         ends the wait at once with a rejection by
         :data:`UNVERIFIED_FILE_PRINCIPAL`, as in the task approval gates.
+        That rejection is not recorded when there is no key to check the
+        file with, because it may be somebody's decision.
 
         Args:
             approval_id: Id returned by :meth:`push`.
@@ -680,6 +699,8 @@ class ApprovalQueue:
                 await asyncio.wait_for(event.wait(), timeout=min(remaining, PUBLISHED_POLL_SECONDS))
             try:
                 resolved = self._adopt_published(approval_id)
+            except VerificationKeyUnavailableError as exc:
+                return _unverified_rejection(approval_id, exc)
             except UnverifiedResolutionError as exc:
                 return await self._refuse_unverified(pending, exc)
             except OSError as exc:
@@ -753,7 +774,7 @@ class ApprovalQueue:
             ApprovalTimeoutError: When the rejection cannot be recorded. The
                 call is denied all the same.
         """
-        reason = f"The resolution file for approval {pending.id} could not be verified: {cause}."
+        reason = _unverified_rejection(pending.id, cause).reason
         try:
             return await self._reject_wait(
                 pending, principal=UNVERIFIED_FILE_PRINCIPAL, reason=reason, source=UNVERIFIED_SOURCE

@@ -53,6 +53,10 @@ class UnverifiedResolutionError(ValueError):
     """The content of a resolution slot is not an authentic decision."""
 
 
+class VerificationKeyUnavailableError(UnverifiedResolutionError):
+    """There is no key to check a resolution with, so it may be authentic."""
+
+
 def argument_digest(tool_args: Any) -> str:
     """Return the SHA-256 of the canonical encoding of *tool_args*.
 
@@ -64,10 +68,17 @@ def argument_digest(tool_args: Any) -> str:
 
 
 def signing_key() -> bytes:
-    """Return the key that signs resolutions, creating the master key if absent."""
+    """Return the key that signs resolutions, creating the master key if absent.
+
+    Raises:
+        RuntimeError: When the master key is empty, or its file is not private.
+    """
     from bernstein.core.security.audit import load_or_create_audit_key
 
-    return derive_store_key(load_or_create_audit_key(), DOMAIN_TOOL_APPROVAL_DECISION)
+    master = load_or_create_audit_key()
+    if not master:
+        raise RuntimeError("the audit key file is empty")
+    return derive_store_key(master, DOMAIN_TOOL_APPROVAL_DECISION)
 
 
 def verification_key() -> bytes | None:
@@ -78,9 +89,10 @@ def verification_key() -> bytes | None:
     from bernstein.core.security.audit import load_audit_key
 
     try:
-        return derive_store_key(load_audit_key(), DOMAIN_TOOL_APPROVAL_DECISION)
+        master = load_audit_key()
     except (OSError, RuntimeError):
         return None
+    return derive_store_key(master, DOMAIN_TOOL_APPROVAL_DECISION) if master else None
 
 
 def _nonce_digest(pending: PendingApproval) -> str:
@@ -161,11 +173,15 @@ def verify_resolution(
         key: The result of :func:`verification_key`.
 
     Raises:
-        UnverifiedResolutionError: For anything but an authentic decision on
-            this approval. No other exception escapes, whatever the content.
+        VerificationKeyUnavailableError: When *key* is ``None``.
+        UnverifiedResolutionError: For anything else but an authentic decision
+            on this approval. No other exception escapes, whatever the content.
     """
     if key is None:
-        raise UnverifiedResolutionError("the audit key is unavailable")
+        raise VerificationKeyUnavailableError(
+            "no usable audit key was found. If the key was moved with BERNSTEIN_AUDIT_KEY_PATH or "
+            "XDG_STATE_HOME, this process needs the same setting"
+        )
     try:
         return _verify(content, approval_id, pending, key)
     except UnverifiedResolutionError:
@@ -183,7 +199,10 @@ def _verify(content: bytes, approval_id: str, pending: PendingApproval | None, k
     if not isinstance(mac, str) or record.get("schema") != RESOLUTION_SCHEMA:
         raise UnverifiedResolutionError("not signed")
     if not hmac.compare_digest(mac.encode("utf-8"), _mac(key, record).encode("ascii")):
-        raise UnverifiedResolutionError("bad signature")
+        raise UnverifiedResolutionError(
+            "bad signature. The file was altered, or signed with another audit key: check that "
+            "BERNSTEIN_AUDIT_KEY_PATH and XDG_STATE_HOME are the same for both processes"
+        )
     if record["approval_id"] != approval_id:
         raise UnverifiedResolutionError("it belongs to another approval")
     if pending is not None:

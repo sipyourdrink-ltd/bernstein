@@ -143,8 +143,15 @@ copy a file.
 
 The hook runs in the agent's environment, which does not inherit
 `BERNSTEIN_AUDIT_KEY_PATH` or `XDG_STATE_HOME`. If you use either to move the
-audit key, the hook does not find the key that signed the decision and refuses
-the call.
+audit key, the hook refuses the call, and the refusal names both variables:
+
+- If the hook finds no usable key, it changes nothing. The decision file stays
+  where it is, no key is created and no audit entry is added.
+- If the hook finds a different key, it cannot tell the decision from a forged
+  one. It sets the file aside as `.unverified`, publishes a rejection and adds
+  a second audit entry, both under the key it found.
+
+An empty key file counts as no usable key.
 
 ### Who resolved it
 
