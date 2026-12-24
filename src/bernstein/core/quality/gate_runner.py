@@ -1426,11 +1426,25 @@ class GateRunner:
             metadata={"branch": branch, "base_ref": self._base_ref},
         )
 
-    def _run_command_and_capture(self, command: str, run_dir: Path) -> tuple[bool, str, int]:
-        """Execute a command gate synchronously and capture its output."""
+    @staticmethod
+    def _run_command_with_timeout_rerun_sync(
+        command: str, run_dir: Path, timeout_s: float
+    ) -> tuple[bool, str, int, bool]:
+        """Run a command gate synchronously, rerunning once if it times out."""
         from bernstein.core.quality import quality_gates as qg
 
-        return qg.run_command_sync(command, run_dir, self._config.timeout_s)
+        ok, detail, exit_code = qg.run_command_sync(command, run_dir, timeout_s)
+        if detail.startswith(_TIMED_OUT_PREFIX):
+            ok, detail, exit_code = qg.run_command_sync(command, run_dir, timeout_s)
+            return ok, detail, exit_code, True
+        return ok, detail, exit_code, False
+
+    def _run_command_and_capture(self, command: str, run_dir: Path) -> tuple[bool, str, int]:
+        """Execute a command gate synchronously and capture its output."""
+        ok, detail, exit_code, _ = self._run_command_with_timeout_rerun_sync(
+            command, run_dir, self._config.timeout_s
+        )
+        return ok, detail, exit_code
 
     def _command_failure_result(self, step: GatePipelineStep, detail: str, command: str) -> GateResult:
         """Translate a command failure into a gate result."""
