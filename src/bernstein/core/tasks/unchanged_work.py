@@ -68,8 +68,18 @@ def fork_point(worktree: Path) -> str | None:
     The first entry of ``git worktree list`` is always the main checkout, whose
     HEAD is the branch task work merges back into. ``None`` for anything but a
     linked worktree: git answers in the main checkout and in every directory
-    below it as well, but about the main checkout.
+    below it as well, but about the main checkout. ``None`` too when git could
+    not be run.
     """
+    try:
+        return _fork_point(worktree)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("fork point of %s not read: %s", worktree, exc)
+        return None
+
+
+def _fork_point(worktree: Path) -> str | None:
+    """:func:`fork_point`, raising when git could not be run."""
     code, listing = _git(worktree, "worktree", "list", "--porcelain")
     if code != 0:
         return None
@@ -86,23 +96,28 @@ def fork_point(worktree: Path) -> str | None:
 def worktree_changed(worktree: Path | None) -> bool | None:
     """Return whether *worktree* holds anything the commit it started from does not.
 
-    ``None`` when git cannot tell: not a worktree of its own, a command that
-    failed, or commits that are merged already, after which the branch reads
-    like one that never had any.
+    ``None`` when git cannot tell: not a worktree of its own, or commits that
+    are merged already, after which the branch reads like one that never had any.
+
+    Raises:
+        OSError, subprocess.SubprocessError: git did not give a reading, which
+            says nothing about the worktree either way.
     """
     # Lazy: agent_lifecycle imports this module.
     from bernstein.core.agents.agent_lifecycle import _filtered_worktree_status  # pyright: ignore[reportPrivateUsage]
 
     if worktree is None or not worktree.is_dir():
         return None
-    start = fork_point(worktree)
+    start = _fork_point(worktree)
     if start is None:
         return None
     committed, _ = _git(worktree, "diff", "--quiet", start, "HEAD")
     status_ok, uncommitted = _filtered_worktree_status(worktree)
     if committed == 1 or uncommitted:
         return True
-    if committed != 0 or not status_ok or _is_merged(worktree, start):
+    if committed != 0 or not status_ok:
+        raise OSError(f"git diff or git status failed in {worktree}")
+    if _is_merged(worktree, start):
         return None
     return False
 
@@ -122,41 +137,52 @@ def _is_merged(worktree: Path, start: str) -> bool:
 
 
 def _git(worktree: Path, *args: str) -> tuple[int, str]:
-    """Run git in *worktree* and return its exit code, -1 when it could not run, and its output."""
-    try:
-        done = subprocess.run(
-            ["git", *args],
-            cwd=worktree,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.debug("git %s failed in %s: %s", args[0], worktree, exc)
-        return -1, ""
+    """Run git in *worktree* and return its exit code and output; raises when it could not run."""
+    done = subprocess.run(
+        ["git", *args],
+        cwd=worktree,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
     return done.returncode, done.stdout.strip()
 
 
-def note_worktree(session: AgentSession, worktree: Path | None) -> None:
+def note_worktree(session: AgentSession, worktree: Path | None) -> bool | None:
     """Keep on *session* whether *worktree* changed, as git sees it now.
 
     A change that was seen stands, because a merge hides it. "No change" does
     not: an agent with several tasks can still commit after one of them was
     looked at, so it is read again as long as the worktree exists. After the
-    worktree is gone the last reading stands. An agent that ran on another
-    machine is not judged by its local worktree.
+    worktree is gone the last reading stands. So it does when git fails, and
+    while HEAD is the commit the orchestrator made of a worktree it had read as
+    unchanged: what that commit holds is not the agent's work. An agent that
+    ran on another machine is not judged by its local worktree.
+
+    Never raises: it runs in the middle of a merge and cleanup.
+
+    Returns:
+        What git said now, ``None`` when nothing was read.
     """
     if session.worktree_changed is True or session.runtime_backend != "local":
-        return
-    if worktree is not None and worktree.is_dir():
+        return None
+    try:
+        if worktree is None or not worktree.is_dir():
+            return None
+        if session.wip_commit and _git(worktree, "rev-parse", "HEAD") == (0, session.wip_commit):
+            return None
         session.worktree_changed = worktree_changed(worktree)
+    except Exception as exc:
+        logger.warning("Could not read the worktree of agent %s: %s", session.id, exc)
+        return None
+    return session.worktree_changed
 
 
-def note_worktree_change(spawner: Any, session: AgentSession) -> None:
+def note_worktree_change(spawner: Any, session: AgentSession) -> bool | None:
     """Call :func:`note_worktree` for the worktree *spawner* holds for *session*."""
-    note_worktree(session, spawner.get_worktree_path(session.id))
+    return note_worktree(session, spawner.get_worktree_path(session.id))
 
 
 def agent_of(orch: Any, task_id: str) -> AgentSession | None:

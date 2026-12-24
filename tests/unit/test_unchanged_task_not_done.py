@@ -31,8 +31,8 @@ from bernstein.cli.status import render_status, render_status_plain
 from bernstein.core.agents import agent_lifecycle
 from bernstein.core.agents.spawner_merge import merge_and_cleanup_worktree
 from bernstein.core.routes.status_dashboard import _status_task_items
-from bernstein.core.tasks import task_lifecycle
-from bernstein.core.tasks.artifacts import ArtifactKind, ArtifactSpec
+from bernstein.core.tasks import task_lifecycle, unchanged_work
+from bernstein.core.tasks.artifacts import ArtifactKind, ArtifactSpec, parse_artifact_spec
 from bernstein.core.tasks.unchanged_work import changed_nothing
 
 SESSION_ID = "A-1"
@@ -366,7 +366,7 @@ def test_an_earlier_no_change_answer_is_read_again(
 
 def test_a_retried_artifact_task_keeps_its_contract(checkout: Path, worktree: Path, make_task: Any) -> None:
     task = make_task(id="T-1", status=TaskStatus.DONE)
-    task.artifact_spec = ArtifactSpec(kind=ArtifactKind.REPORT)
+    task.artifact_spec = ArtifactSpec(kind=ArtifactKind.REPORT, output_path="reports/findings.md")
     server = _TaskServer(task)
     orch = _orch(checkout, _session("T-1"), worktree, server)
 
@@ -382,6 +382,7 @@ def test_a_retried_artifact_task_keeps_its_contract(checkout: Path, worktree: Pa
 
     [retry] = server.posted("/tasks")
     assert retry["artifact_spec"] == task.artifact_spec.to_dict()
+    assert parse_artifact_spec(retry["artifact_spec"]) == task.artifact_spec
 
 
 # --- tasks that may end without a diff ------------------------------------
@@ -502,6 +503,112 @@ def test_the_verdict_outlives_an_early_merge(checkout: Path, worktree: Path, mak
     session.status = "dead"
 
     assert _process(orch, task).verified == (["T-1"] if changed else [])
+
+
+def _adapter_leftover(worktree: Path) -> None:
+    """What aider leaves at start-up: the status filter hides it, ``git add -A`` commits it."""
+    (worktree / ".gitignore").write_text(".sdd/\n.aider*\n", encoding="utf-8")
+
+
+def test_the_orchestrators_own_commit_is_not_the_agents_change(checkout: Path, worktree: Path, make_task: Any) -> None:
+    """A dead agent's worktree is committed as ``[WIP]`` and merged before its task is judged."""
+    _adapter_leftover(worktree)
+    task = make_task(id="T-1", status=TaskStatus.DONE)
+    session = _session("T-1")
+    orch = _orch(checkout, session, worktree, _TaskServer(task))
+
+    session.status = "dead"
+    agent_lifecycle._dispose_dead_worktree(orch, session, reason="dead_agent")
+
+    assert orch._spawner.merged == [SESSION_ID]
+    assert "[WIP]" in _git(checkout, "log", "--format=%s")
+    assert _process(orch, task).verified == []
+
+
+@pytest.mark.parametrize("when", ["before_merge", "during_merge"])
+def test_a_commit_after_the_orchestrators_own_still_counts(
+    checkout: Path, worktree: Path, make_task: Any, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    _adapter_leftover(worktree)
+    task = make_task(id="T-1", status=TaskStatus.DONE)
+    session = _session("T-1")
+    orch = _orch(checkout, session, worktree, _TaskServer(task))
+
+    def late(*_: Any) -> None:
+        _commit(worktree, "late.py")
+
+    if when == "before_merge":
+        # The step between the ``[WIP]`` commit and the reading that precedes the merge.
+        monkeypatch.setattr(agent_lifecycle, "_capture_salvage_diff", late)
+    else:
+        orch._spawner.during_merge = late
+
+    agent_lifecycle._save_partial_work(orch._spawner, session, reason="dead_agent")
+
+    assert (checkout / "late.py").exists()
+    assert _process(orch, task).verified == ["T-1"]
+
+
+def _git_times_out(monkeypatch: pytest.MonkeyPatch, command: str) -> None:
+    real = subprocess.run
+
+    def run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if command in cmd:
+            raise subprocess.TimeoutExpired(cmd, 5)
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+@pytest.mark.parametrize("command", ["worktree", "diff", "status", "rev-parse", "reflog"])
+def test_a_failed_reading_keeps_the_earlier_no_change(
+    checkout: Path, worktree: Path, make_task: Any, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    session = _session("T-1")
+    orch = _orch(checkout, session, worktree, _TaskServer())
+    task = make_task(id="T-1", status=TaskStatus.DONE)
+    assert changed_nothing(orch, task, session)
+
+    _git_times_out(monkeypatch, command)
+
+    assert changed_nothing(orch, task, session)
+
+
+def test_work_made_before_a_failed_reading_counts_once_committed(
+    checkout: Path, worktree: Path, make_task: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ``[WIP]`` commit is set aside only when the reading just before it said "no change"."""
+    session = _session("T-1")
+    orch = _orch(checkout, session, worktree, _TaskServer())
+    task = make_task(id="T-1", status=TaskStatus.DONE)
+    assert changed_nothing(orch, task, session)
+
+    (worktree / "feature.py").write_text("work\n", encoding="utf-8")
+    real = unchanged_work.worktree_changed
+    failures = [OSError("git did not answer")]
+
+    def flaky(path: Path) -> bool | None:
+        if failures:
+            raise failures.pop()
+        return real(path)
+
+    monkeypatch.setattr(unchanged_work, "worktree_changed", flaky)
+    agent_lifecycle._save_partial_work(orch._spawner, session, reason="dead_agent")
+
+    assert session.worktree_changed is True
+
+
+def test_a_reading_that_breaks_does_not_lose_the_merge(
+    checkout: Path, worktree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _commit(worktree, "feature.py")
+    monkeypatch.setattr(unchanged_work, "worktree_changed", MagicMock(side_effect=RuntimeError("boom")))
+    spawner = _Spawner(checkout, worktree)
+
+    merged = spawner.reap_completed_agent(_session("T-1"))
+
+    assert merged.success
+    assert not worktree.exists()
 
 
 # --- the agent exited 0 without /complete ---------------------------------

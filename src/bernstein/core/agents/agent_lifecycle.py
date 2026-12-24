@@ -344,7 +344,7 @@ def _save_partial_work(
     worktree_path = spawner.get_worktree_path(session.id)
     if worktree_path is None or not Path(worktree_path).is_dir():
         return False
-    note_worktree_change(spawner, session)
+    reading = note_worktree_change(spawner, session)
 
     wt = str(worktree_path)
     committed = False
@@ -373,6 +373,9 @@ def _save_partial_work(
             )
             if rev_r.returncode == 0:
                 salvaged_commit = rev_r.stdout.strip()
+                if reading is False:
+                    # Later readings must not count this commit as the agent's.
+                    session.wip_commit = salvaged_commit
     except Exception:
         logger.exception(
             "Partial-work WIP commit failed during reap (session_id=%s role=%s worktree=%s) - reap continues",

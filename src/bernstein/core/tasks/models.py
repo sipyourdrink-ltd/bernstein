@@ -1296,6 +1296,10 @@ class AgentSession:
     # could not tell. Set by ``tasks.unchanged_work.note_worktree``.
     worktree_changed: bool | None = None
 
+    # The ``[WIP]`` commit the orchestrator made of a worktree it had just read
+    # as unchanged, so that the commit is not read as the agent's change.
+    wip_commit: str = ""
+
     # Spawn-time prompt budget measurement (#4377). Stamped before the
     # adapter is invoked so the cost is queryable without waiting for the
     # session to end.
