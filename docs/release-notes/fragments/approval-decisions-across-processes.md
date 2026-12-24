@@ -3,6 +3,11 @@
 A tool call waiting for approval now picks up a decision made by another
 process, such as `bernstein approve --tool`. The first published decision
 stands, and a later timeout neither replaces it nor adds an audit record.
+Requests from an ACP session are still decided only in that session.
+
+An agent's requests are in its worktree, so pass `--workdir <agent worktree>`
+to the command. The server and the TUI still list only requests in their own
+directory that existed when they opened the queue.
 
 Resolution files are signed with a key derived from the audit key. A file that
 is unsigned, altered or made for another request is refused, and the refusal is
@@ -11,5 +16,5 @@ unsigned, so they load as rejections. If you moved the audit key, the waiting
 call needs the same key as the process that decides, or it refuses the call.
 
 A tool call that needs approval is refused when the approval queue is
-unavailable. An unusable request file is skipped and does not affect other
-requests.
+unavailable, and a timeout denies it even while another process holds the
+queue. An unusable request file is skipped and does not affect other requests.

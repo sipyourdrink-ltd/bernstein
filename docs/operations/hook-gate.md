@@ -102,22 +102,28 @@ agent works in a worktree under `.sdd/worktrees/<session>/`, so a path that
 climbs out of it reaches the control plane without naming it, and the
 classifier has no working directory to prove otherwise.
 
-While a call is pending it is visible to all three resolution surfaces, which
-share one queue under `.sdd/runtime/approvals`:
+A pending call is a file under `.sdd/runtime/approvals` in the directory the
+hook runs in. For an agent with its own worktree that is the worktree, not the
+project root. There are three resolution surfaces:
 
-```
-GET  /approvals/queue              # HTTP
-POST /approvals/{id}/resolve
-bernstein approve --tool           # CLI
-```
+| Surface | Requests it can decide |
+|---|---|
+| `bernstein approve --tool <id> --workdir <agent worktree>` (or `reject`) | Those pending in the directory given. The default is the current directory. |
+| `GET /approvals/queue`, `POST /approvals/{id}/resolve` | Those in the server's own directory that were pending when the server opened its queue, or that the server queued itself. |
+| TUI `ApprovalPanel` | The same, for the directory and the start of the TUI. |
 
-...plus the TUI `ApprovalPanel`, which polls the same queue. Resolving through
-any of them releases the same pending.
+The server and the TUI read that directory once. Use the CLI for a call that an
+agent queued later or in another worktree.
 
 The waiting hook, the command line and the server are separate processes, so
 the hook re-reads the resolution file four times a second. The first published
 decision stands: a later resolver, the timeout and the sweeper neither replace
 it nor add a second audit record.
+
+Requests from an [ACP session](../reference/acp-bridge.md) are the exception.
+Only that session's client, its cancellation or the timeout decides them.
+A decision published by another process is ignored, even if it is signed, and
+is set aside when the session records its own. The audit log then has both.
 
 Each resolution file is signed, because agents can write to
 `.sdd/runtime/approvals`. The key is derived from the audit master key, which
@@ -139,7 +145,8 @@ left unchanged and never reopen a request.
 
 A process running as the same OS user can read the audit key, so it can sign a
 decision deliberately. The signature stops writes that only create, edit or
-copy a file.
+copy a file. It does not keep a file in place: a call whose decision file is
+lost is denied at the timeout.
 
 The hook runs in the agent's environment, which does not inherit
 `BERNSTEIN_AUDIT_KEY_PATH` or `XDG_STATE_HOME`. If you use either to move the
