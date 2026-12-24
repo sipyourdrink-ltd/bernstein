@@ -746,6 +746,40 @@ def test_a_key_in_json_that_escapes_slashes_leaves_no_line() -> None:
 
 
 @pytest.mark.parametrize(
+    ("char", "written", "times"),
+    [
+        ("/", r"\/", 1),
+        ("/", r"\\\/", 2),
+        ("/", r"\u002f", 1),
+        ("+", r"\u002B", 1),
+        ("+", r"\\u002b", 2),
+        ("=", r"\u003d", 1),
+    ],
+)
+@pytest.mark.parametrize("footer", [False, True])
+def test_a_key_is_found_the_same_when_json_escapes_its_characters(
+    char: str, written: str, times: int, footer: bool
+) -> None:
+    rng = random.Random(_SEED)
+    ed25519_start = "MC4CAQAwBQYDK2VwBCIEI"
+    for body in (
+        [ed25519_start + "/+" + _rand(rng, _B64, 40) + "="],
+        [line[:40] + "/+/" + line[43:] for line in _body(rng)] + [_rand(rng, _B64, 30) + "/+="],
+    ):
+        plain = "\n".join(["before a/b", _header(), *body, *([_header(edge="END")] if footer else []), "after a+b=c/d"])
+        for _ in range(times):
+            plain = json.dumps({"log": plain})
+        text = plain.replace(char, written)
+        keys = list(private_keys(text))
+        shown = [[text[a:b].replace(written, char) for a, b in key.spans] for key in keys]
+        assert shown == [[plain[a:b] for a, b in key.spans] for key in private_keys(plain)]
+        assert keys[0].found
+        output = post_tool_enforcement.redact_tool_output(text).replace(written, char)
+        assert _removed(f"\n{plain}\n", output) is False  # the text around the key stays
+        assert _removed("\n".join([_header(), *body, ""]), output)
+
+
+@pytest.mark.parametrize(
     "text",
     [
         pytest.param(f"{_header()}\n{_LONG_START[:12]}\n" * 8000 + f"{_header(edge='END')}\n" * 8000, id="nested"),
@@ -1687,6 +1721,16 @@ def test_compaction_gate_refuses_a_plain_header_key_without_a_footer(layout: str
     assert _compaction(json.dumps(text) if escaped else text).action == "refused"
 
 
+@pytest.mark.parametrize("space", [" ", "  ", "\t"])
+@pytest.mark.parametrize("label", ["", "RSA", "EC", "OPENSSH", "ENCRYPTED"])
+def test_compaction_gate_refuses_a_cut_off_key_with_any_space_in_its_header(label: str, space: str) -> None:
+    header = f"{_DASHES}BEGIN{space}{label + space if label else ''}PRIVATE KEY{_DASHES}"
+    body = _body(random.Random(_SEED), f"{label} " if label else "")
+    decision = _compaction("\n".join(["before", header, *body]))
+    assert decision.action == "refused"
+    assert [finding.rule_id for finding in decision.findings] == ["content.pem-unterminated"]
+
+
 @pytest.mark.parametrize(
     "mention",
     [
@@ -1733,7 +1777,7 @@ def test_a_key_without_a_footer_stops_before_the_next_header() -> None:
 
 @pytest.mark.parametrize("line_break", ["\n", "\r\n", r"\n", r"\r\n", r"\\n"])
 def test_a_line_starts_behind_the_last_break_before_it(line_break: str) -> None:
-    header = "-----BEGIN PRIVATE KEY-----"
+    header = _header()
     text = line_break.join((header, "one", "two"))
     for start in range(len(header), len(text) + 1):
         passed = [found.end() for found in credential_patterns._LINE_BREAK.finditer(text, len(header), start)]
@@ -1742,10 +1786,20 @@ def test_a_line_starts_behind_the_last_break_before_it(line_break: str) -> None:
 
 def test_many_starts_below_one_header_do_not_take_quadratic_time() -> None:
     """Each start is read once to the line above it, not to the header."""
-    text = "-----BEGIN PRIVATE KEY-----\n" + "MIIEvQIBADAN\n" * 8000
+    text = f"{_header()}\n" + "MIIEvQIBADAN\n" * 8000
     begin = time.perf_counter()
     assert len(list(private_keys(text))) == 1
     assert time.perf_counter() - begin < 10  # 0.05 s, and 30 s when it looks from the header down
+
+
+@pytest.mark.parametrize("words", ["MIIEvQIBADAN ", "MIIEvQIBADAN x1 ", "MIIEvQIBADAN", "MIIFHDBOBgkq "])
+@pytest.mark.parametrize("label", ["", "ENCRYPTED "])
+def test_many_starts_on_one_line_do_not_take_quadratic_time(words: str, label: str) -> None:
+    """Only the first word on a line is read together with the lines below."""
+    text = "\n".join([_header(label), words * 8000, words * 8000, _header(label, "END")])
+    begin = time.perf_counter()
+    assert len(list(private_keys(text))) == 1
+    assert time.perf_counter() - begin < 10  # under 1 s, and minutes when each start is read
 
 
 def test_compaction_gate_keeps_its_wider_anthropic_rule_and_span() -> None:
@@ -1760,3 +1814,13 @@ def test_incident_redaction_masks_what_the_merge_gate_holds(family: str) -> None
     secret = _FAMILIES[family](random.Random(_SEED))
     redacted = incident_synthesizer._redact(f"the worker printed {secret} before it failed")
     assert redacted == "the worker printed *** before it failed"
+
+
+@pytest.mark.parametrize("family", ["anthropic", "openai_project"])
+@pytest.mark.parametrize("parts", [("123", "45", "6789"), ("202", "555", "0143")], ids=["ssn", "phone"])
+def test_incident_redaction_drops_a_key_that_another_pattern_masks_in_part(family: str, parts: tuple[str, ...]) -> None:
+    digits = f"-{'-'.join(parts)}-"
+    secret = _FAMILIES[family](random.Random(_SEED))
+    secret = secret[:30] + digits + secret[30 + len(digits) :]
+    assert any(finding.block_merge for finding in pii_output_gate.scan_text(secret))
+    assert incident_synthesizer._redact(f"the worker printed {secret} before it failed") is None

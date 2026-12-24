@@ -117,8 +117,9 @@ or more digits stays. A header that no key follows is replaced alone.
 
 A search or a preview can show only the ends of a key file. So with a footer, the
 one line of base64 directly above it goes too, when it has 16 or more characters,
-is no longer than the first line, has the same text before it and does not consist
-mostly of words (80% or more). Further lines above that one stay.
+is no longer than the first line, has the same text before it, only spaces behind
+it and does not consist mostly of words (80% or more). Further lines above that one
+stay.
 
 Below the fields of an encrypted key, such as `DEK-Info`, the first line stays
 when it consists mostly of words and no other line of the key directly follows

@@ -76,8 +76,8 @@ gate scans compaction input **before** the summary stage.
   `[REDACTED:<rule-id>:<hash>]`. Path-shaped tokens (`.env`, `id_rsa`,
   `*.pem`, `.ssh/`) signal that credential *file contents* may surround the
   token in ways the gate cannot delimit, so any such hit refuses the whole
-  compaction. An unterminated PEM header also refuses; the unlabelled
-  `-----BEGIN PRIVATE KEY-----` header counts only when the start of a private
+  compaction. An unterminated PEM header also refuses; the `BEGIN PRIVATE KEY`
+  header, which has no label, counts only when the start of a private
   key follows it, so text that only names the header is allowed. Under that
   header, a footer does not delimit less than
   [enough of a key](../security/tool-output-redaction.md#what-it-looks-for),

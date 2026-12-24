@@ -95,6 +95,8 @@ _BODY = re.compile(rf"{_RUN.pattern} ?{_RUN.pattern}")
 #: A line break, real or written as text in JSON or a shell string.
 _BREAK = r"(?:\r?\n|\\+r\\+n|\\+[nr])"
 _LINE_BREAK = re.compile(_BREAK)
+#: "/", "+" and "=" as an encoder of JSON can write them, once or several times.
+_ESCAPED = re.compile(r"(?<!\\)\\++(?:/|u00(?:2[BbFf]|3[Dd]))")
 #: White space, real or written as text.
 _SPACE = re.compile(rf"(?:\s|{_BREAK})*+")
 _NUMBER = re.compile(r"((?<! ) *+[0-9]+)")
@@ -337,8 +339,6 @@ def _evidence(text: str, starts: list[re.Match[str]]) -> tuple[list[int], list[i
     below = {_SPACE.match(text, end).end() for end in fields}  # type: ignore[union-attr]
     places: list[int] = []
     above = [0]
-    # An encoder of JSON can write "/" as "\/". "//" keeps the places.
-    text = text.replace("\\/", "//")
     for run in _RUN.finditer(text):
         left, right = run.span()
         # The letter of a line break that is written as text is no data.
@@ -595,6 +595,26 @@ def _named_only(text: str, starts: list[re.Match[str]]) -> set[int]:
     return alone
 
 
+def _first_in_line(text: str, starts: list[re.Match[str]]) -> dict[int, int]:
+    """Return the places of those sorted *starts* that are in the first word on their line that has one.
+
+    A line of a key has its base64 in one word, so only from there the lines below are
+    read. With each place comes one above it from which its line starts no higher. Without
+    the two, a long line or text with many starts takes quadratic time.
+    """
+    first: dict[int, int] = {}
+    above = left = end = 0
+    for start in starts:
+        place = start.start()
+        if not first or _LINE_BREAK.search(text, above, place):
+            word = _FIRST_LINE.match(text, place)
+            left, end = above, word.end() if word else place
+        if place < end:
+            first[place] = left
+        above = place
+    return first
+
+
 def private_keys(text: str) -> Iterator[PrivateKey]:
     """Yield every PEM private-key header in *text* with the key below it.
 
@@ -603,9 +623,33 @@ def private_keys(text: str) -> Iterator[PrivateKey]:
     that were printed at the same time overlap. Any other header counts as one
     without a footer: its key ends at the next header or footer.
     """
-    markers = list(_MARKER.finditer(text))
-    if not markers:
+    if not _MARKER.search(text):
         return
+    # An encoder of JSON can write "/" as "\/", which breaks the base64 and the length of a line.
+    parts: list[str] = []
+    places: list[int] = []  # of the escaped characters, without the escapes
+    moved = [0]  # how much longer the text is up to there
+    pos = 0
+    for escape in _ESCAPED.finditer(text):
+        parts += [text[pos : escape.start()], "/" if escape[0][-1] == "/" else chr(int(escape[0][-4:], 16))]
+        pos = escape.end()
+        places.append(escape.start() - moved[-1])
+        moved.append(moved[-1] + len(escape[0]) - 1)
+    if not places:
+        yield from _private_keys(text)
+        return
+
+    def written(span: tuple[int, int]) -> tuple[int, int]:
+        left, right = span
+        return left + moved[bisect_left(places, left)], right + moved[bisect_left(places, right)]
+
+    for key in _private_keys("".join(parts) + text[pos:]):
+        yield key._replace(header=written(key.header), spans=list(map(written, key.spans)))
+
+
+def _private_keys(text: str) -> Iterator[PrivateKey]:
+    """Yield what ``private_keys`` does, for a *text* with a marker and without escaped base64."""
+    markers = list(_MARKER.finditer(text))
     # The text is read once, not again below each header.
     ciphers = list(_CIPHER.finditer(text))
     candidates = list(_KEY_START.finditer(text))
@@ -618,13 +662,17 @@ def private_keys(text: str) -> Iterator[PrivateKey]:
         ]
         for encrypted in (False, True)
     }
+    first = _first_in_line(text, keys[False]) | _first_in_line(text, keys[True])
     if any(marker[1] == "END" for marker in markers):
         ends = [0, *(marker.end() for marker in markers)]
         stops = [*(marker.start() for marker in markers), len(text)]
         keys[False] = [
             found
             for found in keys[False]
-            if not _is_public_below(text, ends[i := bisect_left(ends, found.start() + 1) - 1], stops[i], found)
+            if (left := first.get(found.start())) is None
+            or not _is_public_below(
+                text, max(left, ends[i := bisect_left(ends, found.start() + 1) - 1]), stops[i], found
+            )
         ]
     own: dict[str | None, list[re.Match[str]]] = {}
     for marker in markers:
@@ -684,7 +732,8 @@ def private_keys(text: str) -> Iterator[PrivateKey]:
             (
                 found
                 for found in _within(keys[encrypted], header[1], stop)
-                if _is_key_below(text, header[1], stop, found, encrypted)
+                if (left := first.get(found.start())) is None
+                or _is_key_below(text, max(left, header[1]), stop, found, encrypted)
             ),
             None,
         )

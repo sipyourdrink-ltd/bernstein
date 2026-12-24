@@ -329,15 +329,16 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
             if rule.rule_id == _PEM_RULE_ID:
                 complete_pem_spans.append((start, end))
 
-    headers = [match.span() for match in _PEM_UNTERMINATED_RULE.pattern.finditer(text)]
+    headers = {match.span() for match in _PEM_UNTERMINATED_RULE.pattern.finditer(text)}
     shared: list[tuple[str, int, int]] = []
     # The rules above cover a header with a label up to the next footer, which can be
-    # that of another key. A header without a label counts only when a key follows it:
-    # text often just names it, and without a footer it refuses the input.
+    # that of another key. A header without a label, or with other white space than one
+    # space, counts only when a key follows it: text often just names the first, and
+    # without a footer it refuses the input.
     for key in private_keys(text):
         if not key.whole:
-            if key.found and not key.label:
-                headers.append(key.header)
+            if key.found:
+                headers.add(key.header)
             continue
         complete_pem_spans.append(key.spans[0])
         shared.append((_PEM_RULE_ID, *key.spans[0]))
@@ -349,7 +350,7 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
     shared = [hit for hit in shared if hit[1:] in whole]
 
     # PEM headers not inside a complete block are unterminated -> refuse.
-    for start, end in headers:
+    for start, end in sorted(headers):
         inside_complete = any(s <= start and end <= e for s, e in complete_pem_spans)
         if not inside_complete:
             findings.append(

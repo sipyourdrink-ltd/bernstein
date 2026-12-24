@@ -735,8 +735,13 @@ def _redact(text: str) -> str | None:
     findings = scan_text(text)
     redacted = text
     if findings:
+        keys = {match[0] for pattern in (ANTHROPIC_KEY, OPENAI_PROJECT_KEY) for match in pattern.finditer(text)}
         for match in _SECRET_REDACTION_RES:
             redacted = match.sub("***", redacted)
+        # Digits in a key can look like an SSN. With only those masked, the scanner would
+        # no longer see the rest of the key.
+        if any(redacted.count(key) < text.count(key) for key in keys):
+            return None
         # Masked on their own only: with a part of a longer secret masked, the
         # scanner would no longer see the rest of it.
         if {finding.rule for finding in scan_text(redacted)} <= {"anthropic_key", "openai_project_key"}:
