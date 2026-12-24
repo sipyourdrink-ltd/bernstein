@@ -1,7 +1,7 @@
 """Settings of the interactive approval queue.
 
-Kept apart from the gate and the queue so that an adapter can read how long a
-call may wait without importing either.
+An adapter reads from here how long a call may wait, without depending on the
+gate or the queue.
 """
 
 from __future__ import annotations

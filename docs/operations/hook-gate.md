@@ -160,9 +160,9 @@ audit key, the hook refuses the call, and the refusal names both variables:
   one. It sets the file aside as `.unverified`, publishes a rejection and adds
   a second audit entry, both under the key it found.
 
-An empty key file counts as no usable key. A timeout without a decision, or a
-refused path, creates a key at the default location; from then on the second
-case applies.
+An empty key file counts as no usable key and is not replaced. If the file is
+missing, a timeout without a decision, or a refused path, creates a key at the
+default location; from then on the second case applies.
 
 ### Who resolved it
 
