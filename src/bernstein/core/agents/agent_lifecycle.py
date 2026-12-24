@@ -519,7 +519,7 @@ def _salvage_ref(repo_root: Path, session_id: str) -> tuple[str, str] | None:
             [
                 "git",
                 "for-each-ref",
-                "--sort=-refname",
+                "--sort=-version:refname",  # A tenth entry within a second ends in -10.
                 "--count=1",
                 "--format=%(refname) %(objectname)",
                 f"refs/graveyard/{session_id}-*",

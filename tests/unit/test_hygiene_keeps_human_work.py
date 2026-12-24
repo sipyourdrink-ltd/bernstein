@@ -520,6 +520,21 @@ def test_a_second_branch_in_the_graveyard_keeps_the_first_one(repo: Path) -> Non
     assert sorted(heads) == sorted(commits)
 
 
+def test_the_journal_names_the_newest_of_many_entries_in_the_graveyard(repo: Path) -> None:
+    from bernstein.core.agents.agent_lifecycle import _salvage_ref
+
+    commit = ""
+    for number in range(11):
+        commit = _git(repo, "commit-tree", "-m", str(number), "HEAD^{tree}")
+        _git(repo, "branch", "--force", "agent/s-1", commit)
+        preserve_branch_to_graveyard(repo, "s-1", now=1_000_000_000)
+
+    found = _salvage_ref(repo, "s-1")
+
+    assert found is not None
+    assert found[1] == commit
+
+
 def test_a_second_rescue_in_a_run_keeps_the_first_one(repo: Path) -> None:
     commits = []
     for text in ("first", "second"):
@@ -3196,6 +3211,68 @@ def test_an_agent_branch_of_another_session_does_not_make_a_worktree_ours(repo: 
 
     {**SWEEPS, "command": _cleanup_command}[sweep](repo)
 
+    assert (theirs / "secrets.ignored").read_text(encoding="utf-8") == "only copy\n"
+
+
+@pytest.mark.parametrize("sweep", [name for name in SWEEPS if name != "hygiene"])  # It skips what git has a record of.
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [["switch", "-c", "agent/other"]],
+        [["switch", "-c", "feature"], ["switch", "-c", "agent/other"]],
+        [["branch", "-m", "agent/other"]],
+    ],
+    ids=["switched", "switched twice", "renamed"],
+)
+def test_a_worktree_of_an_earlier_version_goes_also_from_another_branch(
+    repo: Path, sweep: str, steps: list[list[str]]
+) -> None:
+    """Nothing in it but the log of HEAD shows that it is ours."""
+    ours = repo / ".sdd" / "worktrees" / "s-1"
+    _git(repo, "worktree", "add", "-b", "agent/s-1", str(ours))
+    for step in steps:
+        _git(ours, *step)
+
+    SWEEPS[sweep](repo)
+
+    assert not ours.exists()
+
+
+@pytest.mark.parametrize("sweep", [*SWEEPS, "command"])
+@pytest.mark.parametrize("last", ["feature", "agent/other"])
+def test_a_visit_to_the_branch_of_an_agent_does_not_make_a_worktree_ours(repo: Path, sweep: str, last: str) -> None:
+    theirs = _worktree_of_a_person(repo, linked=False)
+    _git(repo, "branch", "agent/other")
+    _git(theirs, "switch", "-c", "agent/s-1")
+    _git(theirs, "switch", last)
+
+    {**SWEEPS, "command": _cleanup_command}[sweep](repo)
+
+    assert (theirs / "secrets.ignored").read_text(encoding="utf-8") == "only copy\n"
+
+
+@pytest.mark.parametrize("dry", [True, False])
+@pytest.mark.parametrize("pointer", [None, "gitdir: /nowhere\n"])
+def test_gc_by_force_leaves_a_directory_that_git_cannot_answer_for(repo: Path, dry: bool, pointer: str | None) -> None:
+    from click.testing import CliRunner
+
+    from bernstein.cli.commands.worktrees_cmd import worktrees_group
+
+    # Without a .git in the directory git answers for the checkout around it.
+    _git(repo, "switch", "-c", "agent/s-1")
+    theirs = repo / ".sdd" / "worktrees" / "s-1"
+    theirs.mkdir(parents=True)
+    (theirs / "secrets.ignored").write_text("only copy\n", encoding="utf-8")
+    if pointer is not None:
+        (theirs / ".git").write_text(pointer, encoding="utf-8")
+    (row,) = classify_worktrees(repo, measure_size=False)
+
+    args = ["gc", "--workdir", str(repo), "--yes", "--force-unsaved", *(["--dry"] if dry else [])]
+    result = CliRunner().invoke(worktrees_group, args, env={"COLUMNS": "1000"})
+
+    assert result.exit_code == 0, result.output
+    assert f"Preserving {theirs}" in result.output
+    assert not reap_worktree(repo, row, force_unsaved=True)
     assert (theirs / "secrets.ignored").read_text(encoding="utf-8") == "only copy\n"
 
 

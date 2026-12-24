@@ -265,6 +265,8 @@ def made_by_us(worktree: Path, session_id: str) -> bool:
 
     The branch alone does not tell: an agent can switch to another one. The exclude list and the
     branch of this very session stand in for the mark in worktrees that an earlier version made.
+    When it started on that branch, another branch of an agent will do. On any other, a person
+    may have taken it over.
     """
     try:
         git_dir = _git_dir(worktree)
@@ -273,13 +275,28 @@ def made_by_us(worktree: Path, session_id: str) -> bool:
     if any((git_dir / name).is_file() for name in (WORKTREE_MARK_FILENAME, LOCAL_EXCLUDES_FILENAME)):
         return True
     branch, _ = run_git_z(["rev-parse", "--abbrev-ref", "HEAD"], worktree, timeout=10)
-    names = {f"{prefix}{session_id}" for prefix in (_AGENT_BRANCH_PREFIX, _SALVAGE_BRANCH_PREFIX)}
-    return bool(branch) and branch[0].removesuffix("\n") in names
+    prefixes = (_AGENT_BRANCH_PREFIX, _SALVAGE_BRANCH_PREFIX)
+    names = {f"{prefix}{session_id}" for prefix in prefixes}
+    if not branch or not branch[0].startswith(prefixes):
+        return False
+    return branch[0].removesuffix("\n") in names or _first_branch(worktree) in names
 
 
-def made_by_someone_else(path: Path, session_id: str) -> bool:
-    """Return True when *path* is a checkout that Bernstein did not make; False when it is no checkout at all."""
-    return _is_own_checkout(path) and not made_by_us(path, session_id)
+def _first_branch(worktree: Path) -> str | None:
+    """Return the branch that *worktree* was on before its first switch or rename, as far as git still knows."""
+    moves, _ = run_git_z(["log", "-g", "-z", "--no-show-signature", "--format=%gs", "HEAD"], worktree, timeout=10)
+    for move in reversed(moves or ()):
+        if found := re.match(r"(?:checkout: moving from |Branch: renamed refs/heads/)(\S+) to ", move):
+            return found[1]
+    return None
+
+
+def is_our_checkout(path: Path, session_id: str) -> bool:
+    """Return True only when git confirms that *path* is a checkout, and one that Bernstein made.
+
+    In a directory without a working ``.git`` git answers for the checkout around it, or not at all.
+    """
+    return _is_own_checkout(path) and made_by_us(path, session_id)
 
 
 def _top_level(path: Path) -> Path | None:

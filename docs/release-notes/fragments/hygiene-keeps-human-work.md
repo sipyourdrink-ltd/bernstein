@@ -76,9 +76,10 @@ shutdown and `worktrees gc` had similar gaps.
   can be on such a disk too, so git keeps its record until you run `git worktree prune`.
 - A worktree that you made yourself below `.sdd/worktrees`, or in a directory that it
   links to, stays, with the files that `.gitignore` matches. Bernstein now marks the
-  worktrees it makes. One without a mark is removed only when it is on the
-  `agent/*` or `salvage/*` branch with the name of its directory or has Bernstein's exclude
-  list. `worktrees gc --force-unsaved` leaves the others alone as well.
+  worktrees it makes. One without a mark is removed only when it has Bernstein's exclude list
+  or is on an `agent/*` or `salvage/*` branch, and that branch or the one it started on has
+  the name of its directory. `worktrees gc --force-unsaved` leaves the others alone as well, and any directory
+  with files in it that has no working `.git`. Delete such a directory by hand.
 
 Files that `.gitignore` matches are still removed together with a worktree of Bernstein. A
 difference only in line endings that `.gitattributes` normalizes does not count as a

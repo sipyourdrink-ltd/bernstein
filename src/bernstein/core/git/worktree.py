@@ -871,13 +871,13 @@ def _graveyard_timestamp(now: float | None = None) -> str:
 def _graveyard_ref_at(repo_root: Path, session_id: str, sha: str) -> str | None:
     """Return the newest graveyard ref of the session that points at *sha*, if any."""
     refs, _ = run_git_z(
-        ["for-each-ref", f"--points-at={sha}", "--format=%(refname)", _GRAVEYARD_REF_PREFIX],
+        ["for-each-ref", "--sort=-version:refname", f"--points-at={sha}", "--format=%(refname)", _GRAVEYARD_REF_PREFIX],
         repo_root,
         timeout=_GRAVEYARD_GIT_TIMEOUT_S,
     )
     # A session name can begin with that of another one, so the rest has to be a time.
     ours = _re.compile(_re.escape(f"{_GRAVEYARD_REF_PREFIX}{session_id}-") + r"\d{8}T\d{6}Z(-\d+)?")
-    return max((name for name in (refs[0].splitlines() if refs else ()) if ours.fullmatch(name)), default=None)
+    return next((name for name in (refs[0].splitlines() if refs else ()) if ours.fullmatch(name)), None)
 
 
 def _free_graveyard_ref(repo_root: Path, bundle_dir: Path, name: str) -> str:

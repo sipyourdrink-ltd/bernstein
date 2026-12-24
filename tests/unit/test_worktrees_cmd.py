@@ -743,9 +743,11 @@ def test_run_gc_writes_event_without_hook_registry(
 
 
 def test_run_gc_corrupt_worktree_records_unknown_head(repo_root: Path) -> None:
-    """A corrupt worktree (no .git) is reaped with head_sha=null, no crash."""
+    """An empty corrupt worktree (no .git) is reaped with head_sha=null, no crash."""
     sid = "corrupt-audited"
     wt = _make_worktree_dir(repo_root, sid, with_git=False)
+    for file in wt.iterdir():  # With files in it, it stays: nobody can tell whose they are.
+        file.unlink()
     row = _orphan_row(repo_root, sid)
     assert row.state is WorktreeState.CORRUPT
     log = _audit_log(repo_root)
