@@ -547,16 +547,8 @@ def _aggregate(
         }
     )
 
-    # Deduplicate task records by task_id, keeping the last entry
-    seen: dict[str, dict[str, Any]] = {}
+    # Accumulate all task records so failed attempts are included in total spend (#8478)
     for rec in task_records:
-        tid = rec.get("task_id", "")
-        if tid:
-            seen[tid] = rec
-        else:
-            _accumulate_record(rows[rec.get("model") or "unknown"], rec)
-
-    for rec in seen.values():
         _accumulate_record(rows[rec.get("model") or "unknown"], rec)
 
     # api_usage records have labels with provider/model but no token breakdown
