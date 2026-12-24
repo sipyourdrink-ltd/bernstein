@@ -79,3 +79,26 @@ def test_restore_claude_md_helper(tmp_path: Path) -> None:
 
     content = claude_md.read_text(encoding="utf-8")
     assert content == "# Project Documentation\nReal developer guidelines."
+
+
+def test_hygiene_keeps_generic_skip_worktree_file(tmp_path: Path) -> None:
+    """A tracked file with the bit that Bernstein did not write keeps its edit, index entry and bit."""
+    _init_git_repo(tmp_path)
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, text=True, check=True).stdout
+
+    extra_file = tmp_path / "config.txt"
+    extra_file.write_text("production_value", encoding="utf-8")
+    git("add", "config.txt")
+    git("commit", "-m", "Add config")
+
+    extra_file.write_text("local_value", encoding="utf-8")
+    git("update-index", "--skip-worktree", "config.txt")
+    index_before = git("ls-files", "--stage", "config.txt")
+
+    run_hygiene(tmp_path)
+
+    assert extra_file.read_text(encoding="utf-8") == "local_value"
+    assert git("ls-files", "--stage", "config.txt") == index_before
+    assert git("ls-files", "-v", "config.txt").strip() == "S config.txt"
