@@ -94,9 +94,7 @@ def _dirs(tmp_path: Path, session_id: str) -> tuple[Path, Path]:
 
 
 @pytest.mark.parametrize("path", _PATHS)
-def test_container_reads_signals_written_after_it_started(
-    path: str, tmp_path: Path, commands: list[list[str]]
-) -> None:
+def test_container_reads_signals_written_after_it_started(path: str, tmp_path: Path, commands: list[list[str]]) -> None:
     root, worktree = _dirs(tmp_path, "s-1")
 
     _spawn(path, root, worktree, "s-1")
@@ -112,9 +110,7 @@ def test_container_reads_signals_written_after_it_started(
 
 
 @pytest.mark.parametrize("path", _PATHS)
-def test_only_the_own_signal_directory_is_added_read_only(
-    path: str, tmp_path: Path, commands: list[list[str]]
-) -> None:
+def test_only_the_own_signal_directory_is_added_read_only(path: str, tmp_path: Path, commands: list[list[str]]) -> None:
     root, worktree = _dirs(tmp_path, "s-1")
     AgentSignalManager(root).write_shutdown("other", reason="stalled", task_title="Task")
 
