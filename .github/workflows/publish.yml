@@ -25,7 +25,7 @@ on:
       # Same idea as copr_only, for the MCP registry listing. It needs both
       # the PyPI package and the Docker image, and publish-docker.yml
       # dispatches this path when the image is the last of the two to land.
-      # Unlike the tag path, it fails when either artifact is missing.
+      # Unlike the tag path, it also fails when the image is missing.
       registry_only:
         description: "Run only the MCP registry publish for the given tag"
         required: false

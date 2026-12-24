@@ -155,6 +155,13 @@ def test_a_registry_only_run_survives_the_skipped_jobs_above_it() -> None:
         assert jobs[name]["if"].startswith("always() && ")
 
 
+def test_a_tag_release_checks_readiness_after_the_pypi_upload() -> None:
+    """Without the dependency the upload's result reads as empty and both jobs skip."""
+    readiness = _jobs("publish.yml")[READINESS_JOB]
+    assert set(readiness["needs"]) == {"trusted-source", "publish"}
+    assert "(inputs.registry_only || needs.publish.result == 'success')" in readiness["if"]
+
+
 def test_the_step_scripts_get_the_release_they_run_for() -> None:
     readiness = _jobs("publish.yml")[READINESS_JOB]
     env = _only_run_step(readiness)["env"]
