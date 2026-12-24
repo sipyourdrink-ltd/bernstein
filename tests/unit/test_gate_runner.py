@@ -119,6 +119,23 @@ def test_timeout_blocks_required_gate(tmp_path: Path) -> None:
     assert report.results[0].blocked
 
 
+@pytest.mark.parametrize(
+    ("results", "expected", "calls"),
+    [
+        ([(False, "Timed out after 30s", -1), (True, "ok", 0)], (True, "ok", 0), 2),
+        ([(False, "Timed out after 30s", -1)] * 2, (False, "Timed out after 30s", -1), 2),
+        ([(False, "lint failed", 1)], (False, "lint failed", 1), 1),
+    ],
+)
+def test_sync_command_reruns_only_once_and_only_after_a_timeout(
+    tmp_path: Path, results: list[tuple[bool, str, int]], expected: tuple[bool, str, int], calls: int
+) -> None:
+    runner = GateRunner(QualityGatesConfig(), tmp_path)
+    with patch("bernstein.core.quality.quality_gates.run_command_sync", side_effect=results) as run:
+        assert runner._run_command_and_capture("lint", tmp_path) == expected
+    assert run.call_count == calls
+
+
 def test_timeout_does_not_block_optional_gate(tmp_path: Path) -> None:
     config = QualityGatesConfig(
         pipeline=[GatePipelineStep(name="lint", required=False, condition="always")],
