@@ -22,9 +22,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from bernstein.core.agent_log_aggregator import AgentLogAggregator, AgentLogSummary
+from bernstein.core.idle_detection import integrate_idle_detection
+
 from bernstein.core.agents import agent_recycling
 from bernstein.core.agents.agent_signals import AgentSignalManager
-from bernstein.core.idle_detection import integrate_idle_detection
 
 if TYPE_CHECKING:
     from collections.abc import Callable
