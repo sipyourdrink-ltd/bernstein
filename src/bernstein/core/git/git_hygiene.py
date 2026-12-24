@@ -36,7 +36,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from bernstein.core.git.git_basic import run_git, tracked_files
-from bernstein.core.git.salvage import is_registered, registered_worktrees, remove_worktree, worktree_directories
+from bernstein.core.git.salvage import (
+    is_registered,
+    prune_worktrees,
+    registered_worktrees,
+    remove_worktree,
+    worktree_directories,
+)
 from bernstein.core.git.worktree_claude_md import restore_claude_md
 
 if TYPE_CHECKING:
@@ -180,7 +186,7 @@ def run_hygiene(
     stats["branches_skipped"] = skipped
 
     # 3. Prune git worktree registry
-    run_git(["worktree", "prune"], workdir, timeout=10)
+    prune_worktrees(workdir)
 
     # 4. Put back the CLAUDE.md that a killed run replaced (issue #4394)
     _restore_shim_claude_md(workdir)

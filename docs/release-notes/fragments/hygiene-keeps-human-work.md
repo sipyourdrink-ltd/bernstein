@@ -63,6 +63,9 @@ shutdown and `worktrees gc` had similar gaps.
   shutdown from telling the agents to save their work.
 - A process that Bernstein may not signal counts as running.
 - `bernstein cleanup` counts only the worktrees it removed and names the others.
+- Bernstein no longer lets git forget worktrees while `.sdd/worktrees`, or one worktree in
+  it, is there but cannot be reached, for example without permission or behind a link to a
+  disk that is not mounted. Staged versions and commits on no branch were lost that way.
 
 Files that `.gitignore` matches are still removed together with their worktree. A
 difference only in line endings that `.gitattributes` normalizes does not count as a

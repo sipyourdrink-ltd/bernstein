@@ -36,6 +36,7 @@ from bernstein.core.git.salvage import (
     held_only_here,
     hidden_edits,
     is_registered,
+    prune_worktrees,
     registered_worktrees,
     remove_worktree,
     same_directory,
@@ -716,19 +717,7 @@ def reap_worktree(
         return False
 
     # Best-effort: tell git the worktree is gone.
-    try:
-        subprocess.run(
-            ["git", "worktree", "prune"],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=30,
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
-        logger.debug("reap: git worktree prune failed: %s", exc)
+    prune_worktrees(repo_root)
 
     return True
 

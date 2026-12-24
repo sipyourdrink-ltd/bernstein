@@ -621,6 +621,8 @@ class DrainCoordinator:
 
     async def _phase_cleanup(self) -> None:
         """Phase 6: Cleanup - remove worktrees, branches, update tickets."""
+        from bernstein.core.git.salvage import prune_worktrees
+
         phase = self._phases[5]
 
         # Stop long-lived infrastructure first so the watchdog cannot
@@ -631,7 +633,7 @@ class DrainCoordinator:
 
         # Prune worktree registry BEFORE deleting branches - this
         # unregisters removed worktrees so branch -D succeeds.
-        _run_git(["worktree", "prune"], cwd=self._workdir)
+        prune_worktrees(self._workdir)
 
         branches_deleted = self._delete_agent_branches()
 

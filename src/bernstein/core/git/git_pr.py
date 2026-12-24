@@ -20,6 +20,7 @@ from bernstein.core.config.run_overlay import RUN_CONFIG_PATHS
 from bernstein.core.git.git_basic import GitResult, operation_in_progress, run_git
 from bernstein.core.git.read_set_admission import ReadSetAdmissionRefused, check_read_set_changed
 from bernstein.core.git.read_set_receipt import refuse_read_set
+from bernstein.core.git.salvage import prune_worktrees
 from bernstein.core.security.audit_chain import AuditChainStore
 from bernstein.core.security.protected_paths import protected_paths
 from bernstein.core.telemetry import start_span
@@ -846,13 +847,13 @@ def _worktree_manual_delete(cwd: Path, path: Path) -> GitResult | None:
 
     try:
         shutil.rmtree(path, onerror=_onerror)
-        run_git(["worktree", "prune"], cwd, timeout=10)
+        prune_worktrees(cwd)
         logger.debug("Worktree %s removed via manual deletion fallback", path)
         return GitResult(returncode=0, stdout="", stderr="")
     except Exception as exc:
         logger.debug("Manual worktree deletion failed for %s: %s", path, exc)
         if not path.exists() or not any(path.iterdir()):
-            run_git(["worktree", "prune"], cwd, timeout=10)
+            prune_worktrees(cwd)
             return GitResult(returncode=0, stdout="", stderr="")
 
     return None

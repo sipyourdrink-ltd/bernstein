@@ -1219,8 +1219,7 @@ def test_cleanup_claims_nothing_it_could_not_reach(repo: Path, monkeypatch: pyte
     assert result.exit_code == 0, result.output
     assert "Removed 0 inactive worktree(s)" in " ".join(result.output.split())
     assert (away / "s-1" / ".git").is_file()
-    if base != "link to itself":
-        assert "s-1" in result.output
+    assert "Not removed, the log says why: s-1" in " ".join(result.output.split())
 
 
 # --- One file, several names ----------------------------------------------------------------
@@ -1451,12 +1450,103 @@ needs_permissions = pytest.mark.skipif(
 
 
 @contextlib.contextmanager
-def _locked(path: Path) -> Iterator[None]:
-    path.chmod(0)
+def _locked(path: Path, mode: int = 0) -> Iterator[None]:
+    path.chmod(mode)
     try:
         yield
     finally:
         path.chmod(0o700)
+
+
+@contextlib.contextmanager
+def _moved_away(base: Path, stand_in: Callable[[Path], object]) -> Iterator[None]:
+    away = base.rename(base.parent.parent.parent / "away")
+    stand_in(base)
+    try:
+        yield
+    finally:
+        base.unlink()
+        away.rename(base)
+
+
+OUT_OF_REACH = {
+    "locked": lambda base: _locked(base),
+    "cannot be entered": lambda base: _locked(base, 0o600),
+    "one worktree locked": lambda base: _locked(base / "s-1"),
+    "state directory locked": lambda base: _locked(base.parent),
+    "disk not mounted": lambda base: _moved_away(base, lambda at: at.symlink_to(at.parent / "not-mounted")),
+    "link to itself": lambda base: _moved_away(base, lambda at: at.symlink_to(at)),
+    "regular file": lambda base: _moved_away(base, lambda at: at.write_text("", encoding="utf-8")),
+}
+
+
+def _cleanup_command(repo: Path) -> None:
+    from click.testing import CliRunner
+
+    from bernstein.cli.commands import maintenance_cmd
+
+    CliRunner().invoke(maintenance_cmd.cleanup_cmd, ["--workdir", str(repo), "--yes"])
+
+
+def _orphans(repo: Path) -> None:
+    managers = {repo: WorktreeManager(repo, salvage_push=False)}
+    prune_orphan_worktrees(set(), worktree_managers=managers, worktree_paths={}, worktree_roots={})
+
+
+def _last_phase_of_a_drain(repo: Path) -> None:
+    async def nothing() -> None:
+        """Do not look for a server of the person who runs the tests."""
+
+    drain = DrainCoordinator(repo)
+    drain._stop_infrastructure = drain._cancel_drain_mode = nothing  # type: ignore[method-assign]
+    asyncio.run(drain._phase_cleanup())
+
+
+PRUNERS = {
+    "cleanup command": _cleanup_command,
+    "hygiene": run_hygiene,
+    "stale": SWEEPS["stale"],
+    "orphans": _orphans,
+    "drain": _last_phase_of_a_drain,
+    "gc": _gc,
+}
+
+
+@needs_permissions
+@pytest.mark.parametrize("prune", PRUNERS)
+@pytest.mark.parametrize("why", OUT_OF_REACH)
+def test_git_does_not_forget_a_worktree_that_is_only_out_of_reach(repo: Path, why: str, prune: str) -> None:
+    mine = _worktree(repo)
+    _git(mine, "checkout", "--detach")
+    _git(mine, "commit", "--allow-empty", "-m", "on no branch")
+    commit = _git(mine, "rev-parse", "HEAD")
+    (mine / "local.cfg").write_text("only staged\n", encoding="utf-8")
+    _git(mine, "add", "local.cfg")
+    (mine / "local.cfg").write_text("committed\n", encoding="utf-8")
+    _worktree(repo, "s-2")
+
+    with OUT_OF_REACH[why](mine.parent), contextlib.suppress(PermissionError):
+        PRUNERS[prune](repo)
+
+    assert _git(mine, "rev-parse", "HEAD") == commit
+    assert _git(mine, "show", ":local.cfg") == "only staged"
+
+
+@pytest.mark.parametrize("deleted", ["s-1", "."])
+def test_git_forgets_a_worktree_that_somebody_deleted(repo: Path, deleted: str) -> None:
+    base = _worktree(repo).parent
+    shutil.rmtree(base / deleted)
+
+    run_hygiene(repo)
+
+    assert "s-1" not in _git(repo, "worktree", "list")
+
+
+def test_nothing_prunes_without_that_check() -> None:
+    source = Path(salvage.__file__).parents[2]
+    found = [path.name for path in source.rglob("*.py") if '"worktree", "prune"' in path.read_text(encoding="utf-8")]
+
+    assert found == ["salvage.py"]
 
 
 @needs_permissions

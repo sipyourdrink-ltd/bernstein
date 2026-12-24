@@ -262,6 +262,8 @@ def same_directory(one: Path, other: Path) -> bool:
     directory under both names. Git there prints the first form, apps write the second.
     A path that leads nowhere, such as a link to itself, is no directory at all.
     """
+    if one == other:
+        return True
     try:
         return one.resolve() == other.resolve() or _is_same_file(one, other)
     except (OSError, RuntimeError):  # Python 3.12 raises RuntimeError for a loop of links.
@@ -273,6 +275,45 @@ def _is_same_file(one: Path, other: Path) -> bool:
         return one.samefile(other)
     except (OSError, ValueError):
         return False
+
+
+def prune_worktrees(repo_root: Path) -> None:
+    """Let git forget the worktrees whose directory is gone, unless one is only out of reach.
+
+    Git takes a worktree it cannot look at for a deleted one. It then drops the index and
+    HEAD, and with them what is only staged and commits that no branch has.
+    """
+    place = _out_of_reach(repo_root / ".sdd" / "worktrees")
+    if place is not None:
+        logger.warning("Not pruning the worktrees of %s: %s cannot be reached", repo_root, place)
+        return
+    try:
+        run_git(["worktree", "prune"], repo_root, timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("git worktree prune failed in %s: %s", repo_root, exc)
+
+
+def _out_of_reach(base: Path) -> Path | None:
+    """Return *base*, the directory around it or a worktree in it, if it is there but cannot be entered."""
+    for place in (base.parent, base):
+        if not os.path.lexists(place):
+            return None
+        if not _can_enter(place):
+            return place
+    try:
+        with os.scandir(base) as entries:
+            places = [Path(entry.path) for entry in entries if entry.is_symlink() or entry.is_dir()]
+    except OSError:
+        return base
+    return next((place for place in places if not _can_enter(place)), None)
+
+
+def _can_enter(directory: Path) -> bool:
+    try:
+        os.stat(os.path.join(directory, "."))
+    except OSError:
+        return False
+    return True
 
 
 def is_registered(path: Path, registered: Collection[Path]) -> bool:

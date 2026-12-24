@@ -15,11 +15,11 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import subprocess
 from typing import TYPE_CHECKING
 
 from bernstein.core.git.salvage import (
     preserve_runner_logs,
+    prune_worktrees,
     remove_worktree,
     worktree_directories,
 )
@@ -191,18 +191,7 @@ def prune_orphan_worktrees(
     cleaned = 0
     for mgr in worktree_managers.values():
         # Prune git's internal worktree bookkeeping first
-        try:
-            subprocess.run(
-                ["git", "worktree", "prune"],
-                cwd=mgr.repo_root,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-            )
-        except Exception as exc:
-            logger.debug("git worktree prune failed: %s", exc)
+        prune_worktrees(mgr.repo_root)
 
         for entry in worktree_directories(mgr.repo_root / ".sdd" / "worktrees"):
             if entry.name in active_session_ids:

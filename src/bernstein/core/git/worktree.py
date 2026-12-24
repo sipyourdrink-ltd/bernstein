@@ -35,6 +35,7 @@ from bernstein.core.git.own_files import record_own_file
 from bernstein.core.git.salvage import (
     LOCAL_EXCLUDES_FILENAME,
     SalvageResult,
+    prune_worktrees,
     push_salvage_branch,
     remove_worktree,
     same_directory,
@@ -1437,18 +1438,7 @@ class WorktreeManager:
         # the now-orphaned worktree metadata.  POSIX behaviour is unchanged.
         if IS_WINDOWS and worktree_path.exists():
             if robust_rmtree(worktree_path):
-                try:
-                    subprocess.run(
-                        ["git", "worktree", "prune"],
-                        cwd=self.repo_root,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=10,
-                    )
-                except Exception as exc:
-                    logger.debug("git worktree prune after residual removal failed: %s", exc)
+                prune_worktrees(self.repo_root)
             else:
                 logger.warning(
                     "Residual worktree directory could not be removed for %s: %s",
@@ -1554,18 +1544,7 @@ class WorktreeManager:
         Returns:
             Number of worktrees cleaned up.
         """
-        try:
-            subprocess.run(
-                ["git", "worktree", "prune"],
-                cwd=self.repo_root,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-            )
-        except Exception as exc:
-            logger.debug("git worktree prune failed: %s", exc)
+        prune_worktrees(self.repo_root)
 
         cleaned = 0
         for entry in worktree_directories(self._base_dir):
