@@ -2,9 +2,14 @@
 
 Persists :class:`PendingApproval` entries under
 ``.sdd/runtime/approvals/*.json`` using atomic writes (``os.replace``).
-An in-process :class:`asyncio.Event` per approval id lets the
-security-layer gate ``await`` resolution without busy-polling while the
-file store keeps cross-process resolvers (web UI, CLI) in sync.
+An in-process :class:`asyncio.Event` per approval id wakes the
+security-layer gate as soon as this process resolves the request. A decision
+another process publishes (web UI, CLI) sets no event here, so a waiter also
+re-reads the resolution file every :data:`PUBLISHED_POLL_SECONDS`.
+
+Resolvers take a lock file in the queue directory while they check for an
+earlier decision, append the audit record and publish, so the first decision
+stands across processes.
 
 The default TTL is 10 minutes; callers may override it per-push or via
 ``bernstein.yaml :: approvals.timeout_seconds``.
@@ -19,13 +24,14 @@ import json
 import logging
 import os
 import secrets
+import sys
 import tempfile
 import threading
 import time
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 
@@ -42,10 +48,21 @@ from bernstein.core.approval.models import (
 )
 from bernstein.core.security.sanitize import sanitize_log
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
+
 logger = logging.getLogger(__name__)
 
 #: Default time-to-live for a queued approval, in seconds.
 DEFAULT_TTL_SECONDS: int = 600
+
+#: How often a waiter looks for a decision published by another process.
+PUBLISHED_POLL_SECONDS: float = 0.25
 
 #: Principal recorded when a queued approval times out with no decision. The
 #: rejection is the server's, not a person's, and the record says so rather
@@ -75,6 +92,9 @@ _RESOLVED_SUFFIX = ".resolved.json"
 #: Filename suffix for pending approval records.
 _PENDING_SUFFIX = ".json"
 
+#: Lock file that serialises resolvers in different processes.
+_LOCK_NAME = ".resolve.lock"
+
 
 def _coerce_nonce(value: bytes | bytearray | str) -> bytes | None:
     """Return *value* normalised to raw bytes, or ``None`` if unparseable.
@@ -99,6 +119,89 @@ def _nonces_equal(a: bytes, b: bytes) -> bool:
     import hmac
 
     return hmac.compare_digest(a, b)
+
+
+def _lock_fd(fd: int) -> None:
+    """Take an exclusive lock on *fd* that the OS drops if this process dies."""
+    if sys.platform == "win32":
+        # Retries for about ten seconds, then raises OSError.
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _unlock_fd(fd: int) -> None:
+    """Release the lock taken by :func:`_lock_fd`."""
+    if sys.platform == "win32":
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _exclusive(lock_path: Path) -> Iterator[None]:
+    """Hold *lock_path* against every other process and queue instance."""
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        _lock_fd(fd)
+        try:
+            yield
+        finally:
+            # Closing the file releases the lock as well.
+            with contextlib.suppress(OSError):
+                _unlock_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def _argument_bytes(tool_args: Any) -> bytes:
+    """Return the canonical encoding of *tool_args* used to digest and compare them.
+
+    ASCII escapes preserve every string accepted by the queue's JSON reader,
+    including legacy unpaired surrogates.
+    """
+    return json.dumps(tool_args, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def _parse_resolution(raw: Any, approval_id: str, pending: PendingApproval | None) -> ResolvedApproval:
+    """Build the resolution of *approval_id* from a decoded resolution file.
+
+    Raises:
+        ValueError: When the content is not a decision on this approval, or
+            records a different tool call from the one in *pending*.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("resolution is not a JSON object")
+    record = cast("dict[str, Any]", raw)
+    if record.get("approval_id") != approval_id:
+        raise ValueError("resolution names another approval")
+    # Older versions wrote only the decision, so there may be nothing to compare.
+    if (
+        pending is not None
+        and "tool_args" in record
+        and (
+            record.get("tool_name") != pending.tool_name
+            or _argument_bytes(record["tool_args"]) != _argument_bytes(pending.tool_args)
+        )
+    ):
+        raise ValueError("resolution describes another tool call")
+    principal_raw: Any = record.get("principal")
+    try:
+        principal = (
+            ApprovalPrincipal.from_dict(cast("dict[str, Any]", principal_raw))
+            if isinstance(principal_raw, dict)
+            else LEGACY_RECORD_PRINCIPAL
+        )
+    except ValueError as exc:
+        logger.warning("Resolution of %s has an unusable principal: %s", sanitize_log(approval_id), exc)
+        principal = LEGACY_RECORD_PRINCIPAL
+    return ResolvedApproval(
+        approval_id=approval_id,
+        decision=ApprovalDecision(str(record.get("decision", ""))),
+        principal=principal,
+        reason=str(record.get("reason", "")),
+        resolved_at=float(record.get("resolved_at", 0.0)),
+    )
 
 
 def _atomic_write(path: Path, payload: str) -> None:
@@ -128,9 +231,9 @@ class ApprovalQueue:
 
     The queue is intentionally lightweight: it holds FIFO order, wires
     one :class:`asyncio.Event` per approval id so an agent coroutine can
-    ``await wait_for(id)`` without polling, and mirrors every state
-    change to ``<base_dir>/*.json`` so out-of-process resolvers (the web
-    UI and the ``bernstein approve`` CLI) observe the same queue.
+    ``await wait_for(id)``, and mirrors every state change to
+    ``<base_dir>/*.json`` so out-of-process resolvers (the web UI and the
+    ``bernstein approve`` CLI) decide the same requests.
     """
 
     def __init__(
@@ -219,37 +322,70 @@ class ApprovalQueue:
             self._pending[approval.id] = approval
 
         for entry in sorted(self._base_dir.glob(f"*{_RESOLVED_SUFFIX}")):
+            approval_id = entry.name.removesuffix(_RESOLVED_SUFFIX)
+            # Whatever the content does to the parser, it is not a decision. An
+            # error escaping here would reach the hook gate, which lets a call
+            # through when the queue itself fails.
             try:
                 raw = json.loads(entry.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                logger.warning("Skipping unreadable resolution %s: %s", entry.name, exc)
+                resolution = _parse_resolution(raw, approval_id, self._pending.get(approval_id))
+            except Exception as exc:
+                logger.warning("Skipping unusable resolution %s: %s", entry.name, exc)
                 continue
-            try:
-                decision = ApprovalDecision(str(raw.get("decision", "")))
-            except ValueError:
-                continue
-            approval_id = str(raw.get("approval_id", ""))
-            if not approval_id:
-                continue
-            principal_raw: Any = raw.get("principal")
-            try:
-                principal = (
-                    ApprovalPrincipal.from_dict(cast("dict[str, Any]", principal_raw))
-                    if isinstance(principal_raw, dict)
-                    else LEGACY_RECORD_PRINCIPAL
-                )
-            except (ApprovalPrincipalRequired, ValueError) as exc:
-                logger.warning("Resolution %s has an unusable principal: %s", entry.name, exc)
-                principal = LEGACY_RECORD_PRINCIPAL
-            self._resolved[approval_id] = ResolvedApproval(
-                approval_id=approval_id,
-                decision=decision,
-                principal=principal,
-                reason=str(raw.get("reason", "")),
-                resolved_at=float(raw.get("resolved_at", 0.0)),
-            )
+            self._resolved[approval_id] = resolution
             # A crash after publishing the resolution can leave its pending file behind.
             self._pending.pop(approval_id, None)
+
+    def _decision_lock(self, approval_id: str) -> contextlib.AbstractContextManager[None]:
+        """Exclude resolvers in other processes while *approval_id* is decided.
+
+        Call with ``self._lock`` held. An id that is not pending here has
+        nothing to publish, so no lock file is touched for it.
+        """
+        if approval_id not in self._pending:
+            return contextlib.nullcontext()
+        return _exclusive(self._base_dir / _LOCK_NAME)
+
+    def _read_published(self, pending: PendingApproval) -> ResolvedApproval | None:
+        """Return the decision on disk for *pending*, or ``None`` if there is none.
+
+        Only a complete record of this exact tool call with a named principal
+        counts. Anything else in the file is not a decision.
+
+        Raises:
+            OSError: When the file exists but cannot be read, so whether a
+                decision was published is unknown.
+        """
+        try:
+            raw = json.loads(self._resolved_path(pending.id).read_text(encoding="utf-8"))
+            resolution = _parse_resolution(raw, pending.id, pending)
+            if "tool_args" not in raw or resolution.principal == LEGACY_RECORD_PRINCIPAL:
+                raise ValueError("resolution lacks the tool arguments or the principal")
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise
+        except Exception as exc:
+            logger.debug("Ignoring unusable resolution of %s: %s", sanitize_log(pending.id), exc)
+            return None
+        return resolution
+
+    def _adopt_published(self, approval_id: str) -> ResolvedApproval | None:
+        """Return the known decision, taking over one another process published.
+
+        Raises:
+            OSError: See :meth:`_read_published`.
+        """
+        with self._lock:
+            known = self._resolved.get(approval_id)
+            pending = self._pending.get(approval_id)
+            if known is not None or pending is None:
+                return known
+            published = self._read_published(pending)
+            if published is not None:
+                self._resolved[approval_id] = published
+                self._pending.pop(approval_id, None)
+            return published
 
     # ------------------------------------------------------------------
     # Public API
@@ -285,7 +421,7 @@ class ApprovalQueue:
 
         Expired entries are filtered out of the returned list but remain
         on disk until a resolver (or the next :meth:`wait_for` timeout)
-        evicts them.
+        evicts them. Requests another process has decided are left out.
 
         Args:
             session_id: When given, only return approvals for this
@@ -298,7 +434,7 @@ class ApprovalQueue:
         if session_id is not None:
             items = [a for a in items if a.session_id == session_id]
         current = time.time() if now is None else now
-        return [deepcopy(a) for a in items if not a.is_expired(now=current)]
+        return [deepcopy(a) for a in items if not a.is_expired(now=current) and self.get_resolution(a.id) is None]
 
     def get(self, approval_id: str) -> PendingApproval | None:
         """Return the pending approval with *approval_id*, or ``None``."""
@@ -320,8 +456,9 @@ class ApprovalQueue:
 
         Resolving the same id more than once is idempotent: the first
         call wins and subsequent calls return the original resolution
-        unchanged. This matches the behaviour expected by racing
-        resolvers (web UI + CLI acting on the same approval).
+        unchanged. This holds across processes too (web UI + CLI
+        acting on the same approval): a decision already published by
+        another process stands, and no second audit record is appended.
 
         Audit and publication errors propagate to the resolver. Until
         publication succeeds the request and its nonce remain pending.
@@ -365,8 +502,10 @@ class ApprovalQueue:
                 f"resolving approval {approval_id!r} requires a principal; "
                 f"source={source!r} names a channel, not who decided",
             )
-        with self._lock:
-            existing = self._resolved.get(approval_id)
+        with self._lock, self._decision_lock(approval_id):
+            # An unreadable file raises here: it may hold a decision, so
+            # neither the audit log nor the file may be written.
+            existing = self._adopt_published(approval_id)
             if existing is not None:
                 # Idempotent for nonce-less internal callers; nonce
                 # replay attempts against an already-resolved approval
@@ -391,10 +530,8 @@ class ApprovalQueue:
                 reason=reason,
             )
             # Compare the digest with this private record when reviewing the
-            # decision. ASCII escapes preserve every string accepted by the
-            # queue's JSON reader, including legacy unpaired surrogates.
-            argument_bytes = json.dumps(pending.tool_args, sort_keys=True, separators=(",", ":")).encode("ascii")
-            args_sha256 = hashlib.sha256(argument_bytes).hexdigest()
+            # decision.
+            args_sha256 = hashlib.sha256(_argument_bytes(pending.tool_args)).hexdigest()
             # Stage the private evidence first. Only the final rename makes
             # it visible to queue readers, after every required audit append.
             # An append-only log can retain a partial attempt. Give each
@@ -417,6 +554,8 @@ class ApprovalQueue:
                     source=source,
                     channel=channel,
                 )
+                if resolved_path.exists():
+                    logger.warning("Replacing an unusable resolution file for %s", sanitize_log(approval_id))
                 os.replace(staged, resolved_path)
             self._resolved[approval_id] = resolution
             event = self._events.setdefault(approval_id, asyncio.Event())
@@ -443,9 +582,16 @@ class ApprovalQueue:
         return resolution
 
     def get_resolution(self, approval_id: str) -> ResolvedApproval | None:
-        """Return the resolution for *approval_id*, or ``None``."""
-        with self._lock:
-            return self._resolved.get(approval_id)
+        """Return the resolution for *approval_id*, or ``None``.
+
+        Includes a decision another process published for a request that is
+        pending here. A file that cannot be read is not a decision.
+        """
+        try:
+            return self._adopt_published(approval_id)
+        except OSError as exc:
+            logger.debug("Could not read the resolution of %s: %s", sanitize_log(approval_id), exc)
+            return None
 
     async def wait_for(
         self,
@@ -454,6 +600,9 @@ class ApprovalQueue:
         timeout_seconds: float | None = None,
     ) -> ResolvedApproval:
         """Block until the approval is resolved or its TTL expires.
+
+        A decision published by another process counts, including one that
+        lands as the wait runs out.
 
         Args:
             approval_id: Id returned by :meth:`push`.
@@ -470,7 +619,7 @@ class ApprovalQueue:
             KeyError: When *approval_id* was never pushed.
         """
         with self._lock:
-            existing = self._resolved.get(approval_id)
+            existing = self.get_resolution(approval_id)
             if existing is not None:
                 return existing
             pending = self._pending.get(approval_id)
@@ -483,36 +632,37 @@ class ApprovalQueue:
         remaining = max(0.0, pending.expires_at - time.time())
         wait = min(effective, remaining) if timeout_seconds is None else effective
 
-        try:
-            await asyncio.wait_for(event.wait(), timeout=wait)
-        except TimeoutError as exc:
-            # Persist an implicit reject so other resolvers see the terminal state.
-            reason = (
-                f"Approval {approval_id} for tool '{pending.tool_name}' "
-                f"timed out after {pending.ttl_seconds}s without an operator decision."
-            )
-            # Already-resolved in a race is fine - fall through and
-            # return whichever resolution landed first.
-            try:
-                self.resolve(
-                    approval_id,
-                    ApprovalDecision.REJECT,
-                    principal=TTL_EXPIRY_PRINCIPAL,
-                    reason=reason,
-                )
-            except Exception as persist_error:
-                # Callers must still observe a timeout denial even when the
-                # rejection cannot be recorded. Keep the cause for diagnosis.
-                raise ApprovalTimeoutError(f"{reason} Could not record the rejection.") from persist_error
+        deadline = time.monotonic() + wait
+        while True:
+            remaining = max(0.0, deadline - time.monotonic())
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(event.wait(), timeout=min(remaining, PUBLISHED_POLL_SECONDS))
             resolved = self.get_resolution(approval_id)
-            if resolved is not None and resolved.decision is not ApprovalDecision.REJECT:
+            if resolved is not None:
                 return resolved
-            raise ApprovalTimeoutError(reason) from exc
+            if time.monotonic() >= deadline:
+                break
 
-        resolved = self.get_resolution(approval_id)
-        if resolved is None:  # pragma: no cover - defensive
-            raise RuntimeError(f"Approval {approval_id} event fired without a recorded resolution")
-        return resolved
+        # Persist an implicit reject so other resolvers see the terminal state.
+        reason = (
+            f"Approval {approval_id} for tool '{pending.tool_name}' "
+            f"timed out after {pending.ttl_seconds}s without an operator decision."
+        )
+        try:
+            resolved = self.resolve(
+                approval_id,
+                ApprovalDecision.REJECT,
+                principal=TTL_EXPIRY_PRINCIPAL,
+                reason=reason,
+            )
+        except Exception as persist_error:
+            # Callers must still observe a timeout denial even when the
+            # rejection cannot be recorded. Keep the cause for diagnosis.
+            raise ApprovalTimeoutError(f"{reason} Could not record the rejection.") from persist_error
+        # An operator who decided first wins the race, whatever they decided.
+        if resolved.principal not in (TTL_EXPIRY_PRINCIPAL, SWEEPER_PRINCIPAL):
+            return resolved
+        raise ApprovalTimeoutError(reason)
 
     def evict_expired(self, *, now: float | None = None) -> list[str]:
         """Reject every approval whose TTL has lapsed.
@@ -530,9 +680,10 @@ class ApprovalQueue:
             for approval_id, approval in tuple(self._pending.items()):
                 if approval.is_expired(now=current):
                     expired_ids.append(approval_id)
+        evicted: list[str] = []
         for approval_id in expired_ids:
             try:
-                self.resolve(
+                resolution = self.resolve(
                     approval_id,
                     ApprovalDecision.REJECT,
                     principal=SWEEPER_PRINCIPAL,
@@ -540,7 +691,11 @@ class ApprovalQueue:
                 )
             except KeyError:
                 continue
-        return expired_ids
+            # resolve() returns an earlier decision unchanged. Only a new
+            # rejection carries this very principal object.
+            if resolution.principal is SWEEPER_PRINCIPAL:
+                evicted.append(approval_id)
+        return evicted
 
 
 # ---------------------------------------------------------------------------
@@ -621,6 +776,10 @@ def promote_to_always_allow(
     :func:`bernstein.core.security.always_allow.write_always_allow_manifest`
     so the loader accepts the updated file on the next run.
 
+    The resolver and the released waiter may both promote the same approval,
+    from different processes. The rule is added once, and the rules file and
+    its manifest are written under a lock so they stay in step.
+
     Args:
         approval: The approval being promoted.
         workdir: Project root; defaults to the current working directory.
@@ -629,11 +788,19 @@ def promote_to_always_allow(
     Returns:
         The path to the rules file that was updated.
     """
-    from bernstein.core.security.always_allow import write_always_allow_manifest
-
     root = workdir if workdir is not None else Path.cwd()
     target = rules_path if rules_path is not None else root / ".bernstein" / "always_allow.yaml"
     target.parent.mkdir(parents=True, exist_ok=True)
+    lock_dir = root / _RUNTIME_DIR
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with _exclusive(lock_dir / _LOCK_NAME):
+        _append_rule(approval, root, target)
+    return target
+
+
+def _append_rule(approval: PendingApproval, root: Path, target: Path) -> None:
+    """Add the rule for *approval* to *target* and refresh its manifest."""
+    from bernstein.core.security.always_allow import write_always_allow_manifest
 
     existing: list[dict[str, Any]] = []
     if target.exists():
@@ -650,16 +817,16 @@ def promote_to_always_allow(
             existing = [item for item in raw if isinstance(item, dict)]
 
     rule = _derive_rule(approval)
-    existing.append(rule)
-    payload = yaml.safe_dump({"always_allow": existing}, default_flow_style=False, sort_keys=False)
-    _atomic_write(target, payload)
+    if all(item.get("id") != rule["id"] for item in existing):
+        existing.append(rule)
+        payload = yaml.safe_dump({"always_allow": existing}, default_flow_style=False, sort_keys=False)
+        _atomic_write(target, payload)
 
     # Refresh the manifest so the tamper check passes on reload.
     try:
         write_always_allow_manifest(root, target)
     except (OSError, ValueError) as exc:
         logger.warning("Wrote rule but could not refresh always-allow manifest: %s", exc)
-    return target
 
 
 def _record_human_approval_decision(

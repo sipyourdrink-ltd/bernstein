@@ -327,6 +327,10 @@ class _NotifyingApprovalQueue(ApprovalQueue):
             self._in_process_ids.discard(approval_id)
             return resolution
 
+    def _read_published(self, pending: PendingApproval) -> ResolvedApproval | None:
+        """Ignore disk decisions for in-process ids; only the ACP client answers those."""
+        return None if pending.id in self._in_process_ids else super()._read_published(pending)
+
     def refresh_from_disk(self) -> None:
         """Reload out-of-process pending approvals without letting disk files override in-process items."""
         with self._lock:
