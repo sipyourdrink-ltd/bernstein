@@ -22,6 +22,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from bernstein.core.agent_log_aggregator import AgentLogAggregator, AgentLogSummary
+from bernstein.core.agents import agent_recycling
+from bernstein.core.agents.agent_signals import AgentSignalManager
 from bernstein.core.idle_detection import integrate_idle_detection
 
 if TYPE_CHECKING:
@@ -38,7 +40,13 @@ def _make_orch(tmp_path: Path, sessions: dict[str, MagicMock]) -> MagicMock:
     orch._spawner.get_worktree_path.return_value = None
     # Remove auto-created attributes so integrate_idle_detection creates them
     # (it uses hasattr as a guard).
-    for attr in ("_last_known_log_lines", "_log_quiet_since", "_idle_git_states", "_idle_shutdown_ts"):
+    for attr in (
+        "_last_known_log_lines",
+        "_log_quiet_since",
+        "_idle_git_states",
+        "_idle_shutdown_ts",
+        "_log_quiet_requests",
+    ):
         if hasattr(orch, attr):
             delattr(orch, attr)
     return orch
@@ -321,6 +329,107 @@ class TestAgentCheckout:
             worktree.mkdir()
         edit = {170: lambda: (main / "new.txt").write_text("more\n", encoding="utf-8")}
         assert self._shutdown_requested(main, worktree, edit)
+
+
+class _QuietAgent:
+    """One agent whose log went quiet, with real signal files."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.session = _make_session("agent-1")
+        self.orch = _make_orch(tmp_path, {self.session.id: self.session})
+        self.orch._signal_mgr = AgentSignalManager(tmp_path)
+        self.signal = tmp_path / ".sdd" / "runtime" / "signals" / self.session.id / "SHUTDOWN"
+        self.log = tmp_path / ".sdd" / "runtime" / f"{self.session.id}.log"
+        self.log.parent.mkdir(parents=True)
+        self.log.write_text("Waiting for a long operation\n", encoding="utf-8")
+
+    def work(self) -> None:
+        with self.log.open("a", encoding="utf-8") as handle:
+            handle.write("Operation finished, next step\n")
+
+    def sample(self, elapsed: int) -> None:
+        with (
+            patch("bernstein.core.agents.idle_detection.time") as clock,
+            patch("bernstein.core.agents.idle_detection._check_git_changes", return_value=False),
+        ):
+            clock.monotonic.return_value = elapsed
+            clock.time.return_value = 10_000 + elapsed
+            integrate_idle_detection(self.orch)
+
+    def recycle(self, elapsed: int) -> None:
+        """Run the recycler for a reason of its own."""
+        with (
+            patch("bernstein.core.agents.idle_detection._check_git_changes", return_value=False),
+            patch.object(agent_recycling, "_propagate_abort_to_children"),
+            patch.object(agent_recycling, "_dispose_dead_worktree"),
+            patch.object(agent_recycling, "get_collector"),
+            patch("bernstein.core.agents.agent_lifecycle._preserve_runner_logs", return_value=None),
+        ):
+            agent_recycling._recycle_or_kill(self.orch, self.session, 10_000 + elapsed, "role_drained_rebalance")
+
+
+class TestShutdownRequestAfterResume:
+    """A quiet-log shutdown request does not outlive the quiet."""
+
+    @pytest.fixture()
+    def agent(self, tmp_path: Path) -> _QuietAgent:
+        """An agent asked to shut down at 180 s."""
+        agent = _QuietAgent(tmp_path)
+        agent.sample(0)
+        agent.sample(180)
+        assert agent.signal.exists()
+        assert agent.orch._idle_shutdown_ts == {agent.session.id: 10_180}
+        return agent
+
+    def test_request_is_withdrawn(self, agent: _QuietAgent) -> None:
+        agent.work()
+        agent.sample(198)
+        assert not agent.signal.exists()
+        assert agent.orch._idle_shutdown_ts == {}
+
+        agent.recycle(400)
+        agent.orch._spawner.kill.assert_not_called()
+        assert "role_drained_rebalance" in agent.signal.read_text(encoding="utf-8")
+        assert agent.orch._idle_shutdown_ts == {agent.session.id: 10_400}
+
+    def test_second_quiet_interval_is_reported_again(self, agent: _QuietAgent) -> None:
+        agent.work()
+        agent.sample(198)
+        agent.sample(378)
+        assert agent.signal.exists()
+        assert agent.orch._idle_shutdown_ts == {agent.session.id: 10_378}
+
+    def test_recycler_sees_work_since_the_last_sample(self, agent: _QuietAgent) -> None:
+        agent.work()
+        agent.recycle(211)
+        agent.orch._spawner.kill.assert_not_called()
+        assert agent.orch._idle_shutdown_ts == {agent.session.id: 10_211}
+
+        # The new request is the recycler's own, so more output does not extend it.
+        agent.work()
+        agent.sample(216)
+        agent.recycle(241)
+        agent.orch._spawner.kill.assert_called_once()
+
+    def test_agent_that_stays_quiet_gets_no_second_grace(self, agent: _QuietAgent) -> None:
+        agent.recycle(211)
+        agent.orch._spawner.kill.assert_called_once()
+
+    def test_later_signal_from_another_caller_stays(self, agent: _QuietAgent) -> None:
+        agent.orch._signal_mgr.write_shutdown(agent.session.id, reason="User requested stop", task_title="t")
+        agent.work()
+        agent.sample(198)
+        assert "User requested stop" in agent.signal.read_text(encoding="utf-8")
+
+    def test_replaced_signal_is_not_lost(self, tmp_path: Path) -> None:
+        agent = _QuietAgent(tmp_path)
+        agent.orch._signal_mgr.write_shutdown(agent.session.id, reason="User requested stop", task_title="t")
+        agent.sample(0)
+        agent.sample(180)
+        agent.work()
+        agent.sample(198)
+        assert agent.signal.exists()
+        assert agent.orch._idle_shutdown_ts == {}
 
 
 class TestOrchestratorTickWiringAudit006:

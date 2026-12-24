@@ -108,6 +108,26 @@ class TestWriteShutdown:
         assert "SHUTDOWN" in content
 
 
+class TestWithdrawShutdown:
+    def test_removes_the_signal_with_that_reason(self, tmp_path: Path) -> None:
+        mgr = AgentSignalManager(tmp_path)
+        mgr.write_shutdown("s5", reason="log_unchanged_180s", task_title="Any task")
+
+        assert mgr.has_shutdown("s5")
+        assert mgr.withdraw_shutdown("s5", "log_unchanged_180s") is True
+        assert not mgr.has_shutdown("s5")
+
+    def test_keeps_a_signal_with_another_reason(self, tmp_path: Path) -> None:
+        mgr = AgentSignalManager(tmp_path)
+        mgr.write_shutdown("s6", reason="User requested stop", task_title="Any task")
+
+        assert mgr.withdraw_shutdown("s6", "log_unchanged_180s") is False
+        assert mgr.has_shutdown("s6")
+
+    def test_missing_signal(self, tmp_path: Path) -> None:
+        assert AgentSignalManager(tmp_path).withdraw_shutdown("nobody", "any") is False
+
+
 # ---------------------------------------------------------------------------
 # AgentSignalManager - HEARTBEAT read/write
 # ---------------------------------------------------------------------------

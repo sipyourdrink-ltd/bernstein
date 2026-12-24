@@ -29,6 +29,11 @@ The first shutdown request starts the grace period. Additional quiet
 samples leave that timestamp alone. Heartbeat, completion and other
 recycling checks still run independently.
 
+When the agent becomes active again, the request is withdrawn: its signal
+file is removed and the agent counts as running. A later reason to stop it
+starts a new grace period. An agent that has already read the signal may
+still exit.
+
 ## Selected policy during server recovery
 
 When bootstrap selects a seed file, its absolute path is passed to that

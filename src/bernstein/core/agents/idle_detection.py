@@ -207,6 +207,54 @@ def _check_git_changes(checkout: Path | None, session_id: str, git_states: dict[
     return changed
 
 
+def _sample_session(orch: Any, session: Any, aggregator: AgentLogAggregator) -> IdleDetectionResult:
+    """Sample one agent and withdraw its quiet-log request if it is active again."""
+    result = detect_idle_agent(
+        session_id=session.id,
+        workdir=_agent_checkout(orch, session.id),
+        aggregator=aggregator,
+        idle_timeout_seconds=getattr(orch._config, "idle_timeout_seconds", DEFAULT_IDLE_TIMEOUT_SECONDS),
+        last_known_log_lines=orch._last_known_log_lines,
+        quiet_since=orch._log_quiet_since,
+        git_states=orch._idle_git_states,
+    )
+    # A log that vanished is no sign of life.
+    log_moved = not result.log_lines_unchanged and orch._last_known_log_lines[session.id] > 0
+    if log_moved or result.git_changes_detected:
+        _withdraw_request(orch, session.id)
+    return result
+
+
+def _withdraw_request(orch: Any, session_id: str) -> None:
+    """Forget the quiet-log shutdown request, unless the recycler has made its own."""
+    sent_ts, reason = orch._log_quiet_requests.pop(session_id, (None, None))
+    if sent_ts is None or orch._idle_shutdown_ts.get(session_id) != sent_ts:
+        return
+    del orch._idle_shutdown_ts[session_id]
+    if reason is not None:
+        orch._signal_mgr.withdraw_shutdown(session_id, reason)
+    logger.info("Agent %s is active again - idle shutdown request withdrawn", session_id)
+
+
+def withdraw_if_resumed(orch: Any, session: Any) -> bool:
+    """Withdraw a pending quiet-log request if the agent worked since the last sample.
+
+    Args:
+        orch: Orchestrator instance.
+        session: Agent session that is about to be killed.
+
+    Returns:
+        True if the request was withdrawn, False if it stands or another check made it.
+    """
+    from bernstein.core.agents.agent_log_aggregator import AgentLogAggregator
+
+    request = getattr(orch, "_log_quiet_requests", {}).get(session.id)
+    if request is None or request[0] != orch._idle_shutdown_ts.get(session.id):
+        return False
+    _sample_session(orch, session, AgentLogAggregator(orch._workdir))
+    return session.id not in orch._idle_shutdown_ts
+
+
 def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
     """Integrate idle detection into orchestrator tick.
 
@@ -221,9 +269,6 @@ def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
     """
     from bernstein.core.agents.agent_log_aggregator import AgentLogAggregator
 
-    # Get idle timeout from config (default 180s)
-    idle_timeout = getattr(orch._config, "idle_timeout_seconds", DEFAULT_IDLE_TIMEOUT_SECONDS)
-
     # Initialize tracking dicts on orchestrator if not present
     if not hasattr(orch, "_last_known_log_lines"):
         orch._last_known_log_lines = {}  # type: ignore[attr-defined]
@@ -233,6 +278,10 @@ def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
         orch._idle_git_states = {}
     if not hasattr(orch, "_idle_shutdown_ts"):
         orch._idle_shutdown_ts = {}
+    # Requests made here, by session: the time, and the reason in the signal
+    # file, or None if that file replaced a signal from another caller.
+    if not hasattr(orch, "_log_quiet_requests"):
+        orch._log_quiet_requests = {}
 
     # Forget ended sessions so their timestamps cannot age a new baseline.
     live_ids = {session.id for session in orch._agents.values() if session.status != "dead"}
@@ -240,6 +289,7 @@ def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
         orch._log_quiet_since.pop(sid, None)
         orch._last_known_log_lines.pop(sid, None)
         orch._idle_git_states.pop(sid, None)
+        orch._log_quiet_requests.pop(sid, None)
 
     aggregator = AgentLogAggregator(orch._workdir)
     idle_sessions: list[tuple[Any, IdleDetectionResult]] = []
@@ -248,15 +298,7 @@ def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
         if session.status == "dead":
             continue
 
-        result = detect_idle_agent(
-            session_id=session.id,
-            workdir=_agent_checkout(orch, session.id),
-            aggregator=aggregator,
-            idle_timeout_seconds=idle_timeout,
-            last_known_log_lines=orch._last_known_log_lines,  # type: ignore[attr-defined]
-            quiet_since=orch._log_quiet_since,
-            git_states=orch._idle_git_states,
-        )
+        result = _sample_session(orch, session, aggregator)
 
         if result.is_idle and session.id not in orch._idle_shutdown_ts:
             idle_sessions.append((session, result))
@@ -271,6 +313,7 @@ def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
     for session, result in idle_sessions:
         # Send SHUTDOWN signal
         task_title = ", ".join(session.task_ids) if session.task_ids else "unknown task"
+        replaces_other = orch._signal_mgr.has_shutdown(session.id)
         try:
             orch._signal_mgr.write_shutdown(session.id, reason=result.reason, task_title=task_title)
         except OSError:
@@ -279,6 +322,8 @@ def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
 
         # The recycler compares this timestamp with wall time. Preserve the
         # original grace period across subsequent quiet ticks.
-        orch._idle_shutdown_ts[session.id] = time.time()
+        sent_ts = time.time()
+        orch._idle_shutdown_ts[session.id] = sent_ts
+        orch._log_quiet_requests[session.id] = (sent_ts, None if replaces_other else result.reason)
 
     return orch._last_known_log_lines  # type: ignore[return-value]

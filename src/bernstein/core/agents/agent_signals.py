@@ -124,6 +124,33 @@ class AgentSignalManager:
         logger.info("SHUTDOWN signal written for agent %s (reason: %s)", session_id, reason)
         return True
 
+    def has_shutdown(self, session_id: str) -> bool:
+        """Return True if a SHUTDOWN signal is waiting for the session."""
+        return (self._signals_dir / session_id / "SHUTDOWN").exists()
+
+    def withdraw_shutdown(self, session_id: str, reason: str) -> bool:
+        """Remove a SHUTDOWN signal if it still gives *reason*.
+
+        This only helps an agent that has not read the signal yet. A signal
+        that another caller has written since then stays.
+
+        Args:
+            session_id: The agent's session ID.
+            reason: The reason the signal was written with.
+
+        Returns:
+            True if the signal was removed.
+        """
+        shutdown_file = self._signals_dir / session_id / "SHUTDOWN"
+        try:
+            if f"Reason: {reason}\n" not in shutdown_file.read_text(encoding="utf-8"):
+                return False
+            shutdown_file.unlink()
+        except OSError:
+            return False
+        logger.info("SHUTDOWN signal withdrawn for agent %s (reason: %s)", session_id, reason)
+        return True
+
     # ------------------------------------------------------------------
     # HEARTBEAT
     # ------------------------------------------------------------------
