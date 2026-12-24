@@ -1176,6 +1176,7 @@ def test_two_task_sandbox_agent_is_stopped_only_after_the_second_is_done(
             orch.tick()
         assert not handle.future.done()
         assert backend.destroyed == []
+        assert server.gave_away("T-2") == []
 
         _git(["commit", "-q", "--allow-empty", "-m", "second task"], tmp_path / "clone")
         server.statuses["T-2"] = "done"
