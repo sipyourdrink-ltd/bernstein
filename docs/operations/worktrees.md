@@ -286,11 +286,13 @@ without a `.git` anchor as corrupt regardless of task record. An empty
 corrupt directory is reaped automatically. A corrupt directory that
 still holds files cannot be probed for unsaved work, so `gc` preserves
 it and reports it; inspect the contents, salvage anything you need, then
-delete the directory by hand (or rerun `gc --force-unsaved`).
+delete the directory by hand. `--force-unsaved` leaves it alone too: without
+`.git` nothing shows whether the files are yours.
 
 **`gc` skipped a worktree with unsaved work.** This is the safety guard:
 the worktree has uncommitted changes or commits not merged into the
-integration branch. Open the directory and commit/push or salvage the
+integration branch, or a separate repository in it has changes or commits
+that are on no remote. Open the directory and commit/push or salvage the
 work. Once it is clean and merged, `gc` reaps it normally. To delete it
 regardless - destroying the unsaved work - rerun with `--force-unsaved`
 (an extra confirmation is required).

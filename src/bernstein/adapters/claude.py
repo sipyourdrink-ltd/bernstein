@@ -55,6 +55,7 @@ from bernstein.adapters.env_isolation import (
     record_embedded_teams_opt_in,
 )
 from bernstein.core.defaults import COST
+from bernstein.core.git.own_files import write_own_file
 from bernstein.core.models import ApiTier, ApiTierInfo, ModelConfig, ProviderType, RateLimit
 from bernstein.core.platform_compat import (
     kill_process_group_graceful,
@@ -861,7 +862,7 @@ class ClaudeCodeAdapter(CLIAdapter):
             existing["env"] = env_block
 
         try:
-            settings_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+            write_own_file(workdir, settings_path, json.dumps(existing, indent=2) + "\n")
         except OSError:
             _logger.debug("Failed to write hooks config to %s", settings_path)
 

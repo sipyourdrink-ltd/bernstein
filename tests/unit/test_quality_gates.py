@@ -124,6 +124,8 @@ class TestRunQualityGatesClaudeMdRestore:
         """
         import subprocess
 
+        from bernstein.core.git.worktree_claude_md import write_claude_md
+
         worktree = tmp_path / "worktree"
         worktree.mkdir()
 
@@ -137,9 +139,8 @@ class TestRunQualityGatesClaudeMdRestore:
         _git("git", "add", "CLAUDE.md")
         _git("git", "commit", "-q", "-m", "init")
 
-        # Simulate the session override worktree_claude_md.write_claude_md applies.
-        (worktree / "CLAUDE.md").write_text("# session override\n", encoding="utf-8")
-        _git("git", "update-index", "--skip-worktree", "CLAUDE.md")
+        write_claude_md(worktree, [], session_id="s-1", role="qa", workdir=tmp_path)
+        assert "_CoreRedirectFinder" not in (worktree / "CLAUDE.md").read_text(encoding="utf-8")
 
         config = QualityGatesConfig(enabled=True, pipeline=[])
         task = _make_task()
