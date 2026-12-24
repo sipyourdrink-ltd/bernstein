@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from typing import TYPE_CHECKING
@@ -121,12 +122,19 @@ class TestCodexAdapterSpawn:
         task_model: str | None,
         role_model: str | None,
         expected: str,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         from bernstein.core.models import Complexity, Scope, Task
         from bernstein.core.spawner import AgentSpawner
 
         from bernstein.core.cost.model_call_ledger import ModelCallLedger
 
+        # Spawn admission probes an installed codex with subprocess.run, which
+        # would hit the mocked Popen below (one shared module object).
+        real_which = shutil.which
+        monkeypatch.setattr(
+            shutil, "which", lambda cmd, *a, **kw: None if cmd == "codex" else real_which(cmd, *a, **kw)
+        )
         templates = tmp_path / "templates"
         (templates / "backend").mkdir(parents=True)
         (templates / "backend" / "config.yaml").write_text("default_model: sonnet\ndefault_effort: max\n")
