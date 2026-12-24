@@ -67,6 +67,16 @@ orchestrator calls after each agent completes. It mixes synchronous
 signal evaluation with async LLM judges (`judge_task()`), enforces a per-judge `CompletionBudget`, and emits one
 `JanitorResult` per evaluated task.
 
+A task without completion signals gives `verify_task()` nothing to check, so it
+passes on its agent's word. The orchestrator then asks git
+(`core/tasks/unchanged_work.py`): when the task had to change files and its
+agent left the worktree as it was, the task is retried with that reason instead
+of being recorded as done. The same check runs when an agent exits 0 without
+reporting completion. When git cannot tell, for example because the agent ran in
+the main checkout, the agent's word stands. The tasks that may end without a
+change are listed in
+[Troubleshooting](../operations/TROUBLESHOOTING.md#24-task-fails-with-finished-without-changing-anything).
+
 Two LLM-mediated paths exist for ambiguous verification:
 
 - **`llm_review`** - synchronous, runs once per signal, expects a

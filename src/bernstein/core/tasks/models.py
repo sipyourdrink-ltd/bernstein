@@ -1291,6 +1291,11 @@ class AgentSession:
     # sent to the model. Empty when no receipt was captured.
     context_receipt: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
 
+    # Whether git saw a change in this agent's worktree, read before the merge
+    # and the cleanup take the evidence away (#8472). None: not read, or git
+    # could not tell. Set by ``tasks.unchanged_work.note_worktree_change``.
+    worktree_changed: bool | None = None
+
     # Spawn-time prompt budget measurement (#4377). Stamped before the
     # adapter is invoked so the cost is queryable without waiting for the
     # session to end.

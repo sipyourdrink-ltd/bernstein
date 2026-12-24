@@ -70,6 +70,14 @@ from bernstein.core.tasks.models import (
     TaskStatus,
 )
 from bernstein.core.tasks.swarm_migration import mark_chunk_complete, mark_chunk_failed, maybe_reduce_swarm
+from bernstein.core.tasks.unchanged_work import (
+    EMPTY_DIFF_SIGNAL,
+    agent_of,
+    changed_nothing,
+    fork_point,
+    no_change_reason,
+    note_worktree_change,
+)
 from bernstein.core.team_state import TeamStateStore
 from bernstein.core.tick_pipeline import (
     CompletionData,
@@ -5504,6 +5512,12 @@ def process_completed_tasks(
     if not new_tasks:
         return
 
+    # Before the first merge below: two of these tasks can share a worktree, and
+    # processing one of them removes it.
+    for task in new_tasks:
+        if (agent := agent_of(orch, task.id)) is not None:
+            note_worktree_change(orch._spawner, agent)
+
     # Fan-out: submit verification calls in parallel. llm_judge signals need
     # the async run_janitor pipeline; everything else uses
     # verify_task_completion.
@@ -5584,6 +5598,14 @@ def _process_single_completed_task(
     )
 
     janitor_passed = _resolve_janitor_result(task, verify_futures, result)
+
+    # A task without signals passed on its agent's word alone (#8472).
+    idle_agent = agent_of(orch, task.id) if janitor_passed else None
+    if not changed_nothing(orch, task, idle_agent):
+        idle_agent = None
+    if idle_agent is not None:
+        janitor_passed = False
+        _fail_verification(result, task.id, [EMPTY_DIFF_SIGNAL])
 
     # WAL: record task completion/failure decision
     _wal_c: WALWriter | None = getattr(orch, "_wal_writer", None)
@@ -5732,12 +5754,39 @@ def _process_single_completed_task(
     elif janitor_passed and merge_failed:
         _fail_verification(result, task.id, ["merge_back_failed"])
         _apply_merge_failure_action(orch, task)
+    elif idle_agent is not None:
+        _retry_unchanged_task(orch, task, idle_agent)
     else:
         _apply_janitor_verdict_action(orch, task, janitor_passed)
         # Commit one verdict at a time. A later interrupted completion must
         # neither publish its provisional pass nor erase prior successes.
         if janitor_passed:
             result.verified.append(task.id)
+
+
+def _retry_unchanged_task(orch: Any, task: Task, agent: AgentSession) -> None:
+    """Retry *task*, whose *agent* changed nothing, or fail it once the retries are spent.
+
+    A reopen would give the next agent the same task without a word about what
+    went wrong, and clears the reason from the task. A retry tells the agent and
+    leaves the reason where the run status shows it (#8472).
+    """
+    # Lazy: agent_lifecycle imports this module.
+    from bernstein.core.agents.agent_lifecycle import _retry_escalation_context  # pyright: ignore[reportPrivateUsage]
+
+    try:
+        retry_or_fail_task(
+            task.id,
+            no_change_reason(agent),
+            client=orch._client,
+            server_url=orch._config.server_url,
+            max_task_retries=orch._config.max_task_retries,
+            retried_task_ids=orch._retried_task_ids,
+            workdir=orch._workdir,
+            **_retry_escalation_context(orch),
+        )
+    except httpx.HTTPError as exc:
+        logger.error("Failed to retry/fail unchanged task %s: %s", task.id, exc)
 
 
 _JANITOR_REOPEN_MAX_DEFAULT = 2
@@ -6102,37 +6151,11 @@ def _get_git_diff_line_count_in_worktree(worktree_path: Path) -> int:
 def _worktree_fork_point(worktree_path: Path) -> str:
     """Return where a task worktree forked from the main checkout, or ``"HEAD"``.
 
-    The first entry of ``git worktree list --porcelain`` is always the main
-    working tree, whose HEAD is the branch task work merges back into. Its
-    merge-base with the worktree's HEAD is the task's fork point, so a diff
-    against it covers work the agent already committed as well as anything
-    left uncommitted. Falls back to ``HEAD`` (uncommitted changes only) when
-    the fork point cannot be resolved.
+    A diff against the fork point covers work the agent already committed as
+    well as anything left uncommitted. Falls back to ``HEAD`` (uncommitted
+    changes only) when the fork point cannot be resolved.
     """
-    import subprocess
-
-    def _git(*args: str) -> str:
-        result = subprocess.run(
-            ["git", *args],
-            cwd=worktree_path,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-        )
-        return result.stdout.strip() if result.returncode == 0 else ""
-
-    try:
-        listing = _git("worktree", "list", "--porcelain")
-        main_head = next((line[5:] for line in listing.splitlines() if line.startswith("HEAD ")), "")
-        if main_head:
-            fork_point = _git("merge-base", "HEAD", main_head)
-            if fork_point:
-                return fork_point
-    except Exception as exc:
-        logger.debug("_worktree_fork_point failed for %s: %s", worktree_path, exc)
-    return "HEAD"
+    return fork_point(worktree_path) or "HEAD"
 
 
 def _get_git_diff_text_in_worktree(worktree_path: Path) -> str:
