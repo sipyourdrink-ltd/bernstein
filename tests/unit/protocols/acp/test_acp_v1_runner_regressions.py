@@ -1823,6 +1823,7 @@ def test_cancel_stops_the_worker_when_a_rejection_cannot_be_recorded(
         runner._active_bridges["sess-1"] = bridge  # pyright: ignore[reportPrivateUsage]
         runner._set_active_worker("sess-1", worker)  # pyright: ignore[reportPrivateUsage]
         assert await runner.cancel_session("sess-1", "user cancelled")
+        await asyncio.gather(*runner._rejecting)  # pyright: ignore[reportPrivateUsage]
         return [approval.id for approval in pushed]
 
     worker = _ActiveWorker(adapter=GeminiAdapter(), proc=None, pid=0)
@@ -1897,6 +1898,7 @@ def test_cancel_stops_the_worker_before_it_waits_for_the_audit_log(
             monkeypatch.setattr(runner_module, "_reap_worker", reap)
             assert await runner.cancel_session("sess-1", "user cancelled")
             assert reaped == [worker]
+            await asyncio.gather(*runner._rejecting)  # pyright: ignore[reportPrivateUsage]
             assert not released.is_set()
         # The rejection was only late: it is recorded once the lock is free.
         resolution = await asyncio.to_thread(bridge.queue.get_resolution, pending.id)
@@ -1983,5 +1985,83 @@ def test_cancelled_turn_ends_while_the_audit_log_is_locked(
         resolution = await asyncio.to_thread(queue.get_resolution, pending.id)
         assert resolution is not None
         assert resolution.decision is ApprovalDecision.REJECT
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("ending", ["cancel-frames", "end-of-input", "server-cancelled"])
+def test_a_locked_audit_log_holds_up_no_other_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """The audit log of the first session is locked; the second one's worker still stops at once."""
+    from bernstein.core.approval import queue as queue_module
+
+    limit = 2.0
+    monkeypatch.setenv("BERNSTEIN_AUDIT_KEY_PATH", str(tmp_path / "audit.key"))
+    monkeypatch.setattr(queue_module, "SETTLE_LIMIT_SECONDS", limit)
+    workdirs = [tmp_path / "locked", tmp_path / "other"]
+    for workdir in workdirs:
+        workdir.mkdir()
+
+    async def _run() -> None:
+        running, stopped = asyncio.Event(), asyncio.Event()
+
+        async def _worker(_session: ACPSession, _prompt: str, _workdir: Path, cancel: asyncio.Event) -> str:
+            running.set()
+            try:
+                await cancel.wait()
+            finally:
+                stopped.set()
+            return "stopped"
+
+        server = build_default_server(server_url=None, adapter_name="mock")
+        runner = EmbeddedOrchestratorRunner(registry=server.registry, worker_executor=_worker)
+        server.registry.prompt_runner = runner.run_prompt
+        server.registry.task_canceller = runner.cancel_session
+        transport, reader, capture = _wire_stdio(server)
+        transport.eof_drain_grace_s = 0.0
+
+        def send(frame: dict[str, Any]) -> None:
+            reader.feed_data(json.dumps({"jsonrpc": "2.0", **frame}).encode() + b"\n")
+
+        async def receive(**expected: Any) -> dict[str, Any]:
+            while True:
+                frame = json.loads(await asyncio.wait_for(capture.readline(), timeout=30))
+                if all(frame.get(key) == value for key, value in expected.items()):
+                    return frame
+
+        serve = asyncio.create_task(transport.serve_forever())
+        send({"id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+        sids: list[str] = []
+        asks: list[dict[str, Any]] = []
+        for number, workdir in enumerate(workdirs):
+            send({"id": 10 + number, "method": "session/new", "params": {"cwd": str(workdir), "mcpServers": []}})
+            sids.append((await receive(id=10 + number))["result"]["sessionId"])
+            prompt = [{"type": "text", "text": "Edit"}]
+            send({"id": 20 + number, "method": "session/prompt", "params": {"sessionId": sids[-1], "prompt": prompt}})
+            asks.append(await receive(method="session/request_permission"))
+        # The first session keeps waiting for its permission, the second one works.
+        send({"id": asks[1]["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}})
+        await asyncio.wait_for(running.wait(), timeout=30)
+
+        with _held_audit_lock(workdirs[0], at_most=30.0) as released:
+            if ending == "cancel-frames":
+                for sid in sids:
+                    send({"method": "session/cancel", "params": {"sessionId": sid}})
+            elif ending == "end-of-input":
+                reader.feed_eof()
+            else:
+                serve.cancel()
+            await asyncio.wait_for(stopped.wait(), timeout=limit / 2)
+            if ending == "cancel-frames":
+                assert (await receive(id=21))["result"]["stopReason"] == "cancelled"
+                assert (await receive(id=20))["result"]["stopReason"] == "cancelled"
+                reader.feed_eof()
+            with contextlib.suppress(asyncio.CancelledError):
+                await serve
+            assert serve.cancelled() == (ending == "server-cancelled")
+            assert not released.is_set()
+        await asyncio.gather(*runner._rejecting)  # pyright: ignore[reportPrivateUsage]
+        assert asyncio.all_tasks() == {asyncio.current_task()}
 
     asyncio.run(_run())

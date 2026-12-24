@@ -565,6 +565,12 @@ class EmbeddedOrchestratorRunner:
         init=False,
         repr=False,
     )
+    #: Keeps a reference to each running task, as the event loop does not.
+    _rejecting: set[asyncio.Task[None]] = field(
+        default_factory=set["asyncio.Task[None]"],
+        init=False,
+        repr=False,
+    )
 
     def _pop_active_worker(self, session_id: str) -> _ActiveWorker | None:
         with self._workers_lock:
@@ -590,13 +596,19 @@ class EmbeddedOrchestratorRunner:
         return PromptResult(session_id=task.id, accepted=True)
 
     async def cancel_session(self, session_id: str, reason: str) -> bool:
-        """Reap the entire active worker process group, then reject pending approvals."""
+        """Reap the entire active worker process group, then start rejecting pending approvals.
+
+        The stdio transport reads no other frame until this returns, so it does
+        not wait for the rejections. The cancelled turn does.
+        """
         bridge = self._active_bridges.get(session_id)
         worker = self._pop_active_worker(session_id)
         if worker is not None:
             await asyncio.to_thread(_reap_worker, worker)
         if bridge is not None:
-            await bridge.reject_all_pending(reason)
+            rejecting = asyncio.create_task(bridge.reject_all_pending(reason))
+            self._rejecting.add(rejecting)
+            rejecting.add_done_callback(self._rejecting.discard)
         return True
 
     async def run_prompt(
