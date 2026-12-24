@@ -5461,10 +5461,45 @@ class _JanitorSyncFuture:
         return True
 
 
+def _sibling_still_held(orch: Any, session: AgentSession, task_id: str) -> bool:
+    """True while *task_id* is still claimed by or running in *session*."""
+    try:
+        resp = orch._client.get(f"{orch._config.server_url}/tasks/{task_id}")
+        if resp.status_code == 404:
+            return False
+        resp.raise_for_status()
+        status = Task.from_dict(resp.json()).status
+    except Exception as exc:
+        logger.warning("Could not read task %s of agent %s (%s); waiting for it", task_id, session.id, exc)
+        return True
+    # DONE here means it finished after this tick's snapshot: wait one tick so
+    # both are verified before the agent is stopped.
+    return status in (TaskStatus.CLAIMED, TaskStatus.IN_PROGRESS, TaskStatus.DONE)
+
+
+def _waits_for_sibling_tasks(orch: Any, task_id: str, done_ids: set[str]) -> bool:
+    """True while the live agent that did *task_id* still works on another task.
+
+    Processing a finished task merges the agent's branch and stops the agent,
+    so it has to wait until the agent has finished all of its tasks. A dead
+    agent holds nothing back.
+    """
+    find_session = getattr(orch, "_find_session_for_task", None)
+    session = find_session(task_id) if callable(find_session) else None
+    if session is None or session.status == "dead":
+        return False
+    siblings = [tid for tid in session.task_ids if tid not in done_ids and tid not in orch._processed_done_tasks]
+    if not siblings or not orch._spawner.check_alive(session):
+        return False
+    return any(_sibling_still_held(orch, session, tid) for tid in siblings)
+
+
 def process_completed_tasks(
     orch: Any,  # Orchestrator instance
     done_tasks: list[Task],
     result: Any,  # TickResult
+    *,
+    wait_for_siblings: bool = True,
 ) -> None:
     """Run janitor verification and record evolution metrics for done tasks.
 
@@ -5486,12 +5521,23 @@ def process_completed_tasks(
         orch: Orchestrator instance.
         done_tasks: Tasks with status "done" fetched from the server.
         result: TickResult accumulator for verified/verification_failures lists.
+        wait_for_siblings: Leave a done task unprocessed, for a later call, while
+            its live agent still holds another of its tasks. False at the end of
+            a run, where there is no later call.
     """
     # Filter to only new tasks and mark them all processed upfront.
     new_tasks: list[Task] = []
+    done_ids = {task.id for task in done_tasks if task.status == TaskStatus.DONE}
+    held: set[str] | None = getattr(orch, "_held_done_tasks", None)
     for task in done_tasks:
         if task.id in orch._processed_done_tasks:
             continue
+        if wait_for_siblings and task.status == TaskStatus.DONE and _waits_for_sibling_tasks(orch, task.id, done_ids):
+            if held is not None:
+                held.add(task.id)
+            continue
+        if held is not None:
+            held.discard(task.id)
         orch._processed_done_tasks[task.id] = None
         # A failed task (the quiescence pass hands those in too) is registered for
         # the drain tracker only: it has no completion to verify or merge, and the
