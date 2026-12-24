@@ -831,7 +831,7 @@ class ClaudeCodeAdapter(CLIAdapter):
         if gate_policy_path.is_file():
             from bernstein.adapters.hook_gate_render import render_gate_hooks
 
-            gate_hooks = render_gate_hooks("claude", session_id=session_id)
+            gate_hooks = render_gate_hooks("claude", session_id=session_id, workdir=workdir)
             if gate_hooks:
                 for event_name, entries in gate_hooks.items():
                     hooks_config.setdefault(event_name, []).extend(entries)

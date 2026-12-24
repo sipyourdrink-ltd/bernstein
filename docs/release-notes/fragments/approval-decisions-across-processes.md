@@ -18,3 +18,5 @@ call needs the same key as the process that decides, or it refuses the call.
 A tool call that needs approval is refused when the approval queue is
 unavailable, and a timeout denies it even while another process holds the
 queue. An unusable request file is skipped and does not affect other requests.
+The permission hook for Claude Code now has a timeout longer than
+`approvals.timeout_seconds`, so the approval timeout takes effect first.

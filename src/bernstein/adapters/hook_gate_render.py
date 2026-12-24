@@ -23,13 +23,17 @@ independent).
 
 from __future__ import annotations
 
+import contextlib
 import shlex
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from bernstein.adapters._contract import (
     InProcessGateCapability,
     in_process_gate_capability,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 __all__ = [
     "GATE_MATCHER_TOOLS",
@@ -47,6 +51,10 @@ GATE_MATCHER_TOOLS = "Write|Edit|MultiEdit|NotebookEdit"
 # policy from ``.sdd/runtime/hook_gate/<session>.json``.
 _GATE_CLI = "bernstein hook-gate check"
 
+#: Time the permission hook has besides waiting for an operator: to start, to
+#: classify the call and to store an always-allow rule.
+_HOOK_MARGIN_SECONDS = 60
+
 
 def gate_capable(adapter_name: str) -> bool:
     """Return True when ``adapter_name`` exposes a blocking in-process gate."""
@@ -57,8 +65,28 @@ def _gate_command(session_id: str, event: str) -> str:
     return f"{_GATE_CLI} --session {shlex.quote(session_id)} --event {shlex.quote(event)}"
 
 
-def render_gate_hooks(adapter_name: str, *, session_id: str) -> dict[str, Any] | None:
+def _permission_timeout(workdir: Path | None) -> int:
+    """Return a hook timeout, in seconds, that outlasts the wait for an operator.
+
+    Claude Code lets the call continue when a command hook times out, after
+    600 seconds by default. The gate's own timeout denies the call, so it has
+    to come first.
+    """
+    from bernstein.core.approval.config import DEFAULT_TTL_SECONDS, SETTLE_LIMIT_SECONDS, load_approval_config
+
+    wait = DEFAULT_TTL_SECONDS
+    if workdir is not None:
+        # A malformed value must not keep the agent from starting.
+        with contextlib.suppress(TypeError, ValueError, OverflowError):
+            wait = load_approval_config(workdir).timeout_seconds
+    return wait + SETTLE_LIMIT_SECONDS + _HOOK_MARGIN_SECONDS
+
+
+def render_gate_hooks(adapter_name: str, *, session_id: str, workdir: Path | None = None) -> dict[str, Any] | None:
     """Render the in-process gate hook block for ``adapter_name``.
+
+    *workdir* is where the hooks will run. Its ``bernstein.yaml`` says how long
+    a call may wait for approval, and the permission hook gets a longer timeout.
 
     Returns a Claude Code ``hooks`` mapping (PreToolUse permission matcher plus
     a blocking Stop completion gate) for a gate-capable adapter, or ``None`` for
@@ -67,7 +95,11 @@ def render_gate_hooks(adapter_name: str, *, session_id: str) -> dict[str, Any] |
     if not gate_capable(adapter_name):
         return None
 
-    pre_hook = {"type": "command", "command": _gate_command(session_id, "PreToolUse")}
+    pre_hook = {
+        "type": "command",
+        "command": _gate_command(session_id, "PreToolUse"),
+        "timeout": _permission_timeout(workdir),
+    }
     stop_hook = {"type": "command", "command": _gate_command(session_id, "Stop")}
     return {
         "PreToolUse": [{"matcher": GATE_MATCHER_TOOLS, "hooks": [pre_hook]}],

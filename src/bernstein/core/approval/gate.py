@@ -13,12 +13,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
-import yaml
-
+from bernstein.core.approval.config import ApprovalConfig, load_approval_config
 from bernstein.core.approval.models import (
     ApprovalDecision,
     ApprovalTimeoutError,
@@ -27,7 +25,6 @@ from bernstein.core.approval.models import (
     internal_principal,
 )
 from bernstein.core.approval.queue import (
-    DEFAULT_TTL_SECONDS,
     ApprovalQueue,
     get_default_queue,
     promote_to_always_allow,
@@ -74,63 +71,6 @@ logger = logging.getLogger(__name__)
 #: taint verdict is projected from these bytes, so a workspace that records no
 #: provenance simply has no file here and the gate skips the lookup entirely.
 _LINEAGE_LOG_RELPATH = ".sdd/lineage/log.jsonl"
-
-
-@dataclass(frozen=True)
-class ApprovalConfig:
-    """``approvals:`` section of ``bernstein.yaml``.
-
-    Attributes:
-        interactive: When ``True`` the gate queues missed calls for
-            operator review. When ``False`` the gate is a no-op and the
-            caller falls back to whatever legacy ask-mode behaviour was
-            configured.
-        timeout_seconds: How long the gate blocks waiting for a
-            decision. Defaults to ten minutes.
-        smart_auto_approve: When ``True`` a classifier APPROVE verdict
-            short-circuits the queue and auto-approves the call. The
-            default is ``False`` (fail-closed): a classifier APPROVE only
-            suppresses an interactive prompt when the operator has opted
-            in. The classifier deny-list and write-tool ASK rules apply
-            regardless of this flag - this flag only controls whether a
-            *safe* verdict skips human review, never whether a *risky*
-            one is blocked.
-    """
-
-    interactive: bool = False
-    timeout_seconds: int = DEFAULT_TTL_SECONDS
-    smart_auto_approve: bool = False
-
-
-def load_approval_config(workdir: Path | None = None) -> ApprovalConfig:
-    """Read the ``approvals:`` block from ``bernstein.yaml``.
-
-    Missing fields fall back to safe defaults (``interactive=False`` so
-    existing headless runs are unaffected).
-    """
-    root = workdir if workdir is not None else Path.cwd()
-    path = root / "bernstein.yaml"
-    if not path.exists():
-        return ApprovalConfig()
-    try:
-        raw: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
-        logger.warning("Could not read bernstein.yaml for approval config: %s", exc)
-        return ApprovalConfig()
-    if not isinstance(raw, dict):
-        return ApprovalConfig()
-    raw_section: object = cast("dict[str, Any]", raw).get("approvals")
-    if not isinstance(raw_section, dict):
-        return ApprovalConfig()
-    section = cast("dict[str, Any]", raw_section)
-    interactive = bool(section.get("interactive", False))
-    timeout = int(section.get("timeout_seconds", DEFAULT_TTL_SECONDS))
-    smart_auto_approve = bool(section.get("smart_auto_approve", False))
-    return ApprovalConfig(
-        interactive=interactive,
-        timeout_seconds=max(1, timeout),
-        smart_auto_approve=smart_auto_approve,
-    )
 
 
 def _always_allow_hit(

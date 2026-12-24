@@ -200,6 +200,12 @@ always-allow promotion) lets the call proceed, a reject refuses it with the
 operator's reason on stderr, and **TTL expiry is a denial, not a hang** — the
 worker is never left waiting on an operator who never came back.
 
+Claude Code has its own limit for a hook and lets the call continue when that
+limit is reached. Bernstein therefore renders the `PreToolUse` hook with a
+`timeout` 75 seconds longer than `approvals.timeout_seconds`. The value is
+fixed when the agent starts, so restart running agents after raising
+`timeout_seconds`.
+
 ### Review the arguments after resolution
 
 Open `.sdd/runtime/approvals/<approval-id>.resolved.json` to recover the

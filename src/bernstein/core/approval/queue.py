@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from bernstein.core.approval.config import DEFAULT_TTL_SECONDS, SETTLE_LIMIT_SECONDS  # noqa: F401 - re-export
 from bernstein.core.approval.models import (
     ApprovalDecision,
     ApprovalNonceExpired,
@@ -78,9 +79,6 @@ else:
 
 logger = logging.getLogger(__name__)
 
-#: Default time-to-live for a queued approval, in seconds.
-DEFAULT_TTL_SECONDS: int = 600
-
 #: How often a waiter looks for a decision published by another process.
 PUBLISHED_POLL_SECONDS: float = 0.25
 
@@ -119,10 +117,6 @@ LOCK_WAIT_SECONDS: float = 10.0
 
 #: Pause between two attempts to take the lock.
 _LOCK_RETRY_SECONDS = 0.05
-
-#: How long recording the rejection that ends a wait may take. The waiter is
-#: denied when it is not recorded by then.
-SETTLE_LIMIT_SECONDS: float = 15.0
 
 
 def _coerce_nonce(value: bytes | bytearray | str) -> bytes | None:
