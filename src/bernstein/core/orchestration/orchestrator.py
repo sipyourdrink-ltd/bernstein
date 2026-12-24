@@ -4320,9 +4320,9 @@ class Orchestrator:
         ``.sdd/worktrees/preserved/<session_id>-<timestamp>`` and a bulletin
         message is posted so a fresh agent can pick it up.  Worktrees with
         a clean status are left untouched -- the normal zombie cleanup will
-        remove them.  So are those that a live process uses, and those that
-        git cannot move: a plain rename would cut them off from their index
-        and detached commits.
+        remove them.  So are those that a live process uses, those that a
+        person made, and those that git cannot move: a plain rename would
+        cut them off from their index and detached commits.
 
         Errors are logged at debug level and swallowed; this runs on the
         startup hot-path and must never block orchestrator boot.
@@ -4333,6 +4333,7 @@ class Orchestrator:
         import subprocess
 
         from bernstein.core.git.git_basic import run_git
+        from bernstein.core.git.salvage import made_by_us
         from bernstein.core.git.worktree import session_in_use
 
         worktree_base = self._workdir / ".sdd" / "worktrees"
@@ -4368,6 +4369,8 @@ class Orchestrator:
                 continue
 
             try:
+                if (entry / ".git").is_file() and not made_by_us(entry, entry.name):
+                    continue  # A person works there and expects it to stay in its place.
                 preserved_root.mkdir(parents=True, exist_ok=True)
                 dest = preserved_root / f"{entry.name}-{int(time.time())}"
                 moved = run_git(["worktree", "move", str(entry), str(dest)], self._workdir)

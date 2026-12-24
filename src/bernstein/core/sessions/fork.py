@@ -444,7 +444,10 @@ def fork_session(
     # mid-seed, which is a BaseException rather than an Exception - cannot
     # leave the fork worktree or branch behind.  The cleanup is bounded git
     # plumbing, so a plain handler is enough (no ``asyncio.shield``).
+    from bernstein.core.git.salvage import mark_as_ours
+
     try:
+        mark_as_ours(fork_worktree)
         snapshot_path = _clone_session_snapshot(
             parent_session=parent_session,
             fork_session_id=fork_session_id,

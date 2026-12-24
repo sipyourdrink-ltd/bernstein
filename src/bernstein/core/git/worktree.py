@@ -35,6 +35,8 @@ from bernstein.core.git.own_files import record_own_file
 from bernstein.core.git.salvage import (
     LOCAL_EXCLUDES_FILENAME,
     SalvageResult,
+    made_by_us,
+    mark_as_ours,
     prune_worktrees,
     push_salvage_branch,
     remove_worktree,
@@ -1220,6 +1222,7 @@ class WorktreeManager:
             copy_entries: tuple[str, ...] = ()
             if self._setup_config is not None:
                 copy_entries = _copy_files_exclude_entries(self.repo_root, self._setup_config.copy_files)
+            mark_as_ours(worktree_path)
             _ensure_worktree_local_excludes(worktree_path, copy_entries)
 
             # Write lock file for stale detection (T487)
@@ -1428,6 +1431,9 @@ class WorktreeManager:
             if not outcome.removed:
                 self._push_salvaged(session_id)
                 return
+        elif (worktree_path / ".git").is_file() and not made_by_us(worktree_path, session_id):
+            logger.warning("Keeping %s: Bernstein did not make this worktree", worktree_path)
+            return
         else:
             self._force_remove(session_id, worktree_path)
 

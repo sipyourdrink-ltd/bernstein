@@ -66,7 +66,11 @@ shutdown and `worktrees gc` had similar gaps.
 - Bernstein no longer lets git forget worktrees while `.sdd/worktrees`, or one worktree in
   it, is there but cannot be reached, for example without permission or behind a link to a
   disk that is not mounted. Staged versions and commits on no branch were lost that way.
+- A worktree that you made yourself below `.sdd/worktrees`, or in a directory that it
+  links to, stays, with the files that `.gitignore` matches. Bernstein now marks the
+  worktrees it makes. One without a mark is removed only when it is on an `agent/*`
+  branch or has Bernstein's exclude list.
 
-Files that `.gitignore` matches are still removed together with their worktree. A
+Files that `.gitignore` matches are still removed together with a worktree of Bernstein. A
 difference only in line endings that `.gitattributes` normalizes does not count as a
 change, neither here nor in an incremental merge.

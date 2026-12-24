@@ -356,6 +356,7 @@ def test_the_copy_of_a_worktree_on_another_branch_is_complete(repo: Path) -> Non
     worktree = repo / ".sdd" / "worktrees" / "s-1"
     worktree.parent.mkdir(parents=True)
     _git(repo, "worktree", "add", "-b", "local/s-1", str(worktree))
+    salvage.mark_as_ours(worktree)
     binary = b"\x00\xff\r\nbinary\x00"
     (worktree / "local.cfg").write_bytes(binary)
     (worktree / "new folder").mkdir()
@@ -2727,6 +2728,94 @@ def test_drain_leaves_the_worktrees_that_people_made(repo: Path) -> None:
 
     assert mine.exists()
     assert not ours.exists()
+
+
+def _worktree_of_a_person(repo: Path, linked: bool) -> Path:
+    base = repo / ".sdd" / "worktrees"
+    if linked:
+        theirs = repo.parent / "mine"
+        theirs.mkdir()
+        base.parent.mkdir()
+        base.symlink_to(theirs, target_is_directory=True)
+    (repo / ".gitignore").write_text(".sdd/\n*.ignored\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "ignore")
+    _git(repo, "worktree", "add", "-b", "feature", str(base / "s-1"))
+    (base / "s-1" / "secrets.ignored").write_text("only copy\n", encoding="utf-8")
+    return base / "s-1"
+
+
+@pytest.mark.parametrize("linked", [True, False])
+@pytest.mark.parametrize("sweep", [*SWEEPS, "command", "without salvage"])
+def test_a_worktree_that_a_person_made_stays(repo: Path, sweep: str, linked: bool) -> None:
+    """Git counts it as clean, so nothing would save the ignored file."""
+    theirs = _worktree_of_a_person(repo, linked)
+    commit = _git(repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "not merged")
+    _git(repo, "branch", "agent/s-1", commit)
+    more = {
+        "command": _cleanup_command,
+        "without salvage": lambda repo: WorktreeManager(repo, salvage_on_cleanup=False).cleanup("s-1"),
+    }
+
+    {**SWEEPS, **more}[sweep](repo)
+
+    assert (theirs / "secrets.ignored").read_text(encoding="utf-8") == "only copy\n"
+    assert _git(theirs, "status", "--porcelain") == ""
+    assert _git(repo, "rev-parse", "agent/s-1") == commit
+
+
+@pytest.mark.parametrize("sweep", ["stale", "session", "drain", "spawner", "gc"])
+@pytest.mark.parametrize("head", [["switch", "-c", "feature"], ["switch", "--detach"]])
+def test_our_worktree_is_removed_whatever_branch_the_agent_took(repo: Path, sweep: str, head: list[str]) -> None:
+    ours = WorktreeManager(repo, salvage_push=False).create("s-1")
+    (repo / ".sdd" / "worktrees" / ".locks" / "s-1.lock").unlink()
+    _git(ours, *head)
+
+    SWEEPS[sweep](repo)
+
+    assert not ours.exists()
+
+
+def test_a_worktree_is_ours_also_without_our_exclude_list(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("bernstein.core.git.worktree._ensure_worktree_local_excludes", Mock())
+    manager = WorktreeManager(repo, salvage_push=False)
+    ours = manager.create("s-1")
+    _git(ours, "switch", "-c", "feature")
+
+    manager.cleanup("s-1")
+
+    assert not ours.exists()
+
+
+def test_a_restored_snapshot_is_ours(repo: Path) -> None:
+    from bernstein.core.sandbox.snapshot import resume_worktree_snapshot
+
+    restored = repo / ".sdd" / "worktrees" / "s-1"
+    resume_worktree_snapshot(repo, _git(repo, "rev-parse", "HEAD"), restored)
+
+    WorktreeManager(repo, salvage_push=False).cleanup("s-1")
+
+    assert not restored.exists()
+
+
+def test_a_worktree_with_a_broken_git_file_stays_without_salvage(repo: Path) -> None:
+    worktree = _worktree(repo)
+    (worktree / "local.cfg").write_text("only copy\n", encoding="utf-8")
+    (worktree / ".git").write_text("gitdir: /gone\n", encoding="utf-8")
+
+    WorktreeManager(repo, salvage_on_cleanup=False).cleanup("s-1")
+
+    assert (worktree / "local.cfg").read_text(encoding="utf-8") == "only copy\n"
+    assert _git(repo, "branch", "--list", "agent/s-1")
+
+
+def test_a_worktree_made_inside_ours_is_not_ours(repo: Path) -> None:
+    """Git copies the settings of the worktree it runs in, among them the path of our exclude list."""
+    ours = WorktreeManager(repo, salvage_push=False).create("s-1")
+    theirs = repo / ".sdd" / "worktrees" / "mine"
+    _git(ours, "worktree", "add", "-b", "feature", str(theirs))
+
+    assert salvage.made_by_us(ours, "s-1")
+    assert not salvage.made_by_us(theirs, "mine")
 
 
 def _start_merge(repo: Path) -> None:

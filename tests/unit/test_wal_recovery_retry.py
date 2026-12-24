@@ -408,6 +408,16 @@ class TestPreservePriorWorktrees:
         staged = subprocess.run(["git", "show", ":wip.txt"], cwd=moved, check=True, capture_output=True, text=True)
         assert staged.stdout == "unsaved work"
 
+    def test_the_worktree_of_a_person_is_not_moved(self, tmp_path: Path) -> None:
+        orch, _ = _build_orchestrator(tmp_path)
+        worktree = tmp_path / ".sdd" / "worktrees" / "mine"
+        _make_git_worktree(worktree, dirty=True)
+        subprocess.run(["git", "switch", "-c", "feature"], cwd=worktree, check=True)
+
+        assert orch._preserve_prior_worktrees_with_wip() == []
+
+        assert (worktree / "wip.txt").exists()
+
     def test_the_worktree_of_a_live_process_is_not_moved(self, tmp_path: Path) -> None:
         orch, _ = _build_orchestrator(tmp_path)
         worktree = tmp_path / ".sdd" / "worktrees" / "running"

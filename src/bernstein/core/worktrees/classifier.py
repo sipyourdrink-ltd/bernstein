@@ -36,6 +36,7 @@ from bernstein.core.git.salvage import (
     held_only_here,
     hidden_edits,
     is_registered,
+    made_by_us,
     prune_worktrees,
     registered_worktrees,
     remove_worktree,
@@ -649,6 +650,8 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
         # Same rule for changes that ``git status`` does not show. The removal asks about other
         # repositories too. Then nobody is promised a removal that is refused.
         if hidden_edits(path) != [] or files_hidden_by_us(path) != [] or held_only_here(path) is not None:
+            return True
+        if not made_by_us(path, path.name):
             return True
     except Exception as exc:
         # One worktree that cannot be probed must not end the look at all the others.

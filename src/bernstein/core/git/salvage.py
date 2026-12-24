@@ -86,6 +86,8 @@ _NEVER_COMMITTED = (".bak", ".orig", "~")
 SALVAGE_EXCLUDE_PATHSPECS: tuple[str, ...] = tuple(f":(exclude)*{ending}" for ending in _NEVER_COMMITTED)
 # The exclude file that core/git/worktree.py writes into the git directory of a worktree.
 LOCAL_EXCLUDES_FILENAME = "bernstein-local-excludes"
+#: Empty file in the git directory of a worktree that Bernstein made. Git never copies it.
+WORKTREE_MARK_FILENAME = "bernstein-worktree"
 # Runner state. The logs in it are kept separately, and the keys must not be copied around.
 _OWN_STATE_DIRS = tuple(
     f".sdd/{name}/" for name in ("runtime", "logs", "auth", "attestations", "metrics", "traces", "worktrees")
@@ -247,6 +249,31 @@ def _git_dir(checkout: Path) -> Path:
     if not answer:
         raise OSError(f"git could not find the repository of {checkout}: {stderr}")
     return Path(answer[0].removesuffix("\n"))
+
+
+def mark_as_ours(worktree: Path) -> None:
+    """Note in the git directory of *worktree* that Bernstein made it, so that a cleanup may remove it."""
+    try:
+        link = os.fsdecode((worktree / ".git").read_bytes()).removeprefix("gitdir:").strip()
+        (worktree / link / WORKTREE_MARK_FILENAME).touch()
+    except OSError as exc:
+        logger.warning("Could not mark %s as made by Bernstein, a cleanup may leave it: %s", worktree, exc)
+
+
+def made_by_us(worktree: Path, session_id: str) -> bool:
+    """Return True when Bernstein made the worktree at *worktree*; False for one of a person, or when git cannot tell.
+
+    The branch alone does not tell: an agent can switch to another one. The exclude list and the
+    branch stand in for the mark in worktrees that an earlier version made.
+    """
+    try:
+        git_dir = _git_dir(worktree)
+    except OSError:
+        return False
+    if any((git_dir / name).is_file() for name in (WORKTREE_MARK_FILENAME, LOCAL_EXCLUDES_FILENAME)):
+        return True
+    branch, _ = run_git_z(["rev-parse", "--abbrev-ref", "HEAD"], worktree, timeout=10)
+    return bool(branch) and _is_branch_of(session_id, branch[0].removesuffix("\n"))
 
 
 def _top_level(path: Path) -> Path | None:
@@ -1068,6 +1095,9 @@ def prepare_removal(
         elif any(_is_inside(place, path) for place in copies):
             reason = "a link puts the copies of its work inside it"
         elif is_registered(path, registered) and _is_worktree_of(repo_root, path):
+            if not made_by_us(path, session_id):
+                _report_once(f"Keeping {path}: Bernstein did not make this worktree")
+                return None
             preserve_runner_logs(repo_root, path, session_id)
             if agent_branch_only and not _is_clean_or_on_agent_branch(path, session_id):
                 reason = "it has uncommitted changes and is not on an agent branch"
