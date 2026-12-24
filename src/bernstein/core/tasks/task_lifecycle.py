@@ -49,6 +49,7 @@ from bernstein.core.hook_events import HookEvent
 from bernstein.core.janitor import run_janitor
 from bernstein.core.metrics import get_collector
 from bernstein.core.persistence.task_resume import TaskResumeCheckpoint, save_checkpoint, scratchpad_sha256
+from bernstein.core.replay.journal import journal_holds_work
 from bernstein.core.replay.review_board import (
     record_task_diff_captured,
     record_task_merged,
@@ -2142,6 +2143,10 @@ def _pre_spawn_checks_pass(orch: Any, alive_count: int) -> bool:
         logger.debug("Skipping claim/spawn: orchestrator is shutting down")
         return False
 
+    if journal_holds_work(orch):
+        logger.error("Run journal cannot be written; starting no agent until writing works again")
+        return False
+
     if getattr(orch, "_stop_spawning", False):
         logger.warning("Cost anomaly detector halted spawning; skipping all spawns this tick")
         return False
@@ -2651,6 +2656,9 @@ def claim_and_spawn_batches(
         if getattr(orch, "is_shutting_down", bool)():
             logger.debug("Stopping claim/spawn loop: orchestrator is shutting down")
             break
+        if journal_holds_work(orch):
+            logger.error("Run journal stopped being writable; starting no further agent")
+            break
         if alive_count >= orch._config.max_agents:
             break
 
@@ -2873,7 +2881,7 @@ def claim_and_spawn_batches(
                         committed=False,
                     )
                 except OSError:
-                    logger.debug("WAL write failed for task_claimed %s", task.id)
+                    logger.warning("WAL write failed for task_claimed %s", task.id)
 
         # Claim tasks BEFORE spawning to prevent duplicate agents.
         # Pass expected_version for CAS (compare-and-swap) to prevent two
@@ -3290,7 +3298,7 @@ def claim_and_spawn_batches(
                             committed=False,
                         )
                     except OSError:
-                        logger.debug("WAL write failed for claim_confirmed %s", _t.id)
+                        logger.warning("WAL write failed for claim_confirmed %s", _t.id)
             # WAL: commit the claim - agent was successfully spawned.
             # This pairs with the committed=False entry written before spawn.
             if _wal is not None:
@@ -3304,7 +3312,7 @@ def claim_and_spawn_batches(
                             committed=True,
                         )
                     except OSError:
-                        logger.debug("WAL write failed for task_spawn_confirmed %s", _t.id)
+                        logger.warning("WAL write failed for task_spawn_confirmed %s", _t.id)
             try:
                 rec_engine = RecommendationEngine(orch._workdir)
                 rec_engine.build()
@@ -5487,6 +5495,12 @@ def process_completed_tasks(
         done_tasks: Tasks with status "done" fetched from the server.
         result: TickResult accumulator for verified/verification_failures lists.
     """
+    # Nothing is marked processed while the journal is broken, so the tick after
+    # writing works again picks every one of these tasks up and merges it (#8476).
+    if done_tasks and journal_holds_work(orch):
+        logger.error("Run journal cannot be written; holding %d finished task(s) unmerged", len(done_tasks))
+        return
+
     # Filter to only new tasks and mark them all processed upfront.
     new_tasks: list[Task] = []
     for task in done_tasks:
@@ -5525,6 +5539,9 @@ def process_completed_tasks(
 
     # Fan-in: collect results then run sequential post-verification steps.
     for task in new_tasks:
+        if journal_holds_work(orch):
+            orch._processed_done_tasks.pop(task.id, None)
+            continue
         _process_single_completed_task(orch, task, verify_futures, result)
 
 
@@ -5597,7 +5614,7 @@ def _process_single_completed_task(
                 actor="task_lifecycle",
             )
         except OSError:
-            logger.debug("WAL write failed for %s %s", wal_dtype, task.id)
+            logger.warning("WAL write failed for %s %s", wal_dtype, task.id)
 
     session = orch._find_session_for_task(task.id)
     agent_just_reaped = session is not None and session.status != "dead"

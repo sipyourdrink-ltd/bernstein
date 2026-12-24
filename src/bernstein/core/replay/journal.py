@@ -794,6 +794,26 @@ def _torn_tail_indices_from_bytes(raw_bytes: bytes, discarded: tuple[int, ...]) 
     return tuple(discarded)
 
 
+#: Event type of the row that states how many events were lost before it (#8476).
+JOURNAL_GAP_EVENT = "journal_gap"
+
+#: Marker beside the journal while lost events have no ``journal_gap`` row yet.
+JOURNAL_GAP_MARKER = "journal.gap"
+
+#: Operator decision, relative to ``.sdd``: while this file exists, work goes on
+#: although the journal cannot be written. The gap is still recorded.
+ALLOW_JOURNAL_GAPS_FILE = "runtime/allow_journal_gaps"
+
+
+class JournalIncompleteError(RuntimeError):
+    """Lost events are not recorded in the journal, so it must not be sealed."""
+
+
+def journal_holds_work(orch: Any) -> bool:
+    """Whether *orch* must start no agent and accept no merge right now (#8476)."""
+    return getattr(getattr(orch, "_recorder", None), "write_blocked", False) is True
+
+
 class EventJournal:
     """Append-only Merkle-chained per-run event journal.
 
@@ -869,6 +889,10 @@ class EventJournal:
         self._head = _GENESIS_HASH
         self._start_ts: float = time.time()
         self._observer: Callable[[dict[str, Any]], None] | None = None
+        self._write_failing = False
+        # Events lost since the last row that reached the file. A marker left by
+        # an earlier process means at least one.
+        self._lost_events = 1 if os.path.lexists(self._gap_marker) else 0
         self._prune_old_runs()
 
     @classmethod
@@ -961,7 +985,8 @@ class EventJournal:
         if not events:
             return journal
         result = verify_events(events)
-        if not result.chain_consistent or result.coverage != JournalCoverageStatus.COMPLETE:
+        # A recorded gap does not stop a resume: the chain itself is intact.
+        if not result.chain_consistent:
             msg = f"cannot resume journal {journal.path}: {'; '.join(result.errors) or 'chain verification failed'}"
             raise ValueError(msg)
         journal._index = len(events)
@@ -1012,14 +1037,57 @@ class EventJournal:
         """
         self._observer = observer
 
+    @property
+    def _gap_marker(self) -> Path:
+        return self._path.with_name(JOURNAL_GAP_MARKER)
+
+    @property
+    def lost_events(self) -> int:
+        """Events lost since the last successful append (a lower bound after a restart)."""
+        return self._lost_events
+
+    @property
+    def write_blocked(self) -> bool:
+        """Whether the last append failed and no operator allowed work to go on."""
+        return self._write_failing and not (self._sdd_dir / ALLOW_JOURNAL_GAPS_FILE).exists()
+
+    def _note_lost_event(self) -> None:
+        self._write_failing = True
+        self._lost_events += 1
+        if self._strict_identity:
+            return  # strict journals open nothing by plain path
+        # Best effort: the marker outlives this process, the counter does not.
+        with contextlib.suppress(OSError):
+            os.close(os.open(self._gap_marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+
     def record(self, event: str, **data: Any) -> None:
         """Append one Merkle-chained event to the journal.
+
+        A write that fails with ``OSError`` loses the event but does not raise.
+        The next append that succeeds is preceded by a ``journal_gap`` row, so
+        a journal that lost events never verifies as complete.
 
         Args:
             event: Event type (e.g. ``"task_claimed"``).
             **data: Arbitrary decision payload. Wall-clock fields are
                 excluded from the hash but kept on the row for operators.
         """
+        with self._lock:
+            if self._lost_events:
+                if not self._append(JOURNAL_GAP_EVENT, {"lost_events": self._lost_events}):
+                    self._note_lost_event()
+                    return
+                logger.warning("EventJournal: writing works again; %d event(s) were lost", self._lost_events)
+                self._lost_events = 0
+                with contextlib.suppress(OSError):
+                    self._gap_marker.unlink(missing_ok=True)
+            if self._append(event, data):
+                self._write_failing = False
+            else:
+                self._note_lost_event()
+
+    def _append(self, event: str, data: dict[str, Any]) -> bool:
+        """Append one row; return ``False`` when the write failed."""
         with self._lock:
             # Read the count the file holds *before* this append, but only
             # when it is already known - never by scanning. A fresh journal
@@ -1085,6 +1153,10 @@ class EventJournal:
             entry.update(data)
             line = json.dumps(entry, default=str)
             encoded = (line + "\n").encode("utf-8")
+            if event == JOURNAL_GAP_EVENT and not self._tail_is_clean():
+                # The failed write may have left part of a row behind.
+                encoded = b"\n" + encoded
+                prior = None
             exclusive_create = self._strict_identity and self._verified_inode is None
             try:
                 fd, inode = _open_verified_append_fd(
@@ -1108,8 +1180,6 @@ class EventJournal:
                 raise
             except OSError as exc:
                 logger.error("EventJournal: failed to write event %r: %s", event, exc)
-                self._write_failed = exc
-                self._lost_events = getattr(self, "_lost_events", 0) + 1
                 # The cache is deliberately left alone. A failed append either
                 # wrote nothing - in which case it is still correct - or left
                 # bytes behind, and an append cannot shrink a file, so those
@@ -1117,8 +1187,7 @@ class EventJournal:
                 # it here would be a second mechanism for a case the token
                 # already covers, and mutation-testing confirms no behaviour
                 # distinguishes the two.
-                return
-            self._write_failed = None
+                return False
             if self._strict_identity:
                 self._verified_inode = inode
             self._count_cache = self._cache_after_append(prior, pre_token, len(encoded))
@@ -1135,6 +1204,7 @@ class EventJournal:
                     observer(entry)
                 except Exception as exc:
                     logger.warning("EventJournal observer failed for event %r: %s", event, exc)
+            return True
 
     def event_count(self) -> int:
         """Return the number of events recorded so far.
@@ -1687,8 +1757,11 @@ def verify_journal(path: Path, *, seal: JournalSeal | None = None) -> JournalVer
     journal_exists = path.exists()
     loaded = load_events(path)
     chain = verify_events(loaded.events)
-    coverage = JournalCoverageStatus.COMPLETE if not loaded.discarded_line_indices else JournalCoverageStatus.PARTIAL
+    coverage = chain.coverage if not loaded.discarded_line_indices else JournalCoverageStatus.PARTIAL
     errors = list(chain.errors)
+    if os.path.lexists(path.with_name(JOURNAL_GAP_MARKER)):
+        coverage = JournalCoverageStatus.PARTIAL
+        errors.append("events were lost after the last journal row: writing the journal failed")
     if loaded.discarded_line_indices:
         joined = ", ".join(str(index) for index in loaded.discarded_line_indices)
         errors.append(f"reader discarded unparsable or non-object physical line(s): {joined}")
@@ -1801,12 +1874,18 @@ def verify_events(events: list[dict[str, Any]]) -> JournalVerifyResult:
             )
         prev_hash = stored_hash
 
+    gaps = [
+        f"step {i}: {row.get('lost_events')} event(s) were lost because writing the journal failed"
+        for i, row in enumerate(events)
+        if row.get("event") == JOURNAL_GAP_EVENT
+    ]
     return JournalVerifyResult(
         chain_consistent=True,
-        coverage=JournalCoverageStatus.COMPLETE,
+        coverage=JournalCoverageStatus.PARTIAL if gaps else JournalCoverageStatus.COMPLETE,
         identity=JournalIdentityStatus.UNVERIFIABLE,
         count=len(events),
         head=prev_hash,
+        errors=gaps,
         unauthenticated_fields=tuple(sorted(_NON_DETERMINISTIC_FIELDS)),
     )
 
@@ -1931,10 +2010,16 @@ def seal_journal_into_spine(
     Returns:
         The spine entry hash, or ``None`` when lineage is disabled or the
         journal is empty.
+
+    Raises:
+        JournalIncompleteError: Events were lost and the journal holds no row
+            that says so. Sealing would vouch for a run that is not complete.
     """
     from bernstein.adapters.base import record_artifact_write
     from bernstein.core.lineage.spine import JOURNAL_SEAL_STEP_PREFIX
 
+    if journal.lost_events:
+        raise JournalIncompleteError(f"{journal.lost_events} journal event(s) were lost and are not recorded")
     head = journal.head()
     if not head:
         return None
@@ -2006,12 +2091,16 @@ def rebuild_state(path: Path, *, from_step: int) -> dict[str, Any]:
 
 
 __all__ = [
+    "ALLOW_JOURNAL_GAPS_FILE",
     "DISPATCH_KNOB_SELECTION_EVENT",
     "JOURNAL_FILENAME",
+    "JOURNAL_GAP_EVENT",
+    "JOURNAL_GAP_MARKER",
     "RETENTION_ENV_VAR",
     "EventJournal",
     "JournalCoverageStatus",
     "JournalIdentityStatus",
+    "JournalIncompleteError",
     "JournalLoadResult",
     "JournalParseError",
     "JournalPathError",
@@ -2019,6 +2108,7 @@ __all__ = [
     "JournalVerifyResult",
     "compute_event_hash",
     "contained_run_journal",
+    "journal_holds_work",
     "load_events",
     "load_events_from_file",
     "read_sealed_journal_head",

@@ -32,6 +32,7 @@ from bernstein.core.git.salvage import SALVAGE_EXCLUDE_PATHSPECS, preserve_runne
 from bernstein.core.lifecycle import transition_agent
 from bernstein.core.metrics import get_collector
 from bernstein.core.models import AbortReason, AgentSession, Task, TaskStatus, TransitionReason
+from bernstein.core.replay.journal import journal_holds_work
 from bernstein.core.task_lifecycle import (
     _write_retry_checkpoint,
     collect_completion_data,
@@ -315,6 +316,7 @@ def _save_partial_work(
     *,
     recorder: Any = None,
     reason: str = "dead_agent",
+    hold_merge: bool = False,
 ) -> bool:
     """Commit and merge an accepted attempt's work before worktree destruction.
 
@@ -336,6 +338,8 @@ def _save_partial_work(
             ``orphan_no_signals``, ``completed``, or the idle reason that
             recycled the agent. The default only serves callers with no
             recorder, where nothing reads it.
+        hold_merge: Commit the work and reap the process, but neither merge
+            nor clean up (#8476).
 
     Returns:
         True if a WIP commit was created, False otherwise.
@@ -384,7 +388,10 @@ def _save_partial_work(
     # Try to merge the branch before cleanup
     merge_result: Any = None
     try:
-        merge_result = spawner.reap_completed_agent(session, skip_merge=False)
+        if hold_merge:
+            spawner.reap_completed_agent(session, skip_merge=True, defer_cleanup=True)
+        else:
+            merge_result = spawner.reap_completed_agent(session, skip_merge=False)
     except Exception:
         logger.exception(
             "reap_completed_agent (merge) failed during partial-work save "
@@ -560,6 +567,11 @@ def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> 
     except Exception:
         has_worktree = False
     merged = has_worktree and _has_accepted_task(orch, session)
+    if merged and journal_holds_work(orch):
+        # Keep the worktree: process_completed_tasks merges it from there once
+        # the journal can be written again (#8476).
+        _save_partial_work(spawner, session, reason=reason, hold_merge=True)
+        return
     if merged:
         _save_partial_work(spawner, session, recorder=getattr(orch, "_recorder", None), reason=reason)
     elif has_worktree:

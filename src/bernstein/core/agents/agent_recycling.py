@@ -19,6 +19,7 @@ from bernstein.core.agents.agent_reaping import (
     _save_partial_work,
 )
 from bernstein.core.metrics import get_collector
+from bernstein.core.replay.journal import journal_holds_work
 
 if TYPE_CHECKING:
     from bernstein.core.models import AgentSession, Task
@@ -110,6 +111,8 @@ def recycle_idle_agents(
 
         completion_file = completed_dir / session.id
         if completion_file.exists():
+            if journal_holds_work(orch):
+                continue  # the marker stays, so a later tick reaps and merges (#8476)
             logger.info("Agent %s has completion marker - reaping immediately", session.id)
             _reap_completed_agent(orch, session, completion_file)
             continue
