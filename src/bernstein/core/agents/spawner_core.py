@@ -7636,9 +7636,11 @@ class AgentSpawner:
             # Retrieve committed work from the sandbox-local clone
             # before the session goes away. Skipped for cancelled or
             # crashed execs where the container state is undefined. A
-            # timeout is not one of those: the sandbox can be restarted.
+            # timeout is not one of those for a per-spawn session, which can
+            # be restarted because it is destroyed right afterwards. A shared
+            # session stays stopped.
             try:
-                timed_out = getattr(sbx_session, "stopped_by_timeout", False) is True
+                timed_out = _owned and getattr(sbx_session, "stopped_by_timeout", False) is True
                 if timed_out or code not in ("cancelled", "error"):
                     self._sync_back_sandbox_work(sbx_session, session_id)
             finally:
@@ -7883,8 +7885,10 @@ class AgentSpawner:
         bundle_in_sandbox = f"/tmp/{session_id}.bundle"
         revisions = ["--branches", "--not", "--remotes"] if new_commits_only else ["--all"]
         try:
-            if getattr(sbx_session, "stopped_by_timeout", False) is True:
-                # Only sessions that can be restarted set this flag.
+            owned = session_id in self._sandbox_owned_sessions
+            if owned and getattr(sbx_session, "stopped_by_timeout", False) is True:
+                # Only sessions that can be restarted set this flag. A shared
+                # one is not destroyed here, so it is not started either.
                 asyncio.run(sbx_session.restart_after_timeout())  # pyright: ignore[reportAttributeAccessIssue,reportUnknownArgumentType,reportUnknownMemberType]
             bundle_result = asyncio.run(
                 sbx_session.exec(["git", "bundle", "create", bundle_in_sandbox, *revisions], timeout=timeout_s)

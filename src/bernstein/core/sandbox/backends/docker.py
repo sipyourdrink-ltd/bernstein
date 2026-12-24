@@ -396,9 +396,9 @@ class DockerSandboxSession(SandboxSession):
         """Start the container again after an exec timeout killed it.
 
         The kill ends every process but keeps the file system, so what the
-        command left there can be read again. Only the idle container
-        command is started; the timed-out command does not come back. The
-        caller still has to destroy the session.
+        command left there can be read again. The timed-out exec is not
+        started again, but the container starts with whatever its file
+        system now holds, so the caller has to destroy the session.
 
         Raises:
             RuntimeError: The session is already shut down.

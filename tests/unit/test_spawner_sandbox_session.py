@@ -1248,6 +1248,31 @@ def test_sandbox_is_destroyed_when_the_restart_after_a_timeout_fails(
     assert "S-81" not in spawner._sandbox_owned_sessions  # pyright: ignore[reportPrivateUsage]
 
 
+def test_shared_session_is_not_restarted_after_an_exec_timeout(tmp_path: Path) -> None:
+    """A session this spawner does not destroy stays stopped after a timeout."""
+    container = _FakeContainer(clone_root=tmp_path, bundle_dir=tmp_path)
+    shared = DockerSandboxSession(
+        session_id="sbx-shared", container=container, workdir="/workspace", base_env={}, default_timeout=1
+    )
+    spawner, adapter = _build_spawner(tmp_path, session=shared)
+    ended = threading.Event()
+
+    def _record(event: str, **_kwargs: object) -> None:
+        if event == "sandbox.exec_end":
+            ended.set()
+
+    spawner._emit_sandbox_audit = _record  # type: ignore[method-assign]
+    _spawn_one(spawner, adapter, "S-83")
+    handle = spawner._sandbox_exec_handles["S-83"]  # pyright: ignore[reportPrivateUsage]
+
+    assert ended.wait(10.0)
+    assert isinstance(handle.future.exception(), TimeoutError)
+    # A sync-back asked for by any other path leaves it stopped as well.
+    spawner._sync_back_sandbox_work(shared, "S-83")  # pyright: ignore[reportPrivateUsage]
+    assert container.calls == ["kill"]
+    assert not container.running
+
+
 def test_kill_after_an_exec_timeout_retrieves_commits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A kill that gets there before the exit callback restarts the container too."""
     spawner, agent_session, container, host = _spawn_in_container(tmp_path, monkeypatch, "S-82")

@@ -26,7 +26,7 @@ seconds and then removes the container anyway. The sandbox's exec time limit
 for an agent used to be 30 minutes, whatever runtime the run allowed it. With
 the default sandbox settings it now falls after that runtime, so Bernstein's
 own timeout stops the agent first. When an agent does run into the
-sandbox's exec time limit, its container is killed, then started again without
-the agent for the fetch, and removed afterwards. Changes that were never
-committed are lost with the container. Containers still left when the run itself
-ends are removed without waiting for a fetch.
+sandbox's exec time limit, its container is killed, then started again for the
+fetch, and removed afterwards; the agent's exec is not started again. Changes
+that were never committed are lost with the container. Containers still left
+when the run itself ends are removed without waiting for a fetch.
