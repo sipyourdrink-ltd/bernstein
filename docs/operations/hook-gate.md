@@ -80,7 +80,7 @@ happens and the `PreToolUse` hook behaves exactly as it did before.
 # bernstein.yaml
 approvals:
   interactive: true
-  timeout_seconds: 600      # TTL; expiry denies, it does not hang
+  timeout_seconds: 600      # TTL, at most seven days; expiry denies, it does not hang
   smart_auto_approve: false # a classifier APPROVE verdict skips human review
 ```
 
@@ -107,16 +107,15 @@ classifier has no working directory to prove otherwise.
 
 A pending call is a file under `.sdd/runtime/approvals` in the directory the
 hook runs in. For an agent with its own worktree that is the worktree, not the
-project root. There are three resolution surfaces:
+project root. There are two resolution surfaces:
 
 | Surface | Requests it can decide |
 |---|---|
 | `bernstein approve --tool <id> --workdir <agent worktree>` (or `reject`) | Those pending in the directory given. The default is the current directory. |
 | `GET /approvals/queue`, `POST /approvals/{id}/resolve` | Those in the server's own directory that were pending when the server opened its queue, or that the server queued itself. |
-| TUI `ApprovalPanel` | The same, for the directory and the start of the TUI. |
 
-The server and the TUI read that directory once. Use the CLI for a call that an
-agent queued later or in another worktree.
+The server reads that directory once. Use the CLI for a call that an agent
+queued later or in another worktree.
 
 The waiting hook, the command line and the server are separate processes, so
 the hook re-reads the resolution file four times a second. The first published
@@ -161,7 +160,9 @@ audit key, the hook refuses the call, and the refusal names both variables:
   one. It sets the file aside as `.unverified`, publishes a rejection and adds
   a second audit entry, both under the key it found.
 
-An empty key file counts as no usable key.
+An empty key file counts as no usable key. A timeout without a decision, or a
+refused path, creates a key at the default location; from then on the second
+case applies.
 
 ### Who resolved it
 
@@ -173,7 +174,7 @@ that cannot name the decider cannot resolve.
 |---|---|---|
 | HTTP with scoped tokens configured | the token's principal | `scoped-token` |
 | HTTP with no tokens configured (loopback posture) | `dashboard-operator` | `loopback` |
-| CLI and TUI | `os-user:<name>` | `local-shell` |
+| CLI | `os-user:<name>` | `local-shell` |
 | TTL expiry, sweeper, policy deny, classifier auto-decision | `system:<component>` | `server-internal` |
 
 An HTTP request that presents no valid token while scoped tokens *are*
@@ -191,9 +192,10 @@ decision also requires an `always_allow_promotion` event. If an audit write or t
 final rename fails, the resolver receives an error and the request stays
 pending. Restore storage access before retrying a still-valid request.
 If the wait expires during an outage, the timeout still denies the call.
-The denial takes at most about 15 seconds, even if another process holds the
-queue or audit lock. In that case the rejection may not be recorded. A
-resolver that cannot take the queue lock within ten seconds gets an error.
+In the hook the denial takes at most about 15 seconds, even if another process
+holds the queue or audit lock. In that case the rejection may not be recorded.
+An ACP turn can take longer to end, but the call does not run. A resolver that
+cannot take the queue lock within ten seconds gets an error.
 A process that dies between the audit entry and the rename leaves an entry
 for a decision that was never published. The request can then be decided
 again, and only the published file says which entry counts.
@@ -205,9 +207,9 @@ worker is never left waiting on an operator who never came back.
 
 Claude Code has its own limit for a hook and lets the call continue when that
 limit is reached. Bernstein therefore renders the `PreToolUse` hook with a
-`timeout` 75 seconds longer than `approvals.timeout_seconds`. The value is
-fixed when the agent starts, so restart running agents after raising
-`timeout_seconds`.
+`timeout` 75 seconds longer than `approvals.timeout_seconds`, and never below
+Claude Code's default of 600 seconds. The value is fixed when the agent starts,
+so restart running agents after raising `timeout_seconds`.
 
 ### Review the arguments after resolution
 

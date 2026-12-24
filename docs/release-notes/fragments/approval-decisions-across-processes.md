@@ -6,8 +6,8 @@ stands, and a later timeout neither replaces it nor adds an audit record.
 Requests from an ACP session are still decided only in that session.
 
 An agent's requests are in its worktree, so pass `--workdir <agent worktree>`
-to the command. The server and the TUI still list only requests in their own
-directory that existed when they opened the queue.
+to the command. The server still lists only requests in its own directory that
+existed when it opened the queue.
 
 Resolution files are signed with a key derived from the audit key. A file that
 is unsigned, altered or made for another request is refused, and the refusal is
@@ -19,4 +19,5 @@ A tool call that needs approval is refused when the approval queue is
 unavailable, and a timeout denies it even while another process holds the
 queue. An unusable request file is skipped and does not affect other requests.
 The permission hook for Claude Code now has a timeout longer than
-`approvals.timeout_seconds`, so the approval timeout takes effect first.
+`approvals.timeout_seconds`, so the approval timeout takes effect first. The
+longest `approvals.timeout_seconds` is now seven days.
