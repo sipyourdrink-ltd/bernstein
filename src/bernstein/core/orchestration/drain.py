@@ -487,7 +487,7 @@ class DrainCoordinator:
             logger.warning("Not committing the work in %s: %s", wt, "; ".join(saved.errors))
             return False
 
-        add_result = _run_git(["add", "-A"], cwd=wt)
+        add_result = _run_git(["add", "-A", "--", ".", *saved.leave_out], cwd=wt)
         if add_result.returncode != 0:
             logger.warning("git add failed in %s: %s", wt, add_result.stderr.strip())
             return False

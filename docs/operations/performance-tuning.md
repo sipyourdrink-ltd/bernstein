@@ -293,16 +293,19 @@ A worktree with uncommitted changes, including changes hidden by `skip-worktree`
 `assume-unchanged`, is saved to `.sdd/runtime/salvage/` before removal, and to a
 `salvage/<session>` branch when it was on an agent branch. It stays when that copy is
 not complete, when git cannot tell what changed, or when it contains a separate
-repository or a submodule with changes or commits that are on no remote, also in an
-ignored directory. A clean clone of a dependency goes with the worktree. A bare
-repository in an ignored directory is not recognized and goes too. The worktree also
-stays when it is on a detached HEAD with commits that are on no branch, and while a
-merge or rebase in it holds an autostash.
+repository or a submodule with changes, stashes or commits that are on no remote. That
+holds in every directory, also in an ignored one, and for the history of a submodule
+that the project has removed since. A clean clone of a dependency goes with the
+worktree, and so does an empty repository. A bare repository inside the worktree is not
+recognized and goes too. The worktree also stays when it is on a detached HEAD with
+commits that are on no branch, and while a merge or rebase in it holds an autostash.
 
 Right before the removal Bernstein looks once more, and also saves what somebody saved
-in the worktree in the meantime. When its files keep changing, the worktree stays. A
-file saved while the directory is already being deleted can be lost, as with
-`git worktree remove`.
+in the worktree in the meantime. While its files keep changing, for example because a
+server that an agent started still writes a log there, the worktree stays and is not
+copied. If they change only while it is being saved, there are up to three copies, and
+the next attempt waits until the files have been quiet for a minute. A file saved while
+the directory is already being deleted can be lost, as with `git worktree remove`.
 
 In the saved directory, `diff.patch` and `staged.patch` are for `git apply`. A patch can
 have other line endings than the file had, so `modified.json` and `untracked.json` keep
@@ -313,9 +316,11 @@ hold. File modes and timestamps of changed files are not kept.
 `bernstein stop` commits the work of agents that were still running, and the cleanup of
 a finished session commits what its agent left. Both write the same copy first, because
 a commit drops what was staged in another version. Without a complete copy they do not
-commit. They also do not commit while the changes include a separate repository, or a
-submodule at a commit that is on no remote. For an accepted task, its progress log then
-says what is not merged.
+commit. They also do not commit while a submodule is at a commit that is on no remote.
+A separate repository inside the worktree is left out of the commit. For an accepted
+task, its progress log says what is not merged. That includes a separate repository with
+work of its own, and changes that no commit takes because git does not show them, such as
+a new `auth/login.py`.
 
 `bernstein stop` also removes worktrees under `.claude/worktrees`, but only those on an
 `agent/*` branch. It moves taken tickets back to `.sdd/backlog/open/`. When another

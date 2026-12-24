@@ -370,7 +370,7 @@ def _save_partial_work(
         saved = save_before_commit(project, Path(wt), session.id) if project is not None else None
         if saved is not None and saved.salvaged:
             subprocess.run(
-                ["git", "add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS],
+                ["git", "add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS, *saved.leave_out],
                 cwd=wt,
                 capture_output=True,
                 timeout=10,

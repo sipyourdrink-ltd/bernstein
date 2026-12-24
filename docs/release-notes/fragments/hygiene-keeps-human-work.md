@@ -22,14 +22,15 @@ shutdown and `worktrees gc` had similar gaps.
   exact bytes of changed files. A drain and the cleanup of a finished session write
   this copy before they commit.
 - A worktree also stays when a merge or rebase in it holds an autostash, or when a
-  separate repository in it, also in an ignored directory, has changes or commits that
-  are on no remote. A clean clone that a build tool made goes with the worktree.
+  separate repository anywhere in it has changes, stashes or commits that are on no
+  remote. A clean clone that a build tool made goes with the worktree, also a shallow one.
 - Bernstein looks at a worktree once more right before it deletes it. What you saved
   there while the copy was made or a commit hook ran is saved as well, or the worktree
   stays. A save during the deletion itself can still be lost.
+- A worktree in which files keep changing stays, and is not copied again at every pass.
 - A worktree that stays adds its history to the graveyard once, not at every start.
-- When some of the work of an accepted task cannot be committed, the task is not recorded
-  as merged, and its progress log says what is missing.
+- When some of the work of an accepted task cannot be committed, or git does not show it,
+  the task is not recorded as merged, and its progress log says what is missing.
 - New files that only Bernstein hides from git, such as `.env` or `auth/login.py`, are
   saved with the rest. Files that Bernstein put there are not.
 - Bernstein no longer aborts a merge, rebase, cherry-pick or revert that you have in
