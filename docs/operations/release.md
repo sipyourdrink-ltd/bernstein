@@ -30,30 +30,42 @@ The major/minor release check requires a successful `CI gate`. It identifies fai
 
 A release touches four independent publish channels (PyPI, npm, the Copr
 RPM build, the MCP registry listing) plus the GitHub Release page, the
-Docker image, the Homebrew formula and the SBOM attachments. Only one of
-them needs a human in front of it: PyPI. `publish.yml`'s `publish` job
-carries PyPI's trusted-publisher OIDC exchange, which is scoped to the
-`pypi` environment on the PyPI project side -- that binding is what the
-approval actually protects.
+Docker image, the Homebrew formula and the SBOM attachments. Every job
+that publishes to one of them waits for a required reviewer, in one of three
+environments. All three allow only `main`, `v*` and `ext-v*`.
 
-Every other job that used to sit behind the same `pypi` environment
-(`github-release`, `publish-npm`, `publish-mcp-registry`, and the single
-job in each of `publish-docker.yml`, `publish-homebrew.yml`, `sbom.yml`)
-authenticates a different way -- `GITHUB_TOKEN`, a long-lived
+| Environment | Jobs |
+|---|---|
+| `pypi` | `publish` in `publish.yml` |
+| `copr` | `publish-copr` in `publish.yml` |
+| `release-channels` | `github-release`, `publish-npm`, `dispatch-homebrew` and `publish-mcp-registry` in `publish.yml`; the publishing job in each of `publish-docker.yml`, `publish-homebrew.yml` and `sbom.yml` |
+
+One release needs several approvals. Docker, Homebrew and the SBOM run in
+their own workflow runs, and each run asks for its own. Within `publish.yml`,
+an approval covers the jobs waiting at that moment; a job that reaches the
+environment later asks again. A channel that has not published may only be
+waiting for its approval, so check the run before you dispatch it again.
+
+Reviewers are a repository setting, not part of the workflow files. To see
+the current ones:
+
+```sh
+gh api repos/sipyourdrink-ltd/bernstein/environments/release-channels \
+  --jq '.protection_rules[] | select(.type == "required_reviewers") | .reviewers[].reviewer.login'
+```
+
+`pypi` is separate because PyPI's trusted-publisher OIDC exchange is scoped
+to that environment on the PyPI project side. The `release-channels` jobs
+authenticate a different way -- `GITHUB_TOKEN`, a long-lived
 `HOMEBREW_TAP_TOKEN`, npm trusted publishing (the registry-side publisher
 is bound to this repository, `publish.yml` and `release-channels`; no token
 is stored), or an OIDC audience that is not scoped by environment at all (the MCP registry's GitHub OIDC exchange grants
-`io.github.<owner>/*` off the token's repository-owner claim only). None
-of them had a credential the approval was protecting, so they now run
-under `release-channels`, an environment with the same branch/tag
-restriction as `pypi` (`main`, `v*`, `ext-v*`) but no required reviewer.
+`io.github.<owner>/*` off the token's repository-owner claim only).
 
-PyPI waits for a human; the other channels do not. The one exception is the
-Copr RPM job: it runs under its own `copr` environment, which carries
-`COPR_CONFIG` and the same reviewer gate and branch/tag restriction as `pypi`.
-Keeping it off `pypi` means its deployments and failures are recorded apart
-from the PyPI upload, so a Copr build failure does not mark the PyPI
-deployment as failed.
+The Copr RPM job runs under its own `copr` environment, which carries
+`COPR_CONFIG`. Keeping it off `pypi` means its deployments and failures are
+recorded apart from the PyPI upload, so a Copr build failure does not mark
+the PyPI deployment as failed.
 
 ### MCP registry listing order
 

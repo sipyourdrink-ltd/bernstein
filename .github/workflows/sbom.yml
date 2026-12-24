@@ -52,10 +52,10 @@ jobs:
     name: Generate SBOM
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Approval lives on publish.yml's `publish` job (PyPI trusted
-    # publishing, OIDC-scoped to the pypi environment). This job only
-    # writes release assets with the repo token, so it has no environment-
-    # scoped credential that the approval was protecting.
+    # The pypi environment is kept for publish.yml's `publish` job (PyPI
+    # trusted publishing is scoped to it). This job only writes release
+    # assets with the repo token, so it runs under release-channels, which
+    # has its own required reviewer.
     environment: release-channels
     permissions:
       contents: write  # Required to attach SBOMs to the release
