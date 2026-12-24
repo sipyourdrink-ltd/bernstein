@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import importlib.util
+import itertools
 import subprocess
 import sys
 from pathlib import Path
@@ -29,6 +30,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "capture_webui_renders.py"
@@ -54,6 +56,9 @@ class _Page:
         self.shots: list[Path] = []
         self.goto_waits: list[str] = []
         self.settings_actions: list[tuple[str, str]] = []
+
+    def evaluate(self, _script: str, _password: str) -> int:
+        return 200
 
     def goto(self, url: str, **kwargs: object) -> None:
         wait_until = kwargs.get("wait_until")
@@ -94,6 +99,7 @@ class _Browser:
     def __init__(self, page: _Page) -> None:
         self._page = page
         self.closed = False
+        self.launch_args: list[str] = []
 
     def new_page(self, **options: object) -> _Page:
         assert options == {
@@ -118,8 +124,9 @@ def _install_stub_playwright(monkeypatch: pytest.MonkeyPatch, page: _Page) -> _B
 
     class _Chromium:
         @staticmethod
-        def launch(*, headless: bool) -> _Browser:
+        def launch(*, headless: bool, args: list[str] | None = None) -> _Browser:
             assert headless
+            browser.launch_args = args or []
             return browser
 
     class _Playwright:
@@ -170,6 +177,56 @@ def test_capture_waits_for_dom_content_not_network_idle(capturer: Any, assets: P
     capturer.capture({"tasks": "/ui/tasks"}, "http://127.0.0.1:1234", "token")
 
     assert page.goto_waits == ["domcontentloaded", "domcontentloaded"]
+
+
+def test_every_capture_draws_text_without_colour_fringes(capturer: Any, assets: Path, monkeypatch: Any) -> None:
+    """A Linux runner defaults to subpixel text, which floods the palette."""
+    zero_state = _install_stub_playwright(monkeypatch, _Page(fail_on=None))
+    capturer.capture({"tasks": "/ui/tasks"}, "http://127.0.0.1:1234", "token")
+    seeded = _install_stub_playwright(monkeypatch, _Page(fail_on=None))
+    capturer.capture_seeded({"agents-panel": "/ui/agents"}, "http://127.0.0.1:1234", "token", "password")
+
+    assert "--disable-lcd-text" in zero_state.launch_args
+    assert "--disable-lcd-text" in seeded.launch_args
+
+
+def test_optimize_keeps_small_status_colours_and_surface_tone(capturer: Any, tmp_path: Path) -> None:
+    """A status dot is a few dozen pixels among a hundred thousand of text.
+
+    The text is what antialiasing draws between white paper and dark ink when
+    each channel is covered slightly differently. As on a real screen, it holds
+    more distinct colours than a palette has entries, and its light edge pixels
+    far outnumber the dark ones.
+    """
+    paper, panel, ink = (255, 255, 255), (245, 247, 249), (31, 35, 40)
+    text: list[tuple[int, ...]] = []
+    for cover in itertools.product(range(17), repeat=3):
+        if max(cover) - min(cover) <= 3:
+            colour = tuple(p + (i - p) * c // 16 for p, i, c in zip(paper, ink, cover, strict=True))
+            text += [colour] * (400 if sum(cover) < 24 else 5)
+    assert len(set(text)) > 256
+
+    width, header = 400, 40
+    body = Image.new("RGB", (width, len(text) // width + 1), paper)
+    body.putdata(text)
+    screen = Image.new("RGB", (width, header + body.height), panel)
+    screen.paste(body, (0, header))
+    accents = {(20, 10): (59, 107, 67), (40, 10): (134, 79, 61)}
+    for (x, y), colour in accents.items():
+        screen.paste(colour, (x, y, x + 6, y + 6))
+    png = tmp_path / "webui-tasks.png"
+    screen.save(png)
+
+    capturer.optimize(png)
+
+    with Image.open(png) as optimised:
+        assert optimised.mode == "P", "the render must stay palette-sized"
+        published = optimised.convert("RGB")
+    assert published.getpixel((0, 0)) == panel, "a flat surface changed tone"
+    for (x, y), colour in accents.items():
+        shown = published.getpixel((x + 3, y + 3))
+        drift = max(abs(a - b) for a, b in zip(shown, colour, strict=True))
+        assert drift <= 10, f"{colour} was published as {shown}"
 
 
 def test_settings_authenticates_requests_without_displaying_demo_bearer(

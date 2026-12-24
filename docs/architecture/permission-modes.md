@@ -31,8 +31,9 @@ restrictive. Critical rules are **never** relaxed in any mode.
 
 Only critical-severity rules are enforced. High/medium/low rules are
 relaxed to `allow`. The approval gate is **skipped** at task completion
-(`bypass_enabled=True`). This is the mode behind the legacy
-`dangerously-skip-permissions` value.
+(`bypass_enabled=True`), except for a change to
+[protected files](../operations/security-and-identity.md#protected-files).
+This is the mode behind the legacy `dangerously-skip-permissions` value.
 
 Use when: you're running on your own dev box, you trust the agent and
 the goal, and you want to see what it does without prompts. Do **not**

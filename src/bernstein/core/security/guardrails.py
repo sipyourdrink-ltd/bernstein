@@ -350,19 +350,6 @@ _AUTOMATED_BLOCK_FILENAMES: frozenset[str] = frozenset(
     }
 )
 
-# Paths that are NEVER allowed to be modified by an agent without human intervention,
-# regardless of permission modes or hook overrides.
-_IMMUNE_CRITICAL_PATHS: tuple[str, ...] = (
-    ".sdd/*",
-    ".git/*",
-    ".github/*",
-    ".bashrc",
-    ".bash_profile",
-    ".zshrc",
-    ".profile",
-    "bernstein.yaml",
-)
-
 
 # ---------------------------------------------------------------------------
 # Diff parsing helpers
@@ -370,15 +357,10 @@ _IMMUNE_CRITICAL_PATHS: tuple[str, ...] = (
 
 
 def _parse_diff_files(diff: str) -> list[str]:
-    """Extract modified file paths from a git diff (a/ prefix stripped)."""
-    files: list[str] = []
-    for line in diff.splitlines():
-        if line.startswith(_DIFF_GIT_PREFIX):
-            # "diff --git a/path/to/file b/path/to/file"
-            parts = line.split(" ", 3)
-            if len(parts) >= 3:
-                files.append(parts[2].removeprefix("a/"))
-    return files
+    """Extract the file paths a git diff changes, both names of a renamed file included."""
+    from bernstein.core.diff_paths import git_diff_paths
+
+    return git_diff_paths(diff)
 
 
 def _parse_new_files(diff: str) -> list[str]:
@@ -489,7 +471,8 @@ def check_secrets(diff: str) -> list[PermissionDecision]:
 def check_immune_paths(diff: str) -> list[PermissionDecision]:
     """Hard-block any modifications to safety-critical paths that bypass other checks.
 
-    These paths (.sdd, .git, etc.) are always protected regardless of permission mode.
+    These paths (:mod:`bernstein.core.security.protected_paths`) are always protected
+    regardless of permission mode.
 
     Args:
         diff: Git diff output string.
@@ -497,10 +480,9 @@ def check_immune_paths(diff: str) -> list[PermissionDecision]:
     Returns:
         List containing one PermissionDecision for the "immune_path_enforcement" check.
     """
-    from bernstein.core.security.permissions import path_matches_any
+    from bernstein.core.security.protected_paths import protected_paths
 
-    changed_files = _parse_diff_files(diff)
-    violations = [f for f in changed_files if path_matches_any(f, _IMMUNE_CRITICAL_PATHS)]
+    violations = protected_paths(_parse_diff_files(diff))
 
     if violations:
         return [

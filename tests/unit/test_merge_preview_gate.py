@@ -125,7 +125,10 @@ def _orch(repo: Path, session_id: str, worktree: Path | None) -> Any:
         _task_to_session={},
         _approval_gate=None,
         _find_session_for_task=lambda _tid: SimpleNamespace(id=session_id, status="running"),
-        _spawner=SimpleNamespace(get_worktree_path=lambda _sid: worktree),
+        _spawner=SimpleNamespace(
+            get_worktree_path=lambda _sid: worktree,
+            review_protected_change=lambda _session, *, for_push: None,
+        ),
     )
 
 

@@ -14,7 +14,7 @@ tags:
 |-----------------------------|-------------|---------------------------------------------------------|
 | `BERNSTEIN_AUTH_TOKEN`      | auto-gen    | Bearer token for `/api/v1/*`. SPA reads from `localStorage.bernstein_token`. On loopback `gui serve` (`127.0.0.1`/`localhost`/`::1`, including `--no-open` and `--dev`), reused from `.sdd/runtime/auth.token` when `.sdd/` exists or minted ephemerally for the session; never auto-minted on `--tunnel` or non-loopback binds. |
 | `BERNSTEIN_AUTH_DISABLED`   | unset       | Set to `1` / `true` / `yes` / `on` to bypass auth. Logs a loud warning. **Never on a network-reachable host.** |
-| `BERNSTEIN_HOOK_SECRET`     | unset       | HMAC secret for hook endpoints. Falls back to `BERNSTEIN_AUTH_TOKEN` if unset. |
+| `BERNSTEIN_HOOK_SECRET`     | unset       | HMAC secret for hook endpoints. If unset, spawned agents sign with a secret derived from `BERNSTEIN_AUTH_TOKEN`; a signature made with that token itself is also accepted. |
 | `BERNSTEIN_MOCK_IDLE`       | unset       | When `1`, mock adapter sleeps each spawned agent. Set automatically by `bernstein run --idle`. |
 | `BERNSTEIN_MOCK_IDLE_MIN_S` | `15`        | Lower bound of per-spawn idle sleep, seconds.           |
 | `BERNSTEIN_MOCK_IDLE_MAX_S` | `120`       | Upper bound of per-spawn idle sleep, seconds.           |

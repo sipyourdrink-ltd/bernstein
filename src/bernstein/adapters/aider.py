@@ -55,7 +55,8 @@ def _declared_files(workdir: Path, declared: list[str]) -> list[str]:
             continue
         try:
             target = (root / name).resolve(strict=True)
-            links = target.stat().st_nlink
+            # Through the name as given: before Python 3.13, resolve() accepts "file.py/../file.py", which no OS opens.
+            links = (root / name).stat().st_nlink
         except (OSError, RuntimeError):  # missing, too long, a symlink loop or a link that leads nowhere
             continue
         # Lower-cased: the filesystem may be case-insensitive.

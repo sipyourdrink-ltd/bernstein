@@ -22,6 +22,7 @@ import yaml
 from bernstein.agents.catalog import CatalogRegistry
 from bernstein.core.compliance import ComplianceConfig, CompliancePreset
 from bernstein.core.config.config_schema import LayerValidationError
+from bernstein.core.config.name_suggestions import warn_misspelt_roles
 from bernstein.core.config.run_overlay import (
     RunOverlayError,
     resolve_effective_mapping,
@@ -2561,12 +2562,22 @@ def parse_seed(path: Path) -> SeedConfig:
     return _parse_seed(path, apply_tuning=True)
 
 
-def parse_launch_seed(path: Path, *, from_plan: bool = False, apply_tuning: bool = True) -> SeedConfig:
-    """Validate the underlying policy before overrides, with value-free errors."""
+def parse_launch_seed(
+    path: Path, *, from_plan: bool = False, apply_tuning: bool = True, workdir: Path | None = None
+) -> SeedConfig:
+    """Validate the underlying policy before overrides, with value-free errors.
+
+    A run passes the directory it works in as *workdir* and gets a warning about
+    role names that look misspelt. Whatever reads the same seed later does not repeat it.
+    """
     try:
         if not path.is_file():
             raise OSError
-        return _parse_seed(path, apply_tuning=apply_tuning, from_plan=from_plan)
+        config = _parse_seed(path, apply_tuning=apply_tuning, from_plan=from_plan)
+        # Last, so that no seed value is logged for a seed that is then rejected.
+        if workdir is not None:
+            warn_misspelt_roles(config, seed_dir=path.parent, workdir=workdir)
+        return config
     except (SeedError, OSError, UnicodeError) as exc:
         # YAML errors include source lines. Never echo them, values from parser
         # messages or arbitrary user-controlled keys in CLI or restart logs.

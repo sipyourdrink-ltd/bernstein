@@ -150,6 +150,7 @@ def test_unresolvable_configured_cli_refuses_by_name(tmp_path: Path) -> None:
     with pytest.raises(AdapterNotConfiguredError) as excinfo:
         _resolve(spawner, {"cli": "ollama-cloud", "model": "deepseek-r1:1.5b"})
     assert "ollama-cloud" in str(excinfo.value)
+    assert "Did you mean 'ollama'? Available adapters: " in str(excinfo.value)
     assert excinfo.value.provider == "ollama-cloud"
 
 
