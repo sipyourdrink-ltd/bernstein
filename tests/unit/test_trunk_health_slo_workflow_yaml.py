@@ -174,8 +174,16 @@ def _run_toggle(
     total: str = "3",
     red: str = "0",
     red_pct: str = "0",
+    red_streak: str = "0",
+    healthy: str = "false",
+    rerun_pending: str = "false",
+    keep_marker: str = "false",
 ) -> list[str]:
-    """Execute the shipped toggle body; return the `gh` calls it made."""
+    """Execute the shipped toggle body; return the `gh` calls it made.
+
+    The step's stdout and its summary are left in ``tmp_path`` as
+    ``stdout.txt`` and ``step-summary.md``.
+    """
     run = str(_toggle_step(slo_text).get("run", ""))
     assert run, "the toggle step must carry a `run:` body"
 
@@ -199,6 +207,11 @@ def _run_toggle(
             "TOTAL": total,
             "RED": red,
             "RED_PCT": red_pct,
+            "RED_STREAK": red_streak,
+            "HEALTHY": healthy,
+            "RERUN_PENDING": rerun_pending,
+            "KEEP_MARKER": keep_marker,
+            "MIN_SAMPLE": "5",
             "GITHUB_STEP_SUMMARY": str(summary),
         },
         capture_output=True,
@@ -206,6 +219,7 @@ def _run_toggle(
         check=False,
     )
     assert proc.returncode == 0, f"toggle step failed.\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    (tmp_path / "stdout.txt").write_text(proc.stdout, encoding="utf-8")
     return [line for line in call_log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
@@ -304,6 +318,36 @@ def test_a_measured_red_trunk_still_opens_a_marker(slo_text: str, tmp_path: Path
     assert _opened(calls), "a measured red trunk over threshold must open the marker. gh calls:\n" + "\n".join(calls)
 
 
+@requires_bash
+@pytest.mark.parametrize(
+    ("sample", "says_healthy"),
+    [
+        pytest.param({"insufficient": "true", "total": "4"}, False, id="undecided"),
+        pytest.param(
+            {"insufficient": "false", "total": "10", "red": "8", "red_pct": "80", "red_streak": "1"},
+            False,
+            id="red-but-not-held",
+        ),
+        pytest.param({"insufficient": "false", "total": "10", "healthy": "true"}, True, id="healthy"),
+    ],
+)
+def test_only_a_measured_healthy_trunk_is_called_healthy(
+    slo_text: str, tmp_path: Path, sample: dict[str, str], says_healthy: bool
+) -> None:
+    """Runs on 2026-11-15 (7 of 7 red) and 2026-12-24 (6 of 7 red) logged "Trunk healthy"."""
+    calls = _run_toggle(slo_text, tmp_path, open_markers="", unstable="false", **sample)
+    assert not _opened(calls)
+    stdout = (tmp_path / "stdout.txt").read_text(encoding="utf-8")
+    summary = (tmp_path / "step-summary.md").read_text(encoding="utf-8")
+    assert ("Trunk healthy" in stdout) is says_healthy, stdout
+    assert ("| trunk healthy | true |" in summary) is says_healthy, summary
+
+
+def test_a_missing_marker_is_not_reported_as_a_healthy_trunk(policy_text: str) -> None:
+    """No open marker can also mean the check could not decide."""
+    assert "trunk healthy" not in policy_text.lower()
+
+
 def test_the_script_withholds_unstable_on_a_thin_sample(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A thin window reports ``insufficient_sample``, never ``unstable``.
 
@@ -330,3 +374,126 @@ def test_the_script_withholds_unstable_on_a_thin_sample(tmp_path: Path, monkeypa
         "a window under MIN_SAMPLE_SIZE must not report `unstable`, or the workflow "
         "opens a marker on a sample too thin to judge."
     )
+
+
+# ---------------------------------------------------------------------------
+# Script and toggle step together
+# ---------------------------------------------------------------------------
+
+
+def _runs(verdicts: str) -> list[dict[str, object]]:
+    """Runs one hour apart, oldest first.
+
+    ``R`` failed, ``.`` passed, ``n`` is a first attempt still running and
+    ``a`` is a re-run still running.
+    """
+    shapes: dict[str, tuple[str | None, int]] = {
+        "R": ("failure", 1),
+        ".": ("success", 1),
+        "n": (None, 1),
+        "a": (None, 2),
+    }
+    return [
+        {"conclusion": shapes[v][0], "run_attempt": shapes[v][1], "created_at": f"2026-11-01T{i:02d}:00:00Z"}
+        for i, v in enumerate(verdicts)
+    ]
+
+
+def _compute_then_toggle(
+    slo_text: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    verdicts: str,
+    *,
+    lookback_hours: int = 96,
+    open_markers: str = "4242",
+) -> list[str]:
+    """Feed the script's own outputs into the shipped toggle step."""
+    from scripts import trunk_health_slo
+
+    output = tmp_path / "github-output.txt"
+    output.write_text("", encoding="utf-8")
+    monkeypatch.setattr(trunk_health_slo, "fetch_ci_runs", lambda *a, **k: _runs(verdicts))
+    monkeypatch.setenv("GH_TOKEN", "unused")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    argv = ["trunk_health_slo.py", "--repo", "acme/widgets", "--lookback-hours", str(lookback_hours)]
+    monkeypatch.setattr(sys, "argv", argv)
+    trunk_health_slo.main()
+    out = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    return _run_toggle(
+        slo_text,
+        tmp_path,
+        open_markers=open_markers,
+        unstable=out["unstable"],
+        insufficient=out["insufficient_sample"],
+        total=out["total"],
+        red=out["red"],
+        red_pct=out["red_pct"],
+        red_streak=out["red_streak"],
+        healthy=out["healthy"],
+        rerun_pending=out.get("rerun_pending", "false"),
+        keep_marker=out.get("keep_marker", "false"),
+    )
+
+
+@requires_bash
+@pytest.mark.parametrize(
+    "verdicts",
+    [
+        pytest.param("...a", id="thin-sample"),
+        pytest.param("......Ra", id="streak-of-one-left"),
+        pytest.param("......an", id="newer-first-attempt-also-running"),
+    ],
+)
+def test_a_running_re_run_keeps_an_open_marker(
+    slo_text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verdicts: str
+) -> None:
+    """The re-run hides the earlier verdict of that run until it finishes."""
+    calls = _compute_then_toggle(slo_text, tmp_path, monkeypatch, verdicts)
+
+    assert not _closed(calls), calls
+    assert not _close_comments(calls), calls
+    assert "| trunk-unstable marker | open |" in (tmp_path / "step-summary.md").read_text(encoding="utf-8")
+
+
+@requires_bash
+def test_a_running_re_run_is_not_called_healthy(slo_text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _compute_then_toggle(slo_text, tmp_path, monkeypatch, "......a", open_markers="")
+
+    stdout = (tmp_path / "stdout.txt").read_text(encoding="utf-8")
+    summary = (tmp_path / "step-summary.md").read_text(encoding="utf-8")
+    assert "undecided" in stdout, stdout
+    assert "Trunk healthy" not in stdout, stdout
+    assert "| trunk healthy | undecided |" in summary, summary
+
+
+@requires_bash
+@pytest.mark.parametrize(
+    "verdicts",
+    [
+        pytest.param("......n", id="first-attempt-running"),
+        pytest.param("...a...", id="re-run-older-than-a-verdict"),
+    ],
+)
+def test_other_unfinished_runs_do_not_keep_a_marker(
+    slo_text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verdicts: str
+) -> None:
+    assert _closed(_compute_then_toggle(slo_text, tmp_path, monkeypatch, verdicts))
+
+
+@requires_bash
+def test_a_short_window_with_a_thin_sample_keeps_an_open_marker(
+    slo_text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A manual run over 24h must not undo what the 96h window measured."""
+    calls = _compute_then_toggle(slo_text, tmp_path, monkeypatch, "RR", lookback_hours=24)
+
+    assert not _closed(calls), calls
+    assert not _close_comments(calls), calls
+
+
+@requires_bash
+def test_a_short_window_with_enough_passing_runs_closes_the_marker(
+    slo_text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _closed(_compute_then_toggle(slo_text, tmp_path, monkeypatch, ".....", lookback_hours=24))

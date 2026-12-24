@@ -266,7 +266,7 @@ jobs:
         # unless the PR carries `hotfix-cleared`. Companion to
         # trunk-health-slo.yml, which opens the marker on a red trunk and
         # closes it on recovery. Reading fails open by design: a GitHub API
-        # outage must not hold every merge, and the write side fails loudly
+        # outage must not fail every pull request, and the write side fails loudly
         # in its own workflow, so an inert gate cannot go unnoticed.
         env:
           GH_TOKEN: ${{ github.token }}
@@ -285,18 +285,18 @@ jobs:
           echo "trunk-unstable markers open: ${OPEN_MARKERS}"
 
           if [ "${UNSTABLE}" != "true" ]; then
-            echo "Trunk healthy. Gate passes."
+            echo "No trunk-unstable marker is open. Gate passes."
             exit 0
           fi
 
-          # Trunk red: only `hotfix-cleared`-labeled PRs may merge.
+          # Trunk red: only `hotfix-cleared`-labeled PRs pass.
           if echo "${PR_LABELS}" | jq -e 'index("hotfix-cleared")' >/dev/null 2>&1; then
             echo "::notice::Trunk unstable, but PR is labeled hotfix-cleared. Gate passes."
             exit 0
           fi
 
           echo "::error::Trunk is in an unstable state (a trunk-unstable marker issue is open)."
-          echo "Merge held by Andon gate. Land the hotfix first (or apply the 'hotfix-cleared' label if this PR IS the hotfix)."
+          echo "PR policy fails (Andon gate). Land the hotfix first (or apply the 'hotfix-cleared' label if this PR IS the hotfix)."
           exit 1
 
       # ─── Pre-merge autosync (same-repo PRs only) ──────────────────────
