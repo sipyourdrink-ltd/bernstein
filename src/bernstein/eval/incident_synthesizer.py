@@ -738,10 +738,12 @@ def _redact(text: str) -> str | None:
     keys = [key for key in private_keys(text) if key.found]
     if not all(key.whole for key in keys):
         return None
+    removed = bool(keys)
     text = _scrub_path_prefix(replaced(text, [key.spans[0] for key in keys], "***"))
     findings = scan_text(text)
     redacted = text
-    if findings:
+    # With a key taken out, the scanner can report nothing while the patterns still apply.
+    if findings or keys:
         for pattern in _SECRET_REDACTION_RES:
             redacted = pattern.sub("***", redacted)
         # Digits in a key can look like an SSN. With only those masked, the scanner would
@@ -757,9 +759,14 @@ def _redact(text: str) -> str | None:
         # scanner would no longer see the rest of it.
         if {finding.rule for finding in scan_text(redacted)} <= {"anthropic_key", "openai_project_key"}:
             redacted = replaced(redacted, [match.span() for match in key_matches(redacted)], "***")
-        if scan_text(redacted):
+        # A header that is left may have had the footer of a key that is out now. The
+        # scanner does not know every label.
+        if scan_text(redacted) or (removed and _PEM_HEADER_LEFT_RE.search(redacted)):
             return None
     return redacted
+
+
+_PEM_HEADER_LEFT_RE: re.Pattern[str] = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
 # Filesystem path prefixes that embed an OS username. Scrubbed to

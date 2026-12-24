@@ -2281,3 +2281,80 @@ def test_many_labels_with_encryption_fields_do_not_take_quadratic_time() -> None
     begin = time.perf_counter()
     assert len(list(private_keys(text))) == 16_000
     assert time.perf_counter() - begin < 5
+
+
+#: Two keys printed at the same time with one footer between them: H and F are the header
+#: and the footer, ``a`` the lines of the one key and ``b`` those of the other.
+_ONE_FOOTER = {
+    "both headers first": "H H a0 a1 F b0 b1",
+    "header between the lines": "H a0 H a1 F b0 b1",
+    "a line before the footer": "H H b0 a0 a1 F b1 b2",
+    "short block, header last": "H a0 H F b0",
+    "short block, headers first": "H H a0 F b0",
+}
+
+
+@pytest.mark.parametrize("label", ["", "RSA "])
+@pytest.mark.parametrize("between", [[], ["retrying now"]])
+@pytest.mark.parametrize("prefix", ["", "app | "])
+@pytest.mark.parametrize("order", _ONE_FOOTER.values(), ids=list(_ONE_FOOTER))
+def test_a_header_without_a_footer_of_its_own_is_of_another_key(
+    order: str, prefix: str, between: list[str], label: str
+) -> None:
+    rng = random.Random(_SEED)
+    first, second = _body(rng, label, 2), _body(rng, label, 3)
+    lines = {"H": _header(label), "F": _header(label, "END")}
+    lines |= {f"a{index}": line for index, line in enumerate(first)}
+    lines |= {f"b{index}": line for index, line in enumerate(second)}
+    printed = [lines[name] for name in order.split()]
+    end = printed.index(_header(label, "END")) + 1
+    printed[end:end] = between
+    text = "\n".join(prefix + line for line in printed)
+    assert _compaction(text).action == "refused"
+    assert incident_synthesizer._redact(text) is None
+    if not between:
+        out = post_tool_enforcement.redact_tool_output(text)
+        assert not any(line in out for line in second)
+
+
+@pytest.mark.parametrize("label", ["", "RSA "])
+def test_a_header_named_in_a_sentence_in_a_key_is_of_no_other_key(label: str) -> None:
+    body = _body(random.Random(_SEED), label, 4)
+    said = f"expected {_header(label)} here"
+    text = "\n".join([_header(label), *body[:2], said, *body[2:], _header(label, "END")])
+    assert post_tool_enforcement.redact_tool_output(text) == "[REDACTED]"
+    assert _compaction(text).action == "redacted"
+    assert incident_synthesizer._redact(text) == "***"
+
+
+_PGP_HEADER = f"{_DASHES}BEGIN PGP PRIVATE KEY BLOCK{_DASHES}"
+
+
+@pytest.mark.parametrize("label", ["", "RSA ", "EC "])
+def test_a_header_of_two_words_without_a_footer_refuses_inside_a_block(label: str) -> None:
+    rng = random.Random(_SEED)
+    body, other = _body(rng, label, 3), [_rand(rng, _B64, 64) for _ in range(12)]
+    text = "\n".join([_header(label), body[0], _PGP_HEADER, *body[1:], _header(label, "END"), *other])
+    assert _compaction(text).action == "refused"
+
+
+def test_a_whole_pgp_key_is_redacted() -> None:
+    rng = random.Random(_SEED)
+    footer = _PGP_HEADER.replace("BEGIN", "END")
+    text = "\n".join([_PGP_HEADER, *(_rand(rng, _B64, 64) for _ in range(3)), footer])
+    assert _compaction(text).action == "redacted"
+
+
+def test_a_token_next_to_a_removed_key_is_masked() -> None:
+    """The scanner knows a longer token only, and reports nothing once the key is out."""
+    token = ".".join(["ey" + "JhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJ1LTE4NDIifQ", "c2lnbmF0dXJl" * 3])
+    text = f"Request failed. Authorization used {token}\n{_pem(random.Random(_SEED))}"
+    assert incident_synthesizer._redact(text) == "Request failed. Authorization used ***\n***"
+
+
+def test_a_header_that_lost_its_footer_to_a_removed_key_drops_the_case() -> None:
+    """The scanner knows no label of two words, and the footer below was that of the whole key."""
+    rng = random.Random(_SEED)
+    lines = [_rand(rng, _B64, 64) for _ in range(12)]
+    text = "\n".join([_header("OPENSSH ENCRYPTED "), *lines, _pem(rng)])
+    assert incident_synthesizer._redact(text) is None

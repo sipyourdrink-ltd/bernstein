@@ -84,8 +84,12 @@ gate scans compaction input **before** the summary stage.
   such as a placeholder that shows the first characters of one, and the input is
   refused. So is a key without a footer of its own inside the block of another
   key, as when two are printed at the same time: the rest of it can stand below
-  that block. For the same reason a header without a footer refuses inside a
-  block with another label.
+  that block. That includes a header that stands on its own line like the header
+  of the block, inside the block or directly before it, also when no line of a
+  key follows it, and also when a message in a whole key only quotes the header
+  that way. For the same reason a header with a label and without a footer
+  refuses inside a block with another label, such as the header of a PGP key
+  inside a PEM block.
 - **Hash only, never content.** Findings and audit events carry the
   SHA-256 of the offending span; the span text itself is never stored.
 - **Reactive-path refusals fail fast** with a typed reason instead of

@@ -397,6 +397,14 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
         label: _outermost([span for span in complete_pem_spans if labels.get(span[0]) == label])
         for label in {labels[start] for start, _ in alone}
     }
+    # A label of more than one word, such as that of a PGP key, is not one of
+    # ``private_keys``. Without a footer of its own such a header refuses in any block.
+    closing = {match[0]: match.start() for match in re.finditer(_PEM_FOOTER, text)}
+    cut |= {
+        (start, end)
+        for start, end in headers
+        if start not in below and closing.get(text[start:end].replace("BEGIN", "END", 1), -1) < start
+    }
     for start, end in sorted(headers | cut):
         around = same[labels[start]] if (start, end) in alone else outer
         if (start, end) in cut or end > _end_around(around, start):

@@ -185,7 +185,8 @@ class PrivateKey(NamedTuple):
     #: Such as ``RSA``, or empty.
     label: str
     header: tuple[int, int]
-    #: Whether a key is below the header.
+    #: Whether a key is below the header, or the header is of one printed at the same
+    #: time as that of a block (see ``_beside``).
     found: bool
     #: Whether all from the header to its footer is the key.
     whole: bool
@@ -474,7 +475,8 @@ def _line_start(text: str, pos: int, start: int) -> int:
     """
     left = max(pos, text.rfind("\n", pos, start) + 1)
     for written in (r"\n", r"\r"):
-        left = max(left, text.rfind(written, left, start) + 2)
+        if (found := text.rfind(written, left, start)) >= 0:
+            left = found + 2
     return left
 
 
@@ -491,13 +493,73 @@ def _before(part: str) -> str:
     return rf"(?>{' ' * (len(part) - len(word))}[\w-]{{{len(word)}}}(?![\w-])|{same})"
 
 
-def _prefix(text: str, pos: int, start: int) -> str:
-    """Return a pattern for the text before *start* on its line, but not above *pos*, on another line.
+def _like(part: str) -> str:
+    """Return a pattern for a *part* of a line that another line can have too.
 
-    Each number in that text takes time to compile, so where there are too many, nothing matches.
+    Each number in it takes time to compile, so where there are too many, nothing matches.
     """
-    before = text[_line_start(text, pos, start) : start]
-    return "".join(map(_before, _WORD.split(before))) if len(_NUMBER.findall(before)) <= _MOST_NUMBERS else "(?!)"
+    return "".join(map(_before, _WORD.split(part))) if len(_NUMBER.findall(part)) <= _MOST_NUMBERS else "(?!)"
+
+
+def _prefix(text: str, pos: int, start: int) -> str:
+    """Return a pattern for the text before *start* on its line, but not above *pos*, on another line."""
+    return _like(text[_line_start(text, pos, start) : start])
+
+
+def _own_line(text: str, pos: int, marker: re.Match[str], stop: int) -> tuple[int, str, str, int] | None:
+    """Return the line of a *marker* between *pos* and *stop*, the markers around it.
+
+    That is where the line starts, what is before and behind the marker on it and
+    where it ends, or ``None`` when the next marker is on it too.
+    """
+    start = _line_start(text, pos, marker.start())
+    found = _LINE_BREAK.search(text, marker.end(), stop)
+    if not found and stop < len(text):
+        return None
+    end = found.start() if found else stop
+    return start, text[start : marker.start()], text[marker.end() : end].rstrip(), end
+
+
+def _beside(text: str, markers: list[re.Match[str]], footers: dict[int, re.Match[str]]) -> dict[int, int]:
+    """Return the places of the headers of keys printed at the same time as that of a block.
+
+    Such a header has no footer of its own, stands on its own line like the header of
+    the block, and is inside that block or directly before it. With each comes the
+    place of the header of the block.
+    """
+    ends = [0, *(marker.end() for marker in markers)]
+    stops = [*(marker.start() for marker in markers), len(text)]
+    lines = [
+        _own_line(text, ends[index], marker, stops[index + 1]) if marker[1] == "BEGIN" else None
+        for index, marker in enumerate(markers)
+    ]
+
+    def alike(one: tuple[int, str, str, int], other: tuple[int, str, str, int]) -> bool:
+        return all(re.fullmatch(_like(part), same) for part, same in zip(one[1:3], other[1:3], strict=True))
+
+    under: dict[int, int] = {}  # by the index of a header: that of the block directly below it
+    for index in range(len(markers) - 2, -1, -1):
+        below = index + 1 if markers[index + 1].start() in footers else under.get(index + 1)
+        line, after = lines[index], lines[index + 1]
+        if below is None or markers[index].start() in footers or line is None or after is None:
+            continue
+        if _SPACE.fullmatch(text, line[3], after[0]) and alike(line, after):
+            under[index] = below
+    found: dict[int, int] = {}
+    around: list[int] = []  # the blocks that are open, by the index of their header
+    for index, marker in enumerate(markers):
+        line = lines[index]
+        if line is None:
+            continue
+        while around and footers[markers[around[-1]].start()].start() < marker.start():
+            around.pop()
+        if marker.start() in footers:
+            around.append(index)
+        elif index in under:
+            found[marker.start()] = markers[under[index]].start()
+        elif around and (block := lines[around[-1]]) and alike(line, block):
+            found[marker.start()] = markers[around[-1]].start()
+    return found
 
 
 def _goes_on(text: str, pos: int, footer: re.Match[str]) -> bool:
@@ -678,7 +740,8 @@ def private_keys(text: str) -> Iterator[PrivateKey]:
     taken as the key, so text that a log puts between its lines goes too. Two keys
     that were printed at the same time overlap. Any other header counts as one
     without a footer: its key ends at the next header or footer, or goes on below
-    the footer when that is of another key.
+    the footer when that is of another key. Such a header on its own line inside a
+    block or directly before it is of another key, also without a line below it.
     """
     if not _MARKER.search(text):
         return
@@ -789,28 +852,51 @@ def _private_keys(text: str) -> Iterator[PrivateKey]:
     with_key = _with_key(headers, footers, every, evidence)
     others = {footers[place].start(): footers[place].end() for place in with_key}
     at = [marker.start() for marker in markers]
+    beside = _beside(text, markers, footers)
+    blocks = set(beside.values())
+    closers = {footer.start() for footer in footers.values()}
+    firsts: dict[int, list[tuple[int, int]]] = {}  # the lines of a key, by where it starts
+
+    def start_below(pos: int, stop: int, encrypted: bool) -> tuple[re.Match[str] | None, bool]:
+        """Return where the key between *pos* and *stop* starts, and whether that is its field."""
+        cipher = next(_within(ciphers, pos, stop), None)
+        if cipher:
+            return cipher, True
+        for found in _within(keys[encrypted], pos, stop):
+            if (left := first.get(found.start())) is None or _is_key_below(
+                text, max(left, pos), stop, found, encrypted
+            ):
+                return found, False
+        return None, False
+
+    def below_footer(pos: int, footer: re.Match[str], encrypted: bool) -> list[tuple[int, int]]:
+        """Return what another key printed at the same time left below the *footer* of a block."""
+        start, cipher = start_below(pos, footer.start(), encrypted)
+        if not start:
+            return []
+        if start.start() not in firsts:  # blocks in one another can have the same first line
+            firsts[start.start()] = _cut_off(text, pos, footer.start(), start, cipher)[:1]
+        lines = firsts[start.start()]
+        if not lines:
+            return []
+        below = _next_line(text, pos, start.start())
+        return _lines_below(text, below, footer.end(), _next(at, footer.end()), lines[0])
+
     for index, marker in enumerate(markers):
         if marker[1] == "END":
             continue
         label, header = marker[2] or "", marker.span()
         below = _next(places_of_starts, header[1])
-        if header[0] in with_key:
-            yield PrivateKey(label, header, True, True, True, [(header[0], footers[header[0]].end())], below)
-            continue
         encrypted = label == "ENCRYPTED"
-        stop = markers[index + 1].start() if index + 1 < len(markers) else len(text)
-        cipher = next(_within(ciphers, header[1], stop), None)
-        start = cipher or next(
-            (
-                found
-                for found in _within(keys[encrypted], header[1], stop)
-                if (left := first.get(found.start())) is None
-                or _is_key_below(text, max(left, header[1]), stop, found, encrypted)
-            ),
-            None,
-        )
-        lines = _cut_off(text, header[1], stop, start, cipher is not None) if start else []
         footer = footers.get(header[0])
+        tail = below_footer(header[1], footer, encrypted) if footer and header[0] in blocks else []
+        if header[0] in with_key:
+            spans = [(header[0], footers[header[0]].end()), *tail]
+            yield PrivateKey(label, header, True, True, True, spans, below)
+            continue
+        stop = markers[index + 1].start() if index + 1 < len(markers) else len(text)
+        start, cipher = start_below(header[1], stop, encrypted)
+        lines = _cut_off(text, header[1], stop, start, cipher) if start else []
         if start and lines and footer and footer.start() == stop:
             width = lines[0][1] - lines[0][0]
             lines += _above_footer(text, header[1], start.start(), width, lines[-1][1], stop)
@@ -825,6 +911,10 @@ def _private_keys(text: str) -> Iterator[PrivateKey]:
                 spans[-1] = (spans[-1][0], line[1])
             else:
                 spans.append(line)
+        spans += tail
         after = markers[index + 1] if index + 1 < len(markers) else None
         named = not lines and after is not None and after[1] == "END" and after[2] == marker[2]
-        yield PrivateKey(label, header, bool(lines), False, named or footer is not None, spans, below)
+        # An END line behind it that closes no block is one that text names with it.
+        other_key = header[0] in beside and (not named or (after is not None and after.start() in closers))
+        closed = not other_key and (named or footer is not None)
+        yield PrivateKey(label, header, bool(lines) or other_key, False, closed, spans, below)
