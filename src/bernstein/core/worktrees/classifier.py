@@ -638,15 +638,13 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
     if dirty is None or dirty:
         # ``None`` (undecidable) is treated as dirty: preserve on doubt.
         return True
-    if hidden_edits(path) != [] or files_hidden_by_us(path) != []:
-        # Same rule for changes that ``git status`` does not show.
-        return True
     try:
-        # The removal asks this too. Then nobody is promised a removal that is refused.
-        if held_only_here(path) is not None:
+        # Same rule for changes that ``git status`` does not show. The removal asks about other
+        # repositories too. Then nobody is promised a removal that is refused.
+        if hidden_edits(path) != [] or files_hidden_by_us(path) != [] or held_only_here(path) is not None:
             return True
     except OSError as exc:
-        logger.debug("probe: could not look for other repositories in %s: %s", path, exc)
+        logger.debug("probe: could not look for unsaved work in %s: %s", path, exc)
         return True
 
     unmerged = _git_has_unmerged_commits(path, integration_branch)

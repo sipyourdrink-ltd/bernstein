@@ -295,8 +295,10 @@ A worktree with uncommitted changes, including changes hidden by `skip-worktree`
 not complete, when git cannot tell what changed, or when it contains a separate
 repository or a submodule with changes, stashes or commits that are on no remote. That
 holds in every directory, also in an ignored one, and for the history of a submodule
-that the project has removed since. A clean clone of a dependency goes with the
-worktree, and so does an empty repository. A bare repository inside the worktree is not
+that the project has removed since. A commit that a clone got from another worktree or
+clone inside the same worktree counts as being on no remote. A clean clone of a
+dependency goes with the worktree, and so do an empty repository and a clean worktree
+that somebody made inside it with `git worktree add`; its branch stays. A bare repository inside the worktree is not
 recognized and goes too. The worktree also stays when it is on a detached HEAD with
 commits that are on no branch, and while a merge or rebase in it holds an autostash.
 
@@ -320,7 +322,8 @@ commit. They also do not commit while a submodule is at a commit that is on no r
 A separate repository inside the worktree is left out of the commit. For an accepted
 task, its progress log says what is not merged. That includes a separate repository with
 work of its own, and changes that no commit takes because git does not show them, such as
-a new `auth/login.py`.
+a new `auth/login.py`. New files below `.sdd/`, where some adapters keep their state, are
+saved but not mentioned.
 
 `bernstein stop` also removes worktrees under `.claude/worktrees`, but only those on an
 `agent/*` branch. It moves taken tickets back to `.sdd/backlog/open/`. When another
@@ -341,7 +344,8 @@ What counts as a change is git's decision. Files that `.gitignore`,
 `.git/info/exclude` or your `core.excludesFile` match are removed with the worktree and
 are not saved, as with `git worktree remove`. Bernstein hides a few more names from git
 in its worktrees, such as `.env` and `auth/`. Such a file is saved unless Bernstein put
-it there. A file that differs from the commit only in what `.gitattributes` normalizes,
+it there. `git worktree add` inside such a worktree copies that setting, so `git add -A`
+leaves out the same names in the new one; a file like that keeps the outer worktree. A file that differs from the commit only in what `.gitattributes` normalizes,
 such as line endings, is not a change.
 
 ```bash

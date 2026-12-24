@@ -50,6 +50,8 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from bernstein.core.git.git_basic import run_git, run_git_z, tracked_files
 from bernstein.core.git.own_files import is_own_file
@@ -76,8 +78,9 @@ _REMOVAL_ATTEMPTS = 3
 _QUIET_S = 1.0
 # The same for a worktree that did not come to rest before: every attempt leaves copies behind.
 _QUIET_AGAIN_S = 60.0
-# What git writes into the reflog when HEAD moves to a commit that existed already.
-_MOVES_TO_KNOWN_COMMITS = ("clone:", "checkout:", "reset:")
+# What git writes into the reflog when HEAD moves to a commit that has a name already.
+_MOVES_TO_NAMED_COMMITS = ("clone:", "checkout:", "reset:")
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 # Backup and editor leftovers never enter a salvage commit (#6539).
 _NEVER_COMMITTED = (".bak", ".orig", "~")
 SALVAGE_EXCLUDE_PATHSPECS: tuple[str, ...] = tuple(f":(exclude)*{ending}" for ending in _NEVER_COMMITTED)
@@ -87,6 +90,9 @@ LOCAL_EXCLUDES_FILENAME = "bernstein-local-excludes"
 _OWN_STATE_DIRS = tuple(
     f".sdd/{name}/" for name in ("runtime", "logs", "auth", "attestations", "metrics", "traces", "worktrees")
 )
+
+# Adapters, Claude Code and we ourselves write here. All of it is saved, but no task has it as its result.
+_NO_PART_OF_A_RESULT = (".sdd/", ".claude/scheduled_tasks.json", ".claude/settings.local.json")
 
 # What :func:`_report_once` has said already.
 _reported: set[str] = set()
@@ -187,14 +193,16 @@ def files_hidden_by_us(checkout: Path) -> list[str] | None:
     Returns:
         Paths relative to *checkout*, or ``None`` when git could not answer.
     """
+    # The setting, not the git directory: ``git worktree add`` copies the settings of the worktree
+    # it runs in, so a worktree that someone makes in one of ours uses the list of that one.
     answer, stderr = run_git_z(
-        ["rev-parse", "--path-format=absolute", "--git-path", LOCAL_EXCLUDES_FILENAME], checkout, timeout=10
+        ["config", "--path", "--default", "", "--get", "core.excludesFile"], checkout, timeout=10
     )
-    if not answer:
+    if answer is None:
         logger.warning("Could not find the exclude list of %s: %s", checkout, stderr)
         return None
-    ours = answer[0].removesuffix("\n")
-    if not os.path.isfile(ours):
+    ours = answer[0].removesuffix("\n") if answer else ""
+    if os.path.basename(ours) != LOCAL_EXCLUDES_FILENAME or not os.path.isfile(ours):
         return []
     matched, stderr = run_git_z(
         ["ls-files", "--others", "--ignored", f"--exclude-from={ours}", "-z"], checkout, timeout=_SALVAGE_TIMEOUT_S
@@ -318,7 +326,8 @@ def _submodule_history_with_commits(checkout: Path) -> str | None:
             continue
         dirs[:] = [name for name in dirs if name == "modules"]
         # Its settings name a directory that can be gone, and then git does not start without another one.
-        if _has_commits_of_its_own(checkout, "HEAD", "--all", options=(f"--git-dir={root}", f"--work-tree={checkout}")):
+        options = (f"--git-dir={root}", f"--work-tree={checkout}")
+        if _has_commits_of_its_own(checkout, checkout, "HEAD", "--all", options=options):
             return Path(root).relative_to(modules).as_posix()
     return None
 
@@ -329,55 +338,83 @@ def _may_hold_unsaved_work(repository: Path, checkout: Path) -> bool:
         not _is_own_checkout(repository)
         or hidden_edits(repository) != []
         or _collect_status(repository) != ([], [])
+        or files_hidden_by_us(repository) != []
         or _has_autostash(repository)
     ):
         return True
     history = _common_dir(repository)
     if _is_inside(history, checkout) or _is_inside(history, _git_dir(checkout)):
-        return _has_commits_of_its_own(repository, "HEAD", "--all")
+        return _has_commits_of_its_own(repository, checkout, "HEAD", "--all")
     # A worktree of a repository that stays, such as the project itself. Its branches stay as well.
-    return files_hidden_by_us(repository) != [] or _unfinished(repository) is not None
+    return _unfinished(repository) is not None
 
 
-def _has_commits_of_its_own(repository: Path, *revisions: str, options: tuple[str, ...] = ()) -> bool:
-    """Return True when *revisions* may lead to a commit that was made in *repository* and is on no remote.
+def _has_commits_of_its_own(repository: Path, checkout: Path, *revisions: str, options: tuple[str, ...] = ()) -> bool:
+    """Return True when *revisions* may lead to a commit that exists only inside *checkout*.
 
-    A clone can have tags that are on no branch of its remote. After a shallow
-    fetch, or one by commit ID, no branch or tag at all names the commit that is
-    checked out. That does not show where a commit comes from, so it counts as
-    known only when nobody has committed here.
+    A commit on a branch of a remote exists there too. After a shallow fetch, or
+    one by commit ID, no branch names the commit that is checked out, but git
+    notes what it fetched. A clone can also have tags that are on no branch of
+    its remote. Nothing tells those from a tag that someone made here, so they
+    count only when every commit made or merged here is known from elsewhere.
     """
 
     def _ask(*command: str) -> list[str] | None:
         return run_git_z([*options, *command], repository, timeout=_SALVAGE_TIMEOUT_S)[0]
 
-    def _unknown_to(*places: str) -> bool:
-        return _ask("rev-list", "-1", *revisions, "--not", *places) != []
+    def _unknown_to(places: Iterable[str], commits: Iterable[str]) -> bool:
+        return _ask("rev-list", "-1", "--ignore-missing", *commits, "--not", *places) != []
 
-    place = _ask("rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD")
-    if not place:
-        return True
-    try:
-        first_move = Path(place[0].removesuffix("\n")).read_bytes().split(b"\n", 1)[0]
-    except FileNotFoundError:
-        first_move = b""
+    def _lines_of(name: str) -> list[str]:
+        place = _ask("rev-parse", "--path-format=absolute", "--git-path", name)
+        if not place:
+            raise OSError(f"git could not find {name} of {repository}")
+        try:
+            return Path(os.fsdecode(place[0].removesuffix("\n"))).read_text("utf-8", "surrogateescape").splitlines()
+        except FileNotFoundError:
+            return []
+
     if _ask("rev-parse", "--verify", "--quiet", "HEAD") is None:
-        if first_move:
+        if _lines_of("logs/HEAD"):
             return True  # Someone was on a commit here before.
         # Nothing was ever checked out: a new repository, or one that only fetched.
         revisions = tuple(revision for revision in revisions if revision != "HEAD")
-    if not _unknown_to("--remotes"):
+    if not _unknown_to(["--remotes"], revisions):
         return False
-    moves = _ask("log", "--walk-reflogs", "-z", "--format=%gs", "HEAD")
-    if not moves or not all(
-        move.startswith(_MOVES_TO_KNOWN_COMMITS) or move.rstrip().endswith("Fast-forward") for move in moves
-    ):
+    fetched = _lines_of("shallow")
+    for line in _lines_of("FETCH_HEAD"):
+        commit, _, note = line.partition("\t")
+        if _exists_outside(note.partition("\t")[2], repository, checkout):
+            fetched.append(commit)
+    elsewhere = ["--remotes", *(commit for commit in fetched if _COMMIT_ID.fullmatch(commit))]
+    if not _unknown_to(elsewhere, revisions):
+        return False
+    moves = _ask("log", "--walk-reflogs", "-z", "--format=%H %gs", "HEAD")
+    if not moves:
         return True
-    if not _unknown_to("--remotes", "--tags"):
-        return False
-    # Git drops old moves after a while. The very first one comes from nothing, an ID of only zeros.
-    complete = first_move != b"" and not first_move.split(b" ", 1)[0].strip(b"0")
-    return not complete or _unknown_to("--remotes", "--tags", "HEAD")
+    # A fast-forward is among these: the commit can be from a worktree or another clone in *checkout*.
+    made_here = {
+        commit
+        for commit, _, reason in (move.partition(" ") for move in moves)
+        if not reason.startswith(_MOVES_TO_NAMED_COMMITS)
+    }
+    if made_here and _unknown_to(elsewhere, sorted(made_here)):
+        return True
+    return _unknown_to([*elsewhere, "--tags"], revisions)
+
+
+def _exists_outside(note: str, repository: Path, checkout: Path) -> bool:
+    """Return True when the source that ``FETCH_HEAD`` gives in *note* does not go together with *checkout*."""
+    source = note.rsplit(" of ", 1)[-1]
+    head, colon, _ = source.partition(":")
+    # A single letter is a drive on Windows.
+    if colon and len(head) > 1 and "/" not in head and head != "file":
+        return True
+    place = repository / (url2pathname(urlsplit(source).path) if head == "file" else source)
+    # Git leaves out the ending.
+    return any(
+        there.exists() and not _is_inside(there, checkout) for there in (place, place.with_name(f"{place.name}.git"))
+    )
 
 
 def _has_autostash(checkout: Path) -> bool:
@@ -975,20 +1012,25 @@ def _is_being_changed(path: Path) -> bool:
     """Return True when a file with unsaved work in the worktree at *path* has just been changed, and again since.
 
     A worktree that did not come to rest before has to be quiet for longer, and
-    then nobody waits for it.
+    then nobody waits for it. Never raises: :func:`prepare_removal` asks git
+    again, and keeps the worktree when it gets no answer either.
     """
-    if path.is_symlink() or not path.is_dir() or not _is_own_checkout(path):
+    try:
+        if path.is_symlink() or not path.is_dir() or not _is_own_checkout(path):
+            return False
+        latest = _last_change(path)
+        if latest is None:
+            return False
+        age = time.time() - latest / 1e9
+        if path in _restless:
+            return abs(age) < _QUIET_AGAIN_S
+        if abs(age) >= _QUIET_S:
+            return False
+        time.sleep(min(_QUIET_S - age, _QUIET_S))
+        return _last_change(path) != latest
+    except Exception as exc:
+        logger.warning("Could not tell whether files in %s are being changed: %s", path, exc)
         return False
-    latest = _last_change(path)
-    if latest is None:
-        return False
-    age = time.time() - latest / 1e9
-    if path in _restless:
-        return abs(age) < _QUIET_AGAIN_S
-    if abs(age) >= _QUIET_S:
-        return False
-    time.sleep(min(_QUIET_S - age, _QUIET_S))
-    return _last_change(path) != latest
 
 
 def _last_change(path: Path) -> int | None:
@@ -1036,8 +1078,7 @@ def _is_saved(repo_root: Path, path: Path, session_id: str) -> bool:
             # An orphan: :func:`prepare_removal` has moved out what it held.
             return _is_only_runner_state(path) and not _has_files(path / ".sdd")
         hidden = hidden_edits(path)
-        unlisted = files_hidden_by_us(path)
-        if hidden is None or unlisted is None:
+        if hidden is None:
             return False
         with _index_without_hiding_bits(path, hidden) as env:
             status = _collect_status(path, env=env) if env is not None else None
@@ -1046,8 +1087,11 @@ def _is_saved(repo_root: Path, path: Path, session_id: str) -> bool:
             if not _index_is_copied(repo_root, path, session_id, env):
                 return False
             # Once more, because the questions above take time.
+            if hidden_edits(path) != hidden:
+                return False
+            unlisted = files_hidden_by_us(path)
             status = _collect_status(path, env=env)
-        if status is None:
+        if status is None or unlisted is None:
             return False
         names = [name for name in (*status[0], *unlisted) if _has_bytes(path / name)]
         return not _not_copied_yet(repo_root, path, session_id, names)
@@ -1430,7 +1474,7 @@ def left_out_of_the_branch(worktree_path: Path, session_id: str) -> list[str] | 
     Changes that git does not show are among it, because no commit has them.
     Backup files are left out on purpose, and new files inside a submodule are
     not part of this repository. Neither is mentioned, and neither is a clone
-    that has everything from elsewhere.
+    that has everything from elsewhere, or state of the runner that we hide.
     """
     records, _ = run_git_z(
         [
@@ -1458,6 +1502,7 @@ def left_out_of_the_branch(worktree_path: Path, session_id: str) -> list[str] | 
         hidden, unlisted = hidden_edits(worktree_path), files_hidden_by_us(worktree_path)
         if hidden is None or unlisted is None:
             return None
+        unlisted = [name for name in unlisted if not name.startswith(_NO_PART_OF_A_RESULT)]
         left += [name for name in (*hidden, *unlisted) if not name.endswith(_NEVER_COMMITTED)]
     return left
 

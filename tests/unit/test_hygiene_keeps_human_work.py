@@ -1736,6 +1736,63 @@ def test_late_work_that_git_does_not_show_survives(
         assert b"late\n" in {content for _name, content in _all_saved(repo)}
 
 
+@pytest.mark.parametrize("problem", ["git does not answer", "no temporary directory"])
+@pytest.mark.parametrize("sweep", SWEEPS)
+def test_a_look_that_fails_does_not_stop_a_sweep(
+    repo: Path, own_ignore_list: Path, sweep: str, problem: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worktree = WorktreeManager(repo, salvage_push=False).create("s-1")
+    (repo / ".sdd" / "worktrees" / ".locks" / "s-1.lock").unlink()
+    (worktree / ".env").write_bytes(b"only copy\n")
+    other = _worktree(repo, "s-2")
+    if problem == "git does not answer":
+        real = salvage._common_dir
+
+        def _fails_for_one(checkout: Path) -> Path:
+            if checkout.name == "s-1":
+                raise OSError("timed out")
+            return real(checkout)
+
+        monkeypatch.setattr(salvage, "_common_dir", _fails_for_one)
+    else:
+        _hide_edit(worktree)
+        monkeypatch.setattr(salvage.tempfile, "TemporaryDirectory", Mock(side_effect=OSError("disk full")))
+
+    SWEEPS[sweep](repo)
+
+    assert (worktree / ".env").read_bytes() == b"only copy\n"
+    # Hygiene leaves registered worktrees alone, and the session is the other one.
+    assert other.exists() == (sweep in ("hygiene", "session"))
+
+
+@pytest.mark.parametrize("work", [_late_env, _late_hidden_edit], ids=lambda work: work.__name__)
+def test_a_save_during_the_last_walk_survives(
+    repo: Path,
+    own_ignore_list: Path,
+    work: Callable[[Path], Callable[[], object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The walk through all directories is the slowest part of the last look."""
+    worktree = WorktreeManager(repo, salvage_push=False).create("s-1")
+    real = salvage.held_only_here
+    calls = 0
+
+    def then_someone_saves(path: Path) -> str | None:
+        nonlocal calls
+        answer = real(path)
+        calls += 1
+        if calls == 2:  # The first one belongs to the copy.
+            work(worktree)
+        return answer
+
+    monkeypatch.setattr(salvage, "held_only_here", then_someone_saves)
+
+    assert _drain(repo) == 1
+
+    assert calls > 2
+    assert b"late\n" in {content for _name, content in _all_saved(repo)}
+
+
 # --- Worktrees that do not come to rest -------------------------------------------------------
 
 
@@ -1937,6 +1994,157 @@ def test_a_clean_worktree_of_the_project_inside_does_not_keep_the_worktree(repo_
     assert _git(repo_with_deps, "log", "-1", "--format=%s", "sub") == "x"
 
 
+@pytest.mark.parametrize("sweep", SWEEPS)
+@pytest.mark.parametrize("name", [".env", "auth/login.py"])
+@pytest.mark.parametrize("place", ["deps/sub", "visible/sub", "../sub"])
+def test_a_file_that_a_worktree_made_in_ours_hides_survives(
+    repo_with_deps: Path, own_ignore_list: Path, sweep: str, name: str, place: str
+) -> None:
+    """``git worktree add`` copies our exclude setting, so ``git add -A`` leaves the file out there as well."""
+    repo = repo_with_deps
+    worktree = WorktreeManager(repo, salvage_push=False).create("s-1")
+    (repo / ".sdd" / "worktrees" / ".locks" / "s-1.lock").unlink()
+    inner = Path(os.path.normpath(worktree / place))
+    _git(worktree, "worktree", "add", "-b", "sub", str(inner))
+    (inner / name).parent.mkdir(exist_ok=True)
+    (inner / name).write_bytes(b"only copy\n")
+    assert _git(inner, "status", "--porcelain") == ""
+
+    SWEEPS[sweep](repo)
+
+    if inner.exists():
+        assert (inner / name).read_bytes() == b"only copy\n"
+    else:
+        assert b"only copy\n" in {content for _name, content in _all_saved(repo)}
+
+
+def test_a_hidden_file_in_a_worktree_of_a_clone_inside_ours_survives(repo_with_deps: Path) -> None:
+    """Bernstein also ran in the clone, and its worktree there has an exclude list of its own."""
+    worktree = _worktree(repo_with_deps)
+    clone = _clone_of_a_release(repo_with_deps, worktree)
+    inner = WorktreeManager(clone, salvage_push=False).create("s-9")
+    (inner / ".env").write_bytes(b"only copy\n")
+
+    assert _drain(repo_with_deps) == 0
+
+    assert (inner / ".env").read_bytes() == b"only copy\n"
+
+
+def _fast_forward_to_a_worktree(clone: Path) -> None:
+    _git(clone, "switch", "main")
+    _git(clone, "worktree", "add", "-b", "fix", "../fix")
+    _commit(clone.parent / "fix")
+    _git(clone, "merge", "fix")
+
+
+def _pull_from_a_second_clone(clone: Path) -> None:
+    _git(clone, "switch", "main")
+    _git(clone, "clone", str(clone), "../fix")
+    _commit(clone.parent / "fix")
+    _git(clone, "pull", "--ff-only", "../fix", "main")
+    shutil.rmtree(clone.parent / "fix")
+
+
+def _checkout_from_a_worktree(clone: Path) -> None:
+    _git(clone, "worktree", "add", "--detach", "../fix")
+    _commit(clone.parent / "fix")
+    _git(clone, "checkout", "--detach", _git(clone.parent / "fix", "rev-parse", "HEAD"))
+
+
+def _reset_to_a_worktree(clone: Path) -> None:
+    _git(clone, "switch", "main")
+    _git(clone, "worktree", "add", "--detach", "../fix")
+    _commit(clone.parent / "fix")
+    _git(clone, "reset", "--hard", _git(clone.parent / "fix", "rev-parse", "HEAD"))
+
+
+def _tag_after_a_fast_forward(clone: Path) -> None:
+    _fast_forward_to_a_worktree(clone)
+    _git(clone, "tag", "mine")
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+@pytest.mark.parametrize(
+    "arrive",
+    [
+        _fast_forward_to_a_worktree,
+        _pull_from_a_second_clone,
+        _checkout_from_a_worktree,
+        _reset_to_a_worktree,
+        _tag_after_a_fast_forward,
+    ],
+    ids=lambda arrive: arrive.__name__,
+)
+def test_a_commit_that_reached_a_clone_without_a_remote_keeps_the_worktree(
+    repo_with_deps: Path, sweep: str, arrive: Callable[[Path], None]
+) -> None:
+    clone = _clone_of_a_release(repo_with_deps, _worktree(repo_with_deps))
+    arrive(clone)
+    mine = _git(clone, "rev-parse", "HEAD")
+    assert _git(clone, "log", "-1", "--format=%s") == "x"
+    # Only the clone itself has it now.
+    if (clone.parent / "fix").exists():
+        _git(clone, "worktree", "remove", "../fix")
+    for branch in _git(clone, "branch", "--list", "fix").split():
+        _git(clone, "branch", "-D", branch)
+
+    SWEEPS[sweep](repo_with_deps)
+
+    assert _git(clone, "cat-file", "-t", mine) == "commit"
+
+
+def _pulled(repo: Path, clone: Path) -> None:
+    """The remote got a commit, and after that a release that is on none of its branches."""
+    upstream = repo.parent / "upstream.git"
+    _git(clone, "switch", "main")
+    newer = _git(upstream, *_identity("commit-tree", "-p", "main", "-m", "newer", "main^{tree}"))
+    _git(upstream, "update-ref", "refs/heads/main", newer)
+    _git(clone, "pull", "--ff-only")
+    _git(clone, "checkout", "v1")
+
+
+def _fetched_from_a_path(repo: Path, clone: Path) -> None:
+    upstream = repo.parent / "upstream.git"
+    loose = _git(upstream, *_identity("commit-tree", "-p", "main", "-m", "loose", "main^{tree}"))
+    _git(upstream, "update-ref", "refs/changes/1", loose)
+    _git(clone, "fetch", str(upstream), "refs/changes/1")
+    _git(clone, "checkout", "FETCH_HEAD")
+
+
+@pytest.mark.parametrize("update", [_pulled, _fetched_from_a_path], ids=lambda update: update.__name__)
+def test_a_clone_that_was_updated_from_its_remote_does_not_keep_the_worktree(
+    repo_with_deps: Path, update: Callable[[Path, Path], None]
+) -> None:
+    worktree = _worktree(repo_with_deps)
+    update(repo_with_deps, _clone_of_a_release(repo_with_deps, worktree))
+
+    assert _drain(repo_with_deps) == 1
+
+    assert not worktree.exists()
+
+
+@pytest.mark.parametrize(
+    ("note", "known"),
+    [
+        ("branch 'main' of https://example.com/a", True),
+        ("branch 'main' of git@example.com:a/b", True),
+        ("https://example.com/a", True),
+        ("branch 'main' of ../../outside", True),
+        ("branch 'main' of ../../bare", True),  # Git leaves out the ``.git`` of ``bare.git``.
+        ("branch 'main' of ../inside", False),
+        ("branch 'main' of ../../gone", False),
+        ("branch 'main' of .", False),
+        ("branch 'main' of C:/gone", False),
+        ("", False),
+    ],
+)
+def test_only_a_fetch_from_outside_shows_that_a_commit_is_known(tmp_path: Path, note: str, known: bool) -> None:
+    for name in ("agent/clone", "agent/inside", "outside", "bare.git"):
+        (tmp_path / name).mkdir(parents=True)
+
+    assert salvage._exists_outside(note, tmp_path / "agent" / "clone", tmp_path / "agent") is known
+
+
 # --- Clones that build tools make -------------------------------------------------------------
 
 
@@ -2111,6 +2319,39 @@ def test_a_result_that_git_does_not_show_is_reported(
     assert _git(worktree, "show", "HEAD:feature.py") == "feature"
     assert recorded == []
     assert ["auth/login.py" in message for message in messages] == [True]
+
+
+@pytest.mark.parametrize(
+    "state", [".sdd/runs/s-1/journal.jsonl", ".claude/scheduled_tasks.json", ".claude/settings.local.json"]
+)
+def test_state_of_the_runner_does_not_prevent_the_record_of_a_merge(
+    repo: Path, own_ignore_list: Path, state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Kimchi adapter writes the first one into every worktree. It is saved, but nobody asked for it."""
+    manager = WorktreeManager(repo, salvage_push=False)
+    worktree = manager.create("s-1")
+    (worktree / "feature.py").write_text("feature\n", encoding="utf-8")
+    (worktree / state).parent.mkdir(parents=True, exist_ok=True)
+    (worktree / state).write_bytes(b"{}\n")
+    # What ``bernstein init`` writes; the ``.sdd/`` of the fixture would hide the file from us as well.
+    (worktree / ".gitignore").write_text(".sdd/runtime/\n", encoding="utf-8")
+    recorded: list[str] = []
+    monkeypatch.setattr(
+        "bernstein.core.replay.review_board.record_task_merged",
+        lambda _recorder, *, task_id, **_details: recorded.append(task_id),
+    )
+    messages: list[str] = []
+    spawner = Mock(
+        get_worktree_path=Mock(return_value=worktree),
+        reap_completed_agent=Mock(return_value=Mock(success=True, merge_commit="abc")),
+    )
+
+    assert _save_partial_work(spawner, Mock(id="s-1", task_ids=["T-1"]), report=messages.append)
+    manager.cleanup("s-1")
+
+    assert (recorded, messages) == (["T-1"], [])
+    assert not worktree.exists()
+    assert b"{}\n" in {content for _name, content in _all_saved(repo)}
 
 
 def test_drain_leaves_the_worktrees_that_people_made(repo: Path) -> None:

@@ -30,9 +30,11 @@ shutdown and `worktrees gc` had similar gaps.
 - A worktree in which files keep changing stays, and is not copied again at every pass.
 - A worktree that stays adds its history to the graveyard once, not at every start.
 - When some of the work of an accepted task cannot be committed, or git does not show it,
-  the task is not recorded as merged, and its progress log says what is missing.
+  the task is not recorded as merged, and its progress log says what is missing. State
+  that an adapter keeps below `.sdd/` does not count as such work.
 - New files that only Bernstein hides from git, such as `.env` or `auth/login.py`, are
-  saved with the rest. Files that Bernstein put there are not.
+  saved with the rest. Files that Bernstein put there are not. In a worktree that you made
+  inside one of Bernstein's, such a file keeps the outer worktree.
 - Bernstein no longer aborts a merge, rebase, cherry-pick or revert that you have in
   progress in the main checkout. It does not merge there until you are done.
 - Returning taken tickets to the backlog no longer deletes or overwrites another ticket
