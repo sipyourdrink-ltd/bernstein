@@ -229,3 +229,7 @@ An infrastructure failure inside the gate degrades to allow-through, matching
 this command's existing behaviour for an unreadable policy: the authoritative
 scheduler-side gate stays the sole enforcement point. A reject decision is not
 an infrastructure failure and always blocks.
+
+The approval queue is the exception. A call that needs an operator's decision
+is refused when the queue cannot be opened, written or read. A single unusable
+request file is skipped with a warning and does not affect other requests.

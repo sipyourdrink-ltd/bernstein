@@ -44,9 +44,9 @@ if TYPE_CHECKING:
 #: Schema marker embedded in every signed record.
 RESOLUTION_SCHEMA: Final[str] = "bernstein.tool-approval-decision/v1"
 
-#: Upper bound on a file a reader is willing to parse. A record repeats the
-#: tool arguments, which can hold the whole content of a written file.
-_MAX_FILE_BYTES: Final[int] = 64 * 1024 * 1024
+#: Upper bound on a queue file a reader is willing to parse. It holds the tool
+#: arguments, which can include the whole content of a written file.
+MAX_FILE_BYTES: Final[int] = 64 * 1024 * 1024
 
 
 class UnverifiedResolutionError(ValueError):
@@ -129,10 +129,10 @@ def read_resolution_file(path: Path) -> bytes:
         UnverifiedResolutionError: When it holds something no resolver writes.
     """
     try:
-        content = read_regular_file(path, max_bytes=_MAX_FILE_BYTES)
+        content = read_regular_file(path, max_bytes=MAX_FILE_BYTES)
     except NotRegularFileError as exc:
         raise UnverifiedResolutionError("not a regular file") from exc
-    if len(content) > _MAX_FILE_BYTES:
+    if len(content) > MAX_FILE_BYTES:
         raise UnverifiedResolutionError("too large")
     return content
 

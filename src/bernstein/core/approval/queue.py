@@ -48,6 +48,7 @@ from bernstein.core.approval.models import (
     internal_principal,
 )
 from bernstein.core.approval.resolution_file import (
+    MAX_FILE_BYTES,
     UnverifiedResolutionError,
     argument_digest,
     build_resolution_record,
@@ -56,7 +57,11 @@ from bernstein.core.approval.resolution_file import (
     verification_key,
     verify_resolution,
 )
-from bernstein.core.security.approval_decision import UNVERIFIED_SOURCE, quarantine_decision_file
+from bernstein.core.security.approval_decision import (
+    UNVERIFIED_SOURCE,
+    quarantine_decision_file,
+    read_regular_file,
+)
 from bernstein.core.security.sanitize import sanitize_log
 
 if TYPE_CHECKING:
@@ -275,12 +280,15 @@ class ApprovalQueue:
         for entry in sorted(self._base_dir.glob(f"*{_PENDING_SUFFIX}")):
             if entry.name.endswith(_RESOLVED_SUFFIX):
                 continue
+            # One bad file must not keep the queue from opening for every other
+            # request, whatever its content does to the parser.
             try:
-                data = json.loads(entry.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                logger.warning("Skipping unreadable approval %s: %s", entry.name, exc)
+                approval = PendingApproval.from_dict(json.loads(read_regular_file(entry, max_bytes=MAX_FILE_BYTES)))
+                if f"{approval.id}{_PENDING_SUFFIX}" != entry.name:
+                    raise ValueError("the file names another approval")
+            except Exception as exc:
+                logger.warning("Skipping unusable approval %s: %s", sanitize_log(entry.name), sanitize_log(str(exc)))
                 continue
-            approval = PendingApproval.from_dict(data)
             self._pending[approval.id] = approval
 
         resolved_files = sorted(self._base_dir.glob(f"*{_RESOLVED_SUFFIX}"))

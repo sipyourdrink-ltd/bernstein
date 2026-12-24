@@ -426,6 +426,37 @@ def test_acp_queue_still_ignores_a_complete_decision_on_disk(tmp_path: Path) -> 
 
 
 # ---------------------------------------------------------------------------
+# An unusable request file does not affect other requests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"null",
+        b"[]",
+        b"{}",
+        b"\xff\xfe\x00",
+        b"[" * 200_000,
+        b'{"id": "ap-bad", "ttl_seconds": "soon"}',
+        b'{"id": "ap-bad", "tool_args": 1}',
+        b'{"id": "../elsewhere"}',
+    ],
+    ids=["empty", "null", "list", "no-id", "not-utf8", "too-deep", "bad-ttl", "bad-args", "other-id"],
+)
+def test_unusable_request_file_is_skipped(tmp_path: Path, content: bytes) -> None:
+    queue = _open(tmp_path)
+    pending = _push(queue)
+    (queue.base_dir / "ap-bad.json").write_bytes(content)
+
+    reopened = _open(tmp_path)
+
+    assert [a.id for a in reopened.list_pending()] == [pending.id]
+    assert reopened.resolve(pending.id, ApprovalDecision.ALLOW, principal=_ALICE).decision is ApprovalDecision.ALLOW
+
+
+# ---------------------------------------------------------------------------
 # Always-allow
 # ---------------------------------------------------------------------------
 

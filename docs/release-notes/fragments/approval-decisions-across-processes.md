@@ -8,3 +8,7 @@ Resolution files are signed with a key derived from the audit key. A file that
 is unsigned, altered or made for another request is refused, and the refusal is
 not recorded as a person's decision. Files written by earlier versions are
 unsigned, so they load as rejections.
+
+A tool call that needs approval is refused when the approval queue is
+unavailable. An unusable request file is skipped and does not affect other
+requests.

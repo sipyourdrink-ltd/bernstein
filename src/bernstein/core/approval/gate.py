@@ -65,6 +65,9 @@ POLICY_PRINCIPAL = internal_principal("approval-gate/policy")
 #: a call with nobody present -- so it names itself explicitly.
 CLASSIFIER_PRINCIPAL = internal_principal("approval-gate/classifier")
 
+#: Principal of the rejection returned when the approval queue itself fails.
+QUEUE_UNAVAILABLE_PRINCIPAL = internal_principal("approval-gate/queue-unavailable")
+
 logger = logging.getLogger(__name__)
 
 #: Where the signed lineage log lives relative to the workspace root. The
@@ -423,7 +426,8 @@ async def await_tool_call(
     Returns ``None`` when the gate is disabled or when the allow-list
     already permits the invocation. When the caller should block the
     tool call, the returned :class:`ResolvedApproval` carries the
-    operator's decision.
+    operator's decision. A call that needs an operator is rejected when the
+    queue cannot be opened or used, since nobody can have approved it.
 
     Raises:
         ApprovalTimeoutError: When the TTL expires without an operator
@@ -468,7 +472,6 @@ async def await_tool_call(
     if _always_allow_hit(tool_name, tool_args, allow_engine):
         return None
 
-    q = queue if queue is not None else get_default_queue(root / ".sdd" / "runtime" / "approvals")
     approval = PendingApproval(
         session_id=session_id,
         agent_role=agent_role,
@@ -476,15 +479,29 @@ async def await_tool_call(
         tool_args=tool_args.copy(),
         ttl_seconds=cfg.timeout_seconds,
     )
-    q.push(approval)
-    logger.info(
-        "Approval gate: tool=%s role=%s session=%s queued as %s",
-        tool_name,
-        agent_role,
-        session_id,
-        approval.id,
-    )
-    resolution = await q.wait_for(approval.id, timeout_seconds=cfg.timeout_seconds)
+    try:
+        q = queue if queue is not None else get_default_queue(root / ".sdd" / "runtime" / "approvals")
+        q.push(approval)
+        logger.info(
+            "Approval gate: tool=%s role=%s session=%s queued as %s",
+            tool_name,
+            agent_role,
+            session_id,
+            approval.id,
+        )
+        resolution = await q.wait_for(approval.id, timeout_seconds=cfg.timeout_seconds)
+    except ApprovalTimeoutError:
+        raise
+    except Exception as exc:
+        # The hook lets a call through when the gate raises, so a queue
+        # failure has to come back as a decision.
+        logger.warning("Approval queue unavailable for %s: %s", approval.id, exc)
+        return ResolvedApproval(
+            approval_id=approval.id,
+            decision=ApprovalDecision.REJECT,
+            principal=QUEUE_UNAVAILABLE_PRINCIPAL,
+            reason=f"The approval queue is unavailable ({type(exc).__name__}), so the call was not approved.",
+        )
     if resolution.decision is ApprovalDecision.ALWAYS:
         try:
             promote_to_always_allow(approval, workdir=root)
