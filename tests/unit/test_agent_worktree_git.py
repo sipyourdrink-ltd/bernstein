@@ -12,6 +12,7 @@ import pytest
 
 from bernstein.core.agents import agent_lifecycle, container
 from bernstein.core.git import salvage
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.git_basic import run_git, run_git_z
 from bernstein.core.orchestration import drain
 from bernstein.core.tasks import task_lifecycle
@@ -98,14 +99,27 @@ class Layout:
         (fake / "config.worktree").write_text(f"[core]\n\tfsmonitor = {program}\n")
         (self.worktree / ".git").write_text(f"gitdir: {fake}\n")
 
-    def nested_repository(self, name: str) -> None:
-        """Plant a repository whose own settings name a program."""
+    def nested_repository(self, name: str, *, recorded: bool = False) -> None:
+        """Plant a repository whose own settings name a program.
+
+        With *recorded*, the index names the nested ``HEAD``, so that only a look
+        inside can tell whether the repository changed.
+        """
         nested = self.worktree / name
         nested.mkdir(exist_ok=True)
         _git(nested, "init", "-q")
         (nested / "f").write_text("a\n")
         _git(nested, "add", "f")
         _git(nested, "commit", "-qm", "n")
+        if recorded:
+            _git(
+                self.worktree,
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                f"160000,{_git(nested, 'rev-parse', 'HEAD')},{name}",
+            )
+            _git(self.worktree, "-c", f"core.hooksPath={os.devnull}", "commit", "-qm", "recorded", "--")
         self._hostile_repository(nested / ".git")
         (nested / ".gitattributes").write_text("* filter=x diff=x\n")
         (nested / "f").write_text("b\n")
@@ -236,6 +250,95 @@ def test_a_container_that_was_not_created_leaves_host_git_as_it_was(tmp_path: Pa
     _commit(at)
 
     assert at.marker.exists()
+
+
+def _wrapped(at: Layout, *command: str) -> subprocess.CompletedProcess[str]:
+    args, extra = agent_git(command, at.worktree)
+    return subprocess.run(["git", *args], cwd=at.worktree, capture_output=True, text=True, check=False, **extra)
+
+
+# The commands that look into a submodule to tell whether it changed.
+WORKING_TREE_COMMANDS = [
+    ("commit", "-m", "nothing staged"),
+    ("status", "--porcelain"),
+    ("diff", "HEAD"),
+    ("add", "-A"),
+    ("checkout", "agent/s1"),
+    ("stash",),
+    ("diff-index", "HEAD"),
+    ("diff-files",),
+    ("describe", "--always", "--dirty"),
+]
+
+
+@pytest.mark.parametrize("modules", ["ignore-none", "absent"])
+@pytest.mark.parametrize("command", WORKING_TREE_COMMANDS, ids=lambda command: command[0])
+def test_no_command_runs_a_program_of_a_recorded_nested_repository(
+    tmp_path: Path, command: tuple[str, ...], modules: str
+) -> None:
+    at = Layout(tmp_path)
+    at.give_to_container()
+    at.nested_repository("vendor", recorded=True)
+    if modules == "absent":
+        (at.worktree / ".gitmodules").unlink()
+        _git(at.worktree, "-c", f"core.hooksPath={os.devnull}", "commit", "-qm", "no modules", "--", ".gitmodules")
+        at.marker.unlink(missing_ok=True)
+
+    _wrapped(at, *command)
+
+    assert not at.marker.exists()
+
+
+@pytest.mark.parametrize("command", [("commit", "-m", "c"), ("diff-files",)], ids=lambda command: command[0])
+def test_a_pointer_that_climbs_out_of_the_project_git_directory_is_refused(
+    tmp_path: Path, command: tuple[str, ...]
+) -> None:
+    at = Layout(tmp_path)
+    at.give_to_container()
+    at.nested_repository("vendor", recorded=True)
+    store = at.worktree / "store"
+    (at.worktree / "vendor" / ".git").rename(store)
+    (at.worktree / "vendor" / ".git").write_text(f"gitdir: {at.repo}/.git/../.sdd/worktrees/s1/store\n")
+
+    done = _wrapped(at, *command)
+
+    assert done.returncode != 0
+    assert not at.marker.exists()
+
+
+def test_a_submodule_that_the_host_set_up_keeps_working(tmp_path: Path) -> None:
+    at = Layout(tmp_path)
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    _git(upstream, "init", "-q")
+    (upstream / "u").write_text("u\n")
+    _git(upstream, "add", "u")
+    _git(upstream, "commit", "-qm", "u")
+    _git(at.worktree, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "dep")
+    _git(at.worktree, "commit", "-qm", "dep")
+    at.give_to_container()
+    (at.worktree / "dep" / "u").write_text("changed\n")
+
+    for command in (("status", "--porcelain"), ("diff-files",), ("describe", "--always", "--dirty")):
+        done = _wrapped(at, *command)
+        assert done.returncode == 0, done.stderr
+
+
+def test_partial_work_is_not_committed_when_it_could_not_be_staged(tmp_path: Path) -> None:
+    at = Layout(tmp_path)
+    at.give_to_container()
+    (at.worktree / "staged.txt").write_text("work\n")
+    _git(at.worktree, "add", "staged.txt")
+    # ``git add`` refuses a file that is not in the encoding its attribute names.
+    (at.worktree / ".gitattributes").write_text("bad.txt working-tree-encoding=UTF-16\n")
+    (at.worktree / "bad.txt").write_text("x")
+    before = _git(at.repo, "rev-parse", "agent/s1")
+    spawner = MagicMock()
+    spawner.get_worktree_path.return_value = at.worktree
+
+    agent_lifecycle._save_partial_work(spawner, MagicMock(id="s1", role="backend"))
+
+    assert _git(at.repo, "rev-parse", "agent/s1") == before
 
 
 def _mounts(args: list[str]) -> list[str]:
