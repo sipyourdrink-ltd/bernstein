@@ -139,3 +139,51 @@ jobs:
           subject-name: ghcr.io/${{ github.repository_owner }}/bernstein
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+
+  # The MCP registry listing names this image and the PyPI package, and the
+  # registry rejects it until both exist. publish.yml submits it after the
+  # PyPI upload when the image is already there; this job covers the other
+  # order. No environment here: the listing job has its own.
+  request-registry-listing:
+    needs: publish
+    name: Request the MCP registry listing
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Harden runner (audit mode)
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+
+      - name: Dispatch the listing when the PyPI package is live
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+          PYPI_WAIT_SECONDS: "300"
+        run: |
+          set -uo pipefail
+          case "$TAG" in
+            v[0-9]*) ;;
+            *)
+              echo "::notice::${TAG} is not a release tag; no MCP registry listing to request"
+              exit 0
+              ;;
+          esac
+          deadline=$(( $(date +%s) + PYPI_WAIT_SECONDS ))
+          while :; do
+            status=$(curl -s -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/bernstein/${TAG#v}/json" || true)
+            [ "$status" = "200" ] && break
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              if [ "$status" = "404" ]; then
+                echo "::notice::bernstein ${TAG#v} is not on PyPI yet; publish.yml submits the MCP registry listing after the upload"
+                exit 0
+              fi
+              echo "::error::could not read PyPI for bernstein ${TAG#v} (last status ${status}); re-run this job to request the MCP registry listing"
+              exit 1
+            fi
+            sleep 20
+          done
+          gh workflow run publish.yml --ref main -f tag="$TAG" -f registry_only=true
