@@ -80,6 +80,9 @@ class SandboxExecHandle:
             :attr:`future` for the canonical lifecycle signal.
         started_at: ``time.monotonic()`` snapshot when scheduling
             began. Used to surface duration metrics on completion.
+        sync_back_claim: Taken, and never released, by whichever of the
+            exec-done callback and the kill path retrieves the agent's
+            commits, so that only one of them does.
     """
 
     session_id: str
@@ -89,6 +92,7 @@ class SandboxExecHandle:
     loop: asyncio.AbstractEventLoop
     task: asyncio.Task[ExecResult] | None = None
     started_at: float = field(default_factory=time.monotonic)
+    sync_back_claim: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 def _run_session_loop(

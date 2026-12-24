@@ -22,7 +22,7 @@ from bernstein.core.models import AgentSession, IsolationMode, ModelConfig
 from bernstein.core.spawner import AgentSpawner
 
 from bernstein.adapters.base import CLIAdapter, SpawnResult
-from bernstein.core.agents import spawner_sandbox_session
+from bernstein.core.agents import spawner_core, spawner_sandbox_session
 from bernstein.core.agents.agent_signals import AgentSignalManager, agent_signal_file
 from bernstein.core.sandbox import WorkspaceManifest
 from bernstein.core.sandbox.backend import ExecResult, SandboxSession
@@ -916,3 +916,114 @@ def test_signal_relay_refuses_a_directory_outside_the_signal_root(
             assert not (sandbox / ".sdd" / "runtime" / "signals").exists()
         finally:
             spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+
+
+# ---------------------------------------------------------------------------
+# A kill keeps what the agent had already committed
+# ---------------------------------------------------------------------------
+
+
+class _RunningAgentSession(_GitBundleSession):
+    """The agent command runs until cancelled; git commands run for real."""
+
+    def __init__(self, *, clone_root: Path, bundle_dir: Path) -> None:
+        super().__init__(clone_root=clone_root, bundle_dir=bundle_dir)
+        self.bundle_calls = 0
+        self.hang: threading.Event | None = None
+
+    async def exec(
+        self,
+        cmd: list[str],
+        *,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        stdin: bytes | None = None,
+    ) -> ExecResult:
+        if cmd[0] != "git":
+            await asyncio.Event().wait()
+        self.bundle_calls += 1
+        if self.hang is not None:
+            self.hang.wait(10.0)
+        return await super().exec(cmd, cwd=cwd, env=env, timeout=timeout, stdin=stdin)
+
+
+def _spawn_in_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_id: str
+) -> tuple[AgentSpawner, AgentSession, _FakeBackend, _RunningAgentSession, Path]:
+    """Start an agent in a clone of a host repository."""
+    host, clone, bundles = tmp_path / "host", tmp_path / "clone", tmp_path / "bundles"
+    host.mkdir()
+    bundles.mkdir()
+    _git(["init", "-q", "-b", "main"], host)
+    _git(["commit", "-q", "--allow-empty", "-m", "init"], host)
+    _git(["clone", "-q", str(host), str(clone)], tmp_path)
+    session_obj = _RunningAgentSession(clone_root=clone, bundle_dir=bundles)
+    backend = _FakeBackend(clone)
+
+    async def _create(manifest: object, options: dict[str, object] | None = None) -> _FakeSession:
+        del manifest, options
+        return session_obj
+
+    monkeypatch.setattr(backend, "create", _create)
+    spawner, adapter = _build_spawner_with_backend(host, backend=backend)
+    return spawner, _spawn_one(spawner, adapter, session_id), backend, session_obj, host
+
+
+def _synced_subjects(host: Path, session_id: str) -> str:
+    return subprocess.run(
+        ["git", "log", "--format=%s", f"--remotes=sandbox/{session_id}"],
+        cwd=host,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+def test_kill_retrieves_commits_before_destroying_the_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A commit made after SHUTDOWN survives an agent that did not exit in time."""
+    spawner, agent_session, backend, session_obj, host = _spawn_in_clone(tmp_path, monkeypatch, "S-70")
+    handle = spawner._sandbox_exec_handles["S-70"]  # pyright: ignore[reportPrivateUsage]
+    _git(["commit", "-q", "--allow-empty", "-m", "[WIP] saved work"], tmp_path / "clone")
+
+    spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+
+    assert _synced_subjects(host, "S-70").splitlines()[0] == "[WIP] saved work"
+    _wait_until(handle.future.done)
+    assert handle.future.cancelled()
+    assert session_obj.bundle_calls == 1
+    assert backend.destroyed == [session_obj.session_id]
+    assert agent_session.status == "dead"
+
+
+def test_kill_does_not_wait_for_a_sandbox_that_hangs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The kill goes ahead at the limit even if the backend ignores its timeout."""
+    monkeypatch.setattr(spawner_core, "_KILL_SYNC_BACK_LIMIT_S", 1, raising=False)
+    spawner, agent_session, backend, session_obj, _ = _spawn_in_clone(tmp_path, monkeypatch, "S-71")
+    session_obj.hang = threading.Event()
+    try:
+        with caplog.at_level(logging.WARNING):
+            started = time.monotonic()
+            spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+            elapsed = time.monotonic() - started
+        assert elapsed < 5.0
+        assert "did not finish within 1 s" in caplog.text
+        assert backend.destroyed == [session_obj.session_id]
+        assert agent_session.status == "dead"
+    finally:
+        session_obj.hang.set()
+
+
+def test_kill_without_new_commits_leaves_no_refs_and_no_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The usual kill has nothing to save and says nothing about it."""
+    spawner, agent_session, backend, session_obj, host = _spawn_in_clone(tmp_path, monkeypatch, "S-72")
+    with caplog.at_level(logging.WARNING):
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+    assert session_obj.bundle_calls == 1
+    assert _synced_subjects(host, "S-72") == ""
+    assert "sync-back" not in caplog.text
+    assert backend.destroyed == [session_obj.session_id]

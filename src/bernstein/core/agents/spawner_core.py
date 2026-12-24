@@ -211,6 +211,8 @@ _read_cached = _project_context.read_cached
 # instances in one process share the same critical section.
 _SANDBOX_AUDIT_LOCK = threading.Lock()
 _POST_EXIT_TIMEOUT_S = 1.0
+# How long a kill may wait for a sandboxed agent's commits.
+_KILL_SYNC_BACK_LIMIT_S = 3
 _STOP_FINISH_REASONS = ("kill_requested", "kill_requested_after_abort")
 
 
@@ -2103,8 +2105,8 @@ class AgentSpawner:
         self._sandbox_options: dict[str, Any] = dict(sandbox_options or {})
         self._sandbox_server_port = sandbox_server_port
         # session_id -> per-spawn SandboxSession owned (and destroyed)
-        # by this spawner.  Popped exactly once by _destroy_sandbox_session
-        # so the exec-done callback and kill() cannot double-destroy.
+        # by this spawner.  Popped exactly once, by whoever destroys it,
+        # so the exec-done callback and kill() cannot both do so.
         self._sandbox_owned_sessions: dict[str, SandboxSession] = {}
         # One reachability probe per spawner instance is enough - the
         # answer is a property of the Docker daemon, not of the session.
@@ -7587,9 +7589,10 @@ class AgentSpawner:
                 },
             )
             # Retrieve committed work from the sandbox-local clone
-            # before the session goes away. Skipped for cancelled or
-            # crashed execs where the container state is undefined.
-            if code not in ("cancelled", "error"):
+            # before the session goes away. Skipped for crashed execs,
+            # where the container state is undefined, and for cancelled
+            # ones, where the kill path does it.
+            if code not in ("cancelled", "error") and _h.sync_back_claim.acquire(blocking=False):
                 self._sync_back_sandbox_work(sbx_session, session_id)
             if _owned:
                 self._destroy_sandbox_session(session_id)
@@ -7707,7 +7710,7 @@ class AgentSpawner:
         self._check_task_server_reachability(sbx_session)
         return sbx_session
 
-    def _destroy_sandbox_session(self, session_id: str) -> None:
+    def _destroy_sandbox_session(self, session_id: str, sbx_session: SandboxSession | None = None) -> None:
         """Destroy the per-spawn sandbox session owned by *session_id*.
 
         Idempotent and race-safe: the owned-session map is popped
@@ -7716,8 +7719,11 @@ class AgentSpawner:
 
         Args:
             session_id: Agent session whose sandbox session should go.
+            sbx_session: The session itself, for a caller that already
+                took it out of the owned-session map.
         """
-        sbx_session = self._sandbox_owned_sessions.pop(session_id, None)
+        if sbx_session is None:
+            sbx_session = self._sandbox_owned_sessions.pop(session_id, None)
         if sbx_session is None:
             return
         try:
@@ -7742,7 +7748,42 @@ class AgentSpawner:
             details={"session_id": sbx_session.session_id, "agent_session_id": session_id},
         )
 
-    def _sync_back_sandbox_work(self, sbx_session: SandboxSession, session_id: str) -> None:
+    def _sync_back_killed_sandbox(self, sbx_session: SandboxSession, session_id: str) -> None:
+        """Retrieve a killed agent's new commits, waiting only a short time.
+
+        Cancelling the exec leaves the sandbox itself running, so its clone
+        is readable until the session is destroyed. The work runs on its own
+        thread because a backend call may ignore its timeout; the kill goes
+        ahead when the limit is reached.
+
+        Args:
+            sbx_session: The session about to be destroyed.
+            session_id: Agent session identifier.
+        """
+        worker = threading.Thread(
+            target=self._sync_back_sandbox_work,
+            args=(sbx_session, session_id),
+            kwargs={"timeout_s": _KILL_SYNC_BACK_LIMIT_S, "new_commits_only": True},
+            name=f"sandbox-sync-back-{session_id}",
+            daemon=True,
+        )
+        worker.start()
+        worker.join(_KILL_SYNC_BACK_LIMIT_S)
+        if worker.is_alive():
+            logger.warning(
+                "Sandbox sync-back for %s did not finish within %d s; destroying the sandbox anyway",
+                session_id,
+                _KILL_SYNC_BACK_LIMIT_S,
+            )
+
+    def _sync_back_sandbox_work(
+        self,
+        sbx_session: SandboxSession,
+        session_id: str,
+        *,
+        timeout_s: int = 120,
+        new_commits_only: bool = False,
+    ) -> None:
         """Best-effort sync of sandbox-local commits back to the host.
 
         Agent commits land in the sandbox's own clone (e.g.
@@ -7758,14 +7799,21 @@ class AgentSpawner:
             sbx_session: The session holding the agent's clone.
             session_id: Agent session identifier; used as the bundle
                 basename and the remote-ref namespace.
+            timeout_s: Limit for each of the bundle and fetch commands.
+            new_commits_only: Leave out history the clone got from the
+                host, which keeps the bundle small in a large repository.
         """
         import subprocess as _subprocess
 
         bundle_in_sandbox = f"/tmp/{session_id}.bundle"
+        revisions = ["--branches", "--not", "--remotes"] if new_commits_only else ["--all"]
         try:
             bundle_result = asyncio.run(
-                sbx_session.exec(["git", "bundle", "create", bundle_in_sandbox, "--all"], timeout=120)
+                sbx_session.exec(["git", "bundle", "create", bundle_in_sandbox, *revisions], timeout=timeout_s)
             )
+            if new_commits_only and b"empty bundle" in bundle_result.stderr:
+                logger.debug("Sandbox sync-back for %s: no new commits", session_id)
+                return
             if bundle_result.exit_code != 0:
                 logger.warning(
                     "Sandbox sync-back for %s: git bundle create failed (exit %d): %s",
@@ -7786,7 +7834,7 @@ class AgentSpawner:
                 cwd=self._workdir,
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=timeout_s,
                 check=False,
             )
             if fetch.returncode != 0:
@@ -8385,12 +8433,20 @@ class AgentSpawner:
         # future on its owning loop instead.
         sbx_handle = self._sandbox_exec_handles.get(session.id)
         if sbx_handle is not None:
+            # Taken before the cancel, whose exec-done callback would
+            # otherwise destroy the session while its commits are read.
+            owned_session = self._sandbox_owned_sessions.pop(session.id, None)
             cancel_session_exec(sbx_handle)
             self._sandbox_exec_handles.pop(session.id, None)
             # Issue #2162: per-spawn sessions are destroyed on kill so a
-            # cancelled agent never leaves its container behind. No-op
-            # when the exec-done callback already destroyed it.
-            self._destroy_sandbox_session(session.id)
+            # cancelled agent never leaves its container behind. Nothing
+            # to do when the exec-done callback already destroyed it.
+            if owned_session is not None:
+                try:
+                    if sbx_handle.sync_back_claim.acquire(blocking=False):
+                        self._sync_back_killed_sandbox(owned_session, session.id)
+                finally:
+                    self._destroy_sandbox_session(session.id, owned_session)
             return self._transition_to_dead(
                 session,
                 "kill requested",
