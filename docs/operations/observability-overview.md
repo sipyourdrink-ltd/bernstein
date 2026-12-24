@@ -364,7 +364,7 @@ On trigger:
    is preserved for review (`:75-...`).
 
 The orchestrator picks up `.kill` files via `check_kill_signals()` in
-the `agent_lifecycle` module on the next tick.
+the `agent_recycling` module on the next tick.
 
 **Service-level cascading-failure circuit breaker**
 (`core/observability/cascading_failure_circuit_breaker.py`):

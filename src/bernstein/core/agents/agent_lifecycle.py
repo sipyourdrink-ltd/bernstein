@@ -3735,33 +3735,6 @@ def reap_dead_agents(
 # ---------------------------------------------------------------------------
 
 
-def check_kill_signals(orch: Any, result: Any) -> None:
-    """Process ``.kill`` signal files from the runtime directory.
-
-    For each ``<session_id>.kill`` file found, terminates the matching
-    agent (if alive) and removes the signal file.
-
-    Args:
-        orch: Orchestrator instance.
-        result: Current tick result to record reaped agents.
-    """
-    runtime_dir = orch._workdir / ".sdd" / "runtime"
-    if not runtime_dir.is_dir():
-        return
-    for kill_file in runtime_dir.glob("*.kill"):
-        session_id = kill_file.stem
-        # Remove the signal file first (idempotent)
-        with contextlib.suppress(OSError):
-            kill_file.unlink()
-        session = orch._agents.get(session_id)
-        if session is None or session.status == "dead":
-            continue
-        logger.info("Kill signal received for %s, terminating", session_id)
-        orch._spawner.kill(session)
-        _propagate_abort_to_children(orch, session_id)
-        result.reaped.append(session_id)
-
-
 def send_shutdown_signals(orch: Any, reason: str, stagger_delay_s: float = 0.0) -> None:
     """Write SHUTDOWN signal files to all currently active agents.
 
@@ -3853,5 +3826,6 @@ from bernstein.core.agents.agent_recycling import (  # noqa: E402, F401 - re-exp
     _detect_idle_reason,
     _reap_completed_agent,
     _recycle_or_kill,
+    check_kill_signals,
     recycle_idle_agents,
 )
