@@ -184,6 +184,7 @@ from bernstein.core.task_lifecycle import (
     note_queued_retries,
     prepare_speculative_warm_pool,
     process_completed_tasks,
+    release_held_tasks,
     retry_or_fail_task,
     should_auto_decompose,
 )
@@ -4793,10 +4794,11 @@ class Orchestrator:
 
         transition_agent(session, "dead", actor="orchestrator", reason="max_cost_per_agent exceeded")
         self._release_file_ownership(session.id)
+        held = release_held_tasks(self, session)
         self._release_task_to_session(session.task_ids)
         self._record_provider_health(session, success=False)
 
-        for task_id in list(session.task_ids):
+        for task_id in [] if held else list(session.task_ids):
             with contextlib.suppress(Exception):
                 retry_or_fail_task(
                     task_id,

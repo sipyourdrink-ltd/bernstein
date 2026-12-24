@@ -224,13 +224,17 @@ def _reap_completed_agent(orch: Any, session: AgentSession, completion_file: Pat
         if isinstance(call_id, str) and call_id
         else None
     )
-    _save_partial_work(
-        orch._spawner,
-        session,
-        recorder=getattr(orch, "_recorder", None),
-        reason="completed",
-        report=partial(_post_progress, orch, session),
-    )
+    from bernstein.core.tasks.task_lifecycle import release_held_tasks
+
+    held = release_held_tasks(orch, session)
+    if not held:
+        _save_partial_work(
+            orch._spawner,
+            session,
+            recorder=getattr(orch, "_recorder", None),
+            reason="completed",
+            report=partial(_post_progress, orch, session),
+        )
     remove_marker = outcome is None
     with contextlib.suppress(Exception):
         if outcome is None:
@@ -269,8 +273,9 @@ def _reap_completed_agent(orch: Any, session: AgentSession, completion_file: Pat
         session.id,
         _preserved_dir if _preserved_dir is not None else "nothing to preserve",
     )
-    with contextlib.suppress(Exception):
-        orch._spawner.cleanup_worktree(session.id)
+    if not held:
+        with contextlib.suppress(Exception):
+            orch._spawner.cleanup_worktree(session.id)
     get_collector().end_agent(session.id)
 
 

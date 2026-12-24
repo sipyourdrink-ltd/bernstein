@@ -3,4 +3,8 @@
 An agent given more than one task was stopped, and its branch merged, as soon
 as the first one was reported done. The other tasks were then retried or failed,
 and unfinished commits for them could be merged unverified. A reported task now
-waits until the agent holds no other task, or has exited or timed out.
+waits until the agent holds no other task, or has exited or timed out. It then
+goes through the same checks and approval before anything is merged; files the
+agent had not committed are kept on a salvage ref. At the end of a run a waiting
+task is processed even if its agent is still working, so what that agent has
+committed by then is merged with it.
