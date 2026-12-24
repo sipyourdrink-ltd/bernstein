@@ -19,7 +19,7 @@ import string
 import textwrap
 import time
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest import mock
 
 import pytest
@@ -2054,6 +2054,25 @@ def test_the_compaction_gate_does_not_hash_each_of_many_blocks_in_one_another(
     decision = sensitive_gate.scan_for_sensitive_content(text, config=sensitive_gate.GateConfig(allow=allow))
     assert sum(hashed) < 60 * len(text)  # and more than 200 times the text when each block is hashed
     assert decision.action == "refused" or _LONG_START not in decision.text or allow
+
+
+@pytest.mark.parametrize("shape", list(_MANY_BLOCKS))
+def test_the_merge_gate_marks_each_character_of_many_blocks_once(shape: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    written: list[int] = []
+
+    class Counted(bytearray):
+        def __setitem__(self, key: Any, value: Any) -> None:
+            written.append(len(value))
+            super().__setitem__(key, value)
+
+    text = "\n".join(_MANY_BLOCKS[shape](500))
+    marked = bytearray(len(text))
+    for block in private_keys(text):
+        for start, end in block.spans:
+            marked[start:end] = b"\x01" * (end - start)
+    monkeypatch.setattr(pii_output_gate, "bytearray", Counted, raising=False)
+    assert pii_output_gate._private_key_mask(text) == marked
+    assert sum(written) <= len(text)  # and more than 200 times the text when each block is written whole
 
 
 def test_an_allowed_block_does_not_let_the_next_ones_in_it_pass() -> None:

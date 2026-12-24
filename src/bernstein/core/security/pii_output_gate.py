@@ -360,9 +360,13 @@ def _is_benign(m: re.Match[str], benign: bytearray, benign_key: bytearray) -> bo
 def _private_key_mask(text: str) -> bytearray:
     """Return a mask with ``1`` for every character of *text* that belongs to a PEM private key."""
     mask = bytearray(len(text))
-    for key in private_keys(text):
-        for start, end in key.spans:
+    done = 0
+    # Blocks can stand in one another. When each is written whole, that takes quadratic time.
+    for start, end in sorted(span for key in private_keys(text) for span in key.spans):
+        start = max(start, done)
+        if end > start:
             mask[start:end] = b"\x01" * (end - start)
+            done = end
     return mask
 
 
