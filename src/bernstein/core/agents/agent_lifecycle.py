@@ -378,7 +378,9 @@ def _save_partial_work(
                 timeout=10,
                 **git_env,
             )
-            if added.returncode == 0:
+            if added.returncode != 0:
+                logger.warning("git add failed in %s: %s", wt, added.stderr.decode(errors="replace").strip())
+            else:
                 git_args, git_env = agent_git(["commit", "-m", f"[WIP] {session.id} partial work"], wt)
                 result = subprocess.run(
                     ["git", *git_args],

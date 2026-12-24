@@ -4,9 +4,12 @@ A container gets a task worktree mounted writable, so everything in it is
 input. For such a worktree the host takes the git directory from the main
 repository and not from the ``.git`` file in the worktree, runs no hook and no
 filesystem monitor, and lets git work only with git directories that are inside
-the main repository's own. A git that a command starts in a nested repository
-stops before it reads a file there, whatever the command and whatever the
+the main repository's own. The git processes that such a command starts by
+itself in a nested repository stop there before they read a file, whatever the
 worktree's ``.gitmodules`` says. Some commands then fail instead.
+
+This relies on how the installed git behaves, so a container gets a worktree
+only after a check, once per process, that git does behave that way.
 
 Which worktrees those are is noted in their git directory, which no container
 gets. Every other directory is left exactly as it was.
@@ -22,7 +25,9 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shlex
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -48,6 +53,9 @@ _SETTINGS = (
 )
 _OPTIONS_WITH_VALUE = frozenset({"-c", "-C", "--git-dir", "--work-tree", "--namespace"})
 
+# Set once the installed git has passed ``_stays_out_of_nested_repositories``.
+_git_checked = False
+
 
 def _places(directory: Path) -> list[Path]:
     """Return *directory* as given and with its links resolved."""
@@ -56,13 +64,29 @@ def _places(directory: Path) -> list[Path]:
     return [given] if given == real else [given, real]
 
 
+def _pointed_git_directory(checkout: Path) -> Path | None:
+    """Return the git directory that the ``.git`` file of *checkout* names."""
+    try:
+        return checkout / (checkout / ".git").read_text("utf-8").removeprefix("gitdir:").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _is_main_git_directory(git_dir: Path) -> bool:
+    """Tell whether *git_dir* is a repository's own, not the one of a linked worktree."""
+    return (git_dir / "HEAD").is_file() and not os.path.lexists(git_dir / "commondir")
+
+
 def _git_directory_of_main(checkout: Path) -> Path | None:
     """Return the git directory that the worktrees of *checkout* are registered in, if it has one."""
     dot_git = checkout / ".git"
     if dot_git.is_dir():
         return dot_git
+    git_dir = _pointed_git_directory(checkout)
+    if git_dir is None or _is_main_git_directory(git_dir):
+        # A checkout that keeps its git directory elsewhere, a submodule for one.
+        return git_dir
     try:
-        git_dir = checkout / dot_git.read_text("utf-8").removeprefix("gitdir:").strip()
         return git_dir / (git_dir / "commondir").read_text("utf-8").strip()
     except (OSError, UnicodeDecodeError):
         return None
@@ -102,28 +126,122 @@ def contained_worktree(directory: Path | str) -> tuple[Path, Path] | None:
     return min(marked, key=lambda entry: len(entry[0].parts), default=None)
 
 
+def _write_mark(git_dir: Path) -> Path | None:
+    """Write the mark into *git_dir*, and return it if there was none before."""
+    mark = git_dir / CONTAINED_MARK_FILENAME
+    content = _MARK_CONTENT.encode()
+    try:
+        current = mark.read_bytes()
+    except FileNotFoundError:
+        current = None
+    if current == content:
+        return None
+    # Renamed into place: a host git command must not see half of it.
+    draft = mark.with_name(f"{mark.name}.{os.getpid()}")
+    draft.write_bytes(content)
+    draft.replace(mark)
+    return mark if current is None else None
+
+
+def _stays_out_of_nested_repositories(scratch: Path) -> bool:
+    """Try the protection on a throwaway repository made in *scratch*.
+
+    The nested repository there names a filter that only writes a file, so a
+    git that enters it leaves that file behind.
+    """
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_") or name == "GIT_EXEC_PATH"}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    for who in ("AUTHOR", "COMMITTER"):
+        env.update({f"GIT_{who}_NAME": "check", f"GIT_{who}_EMAIL": "check@example.invalid"})
+
+    def setup(cwd: Path, *args: str) -> str:
+        command = ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "commit.gpgSign=false", *args]
+        done = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, check=True, timeout=30)
+        return done.stdout.strip()
+
+    main = scratch / "main"
+    worktree = main / "worktree"
+    nested = worktree / "nested"
+    marker = scratch / "entered"
+
+    setup(scratch, "init", "-q", "--template=", str(main))
+    setup(main, "commit", "-q", "--allow-empty", "-m", "check")
+    setup(main, "worktree", "add", "-q", "--detach", str(worktree))
+    registered = main / ".git" / "worktrees" / "worktree"
+    _write_mark(registered)
+
+    def wrapped(*args: str) -> int:
+        prepared, extra = agent_git(args, worktree)
+        return subprocess.run(["git", *prepared], cwd=worktree, capture_output=True, timeout=30, **extra).returncode
+
+    if wrapped("status", "--porcelain") != 0:
+        return False
+
+    setup(scratch, "init", "-q", "--template=", str(nested))
+    (nested / "file").write_text("a\n")
+    setup(nested, "add", "file")
+    setup(nested, "commit", "-q", "-m", "check")
+    head = setup(nested, "rev-parse", "HEAD")
+    setup(worktree, "update-index", "--add", "--cacheinfo", f"160000,{head},nested")
+    setup(nested, "config", "filter.check.clean", f"echo ran > {shlex.quote(marker.as_posix())}; cat")
+    (nested / ".gitattributes").write_text("file filter=check\n")
+    # Same size, another time: git has to read the file again to compare it.
+    (nested / "file").write_text("b\n")
+    os.utime(nested / "file", (1, 1))
+
+    return wrapped("diff-files") != 0 and not marker.exists()
+
+
+def _check_git() -> None:
+    """Make sure, once per process, that the installed git honours the protection.
+
+    Raises:
+        OSError: When it does not, or when that could not be found out.
+    """
+    global _git_checked
+    if _git_checked:
+        return
+    version = "an unknown git version"
+    try:
+        version = subprocess.run(
+            ["git", "--version"], capture_output=True, text=True, check=True, timeout=30
+        ).stdout.strip()
+        with tempfile.TemporaryDirectory(prefix="bernstein-git-check-") as scratch:
+            passed = _stays_out_of_nested_repositories(Path(os.path.realpath(scratch)))
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = getattr(exc, "stderr", None) or exc
+        raise OSError(f"could not check that host git is safe to use with {version}: {detail}") from exc
+    if not passed:
+        raise OSError(
+            f"{version} does not keep host git out of nested repositories in a container worktree; "
+            "git 2.31 or later is needed"
+        )
+    _git_checked = True
+
+
 def mark_contained(workspace: Path) -> Path | None:
     """Note that a container gets *workspace*. Call this before the container starts.
 
     Returns:
-        The file written by this call, or ``None`` when there was nothing to
-        write: it was there already, or *workspace* is not a linked worktree.
+        The file created by this call, or ``None`` when there was none to
+        create: it was there already, or *workspace* is not a linked worktree.
 
     Raises:
-        OSError: When the note cannot be written.
+        OSError: When the note cannot be written, when *workspace* is a linked
+            worktree whose registration is not found, or when the installed
+            git does not pass the check.
     """
     root = Path(os.path.realpath(workspace))
     if not (root / ".git").is_file():
         return None
-    for worktree, git_dir in _registered_worktrees(root):
-        mark = git_dir / CONTAINED_MARK_FILENAME
-        if worktree == root and not mark.exists():
-            # Renamed into place: a host git command must not see half of it.
-            draft = mark.with_name(f"{mark.name}.{os.getpid()}")
-            draft.write_text(_MARK_CONTENT, "utf-8")
-            draft.replace(mark)
-            return mark
-    return None
+    git_dir = next((found for worktree, found in _registered_worktrees(root) if worktree == root), None)
+    if git_dir is None:
+        pointed = _pointed_git_directory(root)
+        if pointed is not None and _is_main_git_directory(pointed):
+            return None
+        raise OSError(f"{root} is not registered as a worktree of a repository above it")
+    _check_git()
+    return _write_mark(git_dir)
 
 
 def _inside_main_repository(git_dir: Path) -> tuple[str, str]:
@@ -178,7 +296,9 @@ def agent_git(
     root, git_dir = entry
 
     child = dict(os.environ if env is None else env)
-    for name in ("GIT_COMMON_DIR", "GIT_NAMESPACE") + (("GIT_INDEX_FILE",) if env is None else ()):
+    # ``GIT_CONFIG_PARAMETERS`` wins over the numbered settings below.
+    dropped = ("GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CONFIG_PARAMETERS")
+    for name in dropped + (("GIT_INDEX_FILE",) if env is None else ()):
         child.pop(name, None)
     child["GIT_DIR"] = str(git_dir)
     child["GIT_WORK_TREE"] = str(root)
