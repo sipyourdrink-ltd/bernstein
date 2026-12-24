@@ -98,3 +98,26 @@ def test_cache_usage_record_to_dict() -> None:
     d = rec.to_dict()
     assert d["agent_id"] == "a1"
     assert d["cache_read_tokens"] == 100
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        # Contains "gemini-3", whose discount is twenty times larger.
+        ("gemini-3-flash", 0.145),
+        # The table has a read price but a null write price for this model.
+        ("minimax-m3", 0.48),
+    ],
+)
+def test_savings_use_the_models_own_cache_prices(model: str, expected: float) -> None:
+    """Savings come from the most specific entry, and a null price costs nothing extra."""
+    tracker = CacheTokenTracker(run_id="test-run")
+    tracker.record(
+        agent_id="a1",
+        model=model,
+        cache_read_tokens=1_000_000,
+        cache_write_tokens=1_000_000,
+        standard_input_tokens=0,
+    )
+
+    assert tracker.report().estimated_savings_usd == pytest.approx(expected)
