@@ -598,6 +598,28 @@ def test_work_made_before_a_failed_reading_counts_once_committed(
     assert session.worktree_changed is True
 
 
+def test_work_made_during_the_salvage_copy_counts(
+    checkout: Path, worktree: Path, make_task: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The copy that precedes the ``[WIP]`` commit takes a while; the commit holds what was written meanwhile."""
+    _adapter_leftover(worktree)
+    task = make_task(id="T-1", status=TaskStatus.DONE)
+    session = _session("T-1")
+    orch = _orch(checkout, session, worktree, _TaskServer(task))
+    real = agent_lifecycle.save_before_commit
+
+    def slow(*args: Any) -> Any:
+        saved = real(*args)
+        (worktree / "late.py").write_text("work\n", encoding="utf-8")
+        return saved
+
+    monkeypatch.setattr(agent_lifecycle, "save_before_commit", slow)
+    agent_lifecycle._save_partial_work(orch._spawner, session, reason="dead_agent")
+
+    assert (checkout / "late.py").exists()
+    assert _process(orch, task).verified == ["T-1"]
+
+
 def test_a_reading_that_breaks_does_not_lose_the_merge(
     checkout: Path, worktree: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

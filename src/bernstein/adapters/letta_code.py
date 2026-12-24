@@ -181,7 +181,8 @@ class LettaCodeAdapter(CLIAdapter):
             except PermissionError as exc:
                 raise RuntimeError(f"Permission denied executing letta: {exc}") from exc
 
-        result = SpawnResult(pid=proc.pid, log_path=log_path, proc=proc)
+        # Memory export and metadata can finish independently of the call.
+        result = SpawnResult(pid=proc.pid, log_path=log_path, proc=proc, post_exit_bookkeeping_only=True)
         if timeout_seconds > 0:
             result.timeout_timer = self._start_timeout_watchdog(proc.pid, timeout_seconds, session_id)
 

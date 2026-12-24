@@ -102,6 +102,7 @@ class TestCleanupAllStaleWithLockDetection:
 
         def fake_cleanup(self: WorktreeManager, sid: str) -> None:
             cleanups.append(sid)
+            worktree_dir.rmdir()
 
         with patch.object(WorktreeManager, "_cleanup_locked", fake_cleanup):
             mgr = WorktreeManager(repo_root=tmp_path)

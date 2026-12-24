@@ -1,10 +1,13 @@
 name: Trunk Health SLO
 
-# Compute the last-24h main-red rate from completed full-suite CI runs and
-# toggle a marker issue labeled `trunk-unstable` accordingly. A
+# Compute the main-red rate over the newest completed full-suite CI runs (at
+# most 10, none older than 96h) and toggle a marker issue labeled
+# `trunk-unstable` accordingly: it opens when the newest two runs both failed
+# and closes when a newer run passes. A
 # companion gate step (the trunk andon gate in `pr-policy.yml`) keys off
-# that open issue to hold merges on every PR until the trunk recovers,
-# unless the PR carries the `hotfix-cleared` label. The flag is an issue
+# that open issue and fails the `PR policy` check on every PR without the
+# `hotfix-cleared` label. GitHub does not require that check for a merge,
+# so it is a signal rather than a lock. The flag is an issue
 # rather than an Actions variable because GITHUB_TOKEN can write issues
 # but not variables, so the mechanism needs no separately provisioned PAT.
 # This SLO intentionally samples completed full-suite `workflow_dispatch`
@@ -13,11 +16,9 @@ name: Trunk Health SLO
 # main, so the SLO can observe it later; 45 minutes is only the nominal cadence,
 # and GitHub's best-effort scheduler can make that delay longer.
 #
-# The toggle exists so a red trunk stops new merges from piling on top
-# of an already-broken main: while the red rate is over threshold the
-# gate holds PRs, and only the fix that clears the trunk is let through
-# (via the `hotfix-cleared` label). This keeps regressions from
-# compounding before main is green again.
+# The toggle exists so nobody merges onto an already-broken main without
+# noticing: while the marker is open the check fails on every PR except
+# the fix labelled `hotfix-cleared`.
 #
 # Threshold defaults to 5%. Override per-run via workflow_dispatch.
 
@@ -37,9 +38,9 @@ on:
         required: false
         default: "5"
       lookback_hours:
-        description: "Lookback window in hours (default 24)"
+        description: "Maximum age of a sampled run in hours (default 96). A shorter window with too few runs leaves an open marker open"
         required: false
-        default: "24"
+        default: "96"
 
 concurrency:
   group: trunk-health-slo
@@ -78,7 +79,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           THRESHOLD_PCT: ${{ github.event.inputs.threshold_pct || '5' }}
-          LOOKBACK_HOURS: ${{ github.event.inputs.lookback_hours || '24' }}
+          LOOKBACK_HOURS: ${{ github.event.inputs.lookback_hours || '96' }}
         run: |
           python scripts/trunk_health_slo.py \
             --repo "${REPO}" \
@@ -93,12 +94,17 @@ jobs:
           RED_PCT: ${{ steps.compute.outputs.red_pct }}
           RED: ${{ steps.compute.outputs.red }}
           TOTAL: ${{ steps.compute.outputs.total }}
+          RED_STREAK: ${{ steps.compute.outputs.red_streak }}
+          MIN_SAMPLE: ${{ steps.compute.outputs.min_sample }}
+          HEALTHY: ${{ steps.compute.outputs.healthy }}
           INSUFFICIENT: ${{ steps.compute.outputs.insufficient_sample }}
+          RERUN_PENDING: ${{ steps.compute.outputs.rerun_pending }}
+          KEEP_MARKER: ${{ steps.compute.outputs.keep_marker }}
         run: |
           set -euo pipefail
 
           if [ "${INSUFFICIENT}" = "true" ]; then
-            echo "::warning::Insufficient sample size (${TOTAL} runs, need 10). Will not open a new marker, but will close any existing one to avoid latching the repo."
+            echo "::warning::Insufficient sample size (${TOTAL} runs, need ${MIN_SAMPLE}). No new marker is opened on a sample this thin."
           fi
 
           gh label create trunk-unstable \
@@ -115,21 +121,23 @@ jobs:
               gh api -X POST "repos/${REPO}/issues" \
                 -f title="Trunk unstable: ${RED_PCT}% of main CI runs red over the SLO window" \
                 -f body="$(printf '%s\n' \
-                  "The scheduled trunk-health check measured ${RED}/${TOTAL} failed CI runs on main (${RED_PCT}%), over the configured threshold." \
+                  "The scheduled trunk-health check measured ${RED}/${TOTAL} failed full CI runs on main (${RED_PCT}%), over the configured threshold, and the newest ${RED_STREAK} failed in a row." \
                   "" \
-                  "While this issue is open, the andon gate in pr-policy holds merges on every PR except those labeled \`hotfix-cleared\`, so regressions stop compounding on an already-red main." \
+                  "While this issue is open, the \`PR policy\` check fails on every pull request not labeled \`hotfix-cleared\`. GitHub does not require that check for a merge, so check main before merging." \
                   "" \
-                  "This issue closes automatically on the next scheduled check once the red-rate is back under threshold; run the Trunk Health SLO workflow manually for an immediate re-check after landing the fix.")" \
+                  "This issue closes automatically on the next scheduled check once a newer full CI run on main passes, or a re-run of the newest one does; run the Trunk Health SLO workflow manually for an immediate re-check after that.")" \
                 -f "labels[]=trunk-unstable" >/dev/null
               echo "Opened the trunk-unstable marker issue."
             else
               echo "Marker issue already open (#${OPEN_MARKERS}); leaving it in place."
             fi
+          elif [ -n "${OPEN_MARKERS}" ] && [ "${KEEP_MARKER}" = "true" ]; then
+            echo "Leaving marker issue #${OPEN_MARKERS} open: a re-run is still in progress, or the window is shorter than the default and holds too few runs."
           elif [ -n "${OPEN_MARKERS}" ]; then
             if [ "${INSUFFICIENT}" = "true" ]; then
-              CLOSE_MSG="Insufficient sample size (${TOTAL} runs in window, need 10). Marker released for lack of evidence; merges resume."
+              CLOSE_MSG="Insufficient sample size (${TOTAL} runs in window, need ${MIN_SAMPLE}). Marker released for lack of evidence; the PR policy check passes this gate again on its next run."
             else
-              CLOSE_MSG="Red-rate is back under threshold (${RED_PCT}% over the last window). Closing; merges resume."
+              CLOSE_MSG="The marker condition is no longer met: ${RED}/${TOTAL} sampled full CI runs failed (${RED_PCT}%), ${RED_STREAK} in a row at the newest end. Closing; the PR policy check passes this gate again on its next run."
             fi
             for issue_number in ${OPEN_MARKERS}; do
               gh api -X POST "repos/${REPO}/issues/${issue_number}/comments" \
@@ -137,21 +145,35 @@ jobs:
               gh api -X PATCH "repos/${REPO}/issues/${issue_number}" -f state=closed >/dev/null
             done
             echo "Closed marker issue(s): ${OPEN_MARKERS}"
-          else
+          elif [ "${INSUFFICIENT}" = "true" ]; then
+            echo "Trunk health undecided: ${TOTAL} full CI runs in the window, need ${MIN_SAMPLE}; no marker open."
+          elif [ "${RERUN_PENDING}" = "true" ]; then
+            echo "Trunk health undecided: a re-run of a full CI run is still in progress; no marker open."
+          elif [ "${HEALTHY}" = "true" ]; then
             echo "Trunk healthy; no marker open."
+          else
+            echo "::warning::Trunk not healthy, not marked unstable: ${RED}/${TOTAL} sampled full CI runs failed (${RED_PCT}%), ${RED_STREAK} in a row at the newest end; no marker open."
           fi
 
           # Record a short status note for operator visibility.
+          MARKER=closed
+          if [ "${UNSTABLE}" = "true" ] && [ "${INSUFFICIENT}" != "true" ]; then
+            MARKER=open
+          elif [ -n "${OPEN_MARKERS}" ] && [ "${KEEP_MARKER}" = "true" ]; then
+            MARKER=open
+          fi
           {
             echo "## Trunk health SLO"
             echo ""
             echo "| metric | value |"
             echo "|---|---|"
-            echo "| full-suite CI runs on main (window) | ${TOTAL} |"
+            echo "| full-suite CI runs on main (sample) | ${TOTAL} |"
             echo "| failed runs | ${RED} |"
             echo "| red-rate | ${RED_PCT}% |"
+            echo "| newest runs failed in a row | ${RED_STREAK} |"
+            echo "| trunk healthy | $({ [ "${INSUFFICIENT}" = "true" ] || [ "${RERUN_PENDING}" = "true" ]; } && echo undecided || echo "${HEALTHY}") |"
             echo "| insufficient sample | ${INSUFFICIENT} |"
-            echo "| trunk-unstable marker | $([ "${UNSTABLE}" = "true" ] && [ "${INSUFFICIENT}" != "true" ] && echo open || echo closed) |"
+            echo "| trunk-unstable marker | ${MARKER} |"
           } >> "${GITHUB_STEP_SUMMARY}"
 
           # Say plainly what a thin window did and did not decide, so the
@@ -159,6 +181,6 @@ jobs:
           if [ "${INSUFFICIENT}" = "true" ]; then
             {
               echo ""
-              echo "Only ${TOTAL} CI runs in the window (need 10), so the red-rate above is not a verdict. No marker is opened on a sample this thin, and any marker already open is released for lack of evidence rather than held: a quiet trunk must not be able to latch merges shut."
+              echo "Only ${TOTAL} CI runs in the window (need ${MIN_SAMPLE}), so the red-rate above is not a verdict. No marker is opened on a sample this thin. A marker already open is closed for lack of evidence, unless a re-run is in progress or the window is shorter than the default, so a quiet trunk cannot keep the PR policy check failing."
             } >> "${GITHUB_STEP_SUMMARY}"
           fi

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import threading
 from pathlib import Path
 from unittest.mock import patch
@@ -30,6 +31,13 @@ def _ok(stdout: str = "", stderr: str = "") -> GitResult:
 
 def _fail(stderr: str = "error") -> GitResult:
     return GitResult(returncode=1, stdout="", stderr=stderr)
+
+
+@pytest.fixture
+def _clean_workdir(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``tmp_path`` is no repository there; TestDirtyTargetFiles covers the check in a real one."""
+    monkeypatch.setattr("bernstein.core.git.incremental_merge._dirty_target_files", lambda _workdir, _files: [])
+    monkeypatch.setattr("bernstein.core.git.incremental_merge.run_git_z", lambda *_args, **_kwargs: ([], ""))
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +118,7 @@ class TestFilesCommittedInBranch:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("_clean_workdir")
 class TestIncrementalMergeFiles:
     """Covers the happy path and error branches of incremental_merge_files."""
 
@@ -161,10 +170,11 @@ class TestIncrementalMergeFiles:
 
         call_results = [
             _ok("src/foo.py\nsrc/bar.py\n"),  # ls-tree
-            _ok(""),  # status --porcelain: clean workdir
             _ok(""),  # git checkout
             _ok(""),  # git add
+            _ok(""),  # git read-tree, into the index of the commit
             _ok("1 file changed"),  # git commit
+            _ok(""),  # git reset: our entries as committed
             _ok(commit_sha),  # rev-parse HEAD
         ]
 
@@ -185,15 +195,16 @@ class TestIncrementalMergeFiles:
         assert commit_sha in loaded.merge_commits
 
     def test_nothing_to_commit_is_success(self, tmp_path: Path) -> None:
-        """If git commit says 'nothing to commit' the result is still success."""
+        """When the files are the same as in HEAD, the failed commit is still a success."""
         runtime_dir = tmp_path / "runtime"
 
         call_results = [
             _ok("src/foo.py\n"),  # ls-tree
-            _ok(""),  # status --porcelain: clean workdir
             _ok(""),  # git checkout
             _ok(""),  # git add
+            _ok(""),  # git read-tree, into the index of the commit
             _fail("nothing to commit, working tree clean"),  # git commit
+            _ok(""),  # git diff --cached: same as HEAD
         ]
 
         with patch(
@@ -212,7 +223,6 @@ class TestIncrementalMergeFiles:
 
         call_results = [
             _ok("src/foo.py\n"),  # ls-tree
-            _ok(""),  # status --porcelain: clean workdir
             _fail("checkout conflict"),  # git checkout fails
         ]
 
@@ -234,10 +244,11 @@ class TestIncrementalMergeFiles:
         commit_sha = "a" * 40
         call_seq = [
             _ok("src/foo.py\n"),  # ls-tree
-            _ok(""),  # status --porcelain: clean workdir
             _ok(""),  # checkout
             _ok(""),  # add
+            _ok(""),  # git read-tree, into the index of the commit
             _ok(""),  # commit
+            _ok(""),  # reset
             _ok(commit_sha),  # rev-parse
         ]
 
@@ -245,8 +256,9 @@ class TestIncrementalMergeFiles:
             "bernstein.core.incremental_merge.run_git",
             side_effect=call_seq,
         ):
-            incremental_merge_files(tmp_path, runtime_dir, "sess", ["src/foo.py"], merge_lock=lock)
+            result = incremental_merge_files(tmp_path, runtime_dir, "sess", ["src/foo.py"], merge_lock=lock)
 
+        assert result.commit_sha == commit_sha
         # Lock must not be held after the call
         assert not lock.locked()
 
@@ -267,10 +279,11 @@ class TestIncrementalMergeFiles:
         # ls-tree reports only src/new.py as committed (src/notyet.py is missing)
         call_results = [
             _ok("src/new.py\n"),  # ls-tree for candidates
-            _ok(""),  # status --porcelain: clean workdir
             _ok(""),  # checkout
             _ok(""),  # add
+            _ok(""),  # git read-tree, into the index of the commit
             _ok("1 file"),  # commit
+            _ok(""),  # reset
             _ok(commit_sha),  # rev-parse
         ]
 
@@ -320,67 +333,74 @@ class TestStateSerialisation:
 
 
 class TestDirtyTargetFiles:
-    """audit-090: must flag operator-modified files before `git checkout` overwrite."""
+    """audit-090: must flag files that only the main workdir has before `git checkout` overwrites them."""
+
+    @pytest.fixture
+    def repo(self, tmp_path: Path) -> Path:
+        self._git(tmp_path, "init", "-b", "main")
+        for name in ("api.py", "util.py", "from -> to.txt"):
+            (tmp_path / name).write_text("committed\n", encoding="utf-8")
+        (tmp_path / ".gitignore").write_text("*.log\n", encoding="utf-8")
+        self._git(tmp_path, "add", "-A")
+        self._git(
+            tmp_path, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--no-gpg-sign", "-m", "seed"
+        )
+        return tmp_path
+
+    @staticmethod
+    def _git(repo: Path, *args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
 
     def test_empty_files_returns_empty(self, tmp_path: Path) -> None:
-        result = _dirty_target_files(tmp_path, [])
-        assert result == []
+        assert _dirty_target_files(tmp_path, []) == []
 
-    def test_clean_workdir_returns_empty(self, tmp_path: Path) -> None:
-        with patch(
-            "bernstein.core.incremental_merge.run_git",
-            return_value=_ok(""),
-        ):
-            result = _dirty_target_files(tmp_path, ["src/api.py", "src/util.py"])
-        assert result == []
+    def test_clean_workdir_returns_empty(self, repo: Path) -> None:
+        assert _dirty_target_files(repo, ["api.py", "util.py", "new.py", "new/deep.py"]) == []
 
-    def test_unstaged_modification_is_dirty(self, tmp_path: Path) -> None:
-        # Porcelain " M path" → unstaged modification to tracked file.
-        with patch(
-            "bernstein.core.incremental_merge.run_git",
-            return_value=_ok(" M src/api.py\n"),
-        ):
-            result = _dirty_target_files(tmp_path, ["src/api.py", "src/util.py"])
-        assert result == ["src/api.py"]
+    @pytest.mark.parametrize("name", ["api.py", "./api.py", "from -> to.txt"])
+    def test_a_local_edit_is_dirty(self, repo: Path, name: str) -> None:
+        (repo / name).write_text("mine\n", encoding="utf-8")
+        assert _dirty_target_files(repo, ["util.py", name]) == [name]
 
-    def test_staged_modification_is_dirty(self, tmp_path: Path) -> None:
-        # "M  path" → staged modification.
-        with patch(
-            "bernstein.core.incremental_merge.run_git",
-            return_value=_ok("M  src/api.py\n"),
-        ):
-            result = _dirty_target_files(tmp_path, ["src/api.py"])
-        assert result == ["src/api.py"]
+    def test_staged_modification_is_dirty(self, repo: Path) -> None:
+        (repo / "api.py").write_text("mine\n", encoding="utf-8")
+        self._git(repo, "add", "api.py")
+        (repo / "api.py").write_text("committed\n", encoding="utf-8")
+        assert _dirty_target_files(repo, ["api.py"]) == ["api.py"]
 
-    def test_untracked_file_is_not_dirty(self, tmp_path: Path) -> None:
-        # "?? path" is untracked; it does not conflict with `git checkout -- path`
-        # because checkout writes tracked content and untracked files are
-        # undisturbed.
-        with patch(
-            "bernstein.core.incremental_merge.run_git",
-            return_value=_ok("?? src/new.py\n"),
-        ):
-            result = _dirty_target_files(tmp_path, ["src/new.py"])
-        assert result == []
+    @pytest.mark.parametrize("name", ["new.py", "ignored.log"])
+    def test_a_file_git_does_not_track_is_dirty(self, repo: Path, name: str) -> None:
+        # `git checkout <branch> -- <file>` overwrites it without a word.
+        (repo / name).write_text("mine\n", encoding="utf-8")
+        assert _dirty_target_files(repo, [name]) == [name]
+
+    @pytest.mark.parametrize("hide", [True, False])
+    def test_a_project_in_a_subdirectory(self, repo: Path, hide: bool) -> None:
+        project = repo / "project"
+        project.mkdir()
+        (project / "api.py").write_text("committed\n", encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--no-gpg-sign", "-m", "x")
+        (repo / "util.py").write_text("mine\n", encoding="utf-8")
+        assert _dirty_target_files(project, ["api.py"]) == []
+        (project / "api.py").write_text("mine\n", encoding="utf-8")
+        if hide:
+            self._git(project, "update-index", "--skip-worktree", "api.py")
+        assert _dirty_target_files(project, ["api.py"]) == ["api.py"]
+
+    def test_whatever_is_in_the_way_is_dirty(self, repo: Path) -> None:
+        (repo / "folder").write_text("a file\n", encoding="utf-8")
+        (repo / "name").mkdir()
+        (repo / "name" / "own.txt").write_text("mine\n", encoding="utf-8")
+        assert _dirty_target_files(repo, ["folder/new.py", "name"]) == ["folder/new.py", "name"]
 
     def test_status_failure_is_conservative(self, tmp_path: Path) -> None:
-        # If `git status` cannot be run we must NOT proceed with the clobbering
-        # checkout - treat every requested file as dirty.
-        with patch(
-            "bernstein.core.incremental_merge.run_git",
-            return_value=_fail("fatal: not a git repository"),
-        ):
-            result = _dirty_target_files(tmp_path, ["src/api.py"])
-        assert result == ["src/api.py"]
+        # Not a repository, so git cannot tell.
+        assert _dirty_target_files(tmp_path, ["src/api.py"]) == ["src/api.py"]
 
-    def test_only_non_target_changes_returns_empty(self, tmp_path: Path) -> None:
-        # status output contains an unrelated file; target list is clean.
-        with patch(
-            "bernstein.core.incremental_merge.run_git",
-            return_value=_ok(" M docs/readme.md\n"),
-        ):
-            result = _dirty_target_files(tmp_path, ["src/api.py"])
-        assert result == []
+    def test_only_non_target_changes_returns_empty(self, repo: Path) -> None:
+        (repo / "util.py").write_text("mine\n", encoding="utf-8")
+        assert _dirty_target_files(repo, ["api.py"]) == []
 
 
 # ---------------------------------------------------------------------------
@@ -393,9 +413,9 @@ class TestAuditNinetyConcurrentWrite:
 
     The historical bug: `git checkout agent/<sid> -- file.py` ran
     unconditionally, silently replacing any uncommitted operator changes to
-    `file.py` in the main repo working tree.  The fix makes the merge run
-    `git status --porcelain -- <files>` under the merge lock and refuse to
-    proceed if any target file is modified.
+    `file.py` in the main repo working tree.  The fix makes the merge look
+    for local changes under the merge lock and refuse to proceed if any
+    target file has them.
     """
 
     def test_dirty_target_aborts_without_checkout(self, tmp_path: Path) -> None:
@@ -411,15 +431,13 @@ class TestAuditNinetyConcurrentWrite:
         call_results = [
             # 1) ls-tree - src/api.py is committed in the agent branch
             _ok("src/api.py\n"),
-            # 2) status --porcelain - operator has an unstaged edit to src/api.py
-            _ok(" M src/api.py\n"),
             # Any further calls would be a bug: checkout/add/commit must NOT run.
         ]
 
-        with patch(
-            "bernstein.core.incremental_merge.run_git",
-            side_effect=call_results,
-        ) as mock_git:
+        with (
+            patch("bernstein.core.git.incremental_merge._dirty_target_files", return_value=["src/api.py"]),
+            patch("bernstein.core.incremental_merge.run_git", side_effect=call_results) as mock_git,
+        ):
             result = incremental_merge_files(tmp_path, runtime_dir, "sess-race", ["src/api.py"])
 
         assert not result.success
@@ -428,19 +446,16 @@ class TestAuditNinetyConcurrentWrite:
         assert result.commit_sha == ""
         assert "uncommitted" in result.error.lower() or "refusing" in result.error.lower()
 
-        # Exactly two git calls: ls-tree and status.  No checkout, add, or
-        # commit - otherwise operator edits would have been overwritten.
-        assert mock_git.call_count == 2
-        commands = [call.args[0][0] for call in mock_git.call_args_list]
-        assert "checkout" not in commands
-        assert "add" not in commands
-        assert "commit" not in commands
+        # Only ls-tree. No checkout, add, or commit - otherwise operator
+        # edits would have been overwritten.
+        assert [call.args[0][0] for call in mock_git.call_args_list] == ["ls-tree"]
 
         # State must not record the file as merged.
         loaded = _load_state(runtime_dir, "sess-race")
         assert loaded.merged_files == []
         assert loaded.merge_commits == []
 
+    @pytest.mark.usefixtures("_clean_workdir")
     def test_clean_target_proceeds_normally(self, tmp_path: Path) -> None:
         """When the main workdir is clean the merge proceeds as before."""
         runtime_dir = tmp_path / "runtime"
@@ -448,10 +463,11 @@ class TestAuditNinetyConcurrentWrite:
 
         call_results = [
             _ok("src/api.py\n"),  # ls-tree
-            _ok(""),  # status --porcelain: clean
             _ok(""),  # checkout
             _ok(""),  # add
+            _ok(""),  # git read-tree, into the index of the commit
             _ok("1 file changed"),  # commit
+            _ok(""),  # reset
             _ok(commit_sha),  # rev-parse HEAD
         ]
 
@@ -470,25 +486,19 @@ class TestAuditNinetyConcurrentWrite:
         """The dirty-check must happen while the merge_lock is held.
 
         Otherwise a concurrent final-merge (which also holds merge_lock) could
-        race the dirty-check and clobber main.  We assert the lock is held
-        during both the status call and (if reached) the checkout call.
+        race the dirty-check and clobber main.
         """
         runtime_dir = tmp_path / "runtime"
         lock = threading.Lock()
         lock_state: list[bool] = []
 
-        def record_lock(args: list[str], *_a: object, **_kw: object) -> GitResult:
+        def record_lock(_workdir: Path, files: list[str]) -> list[str]:
             lock_state.append(lock.locked())
-            if args[0] == "ls-tree":
-                return _ok("src/api.py\n")
-            if args[0] == "status":
-                return _ok(" M src/api.py\n")
-            # Should not be reached - dirty check aborts first.
-            return _ok("")
+            return files
 
-        with patch(
-            "bernstein.core.incremental_merge.run_git",
-            side_effect=record_lock,
+        with (
+            patch("bernstein.core.git.incremental_merge._dirty_target_files", side_effect=record_lock),
+            patch("bernstein.core.incremental_merge.run_git", return_value=_ok("src/api.py\n")),
         ):
             result = incremental_merge_files(
                 tmp_path,
@@ -500,11 +510,6 @@ class TestAuditNinetyConcurrentWrite:
 
         assert not result.success
         assert result.dirty_files == ["src/api.py"]
-        # Both the ls-tree call and the status call must have been made with
-        # the merge lock held (ls-tree happens before merge_lock acquisition
-        # only if we moved code - current impl holds merge_lock during status).
-        # We require AT LEAST the status call (index 1) to be under the lock.
-        assert len(lock_state) >= 2
-        assert lock_state[1] is True, "status --porcelain must run under merge_lock"
+        assert lock_state == [True], "the dirty check must run once, under merge_lock"
         # Lock released after return.
         assert not lock.locked()
