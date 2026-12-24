@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from bernstein.core.models import ApiTier, ModelConfig, ProviderType
 
+import bernstein
 from bernstein.adapters._contract import STRATEGY_MATRIX, AdapterStrategy, ContractSpec, DangerousModeStrategy
 from bernstein.adapters.capability_profile import SandboxTier
 from bernstein.adapters.codex import (
@@ -641,9 +642,10 @@ class TestCodexEffort:
         )
         stub.chmod(0o755)
         # Isolate credentials and ensure only the local stub can resolve as codex.
-        with patch.dict(
-            os.environ, {"PATH": str(tmp_path) + os.pathsep + os.defpath, "HOME": str(tmp_path)}, clear=True
-        ):
+        # The worker starts in tmp_path, so hand it the tree under test explicitly.
+        source_root = os.path.dirname(os.path.dirname(os.path.abspath(bernstein.__file__)))
+        env = {"PATH": str(tmp_path) + os.pathsep + os.defpath, "HOME": str(tmp_path), "PYTHONPATH": source_root}
+        with patch.dict(os.environ, env, clear=True):
             monkeypatch.setattr("bernstein.adapters.codex._CODEX_AUTH_FILE", tmp_path / "missing-auth")
             result = CodexAdapter().spawn(
                 prompt="hello",
