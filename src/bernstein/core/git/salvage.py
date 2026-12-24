@@ -327,7 +327,7 @@ def _submodule_history_with_commits(checkout: Path) -> str | None:
         dirs[:] = [name for name in dirs if name == "modules"]
         # Its settings name a directory that can be gone, and then git does not start without another one.
         options = (f"--git-dir={root}", f"--work-tree={checkout}")
-        if _has_commits_of_its_own(checkout, checkout, "HEAD", "--all", options=options):
+        if _has_commits_of_its_own(checkout, "HEAD", "--all", inside=checkout, options=options):
             return Path(root).relative_to(modules).as_posix()
     return None
 
@@ -343,27 +343,30 @@ def _may_hold_unsaved_work(repository: Path, checkout: Path) -> bool:
     ):
         return True
     history = _common_dir(repository)
-    if _is_inside(history, checkout) or _is_inside(history, _git_dir(checkout)):
-        return _has_commits_of_its_own(repository, checkout, "HEAD", "--all")
+    if _goes_with(history, checkout):
+        return _has_commits_of_its_own(repository, "HEAD", "--all", inside=checkout)
     # A worktree of a repository that stays, such as the project itself. Its branches stay as well.
     return _unfinished(repository) is not None
 
 
-def _has_commits_of_its_own(repository: Path, checkout: Path, *revisions: str, options: tuple[str, ...] = ()) -> bool:
-    """Return True when *revisions* may lead to a commit that exists only inside *checkout*.
+def _has_commits_of_its_own(repository: Path, *revisions: str, inside: Path, options: tuple[str, ...] = ()) -> bool:
+    """Return True when *revisions* may lead to a commit that exists only in the checkout *inside*.
 
-    A commit on a branch of a remote exists there too. After a shallow fetch, or
-    one by commit ID, no branch names the commit that is checked out, but git
-    notes what it fetched. A clone can also have tags that are on no branch of
-    its remote. Nothing tells those from a tag that someone made here, so they
-    count only when every commit made or merged here is known from elsewhere.
+    A commit on a branch of a remote exists there too, unless the remote is a
+    clone that goes as well or is gone already. After a shallow fetch, or one by
+    commit ID, no branch names the commit that is checked out, but git notes
+    what it fetched. A clone can also have tags that are on no branch of its
+    remote. Nothing tells those from a tag that someone made here, so they count
+    only when every commit made or merged here is known from elsewhere.
     """
 
     def _ask(*command: str) -> list[str] | None:
         return run_git_z([*options, *command], repository, timeout=_SALVAGE_TIMEOUT_S)[0]
 
-    def _unknown_to(places: Iterable[str], commits: Iterable[str]) -> bool:
-        return _ask("rev-list", "-1", "--ignore-missing", *commits, "--not", *places) != []
+    def _unknown_to(places: Iterable[str], commits: Iterable[str], fetched: Iterable[str] = ()) -> bool:
+        # What git noted at a fetch can be gone since. When one of *commits* is, git fails, as it should:
+        # nobody can tell then what is below it.
+        return _ask("rev-list", "-1", *commits, "--not", *places, "--ignore-missing", *fetched) != []
 
     def _lines_of(name: str) -> list[str]:
         place = _ask("rev-parse", "--path-format=absolute", "--git-path", name)
@@ -379,42 +382,108 @@ def _has_commits_of_its_own(repository: Path, checkout: Path, *revisions: str, o
             return True  # Someone was on a commit here before.
         # Nothing was ever checked out: a new repository, or one that only fetched.
         revisions = tuple(revision for revision in revisions if revision != "HEAD")
-    if not _unknown_to(["--remotes"], revisions):
-        return False
-    fetched = _lines_of("shallow")
-    for line in _lines_of("FETCH_HEAD"):
-        commit, _, note = line.partition("\t")
-        if _exists_outside(note.partition("\t")[2], repository, checkout):
-            fetched.append(commit)
-    elsewhere = ["--remotes", *(commit for commit in fetched if _COMMIT_ID.fullmatch(commit))]
+    remotes = _ask("remote", "-v")
+    if remotes is None:
+        return True
+    going: list[str] = []
+    for line in "".join(remotes).split("\n"):
+        name, _, address = line.partition("\t")
+        source, is_fetch, _ = address.rpartition(" (fetch)")
+        if is_fetch and not _exists_outside(source, repository, inside) and not _is_bare(source, repository):
+            going.append(name)
+    elsewhere = [*(f"--exclude={name}/*" for name in going), "--remotes"]
     if not _unknown_to(elsewhere, revisions):
         return False
+    only_from_outside = not going
+    fetched: list[str] = []
+    for line in _lines_of("FETCH_HEAD"):
+        commit, _, note = line.partition("\t")
+        if _exists_outside(note.partition("\t")[2], repository, inside):
+            fetched.append(commit)
+        else:
+            only_from_outside = False
+    if only_from_outside:
+        # Git does not note where the commits of a shallow history came from.
+        fetched += _lines_of("shallow")
+    fetched = [commit for commit in fetched if _COMMIT_ID.fullmatch(commit)]
+    if not _unknown_to(elsewhere, revisions, fetched):
+        return False
     moves = _ask("log", "--walk-reflogs", "-z", "--format=%H %gs", "HEAD")
-    if not moves:
+    if not moves or not only_from_outside:
         return True
-    # A fast-forward is among these: the commit can be from a worktree or another clone in *checkout*.
+    # A fast-forward is among these: the commit can be from a worktree or another clone in *inside*.
     made_here = {
         commit
         for commit, _, reason in (move.partition(" ") for move in moves)
         if not reason.startswith(_MOVES_TO_NAMED_COMMITS)
     }
-    if made_here and _unknown_to(elsewhere, sorted(made_here)):
+    if made_here and _unknown_to(elsewhere, sorted(made_here), fetched):
         return True
-    return _unknown_to([*elsewhere, "--tags"], revisions)
+    return _unknown_to([*elsewhere, "--tags"], revisions, fetched)
 
 
-def _exists_outside(note: str, repository: Path, checkout: Path) -> bool:
-    """Return True when the source that ``FETCH_HEAD`` gives in *note* does not go together with *checkout*."""
-    source = note.rsplit(" of ", 1)[-1]
+def _local_paths(source: str, repository: Path) -> list[Path]:
+    """Return where git finds *source* on this computer. Nothing when it is on another one."""
     head, colon, _ = source.partition(":")
     # A single letter is a drive on Windows.
     if colon and len(head) > 1 and "/" not in head and head != "file":
-        return True
+        return []
     place = repository / (url2pathname(urlsplit(source).path) if head == "file" else source)
     # Git leaves out the ending.
+    return [place, place.with_name(f"{place.name}.git")]
+
+
+def _exists_outside(note: str, repository: Path, checkout: Path) -> bool:
+    """Return True when a source of commits does not go together with *checkout*.
+
+    Args:
+        note: The address of a remote, or what ``FETCH_HEAD`` says about a source.
+        repository: Where git fetched. A relative path starts there.
+        checkout: The directory that is about to go.
+    """
+    places = _local_paths(note.split("' of ", 1)[-1], repository)
+    return not places or any(_stays_without(checkout, place) for place in places)
+
+
+def _is_bare(source: str, repository: Path) -> bool:
+    """Return True when *source* is a bare repository, such as the cache a build tool clones from."""
     return any(
-        there.exists() and not _is_inside(there, checkout) for there in (place, place.with_name(f"{place.name}.git"))
+        run_git_z(["rev-parse", "--is-bare-repository"], place, timeout=10)[0] == ["true\n"]
+        for place in _local_paths(source, repository)
     )
+
+
+def _stays_without(checkout: Path, source: Path) -> bool:
+    """Return True when *source* is there and keeps its commits when *checkout* goes.
+
+    A linked worktree, or a clone made with ``--shared``, has them in another
+    repository.
+    """
+    if not source.exists() or _goes_with(source, checkout):
+        return False
+    if source.is_file() and source.name != ".git":
+        return True  # A bundle.
+    objects, _ = run_git_z(["rev-parse", "--path-format=absolute", "--git-path", "objects"], source, timeout=10)
+    if not objects:
+        return False
+    pending, seen = [Path(objects[0].removesuffix("\n"))], set[Path]()
+    while pending:
+        store = pending.pop().resolve()
+        if store in seen:
+            continue
+        seen.add(store)
+        if _goes_with(store, checkout):
+            return False
+        others = store / "info" / "alternates"
+        if others.is_file():
+            lines = others.read_text("utf-8", "surrogateescape").splitlines()
+            pending.extend(store / line for line in lines if line and not line.startswith("#"))
+    return True
+
+
+def _goes_with(place: Path, checkout: Path) -> bool:
+    """Return True when *place* is removed together with the worktree *checkout*."""
+    return _is_inside(place, checkout) or _is_inside(place, _git_dir(checkout))
 
 
 def _has_autostash(checkout: Path) -> bool:
@@ -1327,7 +1396,7 @@ def _not_for_a_commit(worktree_path: Path, changed: list[str]) -> str | None:
             return f"separate repositories inside the worktree: {[name]}"
         current, _ = run_git_z(["rev-parse", "HEAD"], inner, timeout=10)
         recorded, _ = run_git_z(["rev-parse", "--verify", "--quiet", f"HEAD:{name}"], worktree_path, timeout=10)
-        if (not current or current != recorded) and _has_commits_of_its_own(inner, "HEAD"):
+        if (not current or current != recorded) and _has_commits_of_its_own(inner, "HEAD", inside=worktree_path):
             return f"submodule {name!r} is at a commit that is on no remote"
     return _unfinished(worktree_path)
 

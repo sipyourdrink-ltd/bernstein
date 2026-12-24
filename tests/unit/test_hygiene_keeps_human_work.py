@@ -2058,6 +2058,50 @@ def _reset_to_a_worktree(clone: Path) -> None:
     _git(clone, "reset", "--hard", _git(clone.parent / "fix", "rev-parse", "HEAD"))
 
 
+def _pull_from_a_named_clone(clone: Path) -> None:
+    _git(clone, "switch", "main")
+    _git(clone, "clone", _git(clone, "remote", "get-url", "origin"), "../fix")
+    _commit(clone.parent / "fix")
+    _git(clone, "remote", "add", "mine", "../fix")
+    _git(clone, "pull", "--ff-only", "mine", "main")
+    shutil.rmtree(clone.parent / "fix")
+
+
+def _become_a_clone_of_the_clone(clone: Path) -> None:
+    _git(clone, "switch", "main")
+    _commit(clone)
+    original = clone.rename(clone.parent / "fix")
+    _git(original, "clone", str(original), str(clone))
+    shutil.rmtree(original)
+
+
+def _shallow_fetch_from_a_second_clone(clone: Path) -> None:
+    _git(clone, "clone", _git(clone, "remote", "get-url", "origin"), "../fix")
+    _commit(clone.parent / "fix")
+    _git(clone, "fetch", "--depth", "1", (clone.parent / "fix").as_uri(), "main")
+    _git(clone, "checkout", "FETCH_HEAD")
+    shutil.rmtree(clone.parent / "fix")
+
+
+def _outside(clone: Path) -> Path:
+    """Return a place next to the project."""
+    return Path(_git(clone, "remote", "get-url", "origin")).parent / "view"
+
+
+def _pull_from_a_linked_worktree_outside(clone: Path) -> None:
+    _git(clone, "switch", "main")
+    _git(clone, "worktree", "add", "--detach", str(_outside(clone)))
+    _commit(_outside(clone))
+    _git(clone, "pull", "--ff-only", str(_outside(clone)), "HEAD")
+
+
+def _pull_from_a_clone_outside_that_borrows(clone: Path) -> None:
+    _git(clone, "switch", "main")
+    _commit(clone)
+    _git(clone, "clone", "--shared", str(clone), str(_outside(clone)))
+    _git(clone, "pull", "--ff-only", str(_outside(clone)), "main")
+
+
 def _tag_after_a_fast_forward(clone: Path) -> None:
     _fast_forward_to_a_worktree(clone)
     _git(clone, "tag", "mine")
@@ -2071,6 +2115,11 @@ def _tag_after_a_fast_forward(clone: Path) -> None:
         _pull_from_a_second_clone,
         _checkout_from_a_worktree,
         _reset_to_a_worktree,
+        _pull_from_a_named_clone,
+        _become_a_clone_of_the_clone,
+        _shallow_fetch_from_a_second_clone,
+        _pull_from_a_linked_worktree_outside,
+        _pull_from_a_clone_outside_that_borrows,
         _tag_after_a_fast_forward,
     ],
     ids=lambda arrive: arrive.__name__,
@@ -2111,7 +2160,17 @@ def _fetched_from_a_path(repo: Path, clone: Path) -> None:
     _git(clone, "checkout", "FETCH_HEAD")
 
 
-@pytest.mark.parametrize("update", [_pulled, _fetched_from_a_path], ids=lambda update: update.__name__)
+def _cloned_from_a_cache(repo: Path, clone: Path) -> None:
+    """Some build tools keep a bare clone in the build directory and clone from that."""
+    shutil.rmtree(clone)
+    _git(repo, "clone", "--mirror", str(repo.parent / "upstream.git"), str(clone.parent / "cache.git"))
+    _git(repo, "clone", str(clone.parent / "cache.git"), str(clone))
+    _git(clone, "checkout", "v1")
+
+
+@pytest.mark.parametrize(
+    "update", [_pulled, _fetched_from_a_path, _cloned_from_a_cache], ids=lambda update: update.__name__
+)
 def test_a_clone_that_was_updated_from_its_remote_does_not_keep_the_worktree(
     repo_with_deps: Path, update: Callable[[Path, Path], None]
 ) -> None:
@@ -2130,7 +2189,11 @@ def test_a_clone_that_was_updated_from_its_remote_does_not_keep_the_worktree(
         ("branch 'main' of git@example.com:a/b", True),
         ("https://example.com/a", True),
         ("branch 'main' of ../../outside", True),
+        ("branch 'main' of ../../list of things", True),
         ("branch 'main' of ../../bare", True),  # Git leaves out the ``.git`` of ``bare.git``.
+        ("branch 'main' of ../../bundle", True),
+        ("branch 'main' of ../../borrows", False),
+        ("branch 'main' of ../../borrows-from-that", False),
         ("branch 'main' of ../inside", False),
         ("branch 'main' of ../../gone", False),
         ("branch 'main' of .", False),
@@ -2139,10 +2202,36 @@ def test_a_clone_that_was_updated_from_its_remote_does_not_keep_the_worktree(
     ],
 )
 def test_only_a_fetch_from_outside_shows_that_a_commit_is_known(tmp_path: Path, note: str, known: bool) -> None:
-    for name in ("agent/clone", "agent/inside", "outside", "bare.git"):
-        (tmp_path / name).mkdir(parents=True)
+    for name in ("agent", "agent/clone", "agent/inside", "outside", "list of things"):
+        _git(tmp_path, "init", name)
+    _git(tmp_path, "init", "--bare", "bare.git")
+    (tmp_path / "bundle").touch()
+    _git(tmp_path, "clone", "--shared", "agent/inside", "borrows")
+    _git(tmp_path, "clone", "--shared", "borrows", "borrows-from-that")
 
     assert salvage._exists_outside(note, tmp_path / "agent" / "clone", tmp_path / "agent") is known
+
+
+@pytest.mark.parametrize("sweep", SWEEPS)
+@pytest.mark.parametrize("damage", ["missing", "empty"])
+def test_a_branch_that_cannot_be_read_keeps_the_worktree(repo_with_deps: Path, sweep: str, damage: str) -> None:
+    """The commit below its last one is not pushed either, and can still be read."""
+    clone = _clone_of_a_release(repo_with_deps, _worktree(repo_with_deps))
+    _git(clone, "switch", "-c", "fix", "main")
+    _commit(clone)
+    mine = _git(clone, "rev-parse", "HEAD")
+    _git(clone, *_identity("commit", "--allow-empty", "--no-gpg-sign", "-m", "last"))
+    last = _git(clone, "rev-parse", "HEAD")
+    _git(clone, "switch", "main")
+    _git(clone, "tag", "-d", "v1")  # Nothing else is left that no branch of the remote has.
+    stored = clone / ".git" / "objects" / last[:2] / last[2:]
+    stored.unlink()
+    if damage == "empty":
+        stored.touch()
+
+    SWEEPS[sweep](repo_with_deps)
+
+    assert _git(clone, "cat-file", "-t", mine) == "commit"
 
 
 # --- Clones that build tools make -------------------------------------------------------------
@@ -2294,6 +2383,42 @@ def test_drain_commits_the_result_next_to_a_repository(repo: Path) -> None:
 
     assert _git(worktree, "show", "--format=", "--name-only", "HEAD") == "feature.py"
     assert (worktree / "inner" / "code.txt").read_text(encoding="utf-8") == "only copy\n"
+
+
+@pytest.mark.parametrize("pushed", [True, False])
+@pytest.mark.parametrize("way", ["drain", "session"])
+def test_a_result_with_a_submodule_commit_is_committed_only_when_others_can_get_it(
+    repo: Path, way: str, pushed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worktree = _worktree_with_a_submodule(repo)
+    _git(worktree, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+    _git(worktree, "config", "-f", ".gitmodules", "submodule.vendor.ignore", "none")
+    _git(worktree, "commit", "-am", "show changes of the submodule")
+    _commit(worktree / "vendor")
+    if pushed:
+        _git(worktree / "vendor", "push", "origin", "HEAD:refs/heads/fix")
+    (worktree / "feature.py").write_text("feature\n", encoding="utf-8")
+    before = _git(worktree, "rev-parse", "HEAD")
+    recorded: list[str] = []
+    monkeypatch.setattr(
+        "bernstein.core.replay.review_board.record_task_merged",
+        lambda _recorder, *, task_id, **_details: recorded.append(task_id),
+    )
+    messages: list[str] = []
+    spawner = Mock(
+        get_worktree_path=Mock(return_value=worktree),
+        reap_completed_agent=Mock(return_value=Mock(success=True, merge_commit="abc")),
+    )
+
+    if way == "drain":
+        committed = _commit_in_drain(repo, worktree)
+    else:
+        committed = _save_partial_work(spawner, Mock(id="s-1", task_ids=["T-1"]), report=messages.append)
+        assert recorded == (["T-1"] if pushed else [])
+        assert ["on no remote" in message for message in messages] == ([] if pushed else [True])
+
+    assert committed is pushed
+    assert (_git(worktree, "rev-parse", "HEAD") != before) is pushed
 
 
 def test_a_result_that_git_does_not_show_is_reported(

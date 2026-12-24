@@ -23,7 +23,9 @@ shutdown and `worktrees gc` had similar gaps.
   this copy before they commit.
 - A worktree also stays when a merge or rebase in it holds an autostash, or when a
   separate repository anywhere in it has changes, stashes or commits that are on no
-  remote. A clean clone that a build tool made goes with the worktree, also a shallow one.
+  remote. A remote inside the same worktree does not count, unless it is a bare
+  repository. A clean clone that a build tool made goes with the worktree, also a shallow
+  one.
 - Bernstein looks at a worktree once more right before it deletes it. What you saved
   there while the copy was made or a commit hook ran is saved as well, or the worktree
   stays. A save during the deletion itself can still be lost.
@@ -31,7 +33,8 @@ shutdown and `worktrees gc` had similar gaps.
 - A worktree that stays adds its history to the graveyard once, not at every start.
 - When some of the work of an accepted task cannot be committed, or git does not show it,
   the task is not recorded as merged, and its progress log says what is missing. State
-  that an adapter keeps below `.sdd/` does not count as such work.
+  that an adapter keeps below `.sdd/` or in the local settings of Claude Code does not
+  count as such work.
 - New files that only Bernstein hides from git, such as `.env` or `auth/login.py`, are
   saved with the rest. Files that Bernstein put there are not. In a worktree that you made
   inside one of Bernstein's, such a file keeps the outer worktree.

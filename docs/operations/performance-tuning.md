@@ -296,11 +296,17 @@ not complete, when git cannot tell what changed, or when it contains a separate
 repository or a submodule with changes, stashes or commits that are on no remote. That
 holds in every directory, also in an ignored one, and for the history of a submodule
 that the project has removed since. A commit that a clone got from another worktree or
-clone inside the same worktree counts as being on no remote. A clean clone of a
-dependency goes with the worktree, and so do an empty repository and a clean worktree
-that somebody made inside it with `git worktree add`; its branch stays. A bare repository inside the worktree is not
-recognized and goes too. The worktree also stays when it is on a detached HEAD with
-commits that are on no branch, and while a merge or rebase in it holds an autostash.
+clone inside the same worktree counts as being on no remote, and so does one from a
+remote on this computer that is gone.
+
+A clean clone of a dependency goes with the worktree, unless git no longer shows where
+the commit that is checked out came from. An empty repository goes as well, and so does
+a clean worktree that somebody made inside with `git worktree add`; its branch stays. A
+bare repository inside the worktree is not recognized: it goes too, and what a clone
+pushed there counts as being on a remote.
+
+The worktree also stays when it is on a detached HEAD with commits that are on no
+branch, and while a merge or rebase in it holds an autostash.
 
 Right before the removal Bernstein looks once more, and also saves what somebody saved
 in the worktree in the meantime. While its files keep changing, for example because a
@@ -322,8 +328,9 @@ commit. They also do not commit while a submodule is at a commit that is on no r
 A separate repository inside the worktree is left out of the commit. For an accepted
 task, its progress log says what is not merged. That includes a separate repository with
 work of its own, and changes that no commit takes because git does not show them, such as
-a new `auth/login.py`. New files below `.sdd/`, where some adapters keep their state, are
-saved but not mentioned.
+a new `auth/login.py`. New files below `.sdd/`, where some adapters keep their state or
+write a report, are saved but not mentioned. The same holds for
+`.claude/settings.local.json` and `.claude/scheduled_tasks.json`.
 
 `bernstein stop` also removes worktrees under `.claude/worktrees`, but only those on an
 `agent/*` branch. It moves taken tickets back to `.sdd/backlog/open/`. When another
@@ -345,8 +352,9 @@ What counts as a change is git's decision. Files that `.gitignore`,
 are not saved, as with `git worktree remove`. Bernstein hides a few more names from git
 in its worktrees, such as `.env` and `auth/`. Such a file is saved unless Bernstein put
 it there. `git worktree add` inside such a worktree copies that setting, so `git add -A`
-leaves out the same names in the new one; a file like that keeps the outer worktree. A file that differs from the commit only in what `.gitattributes` normalizes,
-such as line endings, is not a change.
+leaves out the same names in the new one; a file like that keeps the outer worktree. A
+file that differs from the commit only in what `.gitattributes` normalizes, such as line
+endings, is not a change.
 
 ```bash
 bernstein cleanup            # removes inactive worktrees and their branches
