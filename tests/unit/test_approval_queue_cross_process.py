@@ -367,12 +367,36 @@ async def test_timeout_denies_while_the_rejection_cannot_finish(
             await asyncio.wait_for(waiting.wait_for(pending.id, timeout_seconds=0), timeout=10)
         # The denial came first. On the event loop it would come after the wait.
         assert not lock_wait_over.is_set()
+        # Readers do not wait for the thread, and see no decision yet.
+        assert waiting.get_resolution(pending.id) is None
+        assert [item.id for item in waiting.list_pending()] == [pending.id]
     finally:
         release.set()
-    # The queue is free again once the thread is done.
-    resolution = await asyncio.to_thread(waiting.get_resolution, pending.id)
-    assert resolution is not None
+    # The next resolver does wait, and gets the decision that came first.
+    resolution = await asyncio.to_thread(waiting.resolve, pending.id, ApprovalDecision.ALLOW, principal=_ALICE)
     assert resolution.decision is ApprovalDecision.REJECT
+    assert waiting.get_resolution(pending.id) == resolution
+    assert [decision for _, decision in _audited(waiting)] == ["reject"]
+
+
+def test_a_request_pushed_during_a_recording_does_not_inherit_the_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = _open(tmp_path)
+    earlier = _push(queue)
+    later = replace(earlier, nonce=b"n" * 16)
+    record = queue_module._record_human_approval_decision
+
+    def push_then_record(*args: Any, **kwargs: Any) -> None:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(queue.push, later).result(timeout=20)
+        record(*args, **kwargs)
+
+    monkeypatch.setattr(queue_module, "_record_human_approval_decision", push_then_record)
+    queue.resolve(earlier.id, ApprovalDecision.ALLOW, principal=_ALICE, nonce=earlier.nonce)
+
+    assert queue.get_resolution(later.id) is None
+    assert queue.get(later.id) == later
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="an open file cannot be deleted")

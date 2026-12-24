@@ -305,7 +305,12 @@ class ApprovalQueue:
                     sdd = parent
                     break
             self._audit_dir = (sdd / "audit") if sdd else (base_dir / "audit")
+        #: Guards the state in memory. Event loops take it, so never wait for
+        #: another process while holding it.
         self._lock = threading.RLock()
+        #: Held by one resolver from its check to its publication. Take it
+        #: before ``_lock``, never after.
+        self._resolving = threading.Lock()
         self._pending: dict[str, PendingApproval] = {}
         self._resolved: dict[str, ResolvedApproval] = {}
         self._events: dict[str, asyncio.Event] = {}
@@ -400,11 +405,12 @@ class ApprovalQueue:
     def _decision_lock(self, approval_id: str) -> contextlib.AbstractContextManager[None]:
         """Exclude resolvers in other processes while *approval_id* is decided.
 
-        Call with ``self._lock`` held. An id that is not pending here has
+        Call with ``self._resolving`` held. An id that is not pending here has
         nothing to publish, so no lock file is touched for it.
         """
-        if approval_id not in self._pending:
-            return contextlib.nullcontext()
+        with self._lock:
+            if approval_id not in self._pending:
+                return contextlib.nullcontext()
         return _exclusive(self._base_dir / _LOCK_NAME)
 
     def _read_published(self, pending: PendingApproval) -> ResolvedApproval | None:
@@ -527,6 +533,8 @@ class ApprovalQueue:
         Audit and publication errors propagate to the resolver, as does a
         ``TimeoutError`` when another process keeps the lock. Until
         publication succeeds the request and its nonce remain pending.
+        The wait for the audit log's own lock has no limit, so on an event
+        loop call this through :func:`settle_within_limit`.
 
         Args:
             approval_id: Id of the pending approval to resolve.
@@ -569,16 +577,18 @@ class ApprovalQueue:
                 f"resolving approval {approval_id!r} requires a principal; "
                 f"source={source!r} names a channel, not who decided",
             )
-        with self._lock, self._decision_lock(approval_id):
+        with self._resolving, self._decision_lock(approval_id):
             # An unreadable file raises here: it may hold a decision, so
             # neither the audit log nor the file may be written.
-            try:
-                existing = self._adopt_published(approval_id)
-            except VerificationKeyUnavailableError:
-                # Not known to be a decision or not, as with an unreadable file.
-                raise
-            except UnverifiedResolutionError:
-                existing = None
+            with self._lock:
+                try:
+                    existing = self._adopt_published(approval_id)
+                except VerificationKeyUnavailableError:
+                    # Not known to be a decision or not, as with an unreadable file.
+                    raise
+                except UnverifiedResolutionError:
+                    existing = None
+                pending = self._pending.get(approval_id)
             if existing is not None:
                 # Idempotent for nonce-less internal callers; nonce
                 # replay attempts against an already-resolved approval
@@ -587,9 +597,8 @@ class ApprovalQueue:
                 if nonce is not None:
                     raise ApprovalNonceExpired(f"Approval {approval_id} is already resolved; nonce replay rejected.")
                 return existing
-            if approval_id not in self._pending:
+            if pending is None:
                 raise KeyError(f"Unknown approval id: {approval_id}")
-            pending = self._pending[approval_id]
             if nonce is not None:
                 if pending.is_expired():
                     raise ApprovalNonceExpired(f"Approval {approval_id} has expired; refusing to resolve.")
@@ -634,15 +643,19 @@ class ApprovalQueue:
                 )
                 _atomic_write(staged, signed)
                 os.replace(staged, resolved_path)
-            self._resolved[approval_id] = resolution
-            event = self._events.setdefault(approval_id, asyncio.Event())
-            self._pending.pop(approval_id, None)
-
-        # Remove the pending sentinel so list_pending() on re-open is clean.
-        try:
-            self._pending_path(approval_id).unlink(missing_ok=True)
-        except OSError as exc:
-            logger.debug("Could not remove pending file for %s: %s", sanitize_log(approval_id), exc)
+            with self._lock:
+                current = self._pending.get(approval_id)
+                if current is not None and not _nonces_equal(current.nonce, pending.nonce):
+                    # A new request took this id meanwhile. It is still open.
+                    return resolution
+                self._resolved[approval_id] = resolution
+                event = self._events.setdefault(approval_id, asyncio.Event())
+                self._pending.pop(approval_id, None)
+                # Remove the pending sentinel so list_pending() on re-open is clean.
+                try:
+                    self._pending_path(approval_id).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.debug("Could not remove pending file for %s: %s", sanitize_log(approval_id), exc)
 
         # Signal any awaiting wait_for(). Event.set() is thread-safe but
         # must be scheduled on the loop that created the Event.
@@ -760,8 +773,8 @@ class ApprovalQueue:
         """Record the rejection that ends a wait, within :data:`SETTLE_LIMIT_SECONDS`.
 
         If the rejection is recorded after the limit, it is still the same
-        rejection. The recording thread holds ``self._lock``, so other users of
-        this instance wait until it is done.
+        rejection. Until then the request is pending for other users of this
+        instance, and other resolvers wait.
 
         Raises:
             TimeoutError: When the limit passes first.

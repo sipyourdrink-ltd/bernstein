@@ -315,19 +315,21 @@ class _NotifyingApprovalQueue(ApprovalQueue):
         source: str = "cli",
         channel: str | None = None,
     ) -> ResolvedApproval:
+        resolution = super().resolve(
+            approval_id,
+            decision,
+            principal=principal,
+            reason=reason,
+            nonce=nonce,
+            source=source,
+            channel=channel,
+        )
         with self._lock:
-            resolution = super().resolve(
-                approval_id,
-                decision,
-                principal=principal,
-                reason=reason,
-                nonce=nonce,
-                source=source,
-                channel=channel,
-            )
-            # Keep the authoritative snapshot protected if publication fails.
-            self._in_process_ids.discard(approval_id)
-            return resolution
+            # Keep the authoritative snapshot protected if publication fails,
+            # or if the id was pushed again meanwhile.
+            if approval_id not in self._pending:
+                self._in_process_ids.discard(approval_id)
+        return resolution
 
     def _read_published(self, pending: PendingApproval) -> ResolvedApproval | None:
         """Ignore disk decisions for in-process ids; only the ACP client answers those."""
@@ -381,8 +383,8 @@ class ACPApprovalGateBridge:
         another process holds. This waits at most ``SETTLE_LIMIT_SECONDS``,
         and the recording goes on in its thread after that.
         """
-        # That thread holds the queue's lock. The watcher and the gate would
-        # wait for it on the event loop, so neither may use the queue again.
+        # The turn is over: nothing more is forwarded, and no decision that is
+        # still being recorded can let the call through.
         self._stop_event.set()
         self._wake_event.set()
         if self.gate_task is not None:
@@ -422,6 +424,37 @@ class ACPApprovalGateBridge:
             except (OSError, RuntimeError, ValueError) as exc:
                 # The last two are an audit key that is missing or unusable.
                 logger.warning("ACP cancel: approval %s was not rejected (%s)", pending.id, type(exc).__name__)
+
+    async def _record_decision(
+        self,
+        pending: PendingApproval,
+        decision: ApprovalDecision,
+        *,
+        principal: ApprovalPrincipal,
+        reason: str,
+        source: str,
+        channel: str,
+    ) -> None:
+        """Record the answer to *pending* without waiting for a lock on the event loop.
+
+        The gate allows the call only once the decision is recorded, and denies
+        it when its own time runs out first.
+        """
+        resolve = partial(
+            self.queue.resolve,
+            pending.id,
+            decision,
+            principal=principal,
+            reason=reason,
+            nonce=pending.nonce,
+            source=source,
+            channel=channel,
+        )
+        try:
+            with contextlib.suppress(KeyError, ApprovalNonceExpired):
+                await settle_within_limit(resolve, name=f"acp-resolve-{pending.id}")
+        except TimeoutError:
+            logger.warning("ACP permission: the decision on %s is not recorded yet", pending.id)
 
     async def stop(self) -> None:
         """Stop background watcher cleanly, interrupting any in-flight permission RPC."""
@@ -481,16 +514,14 @@ class ACPApprovalGateBridge:
         if self._turn_is_ending():
             return
         if selected_kind == "transport_unsupported":
-            with contextlib.suppress(KeyError, ApprovalNonceExpired):
-                self.queue.resolve(
-                    pending.id,
-                    ApprovalDecision.REJECT,
-                    principal=_TRANSPORT_DENY_PRINCIPAL,
-                    reason=_UNSUPPORTED_TRANSPORT_PERMISSION_REASON,
-                    nonce=pending.nonce,
-                    source="acp-transport",
-                    channel="acp-http" if is_http_peer(self._session.peer) else "acp",
-                )
+            await self._record_decision(
+                pending,
+                ApprovalDecision.REJECT,
+                principal=_TRANSPORT_DENY_PRINCIPAL,
+                reason=_UNSUPPORTED_TRANSPORT_PERMISSION_REASON,
+                source="acp-transport",
+                channel="acp-http" if is_http_peer(self._session.peer) else "acp",
+            )
             return
 
         if selected_kind == "allow_always":
@@ -510,16 +541,14 @@ class ACPApprovalGateBridge:
         channel = (
             "acp-stdio" if self._session.peer == "stdio" else "acp-http" if is_http_peer(self._session.peer) else "acp"
         )
-        with contextlib.suppress(KeyError, ApprovalNonceExpired):
-            self.queue.resolve(
-                pending.id,
-                mapped,
-                principal=principal,
-                reason=f"ACP permission outcome: {selected_kind}",
-                nonce=pending.nonce,
-                source="acp",
-                channel=channel,
-            )
+        await self._record_decision(
+            pending,
+            mapped,
+            principal=principal,
+            reason=f"ACP permission outcome: {selected_kind}",
+            source="acp",
+            channel=channel,
+        )
 
 
 def resolve_embedded_adapter_name(explicit: str | None = None) -> str:
