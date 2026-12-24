@@ -90,10 +90,13 @@ def test_skill_commands_read_written_signals_without_host_path(tmp_path: Path) -
     assert tmp_path.name not in skill
 
 
-def test_instructions_act_on_content_not_on_existence(tmp_path: Path, make_task: Callable[..., Task]) -> None:
+@pytest.mark.parametrize("module", (spawner_core, spawn_prompt))
+def test_instructions_act_on_content_not_on_existence(
+    module: object, tmp_path: Path, make_task: Callable[..., Task]
+) -> None:
     """A signal withdrawn from a sandbox is an empty file, which must not stop the agent."""
     root, worktree = _root_and_worktree(tmp_path, "s-1")
-    prompt = spawner_core._render_prompt([make_task()], tmp_path / "roles", root, session_id="s-1")
+    prompt = module._render_prompt([make_task()], tmp_path / "roles", root, session_id="s-1")  # type: ignore[attr-defined]
     inject_skills(workdir=worktree, role="backend", tasks=[], session_id="s-1", templates_dir=_TEMPLATES / "roles")
     skill = (worktree / ".claude" / "skills" / "bernstein-signal-check.md").read_text(encoding="utf-8")
 
@@ -102,6 +105,13 @@ def test_instructions_act_on_content_not_on_existence(tmp_path: Path, make_task:
         for name in ("SHUTDOWN", "WAKEUP"):
             assert f"If **{name}** has content" in text
             assert f"**{name}** exists" not in text
+
+
+def test_seeded_signal_template_acts_on_content() -> None:
+    text = (_TEMPLATES / "prompts" / "signal-check.md").read_text(encoding="utf-8")
+    assert "An empty or missing file means no signal." in text
+    assert "## If SHUTDOWN has content" in text
+    assert "## If WAKEUP has content" in text
 
 
 def test_spawned_worktree_agent_is_pointed_at_the_run_checkout(

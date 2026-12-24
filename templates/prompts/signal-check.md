@@ -3,9 +3,9 @@
 Every 60 seconds while working, check for your `WAKEUP` and `SHUTDOWN` signal
 files. Run the `cat` commands given in your own instructions: they name your
 session's files, which are under the run's checkout and not necessarily under
-your working directory.
+your working directory. An empty or missing file means no signal.
 
-## If SHUTDOWN exists
+## If SHUTDOWN has content
 
 Save work and exit immediately:
 
@@ -14,7 +14,7 @@ git add -A && git commit -m "[WIP] {TASK_TITLE}" 2>/dev/null || true
 exit 0
 ```
 
-## If WAKEUP exists
+## If WAKEUP has content
 
 Read the file, address the concern (save progress, report status), then continue working.
 
