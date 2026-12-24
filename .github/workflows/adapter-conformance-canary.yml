@@ -275,8 +275,14 @@ jobs:
             --state open \
             --json number \
             --jq '.[0].number // ""')
+          BODY="Nightly adapter conformance canary regeneration of the per-adapter last-green projection (packaged last_green.json + the docs table). Every row is anchored to the receipt that attested it; receipts for this run are attached to the workflow run as artifacts.
+
+          Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           if [ -n "$EXISTING" ]; then
-            echo "::notice::last-green PR #$EXISTING already open; branch updated"
+            # The body becomes the squash commit message, so its run link must
+            # name the run that attested the rows just pushed.
+            gh api -X PATCH "repos/${REPO}/pulls/${EXISTING}" -f body="$BODY" >/dev/null
+            echo "::notice::last-green PR #$EXISTING already open; branch and run link updated"
             exit 0
           fi
           gh pr create \
@@ -284,6 +290,4 @@ jobs:
             --base main \
             --head "$BRANCH" \
             --title "docs: regenerate adapter last-green table from canary receipts" \
-            --body "Nightly adapter conformance canary regeneration of the per-adapter last-green projection (packaged last_green.json + the docs table). Every row is anchored to the receipt that attested it; receipts for this run are attached to the workflow run as artifacts.
-
-          Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            --body "$BODY"
