@@ -2110,6 +2110,9 @@ class AgentSpawner:
         # by this spawner.  Popped exactly once by _destroy_sandbox_session
         # so the exec-done callback and kill() cannot double-destroy.
         self._sandbox_owned_sessions: dict[str, SandboxSession] = {}
+        # session_id -> exec limit of the manifest its session was built from,
+        # held from provisioning until the agent command is submitted.
+        self._sandbox_manifest_limits: dict[str, int] = {}
         # One reachability probe per spawner instance is enough - the
         # answer is a property of the Docker daemon, not of the session.
         self._sandbox_reachability_checked = False
@@ -7598,6 +7601,7 @@ class AgentSpawner:
             log_path=log_path,
             env=sandbox_env,
             workdir=self._workdir,
+            timeout=self._sandbox_exec_limit(sbx_session, session),
         )
         self._sandbox_exec_handles[session_id] = handle
 
@@ -7713,6 +7717,7 @@ class AgentSpawner:
         assert self._sandbox_manifest_factory is not None
         manifest = self._sandbox_manifest_factory()
         sbx_session = asyncio.run(self._sandbox_backend.create(manifest, options=self._sandbox_options.copy()))
+        self._sandbox_manifest_limits[session_id] = manifest.timeout_seconds
         backend_name = getattr(sbx_session, "backend_name", "unknown")
         sandbox_session_created_total.labels(backend=backend_name).inc()
         logger.info(
@@ -7753,6 +7758,35 @@ class AgentSpawner:
         )
         self._check_task_server_reachability(sbx_session)
         return sbx_session
+
+    def _sandbox_exec_limit(self, sbx_session: SandboxSession, session: AgentSession) -> int | None:
+        """Exec limit for the agent command in a per-spawn Docker sandbox.
+
+        The orchestrator stops an agent that outlives its runtime budget, and
+        may extend that budget while the agent runs, which an exec already
+        under way cannot follow. The exec limit is therefore set one extension
+        step past the most the orchestrator can grant, so it only ends a
+        command that nothing else stopped.
+
+        ``None`` keeps the session's own default: for a shared session, for a
+        manifest that sets its own limit, and for other backends, some of which
+        also bound the sandbox's lifetime by the manifest.
+
+        Args:
+            sbx_session: The session the command will run in.
+            session: The agent session, carrying its runtime budget.
+
+        Returns:
+            The limit in seconds, or ``None``.
+        """
+        from bernstein.core.agents.agent_lifecycle import RUNTIME_EXTENSION_S, RUNTIME_HARD_CAP_S
+        from bernstein.core.sandbox.manifest import WorkspaceManifest
+
+        manifest_limit = self._sandbox_manifest_limits.pop(session.id, None)
+        if manifest_limit != WorkspaceManifest().timeout_seconds or sbx_session.backend_name != "docker":
+            return None
+        budget_s = session.timeout_s if session.timeout_s is not None else self._max_agent_runtime_s
+        return max(budget_s, RUNTIME_HARD_CAP_S) + RUNTIME_EXTENSION_S
 
     def _destroy_sandbox_session(self, session_id: str) -> None:
         """Destroy the per-spawn sandbox session owned by *session_id*.

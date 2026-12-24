@@ -3705,6 +3705,13 @@ def _reap_heartbeat_timeout(
             logger.error("Failed to retry/fail task %s: %s", task_id, exc)
 
 
+#: While an agent keeps heartbeating, its wall-clock budget is extended one
+#: step at a time up to this cap. A budget that starts above it is not extended.
+RUNTIME_HARD_CAP_S = 5400
+#: Size of one such step.
+RUNTIME_EXTENSION_S = 600
+
+
 def reap_dead_agents(
     orch: Any,
     result: Any,  # TickResult
@@ -3727,9 +3734,8 @@ def reap_dead_agents(
         timeout_s = session.timeout_s if session.timeout_s is not None else orch._config.max_agent_runtime_s
         runtime = now - session.spawn_ts
         _time_since_heartbeat = now - session.heartbeat_ts if session.heartbeat_ts > 0 else runtime
-        _hard_cap_s = 5400  # 90 minutes absolute maximum
-        if runtime > timeout_s and _time_since_heartbeat < 120 and timeout_s < _hard_cap_s:
-            session.timeout_s = min(timeout_s + 600, _hard_cap_s)
+        if runtime > timeout_s and _time_since_heartbeat < 120 and timeout_s < RUNTIME_HARD_CAP_S:
+            session.timeout_s = min(timeout_s + RUNTIME_EXTENSION_S, RUNTIME_HARD_CAP_S)
             # #4571: the extension must reach the process watchdog, which was
             # armed once at spawn with the original scalar. Re-arm it with the
             # REMAINING budget (timeout_s counts from spawn_ts, but the timer

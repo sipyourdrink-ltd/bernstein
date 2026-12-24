@@ -1214,6 +1214,8 @@ def _spawn_in_container(
 
     monkeypatch.setattr(backend, "create", _create)
     spawner, adapter = _build_spawner_with_backend(host, backend=backend)
+    manifest = WorkspaceManifest(root=str(clone), timeout_seconds=1)
+    monkeypatch.setattr(spawner, "_sandbox_manifest_factory", lambda: manifest)
     return spawner, _spawn_one(spawner, adapter, session_id), container, host
 
 
@@ -1266,3 +1268,88 @@ def test_kill_after_an_exec_timeout_retrieves_commits(tmp_path: Path, monkeypatc
         assert container.calls == ["kill", "start", "remove"]
     finally:
         release.set()
+
+
+# ---------------------------------------------------------------------------
+# The exec limit lies past anything the orchestrator can allow
+# ---------------------------------------------------------------------------
+
+
+class _LimitRecordingSession(_FakeSession):
+    """Records the exec limit the agent command is given."""
+
+    agent_limits: list[int | None]
+
+    async def exec(
+        self,
+        cmd: list[str],
+        *,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        stdin: bytes | None = None,
+    ) -> ExecResult:
+        if cmd[0] != "git":
+            self.agent_limits.append(timeout)
+        return await super().exec(cmd, cwd=cwd, env=env, timeout=timeout, stdin=stdin)
+
+
+def _agent_exec_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    budget_s: int,
+    manifest_limit_s: int | None = None,
+    backend_name: str = "docker",
+) -> int | None:
+    """The exec limit of the agent command in one per-spawn session."""
+    backend = _FakeBackend(tmp_path)
+    session_obj = _LimitRecordingSession(backend_name=backend_name, root=tmp_path)
+    session_obj.agent_limits = []
+
+    async def _create(manifest: object, options: dict[str, object] | None = None) -> _FakeSession:
+        del manifest, options
+        return session_obj
+
+    monkeypatch.setattr(backend, "create", _create)
+    spawner, adapter = _build_spawner_with_backend(tmp_path, backend=backend)
+    if manifest_limit_s is not None:
+        manifest = WorkspaceManifest(root=str(tmp_path), timeout_seconds=manifest_limit_s)
+        monkeypatch.setattr(spawner, "_sandbox_manifest_factory", lambda: manifest)
+    spawner._spawn_via_sandbox_session(  # pyright: ignore[reportPrivateUsage]
+        session_id="S-90",
+        prompt="do the thing",
+        spawn_cwd=tmp_path,
+        model_config=ModelConfig("sonnet", "high"),
+        mcp_config=None,
+        session=AgentSession(id="S-90", role="backend", timeout_s=budget_s),
+        adapter=adapter,
+    )
+    _wait_until(lambda: backend.destroyed)
+    assert len(session_obj.agent_limits) == 1
+    return session_obj.agent_limits[0]
+
+
+@pytest.mark.parametrize(
+    ("budget_s", "limit_s"),
+    [
+        (1800, 6000),  # extended while the agent heartbeats, up to 5400 s
+        (3600, 6000),
+        (7200, 7800),  # above the cap: never extended
+    ],
+)
+def test_agent_exec_limit_is_later_than_the_runtime_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget_s: int, limit_s: int
+) -> None:
+    """The orchestrator's own limit acts first; the exec limit only backs it up."""
+    assert _agent_exec_limit(tmp_path, monkeypatch, budget_s=budget_s) == limit_s
+
+
+def test_agent_exec_limit_set_in_the_manifest_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``None`` leaves the session on the limit its manifest set."""
+    assert _agent_exec_limit(tmp_path, monkeypatch, budget_s=3600, manifest_limit_s=900) is None
+
+
+def test_agent_exec_limit_is_left_to_other_backends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Some backends also bound the sandbox's lifetime by the manifest."""
+    assert _agent_exec_limit(tmp_path, monkeypatch, budget_s=3600, backend_name="e2b") is None
