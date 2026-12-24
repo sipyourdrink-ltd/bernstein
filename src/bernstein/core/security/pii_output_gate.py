@@ -35,6 +35,7 @@ from bernstein.core.security.credential_patterns import (
     OPENAI_PROJECT_KEY,
     PEM_HEADER,
     PROVIDER_KEYS,
+    key_end,
     key_matches,
     private_keys,
 )
@@ -351,7 +352,8 @@ def _passes_rule_filters(
 def _is_benign(m: re.Match[str], benign: bytearray, benign_key: bytearray) -> bool:
     """Return True if the allowlist exempts a match. *benign_key* is the mask without masking runs."""
     if m.re in PROVIDER_KEYS:
-        return _MASKED_KEY.search(m[0]) is not None or _overlaps(m.span(), benign_key)
+        start, end = m.start(), key_end(m)  # what stands behind a key does not make it a placeholder
+        return _MASKED_KEY.search(m.string, start, end) is not None or _overlaps((start, end), benign_key)
     return _overlaps(m.span(), benign)
 
 
@@ -388,13 +390,12 @@ def _scan_line(
     line: str,
     line_num: int,
     private: bytearray,
-    seen_matches: set[tuple[str, int, int, int]],
     allowlist_prefixes: list[str] | None,
     findings: list[SecretFinding],
 ) -> None:
     """Scan a single line against all secret rules, appending any findings.
 
-    Deduplication keys on ``(rule, line_num, match_start, match_end)`` so that
+    Deduplication keys on ``(rule, match_start, match_end)`` so that
     multiple distinct secrets of the same rule (e.g. two different AWS keys) are
     each reported, while exact duplicates (same rule hitting the same span -
     possible if scans ever overlap) are not counted twice. This prevents the
@@ -422,8 +423,9 @@ def _scan_line(
         return
     # An exempt match is hidden too: what it takes for a placeholder can be part of a key.
     hidden = _hide_matches(line, (m for _, m, _, _ in matches), private)
+    seen_matches: set[tuple[str, int, int]] = set()
     for rule_label, m, severity, description in hits:
-        match_key = (rule_label, line_num, m.start(), m.end())
+        match_key = (rule_label, m.start(), m.end())
         if match_key in seen_matches:
             continue
         findings.append(
@@ -442,14 +444,13 @@ def _scan_line(
 def _scan_lines(numbered: list[tuple[int, str]], allowlist_prefixes: list[str] | None) -> list[SecretFinding]:
     """Scan lines, each with its number and its end, and return the findings in the order of the lines."""
     findings: list[SecretFinding] = []
-    seen_matches: set[tuple[str, int, int, int]] = set()
     text = "".join(ended for _, ended in numbered)
     private = _private_key_mask(text)
     starts: list[int] = []
     start = 0
     for line_num, ended in numbered:
         line = ended.splitlines()[0]
-        _scan_line(line, line_num, private[start : start + len(line)], seen_matches, allowlist_prefixes, findings)
+        _scan_line(line, line_num, private[start : start + len(line)], allowlist_prefixes, findings)
         starts.append(start)
         start += len(ended)
     # The header of a private key can have a line end in place of a space.

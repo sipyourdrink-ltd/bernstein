@@ -120,7 +120,9 @@ does not let it pass. An allowed finding passes together with
 what other rules would redact inside its span. A private key is the exception:
 a log can have put another secret between its lines, and that one is still
 redacted. So is an `sk-proj-` key inside an allowed `sk-ant-` one or directly behind
-it, and the other way round. A finding that refuses the whole input still does so.
+it, and the other way round. The word that is hidden with an `sk-proj-` key because it
+can be the rest of the key is not covered either: another secret in it is still
+redacted. A finding that refuses the whole input still does so.
 
 A suppression in the audit log says that an entry matched the finding of that
 rule. When a finding of another rule reaches beyond the allowed span, the same

@@ -1677,7 +1677,7 @@ def test_a_key_with_more_text_directly_behind_it_is_caught(check: str, first: st
     assert all(_CHECKS[check][1](text, key) for key in keys)
     # A check that only holds the text says nothing about the second key.
     patterns = (credential_patterns.ANTHROPIC_KEY, credential_patterns.OPENAI_PROJECT_KEY)
-    assert sorted(found for pattern in patterns for found in pattern.findall(text)) == sorted(keys)
+    assert sorted(hit[0] for pattern in patterns for hit in pattern.finditer(text)) == sorted(keys)
 
 
 @pytest.mark.parametrize("family", _FAMILIES)
@@ -1963,6 +1963,22 @@ def test_the_merge_gate_finds_a_header_with_a_line_end_in_it(space: str) -> None
     ]
 
 
+@pytest.mark.parametrize("behind", ["x" * 20, "-" + "x" * 20, "_" + "X" * 30, "-sk-" + "ant-api03-" + "x" * 30])
+def test_a_masking_run_behind_a_key_does_not_make_it_a_placeholder(behind: str) -> None:
+    key = _openai_key(58, random.Random(_SEED))
+    for hits in (pii_output_gate.scan_text(f"k {key}{behind} e"), pii_output_gate.scan_diff(f"+k {key}{behind} e")):
+        assert [(hit.rule, hit.block_merge) for hit in hits] == [("openai_project_key", True)]
+    masked = f"{key[:8]}{'x' * 58}{key[66:74]}{'x' * 58}"
+    assert pii_output_gate.scan_text(f"k {masked} e") == []
+
+
+@pytest.mark.parametrize("space", ["\r", "\f", "\u2028"])
+def test_the_merge_gate_reports_each_of_two_keys_on_one_added_line(space: str) -> None:
+    first, second = (f"+k {'AK' + 'IA'}{letter * 16}" for letter in "AB")
+    hits = pii_output_gate.scan_diff(f"{first}{space}{second[1:]}")
+    assert [(hit.rule, hit.line_number) for hit in hits] == [("aws_access_key", 1)] * 2
+
+
 def test_the_merge_gate_reads_an_added_line_to_its_line_feed() -> None:
     key = _FAMILIES["anthropic"](random.Random(_SEED))
     for space in ("\r", "\f", "\u2028"):
@@ -2083,6 +2099,32 @@ def test_an_allowed_provider_key_does_not_let_one_directly_behind_it_pass(
         assert decision.action == "redacted"
         assert other in {hit.rule_id for hit in decision.findings}
         assert _removed(hidden, decision.text)
+
+
+@pytest.mark.parametrize("kind", ["aws-access-key", "github-token"])
+def test_an_allowed_openai_key_does_not_let_a_secret_directly_behind_it_pass(kind: str) -> None:
+    rng = random.Random(_SEED)
+    secrets = {
+        "aws-access-key": "AK" + "IA" + _rand(rng, string.ascii_uppercase + string.digits, 16),
+        "github-token": "gh" + "p_" + _rand(rng, string.ascii_letters + string.digits, 36),
+    }
+    key, secret = _openai_key(58, rng), secrets[kind]
+    config = sensitive_gate.GateConfig(allow=("content.openai-project-key",))
+    decision = sensitive_gate.scan_for_sensitive_content(f"note {key}-{secret} end", config=config)
+    assert (decision.action, [hit.rule_id for hit in decision.findings]) == ("redacted", [f"content.{kind}"])
+    assert decision.text.startswith(f"note {key}-[REDACTED:content.{kind}:")
+    assert decision.text.endswith("] end")
+    # Without the entry it is hidden with the key.
+    assert _compaction(f"note {key}-{secret} end").text.endswith("] end")
+    assert secret[4:] not in _compaction(f"note {key}-{secret} end").text
+
+
+def test_an_allowed_hit_covers_nothing_above_it() -> None:
+    text = "foo " + "AK" + "IA" + _rand(random.Random(_SEED), string.ascii_uppercase, 16)
+    config = sensitive_gate.GateConfig(extra_deny=("(?=foo)",), allow=("content.aws-access-key",))
+    decision = sensitive_gate.scan_for_sensitive_content(text, config=config)
+    assert decision.action == "redacted"
+    assert [hit.rule_id.split(".")[0] for hit in decision.findings] == ["extra"]
 
 
 def _overlapping(rng: random.Random, first: str) -> tuple[str, str]:

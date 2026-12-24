@@ -59,6 +59,7 @@ from typing import TYPE_CHECKING, Literal
 from bernstein.core.security.credential_patterns import (
     ANTHROPIC_KEY,
     OPENAI_PROJECT_KEY,
+    key_end,
     key_matches,
     private_keys,
 )
@@ -239,6 +240,9 @@ class GateFinding:
         delimitable: Whether the span can be safely replaced in place.
         key_rule: Identifier of the shared key rule for this very span, also when
             another rule reports it. Empty when the span is no such key.
+        rest: How many characters at the end of the span can be other text than the
+            key. They are hidden with it, but an allowlist entry for the key does
+            not let another secret there pass.
     """
 
     rule_id: str
@@ -247,6 +251,7 @@ class GateFinding:
     end: int
     delimitable: bool
     key_rule: str = ""
+    rest: int = 0
 
 
 @dataclass(frozen=True)
@@ -321,12 +326,12 @@ def _outermost(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
 
 
 def _end_around(spans: list[tuple[int, int]], pos: int) -> int:
-    """Return the furthest end of those of the *spans* that start at *pos* or above, or 0.
+    """Return the furthest end of those of the *spans* that start at *pos* or above, or -1.
 
     The *spans* are those of ``_outermost``, so that of the last such one is the furthest.
     """
     index = bisect_right(spans, pos, key=lambda span: span[0]) - 1
-    return spans[index][1] if index >= 0 else 0
+    return spans[index][1] if index >= 0 else -1
 
 
 def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
@@ -429,11 +434,15 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
 
     # The patterns shared with the other checks come last. What another rule finds on
     # the same span stays with that rule, so that an allowlist entry for it still counts.
-    shared += [(_KEY_RULE_IDS[match.re], *match.span()) for match in key_matches(text)]
+    rests: dict[tuple[int, int], int] = {}
+    for match in key_matches(text):
+        shared.append((_KEY_RULE_IDS[match.re], *match.span()))
+        rests[match.span()] = match.end() - key_end(match)
     taken = {(finding.start, finding.end) for finding in findings if finding.delimitable}
     for rule_id, start, end in shared:
         if (start, end) not in taken:
-            findings.append(GateFinding(rule_id, _span_hash(text, start, end), start, end, delimitable=True))
+            hit = GateFinding(rule_id, _span_hash(text, start, end), start, end, delimitable=True)
+            findings.append(replace(hit, rest=rests.get((start, end), 0)))
     kinds = {(start, end): rule_id for rule_id, start, end in shared}
     # The older rule for Anthropic keys has no end, so its span can reach over a key of the
     # other kind that follows directly. It still stands for the one kind only.
@@ -497,7 +506,7 @@ def _reach(allowed: list[GateFinding]) -> dict[str, list[tuple[int, int]]]:
     spans: dict[str, list[tuple[int, int]]] = {}
     for hit in allowed:
         if hit.delimitable and hit.key_rule != _PEM_RULE_ID:
-            spans.setdefault(hit.key_rule, []).append((hit.start, hit.end))
+            spans.setdefault(hit.key_rule, []).append((hit.start, hit.end - hit.rest))
     return {kind: _outermost(found) for kind, found in spans.items()}
 
 

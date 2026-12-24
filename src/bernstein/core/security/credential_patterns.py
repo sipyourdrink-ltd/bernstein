@@ -25,9 +25,10 @@ ANTHROPIC_KEY = re.compile(r"sk-ant-[a-z]+[0-9]{2}-[A-Za-z0-9_-]{93}AA")
 #: be taken for more of it. Both parts of a key are as long. Behind two of 58 characters,
 #: 16 or more can still be the rest of one of 74, so all goes up to the end of the word,
 #: or to the next key: reading a row of keys to its end from each takes quadratic time.
+#: It is the group ``rest``, since it can as well be a name or another secret.
 OPENAI_PROJECT_KEY = re.compile(
     r"sk-proj-(?:{0}{{74}}T3BlbkFJ(?:{0}{{74}}|{0}{{58}})"
-    r"|{0}{{58}}T3BlbkFJ{0}{{58}}(?:(?:(?!sk-proj-){0}){{16,}}+)?"
+    r"|{0}{{58}}T3BlbkFJ{0}{{58}}(?P<rest>(?:(?!sk-proj-){0}){{16,}}+)?"
     r"|{0}{{20}}T3BlbkFJ{0}{{20}})".format("[A-Za-z0-9_-]")
 )
 
@@ -159,6 +160,12 @@ def key_matches(text: str, patterns: tuple[re.Pattern[str], ...] = PROVIDER_KEYS
         while match:
             yield match
             match = pattern.search(text, match.start() + 1)
+
+
+def key_end(match: re.Match[str]) -> int:
+    """Return where the key of a *match* of ``PROVIDER_KEYS`` ends, without what can be other text."""
+    rest = match.start("rest") if "rest" in match.re.groupindex else -1
+    return match.end() if rest < 0 else rest
 
 
 def replaced(text: str, spans: list[tuple[int, int]], mark: str) -> str:
