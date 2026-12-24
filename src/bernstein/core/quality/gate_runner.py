@@ -1441,9 +1441,7 @@ class GateRunner:
 
     def _run_command_and_capture(self, command: str, run_dir: Path) -> tuple[bool, str, int]:
         """Execute a command gate synchronously and capture its output."""
-        ok, detail, exit_code, _ = self._run_command_with_timeout_rerun_sync(
-            command, run_dir, self._config.timeout_s
-        )
+        ok, detail, exit_code, _ = self._run_command_with_timeout_rerun_sync(command, run_dir, self._config.timeout_s)
         return ok, detail, exit_code
 
     def _command_failure_result(self, step: GatePipelineStep, detail: str, command: str) -> GateResult:
