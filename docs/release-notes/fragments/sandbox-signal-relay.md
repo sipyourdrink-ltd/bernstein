@@ -11,7 +11,9 @@ Containers started through the Podman or Docker command line (`--sandbox
 podman`, a `sandbox` section used without `--sandbox`, or `--container`) had
 the same gap. Each now mounts its own session's signal directory, read-only, so
 signals are visible as they are written. Other sessions' directories are not
-added. An agent cannot delete a file there. The default mounts still do not
+added. Nothing is mounted, and a warning is logged, when the worktree's signal
+folder is a link to a place outside it, for example because `.sdd` is listed in
+`symlink_dirs`. An agent cannot delete a file there. The default mounts still do not
 include the repository's git directory, so this does not by itself let an agent
 in such a container commit; its files stay in the worktree on the host when the
 container is removed. Agents behind a runtime bridge are not changed.
