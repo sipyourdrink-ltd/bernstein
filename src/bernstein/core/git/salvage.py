@@ -428,9 +428,15 @@ def _local_paths(source: str, repository: Path) -> list[Path]:
     # A single letter is a drive on Windows.
     if colon and len(head) > 1 and "/" not in head and head != "file":
         return []
-    place = repository / (url2pathname(urlsplit(source).path) if head == "file" else source)
-    # Git leaves out the ending.
-    return [place, place.with_name(f"{place.name}.git")]
+    path = source
+    if head == "file":
+        with contextlib.suppress(ValueError):  # A malformed address leads nowhere, and neither does this path.
+            path = url2pathname(urlsplit(source).path)
+    if "\0" in path:
+        path = source
+    place = repository / path
+    # Git leaves out the ending. The root directory has no name to add it to.
+    return [place, place.with_name(f"{place.name}.git")] if place.name else [place]
 
 
 def _exists_outside(note: str, repository: Path, checkout: Path) -> bool:

@@ -2293,6 +2293,41 @@ def test_gc_says_beforehand_that_a_clone_with_work_keeps_the_worktree(repo_with_
     assert not worktree.exists()
 
 
+@pytest.mark.parametrize("address", ["/", "file:///", "file://[path]/dep", "file:///%00"])
+def test_a_remote_with_an_odd_address_does_not_stop_the_look_at_worktrees(repo_with_deps: Path, address: str) -> None:
+    """``git remote add local "$DEPS/"`` gives the first one when the variable is not set."""
+    with_work = _clone_of_a_release(repo_with_deps, _worktree(repo_with_deps))
+    clean = _worktree(repo_with_deps, "s-2") / "deps" / "tool"
+    _git(repo_with_deps, "clone", "--no-tags", _git(with_work, "remote", "get-url", "origin"), str(clean))
+    for clone in (with_work, clean):
+        _git(clone, "remote", "add", "local", address)
+    _commit(with_work)
+    _worktree(repo_with_deps, "s-3")
+
+    rows = classify_worktrees(repo_with_deps, measure_size=False)
+
+    assert {row.path.name: row.is_reapable for row in rows} == {"s-1": False, "s-2": True, "s-3": True}
+
+
+def test_a_worktree_that_cannot_be_probed_stays_and_the_others_are_looked_at(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    broken = _worktree(repo)
+    _worktree(repo, "s-2")
+
+    def _look(path: Path) -> None:
+        if path.name == broken.name:
+            raise ValueError("no idea")
+
+    monkeypatch.setattr("bernstein.core.worktrees.classifier.held_only_here", _look)
+
+    with caplog.at_level("WARNING"):
+        rows = classify_worktrees(repo, measure_size=False)
+
+    assert {row.path.name: row.is_reapable for row in rows} == {"s-1": False, "s-2": True}
+    assert f"Keeping {broken}: could not look for unsaved work in it: no idea" in caplog.text
+
+
 def test_a_worktree_that_stays_adds_its_history_once(repo_with_deps: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     worktree = _worktree(repo_with_deps)
     _edit(_clone_of_a_release(repo_with_deps, worktree))

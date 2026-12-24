@@ -643,8 +643,9 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
         # repositories too. Then nobody is promised a removal that is refused.
         if hidden_edits(path) != [] or files_hidden_by_us(path) != [] or held_only_here(path) is not None:
             return True
-    except OSError as exc:
-        logger.debug("probe: could not look for unsaved work in %s: %s", path, exc)
+    except Exception as exc:
+        # One worktree that cannot be probed must not end the look at all the others.
+        logger.warning("Keeping %s: could not look for unsaved work in it: %s", path, exc)
         return True
 
     unmerged = _git_has_unmerged_commits(path, integration_branch)

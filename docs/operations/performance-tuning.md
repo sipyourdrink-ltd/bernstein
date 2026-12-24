@@ -297,7 +297,9 @@ repository or a submodule with changes, stashes or commits that are on no remote
 holds in every directory, also in an ignored one, and for the history of a submodule
 that the project has removed since. A commit that a clone got from another worktree or
 clone inside the same worktree counts as being on no remote, and so does one from a
-remote on this computer that is gone.
+remote on this computer that is gone. Bernstein goes by what git still notes about the
+source. After the address of a remote was changed, or after a later fetch, that note can
+be gone, and such a commit can then be lost with the worktree.
 
 A clean clone of a dependency goes with the worktree, unless git no longer shows where
 the commit that is checked out came from. An empty repository goes as well, and so does
