@@ -7,7 +7,9 @@ Reclaim slot, requeue task.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import subprocess
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -37,28 +39,31 @@ class IdleDetectionResult:
 
 def detect_idle_agent(
     session_id: str,
-    workdir: Path,
+    workdir: Path | None,
     aggregator: AgentLogAggregator,
     idle_timeout_seconds: int = DEFAULT_IDLE_TIMEOUT_SECONDS,
     last_known_log_lines: dict[str, int] | None = None,
     *,
     quiet_since: dict[str, float] | None = None,
+    git_states: dict[str, str] | None = None,
 ) -> IdleDetectionResult:
     """Detect if an agent is idle based on log file growth and git activity.
 
     An agent is considered idle if:
     - Log file hasn't grown in idle_timeout_seconds (default 180s / 3 min)
-    - No new git commits in the agent's worktree
+    - No new commits or file changes in the agent's checkout
 
     Args:
         session_id: Agent session identifier.
-        workdir: Project working directory.
+        workdir: Checkout the agent works in. None skips the git check.
         aggregator: AgentLogAggregator instance for log parsing.
         idle_timeout_seconds: Seconds of inactivity before considering idle.
         last_known_log_lines: Previous log line counts by session.
         quiet_since: Monotonic starts of the observed quiet intervals. Pass both
             dictionaries to track samples across calls. Without a timing baseline
             the elapsed interval is unknown and cannot trigger shutdown.
+        git_states: Last seen git state by session. Without it git activity
+            is not checked.
 
     Returns:
         IdleDetectionResult with detection status and reason.
@@ -70,7 +75,7 @@ def detect_idle_agent(
     log_unchanged = (
         current_lines > 0 and last_known_log_lines is not None and current_lines == last_known_log_lines.get(session_id)
     )
-    git_changes = _check_git_changes(workdir, session_id)
+    git_changes = _check_git_changes(workdir, session_id, git_states)
     idle_seconds = 0.0
     if quiet_since is not None and last_known_log_lines is not None:
         # A tick can run long or back off. Measure elapsed time from the last
@@ -113,51 +118,93 @@ def detect_idle_agent(
     )
 
 
-def _check_git_changes(workdir: Path, session_id: str) -> bool:
-    """Check if there are new git commits in the agent's worktree.
+def _agent_checkout(orch: Any, session_id: str) -> Path | None:
+    """Return the checkout the agent works in, or None if its worktree is gone.
+
+    An agent without a worktree of its own works in the main checkout. Changes
+    made there by others count for it too, since git cannot tell them apart.
+    """
+    path = orch._spawner.get_worktree_path(session_id)
+    if path is None or path == orch._workdir:
+        return orch._workdir
+    # Worktrees live inside the main checkout, so git run in a leftover
+    # directory would report on the main checkout instead.
+    return path if (path / ".git").exists() else None
+
+
+def _git_state(checkout: Path) -> str | None:
+    """Fingerprint HEAD and the uncommitted files, or None if git fails."""
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                # Refreshing the index would lock it against the agent's own git.
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+                "--",
+                ".",
+                # Bernstein's own logs and state, not the agent's work.
+                ":(exclude).sdd",
+            ],
+            cwd=checkout,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+
+    digest = hashlib.sha256()
+    # Number of fields before the path, by record type.
+    fields = {"1": 8, "u": 10, "?": 1}
+    for record in result.stdout.split("\0"):
+        kind = record[:1]
+        if kind == "#" and not record.startswith("# branch.oid "):
+            continue  # the upstream distance moves on a fetch
+        digest.update(f"{record}\0".encode("utf-8", "replace"))
+        if kind in fields:
+            # Status alone does not show a second edit to the same file.
+            try:
+                info = (checkout / record.split(" ", fields[kind])[-1]).lstat()
+            except OSError:
+                continue
+            digest.update(f"{info.st_mtime_ns} {info.st_size}\0".encode())
+    return digest.hexdigest()
+
+
+def _check_git_changes(checkout: Path | None, session_id: str, git_states: dict[str, str] | None = None) -> bool:
+    """Check whether the agent's checkout changed since the last sample.
+
+    Uncommitted files alone are not activity: an agent that hangs in the middle
+    of an edit leaves them behind. The first sample counts as a change.
 
     Args:
-        workdir: Project working directory.
-        session_id: Agent session identifier (used to find worktree).
+        checkout: Checkout the agent works in, or None if it has none.
+        session_id: Agent session identifier.
+        git_states: Last seen state by session, updated in place.
 
     Returns:
-        True if git changes detected, False otherwise.
+        True if a commit or a file change was detected, False otherwise.
     """
-    import subprocess
-
-    try:
-        # Check for uncommitted changes
-        result = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
-        )
-        if result.stdout.strip():
-            return True
-
-        # Check for recent commits (last 5 minutes)
-        result = subprocess.run(
-            ["git", "log", "--since=5 minutes ago", "--oneline"],
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
-        )
-        if result.stdout.strip():
-            return True
-
-    except (subprocess.TimeoutExpired, OSError):
+    if checkout is None or git_states is None:
+        return False
+    state = _git_state(checkout)
+    if state is None:
         logger.debug("Failed to check git changes for session %s", session_id)
-
-    return False
+        return False
+    changed = git_states.get(session_id) != state
+    git_states[session_id] = state
+    return changed
 
 
 def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
@@ -182,6 +229,8 @@ def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
         orch._last_known_log_lines = {}  # type: ignore[attr-defined]
     if not hasattr(orch, "_log_quiet_since"):
         orch._log_quiet_since = {}
+    if not hasattr(orch, "_idle_git_states"):
+        orch._idle_git_states = {}
     if not hasattr(orch, "_idle_shutdown_ts"):
         orch._idle_shutdown_ts = {}
 
@@ -190,6 +239,7 @@ def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
     for sid in set(orch._last_known_log_lines) - live_ids:
         orch._log_quiet_since.pop(sid, None)
         orch._last_known_log_lines.pop(sid, None)
+        orch._idle_git_states.pop(sid, None)
 
     aggregator = AgentLogAggregator(orch._workdir)
     idle_sessions: list[tuple[Any, IdleDetectionResult]] = []
@@ -200,11 +250,12 @@ def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
 
         result = detect_idle_agent(
             session_id=session.id,
-            workdir=orch._workdir,
+            workdir=_agent_checkout(orch, session.id),
             aggregator=aggregator,
             idle_timeout_seconds=idle_timeout,
             last_known_log_lines=orch._last_known_log_lines,  # type: ignore[attr-defined]
             quiet_since=orch._log_quiet_since,
+            git_states=orch._idle_git_states,
         )
 
         if result.is_idle and session.id not in orch._idle_shutdown_ts:

@@ -13,12 +13,19 @@ implemented ``integrate_idle_detection`` function with zero callers in
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
 from bernstein.core.agent_log_aggregator import AgentLogAggregator, AgentLogSummary
 from bernstein.core.idle_detection import integrate_idle_detection
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def _make_orch(tmp_path: Path, sessions: dict[str, MagicMock]) -> MagicMock:
@@ -28,9 +35,10 @@ def _make_orch(tmp_path: Path, sessions: dict[str, MagicMock]) -> MagicMock:
     orch._agents = sessions
     orch._config = MagicMock(idle_timeout_seconds=180)
     orch._signal_mgr = MagicMock()
+    orch._spawner.get_worktree_path.return_value = None
     # Remove auto-created attributes so integrate_idle_detection creates them
     # (it uses hasattr as a guard).
-    for attr in ("_last_known_log_lines", "_log_quiet_since", "_idle_shutdown_ts"):
+    for attr in ("_last_known_log_lines", "_log_quiet_since", "_idle_git_states", "_idle_shutdown_ts"):
         if hasattr(orch, attr):
             delattr(orch, attr)
     return orch
@@ -223,6 +231,96 @@ class TestIntegrateIdleDetection:
 
         orch._signal_mgr.write_shutdown.assert_not_called()
         assert orch._last_known_log_lines["sess-active"] == 200
+
+
+def _git(cwd: Path, *args: str) -> None:
+    # Old dates, so that no commit looks recent.
+    env = os.environ | {"GIT_AUTHOR_DATE": "2020-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2020-01-01T00:00:00Z"}
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *args],
+        cwd=cwd,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+
+
+class TestAgentCheckout:
+    """The git signal comes from the checkout the agent works in."""
+
+    @pytest.fixture()
+    def main(self, tmp_path: Path) -> Path:
+        """A clean main checkout that ignores ``.sdd/``."""
+        main = tmp_path / "main"
+        main.mkdir()
+        _git(main, "init", "-q")
+        (main / "tracked.txt").write_text("one\n", encoding="utf-8")
+        _git(main, "add", "tracked.txt")
+        _git(main, "commit", "-q", "-m", "start")
+        (main / ".git" / "info").mkdir(exist_ok=True)
+        (main / ".git" / "info" / "exclude").write_text(".sdd/\n", encoding="utf-8")
+        return main
+
+    @pytest.fixture()
+    def worktree(self, main: Path) -> Path:
+        path = main / ".sdd" / "worktrees" / "agent-1"
+        _git(main, "worktree", "add", "-q", "-b", "agent/agent-1", str(path))
+        return path
+
+    @staticmethod
+    def _shutdown_requested(main: Path, worktree: Path | None, actions: dict[int, Callable[[], object]]) -> bool:
+        """Sample a silent agent at 0, 170 and 180 s, running each action before its sample."""
+        sess = _make_session("agent-1")
+        orch = _make_orch(main, {sess.id: sess})
+        orch._spawner.get_worktree_path.return_value = worktree
+        log = main / ".sdd" / "runtime" / f"{sess.id}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("Waiting for a long operation\n", encoding="utf-8")
+        with patch("bernstein.core.agents.idle_detection.time") as clock:
+            for elapsed in (0, 170, 180):
+                clock.monotonic.return_value = elapsed
+                clock.time.return_value = 10_000 + elapsed
+                if elapsed in actions:
+                    actions[elapsed]()
+                integrate_idle_detection(orch)
+        return orch._signal_mgr.write_shutdown.called
+
+    def test_main_checkout_does_not_keep_a_worktree_agent_fresh(self, main: Path, worktree: Path) -> None:
+        (main / "tracked.txt").write_text("operator edit\n", encoding="utf-8")
+        edit = {170: lambda: (main / "new.txt").write_text("more\n", encoding="utf-8")}
+        assert self._shutdown_requested(main, worktree, edit)
+
+    def test_commit_in_the_worktree_is_activity(self, main: Path, worktree: Path) -> None:
+        commit = {170: lambda: _git(worktree, "commit", "-q", "--allow-empty", "-m", "work")}
+        assert not self._shutdown_requested(main, worktree, commit)
+
+    def test_leftover_edits_do_not_keep_an_agent_fresh(self, main: Path, worktree: Path) -> None:
+        (worktree / "tracked.txt").write_text("half done\n", encoding="utf-8")
+        assert self._shutdown_requested(main, worktree, {})
+
+    def test_second_edit_to_a_changed_file_is_activity(self, main: Path, worktree: Path) -> None:
+        target = worktree / "tracked.txt"
+        target.write_text("half done\n", encoding="utf-8")
+        edit = {170: lambda: target.write_text("half done, and more\n", encoding="utf-8")}
+        assert not self._shutdown_requested(main, worktree, edit)
+
+    def test_agent_without_a_worktree_uses_the_main_checkout(self, main: Path) -> None:
+        edit = {170: lambda: (main / "new.txt").write_text("more\n", encoding="utf-8")}
+        assert not self._shutdown_requested(main, None, edit)
+
+    def test_bernstein_state_is_not_activity(self, main: Path) -> None:
+        (main / ".git" / "info" / "exclude").write_text("", encoding="utf-8")
+        state = main / ".sdd" / "state.json"
+        write = {170: lambda: state.write_text("{}", encoding="utf-8")}
+        assert self._shutdown_requested(main, None, write)
+
+    @pytest.mark.parametrize("leftover", [False, True])
+    def test_removed_worktree_does_not_fall_back_to_main(self, main: Path, worktree: Path, leftover: bool) -> None:
+        shutil.rmtree(worktree)
+        if leftover:
+            worktree.mkdir()
+        edit = {170: lambda: (main / "new.txt").write_text("more\n", encoding="utf-8")}
+        assert self._shutdown_requested(main, worktree, edit)
 
 
 class TestOrchestratorTickWiringAudit006:

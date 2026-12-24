@@ -193,53 +193,42 @@ class TestIdleDetection:
 class TestCheckGitChanges:
     """Test git change detection."""
 
-    def test_check_git_changes_with_uncommitted(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """Test detection of uncommitted changes."""
-        with patch("subprocess.run") as mock_run:
-            # Simulate uncommitted changes
-            mock_run.return_value = MagicMock(
-                stdout=" M some_file.py\n",
-                stderr="",
-                returncode=0,
-            )
+    def test_check_git_changes_reports_only_new_states(self, tmp_path: Path) -> None:
+        """A state that was already seen is not activity, clean or dirty."""
+        clean = "# branch.oid a1\0"
+        dirty = f"{clean}? some_file.py\0"
+        committed = "# branch.oid b2\0"
+        states: dict[str, str] = {}
 
-            result = _check_git_changes(tmp_path, "test-session")
+        def check(stdout: str) -> bool:
+            with patch("subprocess.run", return_value=MagicMock(stdout=stdout, stderr="", returncode=0)):
+                return _check_git_changes(tmp_path, "test-session", states)
 
-            assert result is True
+        assert [check(out) for out in (clean, clean, dirty, dirty, committed, committed)] == [
+            True,
+            False,
+            True,
+            False,
+            True,
+            False,
+        ]
 
-    def test_check_git_changes_with_recent_commit(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """Test detection of recent commits."""
-        with patch("subprocess.run") as mock_run:
-            # No uncommitted, but recent commit
-            mock_run.side_effect = [
-                MagicMock(stdout="", stderr="", returncode=0),  # status
-                MagicMock(stdout="abc123 Fix bug\n", stderr="", returncode=0),  # log
-            ]
+    def test_check_git_changes_ignores_upstream_distance(self, tmp_path: Path) -> None:
+        """A fetch elsewhere in the repository is not the agent's work."""
+        states: dict[str, str] = {}
+        results: list[bool] = []
+        for distance in ("+0 -0", "+0 -3"):
+            stdout = f"# branch.oid a1\0# branch.head main\0# branch.ab {distance}\0"
+            with patch("subprocess.run", return_value=MagicMock(stdout=stdout, stderr="", returncode=0)):
+                results.append(_check_git_changes(tmp_path, "test-session", states))
+        assert results == [True, False]
 
-            result = _check_git_changes(tmp_path, "test-session")
-
-            assert result is True
-
-    def test_check_git_changes_no_activity(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        """Test no git activity detected."""
-        with patch("subprocess.run") as mock_run:
-            mock_run.side_effect = [
-                MagicMock(stdout="", stderr="", returncode=0),  # status
-                MagicMock(stdout="", stderr="", returncode=0),  # log
-            ]
-
-            result = _check_git_changes(tmp_path, "test-session")
-
-            assert result is False
+    def test_check_git_changes_failure_keeps_last_state(self, tmp_path: Path) -> None:
+        """A failed git call is neither activity nor a new baseline."""
+        states = {"test-session": "seen"}
+        with patch("subprocess.run", return_value=MagicMock(stdout="", stderr="fatal", returncode=128)):
+            assert _check_git_changes(tmp_path, "test-session", states) is False
+        assert states == {"test-session": "seen"}
 
     def test_check_git_changes_timeout(
         self,
@@ -251,7 +240,7 @@ class TestCheckGitChanges:
         with patch("subprocess.run") as mock_run:
             mock_run.side_effect = subprocess.TimeoutExpired(cmd="git", timeout=10)
 
-            result = _check_git_changes(tmp_path, "test-session")
+            result = _check_git_changes(tmp_path, "test-session", {})
 
             assert result is False
 
@@ -263,7 +252,7 @@ class TestCheckGitChanges:
         with patch("subprocess.run") as mock_run:
             mock_run.side_effect = FileNotFoundError("git")
 
-            result = _check_git_changes(tmp_path, "test-session")
+            result = _check_git_changes(tmp_path, "test-session", {})
 
             assert result is False
 

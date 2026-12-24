@@ -20,6 +20,11 @@ A change in line count or detected Git activity restarts the interval. An
 empty log alone cannot trigger this check. The check runs periodically, so
 it can report a longer interval when the next observation comes late.
 
+Git activity is a new commit or a file change since the previous sample in
+the agent's own worktree, leaving out ignored files and `.sdd/`. Uncommitted
+files that stay as they are do not count. An agent without a worktree is
+judged by the main checkout, where changes made by others count as well.
+
 The first shutdown request starts the grace period. Additional quiet
 samples leave that timestamp alone. Heartbeat, completion and other
 recycling checks still run independently.
