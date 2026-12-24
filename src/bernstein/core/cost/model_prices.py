@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -145,12 +148,22 @@ def _reset_unpriced_model_warnings() -> None:
     _UNPRICED_MODELS_WARNED.clear()
 
 
+def _longest_matching_key(model: str, keys: Iterable[str]) -> str | None:
+    """Return the longest key contained in *model*, keeping key order for ties."""
+    name = model.lower()
+    return max((key for key in keys if key in name), key=len, default=None)
+
+
+def blended_rate_per_1k(model: str, rates: Mapping[str, float]) -> float | None:
+    """Return the blended per-1k rate of the longest key in *model*, or ``None`` when no key matches."""
+    key = _longest_matching_key(model, rates)
+    return rates[key] if key is not None else None
+
+
 def _pricing_for_model(model: str, prices: dict[str, ModelUsdPer1MTokens] | None = None) -> ModelUsdPer1MTokens | None:
     """Select the longest matching key, keeping table order for ties."""
     table = MODEL_COSTS_PER_1M_TOKENS if prices is None else prices
-    name = model.lower()
-    matches = (key for key in table if key in name)
-    key = max(matches, key=len, default=None)
+    key = _longest_matching_key(model, table)
     return table[key] if key is not None else None
 
 

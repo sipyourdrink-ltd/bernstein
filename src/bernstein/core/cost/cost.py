@@ -133,17 +133,14 @@ _MODEL_COST_USD_PER_1K: dict[str, float] = {
     "sonnet": 0.009,  # ($3 + $15) / 2 / 1000
     "opus": 0.015,  # ($5 + $25) / 2 / 1000
     # OpenAI - per 1M tokens: GPT-5.4 $2.50/$15, o3 $2/$8, o4-mini $1.10/$4.40.
-    # _model_cost() uses substring matching, so more-specific keys (mini
-    # variants, o4-mini) must come *before* the shorter stems they share
-    # a prefix with.  Without this ordering, "gpt-5-mini" would hit the
-    # "gpt-5" row and inherit its higher blended cost.
-    # GPT-5.5 family - substring matching ordering: mini before stem.
+    # _model_cost() takes the longest key contained in the model name, so
+    # "gpt-5-mini" lands on its own row and not on "gpt-5", in any row order.
+    # GPT-5.5 family.
     "gpt-5.5-mini": 0.0018,  # ($0.60 + $3.00) / 2 / 1000
     MODEL_GPT_5_5: 0.00725,  # ($2.50 + $12.00) / 2 / 1000
     "gpt-5.4-mini": 0.002625,  # ($0.75 + $4.50) / 2 / 1000
     MODEL_GPT_5_4: 0.00875,  # ($2.50 + $15) / 2 / 1000
-    # OpenAI Agents SDK v2 launch SKUs (oai-001).  "gpt-5-mini" MUST
-    # precede "gpt-5" for the substring match to land on the cheaper row.
+    # OpenAI Agents SDK v2 launch SKUs (oai-001).
     "gpt-5-mini": 0.0015,  # ($0.50 + $2.50) / 2 / 1000
     "gpt-5": 0.00875,  # ($2.50 + $15) / 2 / 1000
     "o4-mini": 0.00275,  # ($1.10 + $4.40) / 2 / 1000
@@ -161,9 +158,7 @@ _MODEL_COST_USD_PER_1K: dict[str, float] = {
     # DeepSeek V4 family - FEAT deepseek-v4-flash-eu.  Self-hosted runs
     # against vLLM/Ollama drop the marginal cost to electricity; these
     # blended figures reflect the hosted ``deepseek.com`` API prices and
-    # are used as the opportunity-cost reference.  ``deepseek-v4-flash``
-    # appears before ``deepseek-v4-pro`` so the narrower SKU wins on
-    # left-to-right substring iteration in :func:`_model_cost`.
+    # are used as the opportunity-cost reference.
     "deepseek-v4-flash": 0.00097,  # ($1.74 + $0.20) / 2 / 1000
     "deepseek-v4-pro": 0.003,  # ($4.50 + $1.50) / 2 / 1000
 }
@@ -213,15 +208,12 @@ def get_all_bandit_arms() -> list[str]:
 
 def _model_cost(model: str) -> float:
     """Rough cost per 1k tokens for a model name."""
-    from bernstein.core.cost.model_prices import is_free_route
+    from bernstein.core.cost.model_prices import blended_rate_per_1k, is_free_route
 
     if is_free_route(model):
         return 0.0
-    model_lower = model.lower()
-    for key, cost in _MODEL_COST_USD_PER_1K.items():
-        if key in model_lower:
-            return cost
-    return 0.005  # safe unknown default
+    rate = blended_rate_per_1k(model, _MODEL_COST_USD_PER_1K)
+    return rate if rate is not None else 0.005  # safe unknown default
 
 
 # ---------------------------------------------------------------------------

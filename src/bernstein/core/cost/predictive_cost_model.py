@@ -22,6 +22,8 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from bernstein.core.cost.model_prices import blended_rate_per_1k
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -222,11 +224,8 @@ def _dot(a: list[float], b: list[float]) -> float:
 
 def _model_cost_per_1k(model: str) -> float:
     """Blended cost per 1k tokens for a model name."""
-    model_lower = model.lower()
-    for key, cost in _BLENDED_COST_PER_1K.items():
-        if key in model_lower:
-            return cost
-    return _DEFAULT_COST_PER_1K
+    rate = blended_rate_per_1k(model, _BLENDED_COST_PER_1K)
+    return rate if rate is not None else _DEFAULT_COST_PER_1K
 
 
 class PredictiveCostModel:
