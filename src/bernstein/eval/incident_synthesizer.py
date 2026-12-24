@@ -748,12 +748,12 @@ def _redact(text: str) -> str | None:
             redacted = pattern.sub("***", redacted)
         # Digits in a key can look like an SSN. With only those masked, the scanner would
         # no longer see the rest of the key. A key in a longer secret is masked with it.
-        keys = [match.span() for match in key_matches(text)]
-        if keys:
+        spans = [match.span() for match in key_matches(text)]
+        if spans:
             hidden = text  # with a NUL for each masked character, so that places stay the same
             for pattern in _SECRET_REDACTION_RES:
                 hidden = pattern.sub(lambda match: "\0" * len(match[0]), hidden)
-            if any(0 < hidden.count("\0", start, end) < end - start for start, end in keys):
+            if any(0 < hidden.count("\0", start, end) < end - start for start, end in spans):
                 return None
         # Masked on their own only: with a part of a longer secret masked, the
         # scanner would no longer see the rest of it.

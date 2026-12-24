@@ -741,8 +741,9 @@ def private_keys(text: str) -> Iterator[PrivateKey]:
     taken as the key, so text that a log puts between its lines goes too. Two keys
     that were printed at the same time overlap. Any other header counts as one
     without a footer: its key ends at the next header or footer, or goes on below
-    the footer when that is of another key. Such a header on its own line inside a
-    block or directly before it is of another key, also without a line below it.
+    the footer when that is of another key. Such a header on its own line, laid out
+    like that of a block, inside the block or directly before it is of another key,
+    also without a line below it.
     """
     if not _MARKER.search(text):
         return
@@ -864,22 +865,25 @@ def _private_keys(text: str) -> Iterator[PrivateKey]:
         """Return where the key between *pos* and *stop* starts, and whether that is its field.
 
         Blocks in one another search the same text. A start below the line of *pos* that
-        was rejected is not read again, or that takes quadratic time.
+        was rejected is not read again, or that takes quadratic time. One with no marker
+        between it and *stop* is, because *stop* can end its last line.
         """
         cipher = next(_within(ciphers, pos, stop), None)
         if cipher:
             return cipher, True
         places, next_one = keys[encrypted], rejected[encrypted]
         index = bisect_left(places, pos, key=lambda place: place.start())
+        above = bisect_left(at, stop) - 1
+        last = bisect_left(places, markers[above].end(), key=lambda place: place.start()) if above >= 0 else 0
         passed: list[int] = []
         start = None
         while index < len(places) and places[index].start() < stop:
             found = places[index]
             left = first.get(found.start())
             below_pos = left is not None and left >= pos
-            if below_pos and index in next_one:
+            if below_pos and index < last and index in next_one:
                 passed.append(index)
-                index = next_one[index]
+                index = min(next_one[index], last)
                 continue
             if left is None or _is_key_below(text, max(left, pos), stop, found, encrypted):
                 start = found
@@ -888,6 +892,9 @@ def _private_keys(text: str) -> Iterator[PrivateKey]:
             # a start only when a later footer cannot make it read more.
             if below_pos and _read_on(text, left, stop, found) == _read_on(text, left, len(text), found):
                 passed.append(index)
+            else:
+                next_one.update(dict.fromkeys(passed, index))
+                passed.clear()
             index += 1
         next_one.update(dict.fromkeys(passed, index))
         return start, False

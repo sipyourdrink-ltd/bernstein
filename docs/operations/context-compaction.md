@@ -89,7 +89,8 @@ gate scans compaction input **before** the summary stage.
   other key and above its footer. That was checked with lines that have no
   prefix or all the same one. A line of other text between the two headers can
   defeat it. It also refuses a whole key in which a message only quotes a
-  header on a line of its own, below the first line of the key. A header with
+  header on a line of its own, laid out like the first header, below the first
+  line of the key. A header with
   a label and without a footer refuses inside a block with another label, such
   as the header of a PGP key inside a PEM block.
 - **Hash only, never content.** Findings and audit events carry the

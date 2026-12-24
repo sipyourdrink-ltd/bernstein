@@ -2367,6 +2367,15 @@ def test_a_long_run_of_backslashes_behind_a_header_does_not_take_quadratic_time(
     assert time.perf_counter() - begin < 3  # about 10 s when the run is read from each backslash
 
 
+def test_a_start_rejected_above_a_footer_is_read_again_above_an_earlier_marker() -> None:
+    """The header in the middle ends the line above it, so that the line is one of the RSA key."""
+    line = _BODY_START[""][:12]
+    text = f"{_header('RSA ')}\n{line}\n{line}\\n{_header()}\n{line}{_header('RSA ', 'END')}"
+    key = next(iter(private_keys(text)))
+    assert key.found
+    assert [text[start:end] for start, end in key.spans] == [_header("RSA "), line]
+
+
 def test_blocks_in_one_another_with_a_header_beside_each_do_not_take_quadratic_time() -> None:
     lines = [_header(), _header("RSA ")] * 1_000 + [_BODY_START[""][:12]] * 2_000 + [_header("RSA ", "END")] * 1_000
     begin = time.perf_counter()
