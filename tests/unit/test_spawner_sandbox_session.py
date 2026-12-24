@@ -22,6 +22,8 @@ from bernstein.core.models import AgentSession, IsolationMode, ModelConfig
 from bernstein.core.spawner import AgentSpawner
 
 from bernstein.adapters.base import CLIAdapter, SpawnResult
+from bernstein.core.agents import spawner_sandbox_session
+from bernstein.core.agents.agent_signals import AgentSignalManager, agent_signal_file
 from bernstein.core.sandbox import WorkspaceManifest
 from bernstein.core.sandbox.backend import ExecResult, SandboxSession
 from bernstein.core.sandbox.selector import SandboxSelectionError
@@ -790,3 +792,127 @@ def test_sync_back_fetches_bundle_refs_into_host_repo(tmp_path: Path) -> None:
         check=True,
     ).stdout
     assert "refs/remotes/sandbox/S-42/agent-work" in refs
+
+
+# ---------------------------------------------------------------------------
+# Signal files reach an agent whose sandbox does not mount the run's checkout
+# ---------------------------------------------------------------------------
+
+
+def _relay_running(session_id: str) -> bool:
+    return any(thread.name == f"signal-relay-{session_id}" for thread in threading.enumerate())
+
+
+@pytest.fixture
+def signal_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[AgentSpawner, _FakeAdapter, Path, Path]:
+    """A spawner whose agents keep running in a root apart from the run's checkout."""
+    monkeypatch.setattr(spawner_sandbox_session, "_SIGNAL_RELAY_INTERVAL_S", 0.02, raising=False)
+    checkout = tmp_path / "checkout"
+    sandbox = tmp_path / "sandbox"
+    checkout.mkdir()
+    sandbox.mkdir()
+    spawner, adapter = _build_spawner_with_backend(checkout, backend=_FakeBackend(sandbox, block_exec=True))
+    return spawner, adapter, checkout, sandbox
+
+
+def test_signals_reach_the_path_the_sandbox_agent_reads(
+    signal_sandbox: tuple[AgentSpawner, _FakeAdapter, Path, Path],
+) -> None:
+    """Both signals arrive where the instructions point; other agents' files do not."""
+    spawner, adapter, checkout, sandbox = signal_sandbox
+    agent_session = _spawn_one(spawner, adapter, "S-60")
+    signals = AgentSignalManager(checkout)
+    try:
+        signals.write_shutdown("S-other", reason="stalled", task_title="Task")
+        signals.write_wakeup("S-60", task_title="Task", elapsed_s=60, last_activity_ago_s=30)
+        signals.write_shutdown("S-60", reason="stalled", task_title="Task")
+
+        for name in ("WAKEUP", "SHUTDOWN"):
+            source = checkout / ".sdd" / "runtime" / "signals" / "S-60" / name
+            target = sandbox / agent_signal_file("S-60", name)
+            _wait_until(lambda t=target, s=source: t.is_file() and t.read_bytes() == s.read_bytes())
+        assert [path.name for path in (sandbox / ".sdd" / "runtime" / "signals").iterdir()] == ["S-60"]
+    finally:
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_withdrawn_signal_reads_as_empty_in_the_sandbox(
+    signal_sandbox: tuple[AgentSpawner, _FakeAdapter, Path, Path],
+) -> None:
+    """A cancelled drain removes SHUTDOWN; the agent must not act on the old copy."""
+    spawner, adapter, checkout, sandbox = signal_sandbox
+    agent_session = _spawn_one(spawner, adapter, "S-61")
+    target = sandbox / agent_signal_file("S-61", "SHUTDOWN")
+    try:
+        AgentSignalManager(checkout).write_shutdown("S-61", reason="drain", task_title="Task")
+        _wait_until(lambda: target.is_file() and target.read_bytes())
+
+        (checkout / ".sdd" / "runtime" / "signals" / "S-61" / "SHUTDOWN").unlink()
+        _wait_until(lambda: target.read_bytes() == b"")
+    finally:
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_failed_signal_write_is_retried(
+    signal_sandbox: tuple[AgentSpawner, _FakeAdapter, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One backend error does not lose the signal."""
+    spawner, adapter, checkout, sandbox = signal_sandbox
+    agent_session = _spawn_one(spawner, adapter, "S-62")
+    write = _FakeSession.write
+    attempts: list[str] = []
+
+    async def _fail_once(self: _FakeSession, path: str, data: bytes, *, mode: int = 0o644) -> None:
+        attempts.append(path)
+        if len(attempts) == 1:
+            raise OSError("daemon busy")
+        await write(self, path, data, mode=mode)
+
+    monkeypatch.setattr(_FakeSession, "write", _fail_once)
+    target = sandbox / agent_signal_file("S-62", "SHUTDOWN")
+    try:
+        AgentSignalManager(checkout).write_shutdown("S-62", reason="stalled", task_title="Task")
+        _wait_until(lambda: target.is_file() and target.read_bytes())
+        assert len(attempts) >= 2
+    finally:
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_signal_relay_ends_with_the_agent(
+    signal_sandbox: tuple[AgentSpawner, _FakeAdapter, Path, Path],
+) -> None:
+    """Nothing is written to a sandbox after its agent is gone."""
+    spawner, adapter, checkout, sandbox = signal_sandbox
+    agent_session = _spawn_one(spawner, adapter, "S-63")
+    try:
+        assert _relay_running("S-63")
+    finally:
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+    _wait_until(lambda: not _relay_running("S-63"))
+
+    AgentSignalManager(checkout).write_shutdown("S-63", reason="late", task_title="Task")
+    assert not (sandbox / agent_signal_file("S-63", "SHUTDOWN")).exists()
+
+
+def test_signal_relay_refuses_a_directory_outside_the_signal_root(
+    signal_sandbox: tuple[AgentSpawner, _FakeAdapter, Path, Path],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A symlinked signal directory must not carry other host files into a sandbox."""
+    spawner, adapter, checkout, sandbox = signal_sandbox
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "SHUTDOWN").write_text("host data", encoding="utf-8")
+    signals_root = checkout / ".sdd" / "runtime" / "signals"
+    signals_root.mkdir(parents=True)
+    (signals_root / "S-64").symlink_to(outside, target_is_directory=True)
+
+    with caplog.at_level(logging.WARNING):
+        agent_session = _spawn_one(spawner, adapter, "S-64")
+        try:
+            _wait_until(lambda: "Not relaying signals to sandbox agent S-64" in caplog.text)
+            _wait_until(lambda: not _relay_running("S-64"))
+            assert not (sandbox / ".sdd" / "runtime" / "signals").exists()
+        finally:
+            spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
