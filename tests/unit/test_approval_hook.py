@@ -31,6 +31,16 @@ def test_load_approval_config_defaults_when_missing(tmp_path: Path) -> None:
     assert cfg.timeout_seconds == 600
 
 
+@pytest.mark.parametrize(
+    ("configured", "used"),
+    [(-5, 1), (0, 1), (604_800, 604_800), (604_801, 604_800), (1_000_000_000, 604_800)],
+)
+def test_load_approval_config_limits_the_timeout(tmp_path: Path, configured: int, used: int) -> None:
+    (tmp_path / "bernstein.yaml").write_text(f"approvals:\n  timeout_seconds: {configured}\n", encoding="utf-8")
+
+    assert load_approval_config(tmp_path).timeout_seconds == used
+
+
 def test_load_approval_config_reads_yaml_block(tmp_path: Path) -> None:
     yaml_path = tmp_path / "bernstein.yaml"
     yaml_path.write_text(

@@ -18,6 +18,9 @@ logger = logging.getLogger(__name__)
 #: Default time-to-live for a queued approval, in seconds.
 DEFAULT_TTL_SECONDS: int = 600
 
+#: Longest time-to-live that ``bernstein.yaml`` can set: seven days, in seconds.
+MAX_TTL_SECONDS: int = 7 * 24 * 60 * 60
+
 #: How long recording the rejection that ends a wait may take, in seconds. The
 #: waiter is denied when it is not recorded by then.
 SETTLE_LIMIT_SECONDS: int = 15
@@ -33,7 +36,9 @@ class ApprovalConfig:
             caller falls back to whatever legacy ask-mode behaviour was
             configured.
         timeout_seconds: How long the gate blocks waiting for a
-            decision. Defaults to ten minutes.
+            decision. Defaults to ten minutes. A value read from
+            ``bernstein.yaml`` is held between one second and
+            ``MAX_TTL_SECONDS``.
         smart_auto_approve: When ``True`` a classifier APPROVE verdict
             short-circuits the queue and auto-approves the call. The
             default is ``False`` (fail-closed): a classifier APPROVE only
@@ -75,6 +80,6 @@ def load_approval_config(workdir: Path | None = None) -> ApprovalConfig:
     smart_auto_approve = bool(section.get("smart_auto_approve", False))
     return ApprovalConfig(
         interactive=interactive,
-        timeout_seconds=max(1, timeout),
+        timeout_seconds=min(max(1, timeout), MAX_TTL_SECONDS),
         smart_auto_approve=smart_auto_approve,
     )

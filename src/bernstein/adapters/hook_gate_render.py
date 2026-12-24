@@ -55,6 +55,9 @@ _GATE_CLI = "bernstein hook-gate check"
 #: classify the call and to store an always-allow rule.
 _HOOK_MARGIN_SECONDS = 60
 
+#: Claude Code's own limit for a command hook that sets no ``timeout``.
+_CLAUDE_HOOK_DEFAULT_SECONDS = 600
+
 
 def gate_capable(adapter_name: str) -> bool:
     """Return True when ``adapter_name`` exposes a blocking in-process gate."""
@@ -68,9 +71,9 @@ def _gate_command(session_id: str, event: str) -> str:
 def _permission_timeout(workdir: Path | None) -> int:
     """Return a hook timeout, in seconds, that outlasts the wait for an operator.
 
-    Claude Code lets the call continue when a command hook times out, after
-    600 seconds by default. The gate's own timeout denies the call, so it has
-    to come first.
+    Claude Code lets the call continue when a command hook times out. The
+    gate's own timeout denies the call, so it has to come first. A short wait
+    does not take the hook below the time it has by default.
     """
     from bernstein.core.approval.config import DEFAULT_TTL_SECONDS, SETTLE_LIMIT_SECONDS, load_approval_config
 
@@ -79,7 +82,7 @@ def _permission_timeout(workdir: Path | None) -> int:
         # A malformed value must not keep the agent from starting.
         with contextlib.suppress(TypeError, ValueError, OverflowError):
             wait = load_approval_config(workdir).timeout_seconds
-    return wait + SETTLE_LIMIT_SECONDS + _HOOK_MARGIN_SECONDS
+    return max(_CLAUDE_HOOK_DEFAULT_SECONDS, wait + SETTLE_LIMIT_SECONDS + _HOOK_MARGIN_SECONDS)
 
 
 def render_gate_hooks(adapter_name: str, *, session_id: str, workdir: Path | None = None) -> dict[str, Any] | None:
