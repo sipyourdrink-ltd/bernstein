@@ -260,7 +260,8 @@ capabilities. The overrides travel in the per-spawn `mcp_config` and, for
 | `base_url` | str | OpenAI-compatible endpoint URL. Absent = default endpoint. |
 | `api_key_env` | str | NAME of the environment variable holding the API key for `base_url`. Never a literal key. |
 
-All fields are optional; a manifest without them behaves exactly as before.
+All fields are optional. The `openai_agents` runner leaves omitted sampling
+fields and output limits to the provider.
 When `base_url` is set, the runner switches the SDK to the chat-completions
 API (third-party OpenAI-compatible endpoints do not serve `/responses`) and
 excludes the custom client from tracing so the endpoint's key is never sent
@@ -293,19 +294,29 @@ Three sources feed the per-spawn slots above, in ascending precedence:
 
 1. **Mode profile** - the resolved `ModeProfile` for the spawn carries
    optional `temperature`, `top_p`, `top_k`, and `max_tokens`. They are
-   folded in only when the target adapter declares
+   folded into `mcp_config` only when the target adapter declares
    `SUPPORTS_SAMPLING_PARAMS`, so a default profile never breaks a spawn on
-   an adapter that cannot honour sampling.
-2. **`role_model_policy[<role>]`** - a role may set `base_url` and
-   `api_key_env` in `bernstein.yaml` to target an OpenAI-compatible
-   endpoint other than the default. `api_key_env` is the NAME of an
-   environment variable, validated at parse time against the same
+   an adapter that cannot honour sampling. For `openai_agents`, the spawner
+   records their profile origin; that adapter omits profile-derived
+   `temperature`, `top_p`, and `top_k` from the request manifest, while
+   retaining a supplied profile `max_tokens`.
+2. **`role_model_policy[<role>]`** - a role may set sampling values and an
+   output cap, as well as `base_url` and `api_key_env` in `bernstein.yaml`
+   to target an OpenAI-compatible endpoint other than the default.
+   `api_key_env` is the NAME of an environment variable, validated at parse
+   time against the same
    fail-closed credential allowlist described above; a rejected name fails
    `bernstein.yaml` parsing rather than reaching a spawn.
 3. **Explicit `mcp_config`** - an operator-set value always wins over the
    two derived sources; the merge only fills slots the operator left unset.
 
-A run that sets none of these behaves exactly as before.
+For `openai_agents`, sampling values from a mode-profile YAML are treated
+as defaults even when the operator set them in that file. Per-role or
+per-spawn sampling values are explicit overrides. A supplied profile
+`max_tokens` remains an output cap; mode profiles have no default output
+cap. When no role, profile, or per-spawn output cap is supplied, the provider
+decides the limit. `ModelConfig.max_tokens` is a routing-budget estimate and
+is not used as an output-cap fallback.
 
 ## Builtin tool source
 
