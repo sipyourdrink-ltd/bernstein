@@ -22,6 +22,7 @@ from bernstein.adapters.registry import _ADAPTERS, register_adapter
 from bernstein.bridges.base import AgentState, AgentStatus, BridgeConfig, BridgeError, RuntimeBridge, SpawnRequest
 from bernstein.cli.commands.cost import cost_cmd
 from bernstein.core.agents.agent_lifecycle import _read_runner_cost_usd, _resolve_tokens_sidecar_path
+from bernstein.core.config.platform_compat import ProcessReapReceipt
 from bernstein.core.cost.model_call_ledger import ModelCallLedger
 
 
@@ -1970,6 +1971,13 @@ def test_registered_timeout_matches_adapter_and_reopened_ledger(
             value = normalized_timeout if len(self.validations) == 1 else normalized_timeout + 1
             return {**parameters, "timeout_seconds": value}
 
+        def kill(self, pid):
+            # The fake PID must never reach the real process-group reaper.
+            self.killed.append(pid)
+            return ProcessReapReceipt(pid, "test", "test", True, False, 0.0, confirmed_dead=True)
+
+        killed: ClassVar[list[int]] = []
+
     adapter = TimeoutAdapter()
     orch = _claim_orch(tmp_path)
     spawner = AgentSpawner(adapter, tmp_path / "templates", tmp_path, use_worktrees=False, default_model="local")
@@ -1988,18 +1996,11 @@ def test_registered_timeout_matches_adapter_and_reopened_ledger(
             stack.enter_context(
                 patch("bernstein.core.ab_test_results.model_for_task", side_effect=lambda _, primary, alt: alt)
             )
-            spawn = spawner.spawn_for_tasks
-
-            def spawn_with_resident_primary(tasks, **kwargs):
-                session = spawn(tasks, **kwargs)
-                if "model_override" not in kwargs:
-                    orch._agents[session.id] = session
-                return session
-
-            stack.enter_context(patch.object(spawner, "spawn_for_tasks", side_effect=spawn_with_resident_primary))
         result = _spawn(orch, task)
 
     assert len(result.spawned) == 1, result.errors
+    assert list(orch._agents) == result.spawned
+    assert adapter.killed == ([12345] if route == "alternate" else [])
     registered = orch._agents[result.spawned[0]]
     row = ModelCallLedger(tmp_path / ".sdd").get_record(registered.model_call_id)
     assert row is not None and row.model == registered.model_config.model
@@ -2009,30 +2010,66 @@ def test_registered_timeout_matches_adapter_and_reopened_ledger(
     assert registered.timeout_s == expected
 
 
-def test_alternate_registration_supplies_batch_timeout_for_an_unset_session(tmp_path: Path, make_task) -> None:
-    from bernstein.core.models import AgentSession
+def _run_ab_swap(tmp_path: Path, make_task, *, alternate_error=None, kill_error=None):
+    """Spawn one A/B task that is routed to the alternate model."""
+    from tests.unit.test_cost_anomaly_lifecycle_regressions import _spawn
+    from tests.unit.test_task_lifecycle import _claim_orch
 
+    orch = _claim_orch(tmp_path)
+    orch._config.ab_test = True
+    orch._ab_split_tracker = {}
+    task = make_task()
+    primary = AgentSession(id="primary", role=task.role, task_ids=[task.id], model_config=ModelConfig("local", "low"))
+    alternate = AgentSession(id="alternate", role=task.role, task_ids=[task.id], model_config=ModelConfig("alt", "low"))
+    orch._spawner.spawn_for_tasks.side_effect = [primary, alternate_error or alternate]
+    orch._spawner.kill.side_effect = kill_error
+    with patch("bernstein.core.ab_test_results.model_for_task", return_value="alt"):
+        result = _spawn(orch, task)
+    return orch, task, primary, alternate, result
+
+
+def test_alternate_spawn_stops_the_primary_and_takes_the_batch(tmp_path: Path, make_task) -> None:
     from bernstein.core.tasks.task_lifecycle import _batch_timeout_seconds
+
+    orch, task, primary, alternate, result = _run_ab_swap(tmp_path, make_task)
+    assert result.spawned == [alternate.id] and set(orch._agents) == {alternate.id}
+    assert alternate.timeout_s == _batch_timeout_seconds([task], orch._config.max_agent_runtime_s)
+    orch._spawner.kill.assert_called_once_with(primary)
+    orch._spawner.cleanup_worktree.assert_called_once_with(primary.id)
+    assert orch._task_to_session == {task.id: alternate.id}
+    assert orch._ab_split_tracker == {task.id: "alt"}
+
+
+def test_primary_that_cannot_be_stopped_stays_tracked_without_the_task(tmp_path: Path, make_task) -> None:
+    orch, task, primary, alternate, result = _run_ab_swap(tmp_path, make_task, kill_error=OSError("no"))
+    assert result.spawned == [alternate.id]
+    assert orch._agents == {primary.id: primary, alternate.id: alternate}
+    assert primary.task_ids == [] and primary.timeout_s is not None
+    orch._spawner.cleanup_worktree.assert_not_called()
+    assert orch._task_to_session == {task.id: alternate.id}
+
+
+def test_failed_alternate_spawn_keeps_the_primary(tmp_path: Path, make_task) -> None:
+    orch, task, primary, _, result = _run_ab_swap(tmp_path, make_task, alternate_error=RuntimeError("no"))
+    assert result.spawned == [primary.id] and set(orch._agents) == {primary.id}
+    orch._spawner.kill.assert_not_called()
+    assert orch._ab_split_tracker == {task.id: "local"}
+
+
+def test_resumed_agent_is_not_replaced_by_the_ab_split(tmp_path: Path, make_task) -> None:
     from tests.unit.test_cost_anomaly_lifecycle_regressions import _spawn
     from tests.unit.test_task_lifecycle import _claim_orch
 
     orch = _claim_orch(tmp_path)
     orch._config.ab_test = True
     task = make_task()
-    primary = AgentSession(id="primary", role=task.role, task_ids=[task.id], model_config=ModelConfig("local", "low"))
-    alternate = AgentSession(id="alternate", role=task.role, task_ids=[task.id], model_config=ModelConfig("alt", "low"))
-
-    def staged_spawn(batch, model_override=None):
-        if model_override is not None:
-            return alternate
-        orch._agents[primary.id] = primary
-        return primary
-
-    orch._spawner.spawn_for_tasks.side_effect = staged_spawn
+    orch._preserved_worktrees[task.id] = tmp_path
+    resumed = AgentSession(id="resumed", role=task.role, task_ids=[task.id], model_config=ModelConfig("local", "low"))
+    orch._spawner.spawn_for_resume.return_value = resumed
     with patch("bernstein.core.ab_test_results.model_for_task", return_value="alt"):
         result = _spawn(orch, task)
-    assert result.spawned == [alternate.id] and set(orch._agents) == {alternate.id}
-    assert alternate.timeout_s == _batch_timeout_seconds([task], orch._config.max_agent_runtime_s)
+    assert result.spawned == [resumed.id] and set(orch._agents) == {resumed.id}
+    orch._spawner.spawn_for_tasks.assert_not_called()
 
 
 @pytest.mark.parametrize(

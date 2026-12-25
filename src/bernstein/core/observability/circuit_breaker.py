@@ -475,6 +475,13 @@ def check_budget_violations(orch: Any, result: Any) -> None:
             detail,
             branch=branch,
         )
+        # Stop the process here: a session marked dead is skipped by every
+        # reaper, and its claim is handed to another agent.
+        try:
+            orch._spawner.kill(session)
+        except Exception:
+            logger.exception("Could not stop agent %s over its token budget; retrying next tick", session.id)
+            continue
         if session.status != "dead":
             transition_agent(session, "dead", actor="circuit_breaker", reason="budget exceeded")
         result.reaped.append(session.id)
