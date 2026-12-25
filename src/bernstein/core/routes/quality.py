@@ -19,6 +19,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from bernstein.core.cost import forecast_planned_backlog
+from bernstein.core.cost.attempt_spend import unique_attempt_records
 from bernstein.core.observability.metric_collector import iter_metric_files
 
 if TYPE_CHECKING:
@@ -271,7 +272,7 @@ def _read_current_spend(metrics_dir: Path) -> float:
     if not tasks_path.exists():
         return 0.0
 
-    latest_by_task: dict[str, float] = {}
+    records: list[dict[str, Any]] = []
     try:
         for raw in tasks_path.read_text(encoding="utf-8").splitlines():
             if not raw.strip():
@@ -283,14 +284,12 @@ def _read_current_spend(metrics_dir: Path) -> float:
             if not isinstance(record, dict):
                 continue
             typed_record = cast("dict[str, Any]", record)
-            task_id = str(typed_record.get("task_id", "")).strip()
-            if not task_id:
-                continue
-            latest_by_task[task_id] = float(typed_record.get("cost_usd", 0.0) or 0.0)
+            if str(typed_record.get("task_id", "")).strip():
+                records.append(typed_record)
     except OSError:
         return 0.0
 
-    return sum(latest_by_task.values())
+    return sum(float(record.get("cost_usd", 0.0) or 0.0) for record in unique_attempt_records(records))
 
 
 def _load_budget_from_seed(sdd_dir: Path) -> float:
