@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from bernstein.core.git.agent_worktree import agent_git
+
 if TYPE_CHECKING:
     from bernstein.core.models import Task
 
@@ -122,25 +124,29 @@ def _extract_python_code(raw: str) -> str:
 def _get_diff(run_dir: Path, base_ref: str = "HEAD~1") -> str:
     """Return a git diff of changed Python files."""
     try:
+        git_args, git_env = agent_git(["diff", base_ref, "--", "*.py"], run_dir)
         result = subprocess.run(
-            ["git", "diff", base_ref, "--", "*.py"],
+            ["git", *git_args],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             cwd=run_dir,
             timeout=30,
+            **git_env,
         )
         if result.returncode != 0:
             # Fall back to staged diff
+            git_args, git_env = agent_git(["diff", "--cached", "--", "*.py"], run_dir)
             result = subprocess.run(
-                ["git", "diff", "--cached", "--", "*.py"],
+                ["git", *git_args],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 cwd=run_dir,
                 timeout=30,
+                **git_env,
             )
         return result.stdout or ""
     except Exception as exc:

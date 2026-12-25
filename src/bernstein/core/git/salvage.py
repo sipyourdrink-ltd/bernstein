@@ -53,6 +53,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from bernstein.core.git.agent_worktree import agent_git, contained_worktree
 from bernstein.core.git.git_basic import run_git, run_git_z, tracked_files
 from bernstein.core.git.own_files import is_own_file
 from bernstein.core.git.worktree_claude_md import claude_md_origin
@@ -405,10 +406,17 @@ def _repository_with_unsaved_work(checkout: Path) -> str | None:
     also put repositories and worktrees there. Git does not mention one in an
     ignored directory or among files that the project tracks, so this looks into
     every directory. Raises when one cannot be read.
+
+    After a container had the checkout, the settings of any repository in it can
+    name programs, so git does not run there and every one of them counts.
     """
+    contained = contained_worktree(checkout) is not None
     for root, dirs, files in os.walk(checkout, onerror=_raise):
         place = Path(root)
-        if place != checkout and "HEAD" in files and "objects" in dirs and "refs" in dirs:
+        bare = "HEAD" in files and "objects" in dirs and "refs" in dirs
+        if contained and place != checkout and (bare or ".git" in dirs or ".git" in files):
+            return place.relative_to(checkout).as_posix()
+        if place != checkout and bare:
             if _bare_repository_with_commits(place, checkout):
                 return place.relative_to(checkout).as_posix()
             dirs.remove("objects")
@@ -895,8 +903,9 @@ def _conflicting_versions(checkout: Path, env: Mapping[str, str] | None) -> list
     for entry in entries:
         description, path = entry.split("\t", 1)
         mode, blob, stage = description.split(" ")
+        git_args, git_env = agent_git(["cat-file", "blob", blob], checkout)
         content = subprocess.run(
-            ["git", "cat-file", "blob", blob], cwd=checkout, capture_output=True, timeout=_SALVAGE_TIMEOUT_S, check=True
+            ["git", *git_args], cwd=checkout, capture_output=True, timeout=_SALVAGE_TIMEOUT_S, check=True, **git_env
         ).stdout
         versions.append(
             {"path": path, "stage": stage, "mode": mode, "base64": base64.b64encode(content).decode("ascii")}

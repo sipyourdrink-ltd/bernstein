@@ -15,6 +15,7 @@ from typing import Any
 import click
 
 from bernstein.cli.helpers import console
+from bernstein.core.git.agent_worktree import agent_git
 
 _NO_CHANGES = "(no changes)"
 
@@ -119,17 +120,19 @@ def _display_patch(diff_text: str) -> str:
 def _run_git(args: list[str], cwd: Path, *, patch: bool = False) -> str:
     """Run a git command and return stdout, or empty string on error."""
     try:
+        git_args, git_env = agent_git(args, cwd)
         result = subprocess.run(
-            ["git", *args],
+            ["git", *git_args],
             cwd=cwd,
             capture_output=True,
             timeout=30,
+            **git_env,
         )
         if patch:
             # Keep every byte until the caller chooses raw or formatted output.
             return result.stdout.decode("utf-8", errors="surrogateescape")
         return _git_text(result.stdout)
-    except (subprocess.TimeoutExpired, OSError):
+    except (subprocess.TimeoutExpired, OSError, ValueError):
         return ""
 
 

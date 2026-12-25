@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
+from bernstein.core.git.agent_worktree import agent_git
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -279,23 +281,25 @@ def _get_git_diff(run_dir: Path) -> str:
     is not available (e.g. detached-HEAD CI builds), and finally to an
     empty string on any error.
     """
-    for diff_cmd in (
-        ["git", "diff", "main..HEAD"],
-        ["git", "diff", "HEAD~1..HEAD"],
+    for diff_args in (
+        ["diff", "main..HEAD"],
+        ["diff", "HEAD~1..HEAD"],
     ):
         try:
+            git_args, git_env = agent_git(diff_args, run_dir)
             result = subprocess.run(
-                diff_cmd,
+                ["git", *git_args],
                 cwd=run_dir,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=30,
+                **git_env,
             )
             if result.returncode == 0 and result.stdout:
                 return result.stdout
-        except (subprocess.TimeoutExpired, OSError):
+        except (subprocess.TimeoutExpired, OSError, ValueError):
             continue
     return ""
 

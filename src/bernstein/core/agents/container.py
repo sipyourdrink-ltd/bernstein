@@ -29,6 +29,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from bernstein.core.git.agent_worktree import mark_contained
+
 _ZERO_BYTES = "0B / 0B"
 
 logger = logging.getLogger(__name__)
@@ -234,6 +236,14 @@ class ContainerError(Exception):
     """Raised when a container operation fails."""
 
 
+class WorkspaceProtectionError(RuntimeError):
+    """Raised when a workspace must not be given to a container.
+
+    Deliberately not a :class:`ContainerError`: callers answer that one by
+    running the agent with less isolation, and this one has to stop the spawn.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Runtime command builder
 # ---------------------------------------------------------------------------
@@ -298,6 +308,29 @@ def _append_security_args(args: list[str], sec: Any) -> None:
         args.extend(["--user", sec.user])
 
 
+def _append_workspace_mounts(args: list[str], workspace_path: Path) -> None:
+    """Mount *workspace_path* as /workspace, with its ``.git`` pointer file read-only.
+
+    A linked worktree has a file there that tells git where its repository is.
+    The host reads it too, so a container must not be able to change it.
+    """
+    args.extend(["--volume", f"{workspace_path.resolve()}:/workspace:rw"])
+    pointer = workspace_path / ".git"
+    if pointer.is_file() and not pointer.is_symlink():
+        args.extend(["--volume", f"{pointer.resolve()}:/workspace/.git:ro"])
+
+
+def _mark_workspace(workspace: Path) -> Path | None:
+    """Note for host git that a container gets *workspace*; see :func:`mark_contained`."""
+    try:
+        return mark_contained(workspace)
+    except OSError as exc:
+        raise WorkspaceProtectionError(
+            f"Refusing to give {workspace} to a container, because host git could not be protected: {exc}. "
+            "No agent was started. Fix this, or turn container isolation off on purpose."
+        ) from exc
+
+
 def _build_create_args(
     config: ContainerConfig,
     session_id: str,
@@ -335,12 +368,7 @@ def _build_create_args(
         args.extend(["--add-host", host_entry])
 
     # Workspace mount - always bind the workspace directory
-    args.extend(
-        [
-            "--volume",
-            f"{workspace_path.resolve()}:/workspace:rw",
-        ]
-    )
+    _append_workspace_mounts(args, workspace_path)
 
     # .sdd state mount - share state directory for task server communication
     sdd_path = workspace_path / ".sdd"
@@ -443,6 +471,7 @@ class ContainerManager:
 
         Raises:
             ContainerError: If container creation fails.
+            WorkspaceProtectionError: If the workspace must not be given to a container.
         """
         workspace = workspace_override or self._workdir
         container_env = env or {}
@@ -455,6 +484,8 @@ class ContainerManager:
             self._runtime_cmd,
         )
 
+        # Before the container exists, so that no host git command comes too early.
+        mark = _mark_workspace(workspace)
         try:
             result = subprocess.run(
                 args,
@@ -470,6 +501,9 @@ class ContainerManager:
             raise ContainerError(f"Failed to create container for {session_id}: {exc}") from exc
 
         if result.returncode != 0:
+            # No container, so a fallback that runs without one keeps its usual git.
+            if mark is not None:
+                mark.unlink(missing_ok=True)
             raise ContainerError(f"Container creation failed for {session_id}: {result.stderr.strip()}")
 
         container_id = result.stdout.strip()
@@ -931,7 +965,7 @@ class ContainerManager:
         run_args.extend(["--network", phase1_network.value])
 
         # Workspace mount
-        run_args.extend(["--volume", f"{workspace.resolve()}:/workspace:rw"])
+        _append_workspace_mounts(run_args, workspace)
 
         # .sdd state mount
         sdd_path = workspace / ".sdd"
@@ -966,6 +1000,7 @@ class ContainerManager:
         )
 
         try:
+            _mark_workspace(workspace)
             result = subprocess.run(
                 run_args,
                 capture_output=True,
@@ -981,7 +1016,7 @@ class ContainerManager:
                 session_id,
             )
             return False
-        except OSError as exc:
+        except (OSError, ContainerError) as exc:
             logger.warning("Phase 1 setup failed to launch for session %s: %s", session_id, exc)
             return False
 

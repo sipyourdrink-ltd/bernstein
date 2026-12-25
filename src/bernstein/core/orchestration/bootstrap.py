@@ -228,7 +228,7 @@ def _register_mcp_discovery(workdir: Path) -> None:
     # dict() also accepts a list of pairs, which would smuggle entries in from
     # a shape that is not a server map. Require a real object.
     servers: dict[str, object] = dict(raw_servers) if isinstance(raw_servers, dict) else {}
-    desired_args = ["-m", "bernstein.mcp.server"]
+    desired_args = ["-P", "-m", "bernstein.mcp.server"]
 
     # Self-heal only when the entry is missing or stale. The bernstein entry is
     # identified by its ``args``; ``command`` is ``sys.executable``, which is
@@ -242,10 +242,16 @@ def _register_mcp_discovery(workdir: Path) -> None:
         logger.debug("Bernstein MCP server already registered in %s; skipping rewrite", mcp_path)
         return
 
-    servers["bernstein"] = {
-        "command": sys.executable,
-        "args": desired_args,
-    }
+    # An entry the operator has edited keeps its ``env`` and other keys. Its
+    # ``command`` is kept only beside the args Bernstein itself wrote before:
+    # with any other args it need not be a Python, and would not take ``-P``.
+    kept: dict[str, object] = dict(current) if isinstance(current, dict) else {}
+    if "url" in kept and "command" not in kept:
+        logger.debug("The bernstein entry in %s names a server by URL; leaving it", mcp_path)
+        return
+    if kept.get("args") != desired_args[1:]:  # what Bernstein wrote before -P
+        kept.pop("command", None)
+    servers["bernstein"] = {"command": sys.executable, **kept, "args": desired_args}
     existing["mcpServers"] = servers
     mcp_path.write_text(_json.dumps(existing, indent=2) + "\n")
     logger.debug("Registered Bernstein MCP server in %s", mcp_path)
@@ -723,7 +729,7 @@ def bootstrap_from_seed(
     # 0. Pre-startup git hygiene - clean stale worktrees/branches from prior runs
     _run_git_hygiene(workdir)
 
-    check_rules_file(workdir)
+    check_rules_file(workdir, seed.cli)
     preflight_checks(seed.cli, port)
     check_config_paths(seed, workdir)
 
@@ -911,6 +917,7 @@ def _start_watchdog(
 
     argv = [
         sys.executable,
+        "-P",
         "-m",
         # Must be a module ``runpy`` can execute. ``bernstein.core.bootstrap`` is
         # only a compatibility redirect alias whose loader returns no code object,
@@ -1572,7 +1579,7 @@ def _bootstrap_from_goal_impl(
         logger.debug("Failed to compute inline goal execution suggestion", exc_info=True)
 
     # Pre-flight: verify rules file, binary, API key, and port before touching anything.
-    check_rules_file(workdir)
+    check_rules_file(workdir, cli)
     with Status("[bold]Running pre-flight checks...[/bold]", console=console):
         preflight_checks(cli, port)
 

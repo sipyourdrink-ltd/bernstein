@@ -428,7 +428,7 @@ class OpenAIAgentsAdapter(PluginAdapter):
     @staticmethod
     def _runner_command() -> list[str]:
         """Return the command that invokes the runner module."""
-        return [sys.executable, "-m", "bernstein.adapters.openai_agents_runner"]
+        return [sys.executable, "-P", "-m", "bernstein.adapters.openai_agents_runner"]
 
     # ------------------------------------------------------------------
     # Public API - CLIAdapter contract
