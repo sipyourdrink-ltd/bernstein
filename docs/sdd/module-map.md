@@ -193,7 +193,7 @@ Full per-file module map. `AGENTS.md`'s own "Module map" section links here inst
 | `ralphex.py`                    | Ralphex (umputun/ralphex) CLI adapter |
 | `registry.py`                   | Adapter registry - look up CLI adapters by name |
 | `report.py`                     | Adapter conformance + capability report |
-| `rovo.py`                       | Atlassian Rovo Dev CLI adapter |
+| `rovo.py`                       | Atlassian Rovo CLI adapter, with a Rovo Dev CLI (``acli rovodev``) fallback |
 | `scanner.py`                    | Scanner adapter contract (issue #3617, slice 2 of #2953) |
 | `scanner_conformance.py`        | Scanner adapter conformance suite harness |
 | `scanner_finding.py`            | Scanner Finding dataclass |
