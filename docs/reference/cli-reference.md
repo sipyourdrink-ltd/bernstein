@@ -265,7 +265,7 @@ The graph view shows the critical path in bold yellow with a star (`★`) and li
 |---|---|---|
 | `DESCRIPTION` | required | Goal description (positional). |
 | `--output FILE` / `-o` | `plans/<slug>.yaml` | Output path for the YAML plan. |
-| `--model NAME` | `anthropic/claude-haiku-4-5` | Model used to draft the plan. |
+| `--model NAME` | `anthropic/claude-haiku-4.5` | Model used to draft the plan. |
 | `--provider NAME` | `openrouter` | LLM provider (`openrouter`, `openai`, ...). |
 | `--workdir PATH` | `.` | Project root directory to analyse. |
 | `--dry-run` | off | Print the generated plan without saving to disk. |

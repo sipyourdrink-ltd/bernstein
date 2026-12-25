@@ -326,6 +326,21 @@ def _restore_root_logging() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _forget_warnings_already_given() -> None:
+    """Let every test see the warnings that the code gives only once per process.
+
+    Both modules remember what they have said, keyed by path. pytest can hand a
+    later test the same ``tmp_path`` (``tmp_path_retention_policy=failed`` removes
+    the directory of a passed test and reuses its number), and that test then
+    finds no warning in ``caplog``.
+    """
+    for name in ("bernstein.core.git.salvage", "bernstein.core.git.worktree_claude_md"):
+        module = sys.modules.get(name)
+        if module is not None:
+            module._reported.clear()
+
+
+@pytest.fixture(autouse=True)
 def _memory_guard():
     """Reclaim as RSS approaches the cap; abort the session once it exceeds it."""
     yield

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from bernstein.adapters.plugin_sdk import AdapterPluginInfo
     from bernstein.core.config.platform_compat import ProcessReapReceipt
     from bernstein.core.models import ModelConfig
+    from bernstein.core.security.permission_rules import PermissionRule
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,15 @@ class CachingAdapter(CLIAdapter):
             setattr(self._inner, name, value)
         else:
             super().__setattr__(name, value)
+
+    @property
+    def enforces_permission_rules(self) -> bool:  # pyright: ignore[reportIncompatibleVariableOverride]
+        """Whether the wrapped adapter applies ``permission_rules:``."""
+        return self._inner.enforces_permission_rules
+
+    def set_permission_rules(self, rules: list[PermissionRule], operator_root: Path) -> None:
+        """Hand the rules to the adapter that does the spawning."""
+        self._inner.set_permission_rules(rules, operator_root)
 
     def _record_cache_break(self, event: CacheBreakEvent) -> None:
         """Append a cache break event to the JSONL file and correlate across agents.

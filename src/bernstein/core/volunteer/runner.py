@@ -807,6 +807,12 @@ def _run_sandbox_pipeline(
 
     base = _git(["rev-parse", "HEAD"], cwd=worktree_path, budget=run_budget, env=env)
     if base is None:
+        if run_budget.exhausted:
+            return refuse(
+                RefusalStage.WORKTREE,
+                "budget_exhausted",
+                "the run budget was spent before the base commit was read",
+            )
         return refuse(RefusalStage.WORKTREE, "base_commit_unreadable", "the worktree has no readable HEAD")
     base_commit = base.strip()
 

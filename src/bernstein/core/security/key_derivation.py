@@ -37,6 +37,7 @@ __all__ = [
     "DOMAIN_APPROVAL_DECISION",
     "DOMAIN_AUDIT",
     "DOMAIN_LINEAGE",
+    "DOMAIN_TOOL_APPROVAL_DECISION",
     "SCHEME_V1",
     "SCHEME_V2",
     "derive_store_key",
@@ -62,6 +63,10 @@ DOMAIN_AGENT_IDENTITY_JWT: Final[str] = "agent-identity-jwt"
 #: Domain tag for operator decision records read by the task approval gates
 #: (``bernstein.core.security.approval_decision``).
 DOMAIN_APPROVAL_DECISION: Final[str] = "approval-decision"
+
+#: Domain tag for resolution files of the interactive tool-call approval queue
+#: (``bernstein.core.approval.resolution_file``).
+DOMAIN_TOOL_APPROVAL_DECISION: Final[str] = "tool-approval-decision"
 
 #: Legacy scheme: raw master key, no domain tag in the hash preimage.
 SCHEME_V1: Final[int] = 1

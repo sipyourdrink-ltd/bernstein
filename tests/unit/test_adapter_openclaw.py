@@ -14,6 +14,7 @@ import pytest
 from bernstein.core.models import ModelConfig, Task
 from bernstein.core.spawner import AgentSpawner
 
+import bernstein
 from bernstein.adapters.base import SpawnError, SpawnResult
 from bernstein.adapters.openclaw import API_KEY_ENV, BASE_URL_ENV, MODEL_ENV, PROVIDER_ID, OpenClawAdapter
 from bernstein.core.sandbox import DockerSandbox
@@ -165,6 +166,9 @@ class TestOpenClawAdapterSpawn:
 
     def test_missing_binary_is_reported_by_the_worker(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("PATH", str(tmp_path))
+        # The worker starts in a private directory, so a relative PYTHONPATH
+        # would not reach the tree under test.
+        monkeypatch.setenv("PYTHONPATH", os.path.dirname(os.path.dirname(os.path.abspath(bernstein.__file__))))
         result = OpenClawAdapter().spawn(
             prompt="p",
             workdir=tmp_path,

@@ -23,6 +23,7 @@ from bernstein.core.quality.gate_commands import (
     _module_name_from_path,
     _resolve_import_from,
 )
+from bernstein.core.quality.gate_env import GateEnvironment, gate_env_scope, withheld_hint
 from bernstein.core.quality.gate_pipeline import (
     COMMAND_ERROR_PREFIX as _COMMAND_ERROR_PREFIX,
 )
@@ -139,6 +140,7 @@ class GateRunner:
         self._cache_entries: dict[str, dict[str, Any]] = {}
         self._changed_files_resolved = True
         self._gate_plugin_registry: GatePluginRegistry | None = None
+        self._gate_environment = GateEnvironment(config.env_passthrough)
 
     async def run_all(
         self,
@@ -227,7 +229,10 @@ class GateRunner:
                 "quality_gate.required": step.required,
             },
         ) as span:
-            result = await self._execute_gate(step, task, run_dir, changed_files)
+            with gate_env_scope(self._gate_environment) as withheld:
+                result = await self._execute_gate(step, task, run_dir, changed_files)
+            if withheld and result.status in {"fail", "timeout", "command_not_found", "inconclusive"}:
+                result.details = f"{result.details}\n{withheld_hint(withheld, result.details)}"
             result.duration_ms = int((time.perf_counter() - started) * 1000)
             if span is not None:
                 span.set_attribute("quality_gate.status", result.status)
@@ -426,9 +431,13 @@ class GateRunner:
             run_dir,
             self._config.intent_verification,
         )
+        status: GateStatus = "fail" if blocked else "pass"
+        if verdict.verdict == "inconclusive":
+            status = "inconclusive"
         return GateResult(
             name="intent_verification",
-            status="fail" if blocked else "pass",
+            status=status,
+            reason=verdict.inconclusive_reason if status == "inconclusive" else None,
             required=step.required,
             blocked=step.required and blocked,
             cached=False,
@@ -1915,6 +1924,7 @@ class GateRunner:
             "command_override": step.command_override,
             "base_ref": self._base_ref,
             "timeout_s": cfg.timeout_s,
+            "environment": self._gate_environment.cache_key(),
         }
         _gate_config_fields: dict[str, list[str]] = {
             "lint": ["lint_command"],
@@ -1950,6 +1960,10 @@ class GateRunner:
         }
         for field_name in _gate_config_fields.get(name, []):
             base[field_name] = getattr(cfg, field_name, None)
+        if name == "intent_verification":
+            # Entries written before this rule may hold a "pass" for a check
+            # that never took place; a new key keeps them from being replayed.
+            base["verdict_rule"] = "unanswered-is-inconclusive"
         return base
 
     def _make_cache_key_sync(

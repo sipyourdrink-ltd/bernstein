@@ -70,6 +70,43 @@ class TestReadTokens:
         second = monitor.read_tokens("sess-abc", tmp_path)
         assert second == 110 + 220  # 330 cumulative
 
+    def test_reads_inside_one_sample_interval_all_count(self, tmp_path: Path) -> None:
+        """The total keeps every record, also between two growth samples."""
+        tokens_path = tmp_path / ".sdd" / "runtime" / "sess-fast.tokens"
+        tokens_path.parent.mkdir(parents=True, exist_ok=True)
+        monitor = TokenGrowthMonitor()
+        reported = []
+        for ts in range(5):
+            with tokens_path.open("a") as fh:
+                fh.write(json.dumps({"ts": float(ts), "in": 90, "out": 10}) + "\n")
+            reported.append(monitor.read_tokens("sess-fast", tmp_path))
+
+        assert reported == [100, 200, 300, 400, 500]
+        # A read with nothing new must not fall back to the older sample.
+        assert monitor.read_tokens("sess-fast", tmp_path) == 500
+        assert len(monitor._history["sess-fast"].samples) == 1
+
+    def test_a_line_still_being_written_is_counted_once_complete(self, tmp_path: Path) -> None:
+        tokens_path = tmp_path / ".sdd" / "runtime" / "sess-half.tokens"
+        tokens_path.parent.mkdir(parents=True, exist_ok=True)
+        monitor = TokenGrowthMonitor()
+        tokens_path.write_text('{"ts": 1.0, "in": 90, "out": 10}\n{"ts": 2.0, "in": 1')
+        assert monitor.read_tokens("sess-half", tmp_path) == 100
+
+        with tokens_path.open("a") as fh:
+            fh.write('80, "out": 20}\n')
+        assert monitor.read_tokens("sess-half", tmp_path) == 300
+        assert monitor.read_tokens("sess-half", tmp_path) == 300
+
+    @pytest.mark.parametrize("bad", ['{"in": null}', "5", "[]", '{"in": Infinity}'])
+    def test_a_record_of_the_wrong_shape_does_not_drop_the_others(self, tmp_path: Path, bad: str) -> None:
+        tokens_path = tmp_path / ".sdd" / "runtime" / "sess-shape.tokens"
+        tokens_path.parent.mkdir(parents=True, exist_ok=True)
+        good = '{"ts": 1.0, "in": 90, "out": 10}'
+        tokens_path.write_text(f"{good}\n{bad}\n{good}\n")
+        monitor = TokenGrowthMonitor()
+        assert monitor.read_tokens("sess-shape", tmp_path) == 200
+
     def test_tolerates_malformed_lines(self, tmp_path: Path) -> None:
         tokens_path = tmp_path / ".sdd" / "runtime" / "sess-bad.tokens"
         tokens_path.parent.mkdir(parents=True, exist_ok=True)
@@ -116,6 +153,7 @@ def _make_history(session_id: str, totals: list[int]) -> AgentTokenHistory:
     h = AgentTokenHistory(session_id=session_id)
     for i, total in enumerate(totals):
         h.samples.append(TokenSample(timestamp=float(i * 30), total_tokens=total))
+        h.total_tokens = total
     return h
 
 
@@ -138,6 +176,19 @@ class TestShouldKill:
     def test_kills_when_threshold_exceeded_and_no_files(self) -> None:
         monitor = TokenGrowthMonitor(kill_threshold=50_000)
         monitor._history["s1"] = _make_history("s1", [50_001])
+        assert monitor.should_kill("s1", files_changed=0)
+
+    def test_kill_sees_tokens_read_since_the_last_sample(self, tmp_path: Path) -> None:
+        """The threshold applies to the latest read, not to the last growth sample."""
+        tokens_path = tmp_path / ".sdd" / "runtime" / "s1.tokens"
+        _write_tokens(tokens_path, [(1.0, 30_000, 0)])
+        monitor = TokenGrowthMonitor(kill_threshold=50_000)
+        monitor.read_tokens("s1", tmp_path)
+        assert not monitor.should_kill("s1", files_changed=0)
+
+        with tokens_path.open("a") as fh:
+            fh.write(json.dumps({"ts": 2.0, "in": 30_000, "out": 0}) + "\n")
+        monitor.read_tokens("s1", tmp_path)
         assert monitor.should_kill("s1", files_changed=0)
 
     def test_no_double_kill(self) -> None:

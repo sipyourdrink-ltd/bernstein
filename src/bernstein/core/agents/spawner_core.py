@@ -159,6 +159,11 @@ from bernstein.core.security.executor_admission import (
     AdmissionSubject,
 )
 from bernstein.core.security.external_policy_hook import HookRequest, HookVerdict, PolicyHookRegistry
+from bernstein.core.security.permission_rules import (
+    PermissionRulesError,
+    blocking_rule_ids,
+    require_permission_rules,
+)
 from bernstein.core.security.role_adapter_policy import RoleAdapterDenied, enforce_for_workdir
 from bernstein.core.tasks.artifact_completion import needs_git_worktree
 from bernstein.core.team_state import TeamStateStore
@@ -5912,6 +5917,11 @@ class AgentSpawner:
 
             remote_spawned = False
             if self._runtime_bridge is not None:
+                try:
+                    self._bind_permission_rules(self._adapter)
+                except SpawnError:
+                    self._release_warm_pool_slot(session_id)
+                    raise
                 # Same capability gate as the local adapter loop below: the
                 # bridge spawn request has no way to carry sampling/endpoint
                 # overrides, so requesting them alongside a configured bridge
@@ -6185,6 +6195,12 @@ class AgentSpawner:
                             cap = _task_turn_override(target_adapter, tasks)
                             if cap is not None:
                                 _resolved_spawn_params["explicit_max_turns"] = cap
+                        # Before the ledger record: a refusal launches nothing.
+                        try:
+                            self._bind_permission_rules(recording_adapter)
+                        except SpawnError:
+                            self._release_warm_pool_slot(session_id)
+                            raise
                         _spawn_call_record = (
                             self._begin_spawn_model_call(
                                 session,
@@ -6595,6 +6611,51 @@ class AgentSpawner:
             return "a container"
         return None
 
+    def _bind_permission_rules(self, adapter: CLIAdapter, *, direct: bool = False) -> None:
+        """Give *adapter* the project's ``permission_rules:``, or refuse the spawn.
+
+        A deny or ask rule the spawn path cannot apply to a tool call stops the
+        spawn: running would let the operator believe in a rule that is not
+        there.
+
+        Args:
+            adapter: The adapter that will launch the agent.
+            direct: The caller launches through ``adapter.spawn`` itself, so a
+                configured container, sandbox or bridge does not apply.
+
+        Raises:
+            SpawnError: When a rule is malformed or cannot be applied.
+        """
+        workdir = getattr(self, "_workdir", None)
+        if not isinstance(workdir, Path):
+            return
+        try:
+            rules = require_permission_rules(workdir)
+        except PermissionRulesError as exc:
+            raise SpawnError(str(exc)) from exc
+        capable = getattr(adapter, "enforces_permission_rules", False) is True
+        blocking = blocking_rule_ids(rules)
+        if blocking:
+            route: str | None = None
+            if not direct:
+                if self._runtime_bridge is not None:
+                    route = f"the {self._runtime_bridge.name()} runtime bridge"
+                elif self._sandbox_session_routing_active():
+                    route = "a sandbox session"
+                elif self._sandbox is not None:
+                    route = "a Docker/Podman sandbox"
+                elif self._container_mgr is not None:
+                    route = "a container"
+            if route is not None or not capable:
+                raise SpawnError(
+                    f"Cannot apply {workdir / '.bernstein' / 'rules.yaml'}: permission rule "
+                    f"'{blocking[0]}' needs a tool call to be stopped, and "
+                    f"{route or f'adapter {adapter.name()!r}'} cannot do that. Use the claude "
+                    "adapter without container or sandbox isolation, or remove the deny and ask rules."
+                )
+        if capable:
+            adapter.set_permission_rules(rules, workdir)
+
     def _resolve_and_stamp_attachments(
         self,
         session: AgentSession,
@@ -6730,6 +6791,8 @@ class AgentSpawner:
                 adapter_name=resume_adapter_name,
                 adapter=resume_adapter,
             )
+
+        self._bind_permission_rules(resume_adapter, direct=True)
 
         # Build resume context prefix
         files_list = "\n".join(f"  - {f}" for f in changed_files) if changed_files else "  (none)"

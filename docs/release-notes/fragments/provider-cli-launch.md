@@ -13,9 +13,9 @@ tools described here switched off. Project settings, instruction files and
   the key of a custom provider) can be named in `BERNSTEIN_ALLOWED_API_KEY_ENVS`.
 - `qwen` is no longer started with `-y`, and `codex` is started as `codex exec`.
 - A CLI too old for one of the new options exits with an error, and so may one
-  that is missing a variable. Check the log: the cross-model verifier counts a
-  failed review call as `approve`, and the judge answers `retry` and flags the
-  task.
+  that is missing a variable. Check the log: the cross-model verifier reports a
+  failed review call as `inconclusive`, and the judge answers `retry` and flags
+  the task.
 - `codex` fails on a feature name it does not know, so a version that lacks or
   drops one of the names Bernstein disables fails every call.
 - Not every CLI can switch everything off: `codex` can still offer `apply_patch`
