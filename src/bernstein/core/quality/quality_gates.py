@@ -17,9 +17,14 @@ import subprocess
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from fnmatch import fnmatch
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from bernstein.core.defaults import GATE
+from bernstein.core.quality.cross_model_verifier import (
+    REVIEW_CALL_FAILED,
+    REVIEW_OUTAGE_HOLDS_MERGE,
+    REVIEW_REPLY_UNREADABLE,
+)
 from bernstein.core.telemetry import start_span
 
 if TYPE_CHECKING:
@@ -346,14 +351,18 @@ class IntentVerdict:
     """Result of an LLM-based intent verification check.
 
     Attributes:
-        verdict: "yes", "partially", or "no".
+        verdict: "yes", "partially", "no", or "inconclusive" when the check
+            could not be made.
         reason: One-sentence explanation from the LLM.
         model: Model that performed the check.
+        inconclusive_reason: Reason code from ``INCONCLUSIVE_REASONS`` for an
+            "inconclusive" verdict; empty otherwise.
     """
 
-    verdict: Literal["yes", "partially", "no"]
+    verdict: Literal["yes", "partially", "no", "inconclusive"]
     reason: str
     model: str = ""
+    inconclusive_reason: str = ""
 
 
 def _get_intent_diff(worktree_path: Path, owned_files: list[str]) -> str:
@@ -386,39 +395,41 @@ def _get_intent_diff(worktree_path: Path, owned_files: list[str]) -> str:
 def _parse_intent_response(raw: str, model: str) -> IntentVerdict:
     """Parse the LLM response into an IntentVerdict.
 
-    Defaults to "yes" when the response cannot be parsed so a model outage
-    never permanently blocks the pipeline.
+    A reply that is not a JSON object, or that carries no known verdict, is
+    "inconclusive": nothing was verified.
     """
     text = raw.strip()
     if text.startswith("```"):
         text = "\n".join(line for line in text.splitlines() if not line.strip().startswith("```")).strip()
 
-    data: dict[str, object] = {}
+    parsed: object = None
     try:
-        data = json.loads(text)
+        parsed = json.loads(text)
     except json.JSONDecodeError:
         start = text.find("{")
         end = text.rfind("}") + 1
         if start >= 0 and end > start:
             with contextlib.suppress(json.JSONDecodeError):
-                data = json.loads(text[start:end])
+                parsed = json.loads(text[start:end])
 
-    if not data:
-        logger.warning("intent_verification: unparseable response - defaulting to yes: %.200s", text)
-        return IntentVerdict(
-            verdict="yes",
-            reason="Verifier returned unparseable response - defaulting to yes",
-            model=model,
-        )
-
-    raw_verdict = str(data.get("verdict", "yes")).lower().strip()
+    data = cast("dict[str, object]", parsed) if isinstance(parsed, dict) else {}
+    raw_verdict = str(data.get("verdict", "")).lower().strip()
     verdict: Literal["yes", "partially", "no"]
     if raw_verdict == "no":
         verdict = "no"
     elif raw_verdict == "partially":
         verdict = "partially"
-    else:
+    elif raw_verdict == "yes":
         verdict = "yes"
+    else:
+        problem = "unknown or missing verdict" if data else "unparseable response"
+        logger.warning("intent_verification: %s - no verification took place: %.200s", problem, text)
+        return IntentVerdict(
+            verdict="inconclusive",
+            reason=f"Verifier reply could not be used ({problem}) - no verification took place",
+            model=model,
+            inconclusive_reason=REVIEW_REPLY_UNREADABLE,
+        )
 
     return IntentVerdict(
         verdict=verdict,
@@ -469,16 +480,19 @@ async def _verify_intent_async(task: Task, worktree_path: Path, config: IntentVe
             max_tokens=config.max_tokens,
             temperature=0.0,
         )
-    except RuntimeError as exc:
+    except (TimeoutError, RuntimeError, OSError, ValueError) as exc:
+        # ValueError is how the client reports a missing API key; a rejected
+        # key arrives as RuntimeError. Both mean the same here.
         logger.warning(
-            "intent_verification: LLM call failed for task %s: %s - defaulting to yes",
+            "intent_verification: LLM call failed for task %s: %s - no verification took place",
             task.id,
             exc,
         )
         return IntentVerdict(
-            verdict="yes",
-            reason=f"Verifier call failed: {exc} - defaulting to yes",
+            verdict="inconclusive",
+            reason=f"Verifier call failed: {exc} - no verification took place",
             model=config.model,
+            inconclusive_reason=REVIEW_CALL_FAILED,
         )
 
     result = _parse_intent_response(raw, config.model)
@@ -493,6 +507,9 @@ def _run_intent_gate(
 ) -> tuple[IntentVerdict, bool]:
     """Run intent verification synchronously; return (verdict, blocked).
 
+    An inconclusive check blocks like an unfavourable one, unless the
+    configuration lets every verdict through.
+
     Args:
         task: The completed task.
         worktree_path: Path to the agent worktree for git diff.
@@ -502,6 +519,8 @@ def _run_intent_gate(
         Tuple of (IntentVerdict, blocked_bool).
     """
     verdict = asyncio.run(_verify_intent_async(task, worktree_path, config))
+    if verdict.verdict == "inconclusive":
+        return verdict, REVIEW_OUTAGE_HOLDS_MERGE and (config.block_on_no or config.block_on_partial)
     blocked = (verdict.verdict == "no" and config.block_on_no) or (
         verdict.verdict == "partially" and config.block_on_partial
     )

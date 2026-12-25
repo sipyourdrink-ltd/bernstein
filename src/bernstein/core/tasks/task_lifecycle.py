@@ -3578,11 +3578,17 @@ def _maybe_schedule_gate_repair(
     branch from main.
 
     Returns the new task's id, or ``None`` when no repair was scheduled
-    (switch off, already attempted, no worktree to resume, no server, or the
-    create call failed) -- callers treat ``None`` as "handle this exactly as
-    before".
+    (switch off, already attempted, no worktree to resume, no server, nothing
+    to repair because only an unanswered intent check blocked, or the create
+    call failed) -- callers treat ``None`` as "handle this exactly as before".
     """
     if qg_result is None or qg_result.passed:
+        return None
+    blocking = [r for r in qg_result.gate_results if r.blocked and not r.passed]
+    if blocking and all(
+        r.gate == "intent_verification" and getattr(r, "status", None) == "inconclusive" for r in blocking
+    ):
+        logger.info("gate_repair: task=%s action=skip reason=intent_check_unanswered", task.id)
         return None
     if not _gate_repair_enabled(orch):
         return None
