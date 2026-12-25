@@ -2369,13 +2369,24 @@ def _check_file_contains(spec: str, workdir: Path) -> bool:
 #
 # The settings cover what the sources leave open: a user hook with a relative
 # command would run the tree's file, and auto memory is shared with the worker's
-# sessions. The variable is there because CLAUDE_CODE_DISABLE_AUTO_MEMORY=0 in the
-# operator's environment would win over the setting. The block on outside reads
-# needs CLI 2.1.257; an older one ignores that key without an error.
+# sessions. The block on outside reads needs CLI 2.1.257; an older one ignores that
+# key without an error.
+#
+# The CLI replaces "@path" in a prompt with the content of that file before the
+# model runs. The tool list does not cover that, and the block on outside reads covers
+# only paths it refuses. The criterion comes from the task, so mentions are off. This
+# needs CLI 2.1.299; an older one ignores the variable without an error.
+#
+# The variables go into the settings and into the environment of the process: under the
+# Claude desktop app or a self-hosted runner an inherited value wins over --settings.
+_LLM_REVIEW_ENV: dict[str, str] = {
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1",
+}
 _LLM_REVIEW_SETTINGS: dict[str, Any] = {
     "disableAllHooks": True,
     "autoMemoryEnabled": False,
-    "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"},
+    "env": _LLM_REVIEW_ENV,
     "permissions": {"blockReadsOutsideWorkingDirectories": True},
 }
 _LLM_REVIEW_FLAGS: tuple[str, ...] = (
@@ -2410,6 +2421,7 @@ def _check_llm_review(spec: str, workdir: Path) -> tuple[bool, str]:
         result = subprocess.run(
             ["claude", "-p", prompt, "--model", "sonnet", *_LLM_REVIEW_FLAGS],
             cwd=workdir,
+            env={**os.environ, **_LLM_REVIEW_ENV},
             capture_output=True,
             text=True,
             encoding="utf-8",

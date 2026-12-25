@@ -832,8 +832,27 @@ class TestLlmReview:
         settings = jsonlib.loads(cmd[cmd.index("--settings") + 1])
         assert settings["disableAllHooks"] is True
         assert settings["autoMemoryEnabled"] is False
-        assert settings["env"] == {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+        assert settings["env"] == {
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1",
+        }
         assert settings["permissions"] == {"blockReadsOutsideWorkingDirectories": True}
+
+    def test_operator_environment_cannot_turn_memory_or_mentions_back_on(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An inherited value can win over the --settings one, so the call sets the variables itself."""
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0")
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "0")
+        monkeypatch.setenv("UNRELATED_VARIABLE", "kept")
+        mock_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="PASS: looks good\n", stderr="")
+        with patch("bernstein.core.quality.janitor.subprocess.run", return_value=mock_result) as mock_run:
+            evaluate_signal(CompletionSignal(type="llm_review", value="Check error handling"), tmp_path)
+
+        env = mock_run.call_args[1]["env"]
+        assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+        assert env["CLAUDE_CODE_DISABLE_FILE_MENTIONS"] == "1"
+        assert env["UNRELATED_VARIABLE"] == "kept"
 
     def test_review_tools_are_read_only(self, tmp_path: Path) -> None:
         """The reviewer can find and read files; nothing it may call writes or runs a command."""
