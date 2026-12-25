@@ -370,7 +370,16 @@ mode, `auto` included:
 | `.bashrc`, `.bash_profile`, `.zshrc`, `.profile` | shell startup |
 
 A renamed file counts under both names, and letter case is ignored. The full
-list is in `core/security/protected_paths.py`.
+list is in `core/security/protected_paths.py`. Bernstein can start other AI CLIs
+too; their settings are not on the list.
+
+Two cases to know:
+
+- If your repository already has a link in place of a protected directory, for
+  example `templates` pointing to `shared/`, changes in `shared/` do not wait.
+- Bernstein writes `.claude/settings.local.json` in the worktree of a Claude
+  agent. Keep that file out of Git, or the work of these agents may wait for
+  you every time.
 
 `bernstein pending` names the task, the commit and its protected files. Read
 the change with `git diff HEAD...<commit>`, then answer with

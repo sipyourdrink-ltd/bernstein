@@ -39,9 +39,9 @@ def trust_cmd(workdir: Path, revoke: bool, status: bool, granted_by: str) -> Non
     """Grant, show or revoke trust for the workspace at WORKDIR.
 
     \b
-      bernstein trust              # allow script hooks and workflow commands here
+      bernstein trust              # allow script hooks, workflow and template commands here
       bernstein trust --status     # exit 0 when trusted, 1 when not
-      bernstein trust --revoke     # remove the record; hooks and workflow commands are gated again
+      bernstein trust --revoke     # remove the record; all of these are gated again
     """
     workdir = workdir.resolve()
     if status:

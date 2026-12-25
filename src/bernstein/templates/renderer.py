@@ -232,15 +232,16 @@ def render_template(template_path: Path, context: dict[str, str], *, workspace: 
 
     rendered = _resolve_includes(raw, path)
     rendered = _resolve_conditionals(rendered, context)
-    if _may_run_commands(path, workspace):
-        rendered = _execute_shell_commands(rendered)
-    elif _SHELL_CMD_RE.search(rendered):
-        logger.warning(
-            "Shell commands in template %s stay as text: workspace %s is not trusted. "
-            "Run `bernstein trust` there to let them run.",
-            path,
-            workspace,
-        )
+    if _SHELL_CMD_RE.search(rendered):
+        if _may_run_commands(path, workspace):
+            rendered = _execute_shell_commands(rendered)
+        else:
+            logger.warning(
+                "Shell commands in template %s stay as text: workspace %s is not trusted. "
+                "Run `bernstein trust` there to let them run.",
+                path,
+                workspace,
+            )
     rendered = _substitute_placeholders(rendered, context)
     return rendered
 

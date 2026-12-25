@@ -267,6 +267,14 @@ class TestShellCommandTrust:
 
         assert "Says hello." in render_role_prompt("backend", {}, templates_dir=roles)
 
+    @pytest.mark.parametrize("record", [b"[]", b"null", b'"x"', b"{", b"\xff"])
+    def test_damaged_trust_record_is_no_trust(self, tmp_path: Path, record: bytes) -> None:
+        grant_workspace_trust(tmp_path)
+        (tmp_path / ".sdd" / "runtime" / "workspace_trust.json").write_bytes(record)
+        roles = self._write(tmp_path / "templates", "Says !`echo hello`.")
+
+        assert "Says !`echo hello`." in render_role_prompt("backend", {}, templates_dir=roles)
+
     def test_untrusted_partial_does_not_run(self, tmp_path: Path) -> None:
         marker = tmp_path / "marker"
         roles = self._write(tmp_path / "templates", "{{INCLUDE shared}}")

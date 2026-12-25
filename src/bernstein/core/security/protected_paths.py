@@ -23,8 +23,10 @@ _PROMPT_DIRS: frozenset[str] = frozenset(
     {"templates/roles", "templates/skills", "templates/prompts", "templates/mode_profiles"}
 )
 
-#: Project files from which the AI CLIs take settings, hooks and plugins, and
-#: so commands to run. Files that a CLI only reads as text are not listed.
+#: Project files from which these AI CLIs take settings, hooks and plugins, and
+#: so commands to run. Not listed: instructions such as ``CLAUDE.md``, the
+#: skills, commands and agents of Claude Code, ``.cursor/mcp.json`` (the Cursor
+#: adapter writes it in worktrees), and the files of other CLIs.
 _CLI_SETTINGS: frozenset[str] = frozenset(
     {
         # Claude Code
@@ -52,11 +54,15 @@ _CLI_SETTINGS: frozenset[str] = frozenset(
         "opencode.jsonc",
         ".opencode/opencode.json",
         ".opencode/opencode.jsonc",
+        ".opencode/plugin",
         ".opencode/plugins",
+        ".opencode/tool",
+        ".opencode/tools",
         # Kilo
         "kilo.json",
         "kilo.jsonc",
         ".kilo",
+        ".kilocode",
         # Kiro
         ".kiro/agents",
         ".kiro/hooks",
@@ -64,6 +70,7 @@ _CLI_SETTINGS: frozenset[str] = frozenset(
         # Amp
         ".amp/settings.json",
         ".amp/settings.jsonc",
+        ".amp/plugins",
         # Auggie
         ".augment/settings.json",
         ".augment/settings.local.json",
@@ -72,6 +79,7 @@ _CLI_SETTINGS: frozenset[str] = frozenset(
         ".factory/settings.local.json",
         ".factory/hooks.json",
         ".factory/hooks",
+        ".factory/mcp.json",
         # Pi
         ".pi/settings.json",
         ".pi/extensions",
