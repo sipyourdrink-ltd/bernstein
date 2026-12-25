@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.salvage import (
     files_hidden_by_us,
     held_only_here,
@@ -497,8 +498,9 @@ def _git_is_dirty(path: Path) -> bool | None:
     the state cannot be determined (git failure on a corrupt worktree).
     """
     try:
+        git_args, git_env = agent_git(["status", "--porcelain"], path)
         proc = subprocess.run(
-            ["git", "status", "--porcelain"],
+            ["git", *git_args],
             cwd=path,
             capture_output=True,
             text=True,
@@ -506,6 +508,7 @@ def _git_is_dirty(path: Path) -> bool | None:
             errors="replace",
             check=False,
             timeout=_FINGERPRINT_GIT_TIMEOUT_S,
+            **git_env,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
         logger.debug("fingerprint: git status failed for %s: %s", path, exc)
@@ -567,8 +570,9 @@ def _run_probe_git(path: Path, args: list[str]) -> subprocess.CompletedProcess[s
     ``gc``.
     """
     try:
+        git_args, git_env = agent_git(args, path)
         return subprocess.run(
-            ["git", *args],
+            ["git", *git_args],
             cwd=path,
             capture_output=True,
             text=True,
@@ -576,6 +580,7 @@ def _run_probe_git(path: Path, args: list[str]) -> subprocess.CompletedProcess[s
             errors="replace",
             check=False,
             timeout=_FINGERPRINT_GIT_TIMEOUT_S,
+            **git_env,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
         logger.debug("probe: git %s failed for %s: %s", " ".join(args), path, exc)

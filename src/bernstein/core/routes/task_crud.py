@@ -27,6 +27,7 @@ from bernstein.core.eu_ai_act import (
     merge_bernstein_risk,
     merge_eu_ai_act_risk,
 )
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.lifecycle import IllegalTransitionError
 from bernstein.core.log_safe import for_log
 from bernstein.core.persistence.store import RoleMismatchError
@@ -786,26 +787,30 @@ def _run_auto_commit_pre_complete(
         )
         if merge_base_proc.returncode == 0 and merge_base_proc.stdout.strip():
             base = merge_base_proc.stdout.strip().splitlines()[0]
+            git_args, git_env = agent_git(["diff", "--name-only", f"{base}..HEAD"], worktree_path)
             diff_proc = subprocess.run(
-                ["git", "diff", "--name-only", f"{base}..HEAD"],
+                ["git", *git_args],
                 cwd=worktree_path,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=5,
+                **git_env,
             )
             if diff_proc.returncode == 0:
                 files_to_commit.extend(line.strip() for line in diff_proc.stdout.splitlines() if line.strip())
 
+        git_args, git_env = agent_git(["status", "--porcelain", "--untracked-files=all"], worktree_path)
         status_proc = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
         if status_proc.returncode == 0:
             for line in status_proc.stdout.splitlines():
@@ -851,14 +856,16 @@ def _run_auto_commit_pre_complete(
             )
             return
 
+        git_args, git_env = agent_git(["add", "--", *commit_set], worktree_path)
         add_proc = subprocess.run(
-            ["git", "add", "--", *commit_set],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         if add_proc.returncode != 0:
             logger.warning(
@@ -871,14 +878,16 @@ def _run_auto_commit_pre_complete(
             return
 
         commit_message = f"auto: {task.id} pre-/complete"
+        git_args, git_env = agent_git(["commit", "-m", commit_message], worktree_path)
         commit_proc = subprocess.run(
-            ["git", "commit", "-m", commit_message],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=15,
+            **git_env,
         )
         if commit_proc.returncode != 0:
             stderr = (commit_proc.stderr or commit_proc.stdout or "").strip()

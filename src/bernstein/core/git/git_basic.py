@@ -10,7 +10,9 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+
+from bernstein.core.git.agent_worktree import agent_git
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -116,9 +118,10 @@ def run_git(
     # tests/unit/test_git_ops.py:75 and :103 assert the exact kwargs of this
     # call with no ``env`` key present; an unconditional ``env=None`` would
     # change both for no behavioural reason.
-    extra: dict[str, Any] = {"env": dict(env)} if env is not None else {}
+    # In a worktree that a container could write to, ``agent_git`` changes both.
+    argv, extra = agent_git(args, cwd, env)
     result = subprocess.run(
-        ["git", *args],
+        ["git", *argv],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -168,13 +171,14 @@ def run_git_z(
         or could not start, which is not the same as an empty answer.
     """
     try:
+        argv, extra = agent_git(args, cwd, env)
         result = subprocess.run(
-            ["git", *args],
+            ["git", *argv],
             cwd=cwd,
             capture_output=True,
             timeout=timeout,
             input=b"".join(os.fsencode(name) + b"\0" for name in names),
-            env=dict(env) if env is not None else None,
+            env=extra.get("env"),
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:

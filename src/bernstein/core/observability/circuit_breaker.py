@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.lifecycle import transition_agent
 from bernstein.core.models import KillReason
 from bernstein.core.observability.guard_registry import default_registry
@@ -219,13 +220,15 @@ def _get_worktree_changed_files(worktree_path: Path) -> list[str] | None:
     Returns None if git is unavailable or the directory is not a repo.
     """
     try:
+        git_args, git_env = agent_git(["-C", str(worktree_path), "diff", "--name-only", "HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "-C", str(worktree_path), "diff", "--name-only", "HEAD"],
+            ["git", *git_args],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         if result.returncode != 0:
             return None
@@ -271,13 +274,15 @@ def _get_worktree_diff(worktree_path: Path) -> str | None:
     Returns None if git is unavailable or the directory is not a repo.
     """
     try:
+        git_args, git_env = agent_git(["-C", str(worktree_path), "diff", "HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "-C", str(worktree_path), "diff", "HEAD"],
+            ["git", *git_args],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=15,
+            **git_env,
         )
         if result.returncode != 0:
             return None
