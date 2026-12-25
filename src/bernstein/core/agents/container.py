@@ -619,6 +619,7 @@ class ContainerManager:
         workspace_override: Path | None = None,
         log_path: Path | None = None,
         network_mode_override: NetworkMode | None = None,
+        extra_mounts: tuple[MountSpec, ...] = (),
     ) -> ContainerHandle:
         """Create, start, and exec a command in a single call.
 
@@ -634,6 +635,8 @@ class ContainerManager:
             network_mode_override: Override the configured network mode.  Used
                 by two-phase sandbox to enforce ``NetworkMode.NONE`` in Phase 2
                 regardless of the base config's network_mode.
+            extra_mounts: Mounts for this container only, added to the
+                configured ones.
 
         Returns:
             ContainerHandle with the running container.
@@ -654,6 +657,12 @@ class ContainerManager:
             import dataclasses
 
             effective_config = dataclasses.replace(self._config, network_mode=network_mode_override)
+        if extra_mounts:
+            import dataclasses
+
+            effective_config = dataclasses.replace(
+                effective_config, extra_mounts=(*effective_config.extra_mounts, *extra_mounts)
+            )
 
         # Apply same args as create (resource limits, security, mounts)
         create_args = _build_create_args(

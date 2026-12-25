@@ -17,15 +17,53 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
+import shlex
 import time
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 from bernstein.core.models import AgentHeartbeat
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
 logger = logging.getLogger(__name__)
+
+
+def _signals_dir(workdir: Path) -> Path:
+    return workdir / ".sdd" / "runtime" / "signals"
+
+
+def agent_signal_file(
+    session_id: str,
+    name: str,
+    workdir: Path | None = None,
+    *,
+    relative_to: Path | None = None,
+) -> str:
+    """Return a session's signal file as one shell word for agent instructions.
+
+    Signals are written under the run's checkout, but an agent usually works in
+    a worktree of its own, so a path relative to the run's root misses them.
+
+    Args:
+        session_id: The agent's session ID.
+        name: Signal file name, such as ``SHUTDOWN``.
+        workdir: Root the orchestrator writes signals under. ``None`` when the
+            agent does not share the host filesystem; the path then stays
+            relative to the agent's own working directory.
+        relative_to: Express the path relative to this directory, for text
+            written into files that could be committed. Falls back to the
+            absolute path when there is no relative one (another Windows drive).
+
+    Returns:
+        The shell-quoted path with forward slashes.
+    """
+    if workdir is None:
+        path = _signals_dir(Path()) / session_id / name
+    else:
+        path = _signals_dir(workdir).resolve() / session_id / name
+        if relative_to is not None:
+            with contextlib.suppress(ValueError):
+                path = Path(os.path.relpath(path, relative_to.resolve()))
+    return shlex.quote(path.as_posix())
 
 
 class AgentSignalManager:
@@ -36,7 +74,7 @@ class AgentSignalManager:
     """
 
     def __init__(self, workdir: Path) -> None:
-        self._signals_dir = workdir / ".sdd" / "runtime" / "signals"
+        self._signals_dir = _signals_dir(workdir)
         self._heartbeats_dir = workdir / ".sdd" / "runtime" / "heartbeats"
 
     # ------------------------------------------------------------------
@@ -122,6 +160,33 @@ class AgentSignalManager:
         )
         shutdown_file.write_text(content, encoding="utf-8")
         logger.info("SHUTDOWN signal written for agent %s (reason: %s)", session_id, reason)
+        return True
+
+    def has_shutdown(self, session_id: str) -> bool:
+        """Return True if a SHUTDOWN signal is waiting for the session."""
+        return (self._signals_dir / session_id / "SHUTDOWN").exists()
+
+    def withdraw_shutdown(self, session_id: str, reason: str) -> bool:
+        """Remove a SHUTDOWN signal if it still gives *reason*.
+
+        This only helps an agent that has not read the signal yet. A signal
+        that another caller has written since then stays.
+
+        Args:
+            session_id: The agent's session ID.
+            reason: The reason the signal was written with.
+
+        Returns:
+            True if the signal was removed.
+        """
+        shutdown_file = self._signals_dir / session_id / "SHUTDOWN"
+        try:
+            if f"Reason: {reason}\n" not in shutdown_file.read_text(encoding="utf-8"):
+                return False
+            shutdown_file.unlink()
+        except OSError:
+            return False
+        logger.info("SHUTDOWN signal withdrawn for agent %s (reason: %s)", session_id, reason)
         return True
 
     # ------------------------------------------------------------------
