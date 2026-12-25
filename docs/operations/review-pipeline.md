@@ -104,7 +104,7 @@ final gatekeeper) ships at `templates/review/default-3-phase.yaml`.
 | `version` | `1` | Schema version. |
 | `name` | `null` | Optional; audit/docs only. |
 | `pass_threshold` | `0.5` | Default pass fraction used by the `weighted` strategy when a stage doesn't override it. |
-| `block_on_fail` | `true` | When true, a `request_changes` or `inconclusive` pipeline verdict blocks the janitor/merge gate, the same way the legacy cross-model verifier does. |
+| `block_on_fail` | `true` | Read by `should_block_merge()`, for code that embeds the pipeline: when true, a `request_changes` or `inconclusive` verdict should block the merge. The exit code of `bernstein review --pipeline` does not depend on it. |
 | `stages` | required, min 1 | Sequential - no diamond joins. Stage names must be unique. |
 | `rules` | `null` | Where the review ruleset lives: a path string, or a mapping with `path` / `raise` / `guard`. `null` falls back to `.bernstein/review-rules.md`. |
 
@@ -258,10 +258,9 @@ total weight, regardless of strategy:
 A pipeline verdict is `request_changes` if any stage whose own strategy
 is `all` fails, or if the fraction of approving stages falls below the
 pipeline's `pass_threshold` (`verdict.py:aggregate_pipeline`).
-`should_block_merge()` then blocks the janitor merge gate exactly when
-`block_on_fail` is true and the pipeline verdict is `request_changes` or
-`inconclusive` - the same block/allow contract the single-pass cross-model
-verifier already uses.
+For code that embeds the pipeline, `should_block_merge()` returns true exactly
+when `block_on_fail` is true and the pipeline verdict is `request_changes` or
+`inconclusive`. Bernstein's own merge gate does not call it.
 
 ### Reviews that did not take place
 
@@ -276,11 +275,12 @@ total and is never counted as an approval:
 - Otherwise the stage is `inconclusive`.
 
 The same rule turns stage verdicts into the pipeline verdict. The command
-exits 0 only on `approve`; for `inconclusive` it lists the reviews that are
-missing and exits 1. When the run writes audit events, the stage event has the
-reason for each reviewer (`runner-died-before-output` for a failed call,
-`evidence-unreadable` for a reply without a verdict), and the closing event
-lists the missing reviews, also when the pipeline approves.
+exits 0 only on `approve` and 1 on `inconclusive`. It lists every missing
+review with its reason (`runner-died-before-output` for a failed call,
+`evidence-unreadable` for a reply without a verdict), also when the pipeline
+approves and also with `--fix` or `--until-checks-green`. Code that passes an
+`audit_log` to `run_pipeline()` gets the same list in the audit events; the
+command does not write those events.
 
 A single-stage, single-agent pipeline using `strategy: any` reproduces
 today's legacy single-pass verifier output byte-for-byte

@@ -144,9 +144,9 @@ is reported but does not block.
 `intent_verification` asks a model whether the change does what the task
 asked. When the model cannot be reached or its reply cannot be read, the gate
 is `inconclusive`, not passed. A required gate then blocks, as a failure
-would, unless both `block_on_no` and `block_on_partial` are off. The result is
-not cached, so the next run asks again, and no gate-repair task is created
-when nothing else blocks.
+would, unless both `block_on_no` and `block_on_partial` are off. An
+`inconclusive` result is not reused, so the next run asks again, and no
+gate-repair task is created when nothing else blocks.
 
 The optional `test_expansion` gate checks whether each changed Python source
 module has a static import path from a test file changed in the same task.
@@ -289,8 +289,13 @@ With `block_on_issues=False` the task continues and the log says that no
 review took place. A reply without a verdict is not cached, so the next
 attempt asks the reviewer again.
 
-A task that is held this way goes through the usual handling of a failed
-verification: it is reopened a limited number of times and then fails.
+A task that is held by either check goes through the usual handling of a
+failed verification, which repeats the agent's work and not only the review.
+With the default limits an outage that lasts can cost up to five full agent
+runs: the first one, two reopens, and two retries after the task has failed.
+The finished work is kept, on a `salvage/<session>` branch (uncommitted edits)
+or under `refs/graveyard/` (unmerged commits), but the next run does not
+continue from it.
 
 For higher-stakes deployments, `voting_config: VotingConfig` lets you
 elect multiple reviewer models and apply quorum logic
