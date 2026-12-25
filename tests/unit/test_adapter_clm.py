@@ -391,11 +391,11 @@ def test_spawn_routes_through_launcher_when_mtls_configured(tmp_path: Path) -> N
         )
 
     inner = inner_cmd(popen.call_args.args[0])
-    # Launcher prefix: `<python> -m bernstein.adapters.clm_tls_launcher aider …`
+    # Launcher prefix: `<python> -P -m bernstein.adapters.clm_tls_launcher aider …`
     assert inner[0] == sys.executable
-    assert inner[1] == "-m"
-    assert inner[2] == "bernstein.adapters.clm_tls_launcher"
-    assert inner[3] == "aider"
+    assert inner[1:3] == ["-P", "-m"]
+    assert inner[3] == "bernstein.adapters.clm_tls_launcher"
+    assert inner[4] == "aider"
     # Aider's args are preserved unchanged after the launcher prefix.
     assert "--model" in inner
     assert inner[inner.index("--model") + 1] == "openai/clm-7b-instruct"

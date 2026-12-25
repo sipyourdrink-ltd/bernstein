@@ -22,14 +22,15 @@ running on whichever CLI agents you already trust. Enable `--audit` for an
 HMAC-signed audit trail on top.
 
 ## Core Documentation
-- [Getting Started](https://docs.bernstein.run/getting-started/install/): Install, configure, run first orchestration in 60 seconds
-- [Architecture & Concepts](https://docs.bernstein.run/architecture/ARCHITECTURE/): Task server, agent spawner, janitor verification, worktree isolation
-- [Adapter Reference](https://docs.bernstein.run/adapters/): 55 selectable CLI adapter names - Claude Code, Codex, OpenAI Agents SDK v2, Gemini CLI, Cursor, Aider, Devin Terminal, CLM gateway, and more
-- [API Reference](https://docs.bernstein.run/reference/openapi-reference/): 120+ REST endpoints for tasks, agents, cost tracking, quality gates
+- [Getting Started](https://docs.bernstein.run/en/latest/getting-started/install/): Install, configure, run first orchestration in 60 seconds
+- [Architecture & Concepts](https://docs.bernstein.run/en/latest/architecture/ARCHITECTURE/): Task server, agent spawner, janitor verification, worktree isolation
+- [Adapter Reference](https://docs.bernstein.run/en/latest/adapters/): 55 selectable CLI adapter names - Claude Code, Codex, OpenAI Agents SDK v2, Gemini CLI, Cursor, Aider, Devin Terminal, CLM gateway, and more
+- [API Reference](https://docs.bernstein.run/en/latest/reference/openapi-reference/): 120+ REST endpoints for tasks, agents, cost tracking, quality gates
+- [OpenAPI document](https://docs.bernstein.run/en/latest/reference/openapi.json): Complete machine-readable task-server API; wins where the reference page differs
 
 ## Guides
-- [Benchmarks](https://docs.bernstein.run/benchmarks/BENCHMARKS/): SWE-Bench Lite results for solo agents and orchestrated multi-agent runs
-- [Known Limitations](https://docs.bernstein.run/reference/KNOWN_LIMITATIONS/): Honest constraints and workarounds
+- [Benchmarks](https://docs.bernstein.run/en/latest/benchmarks/BENCHMARKS/): SWE-Bench Lite results for solo agents and orchestrated multi-agent runs
+- [Known Limitations](https://docs.bernstein.run/en/latest/reference/KNOWN_LIMITATIONS/): Honest constraints and workarounds
 
 ## Resources
 - [GitHub Repository](https://github.com/sipyourdrink-ltd/bernstein): Source code, issues, discussions

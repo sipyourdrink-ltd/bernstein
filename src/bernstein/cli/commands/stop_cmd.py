@@ -7,7 +7,6 @@ import csv
 import io
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -35,6 +34,7 @@ from bernstein.cli.helpers import (
     sigkill_pid,
 )
 from bernstein.core.observability.icons import get_icons
+from bernstein.core.persistence.tickets import move_ticket, ticket_key
 from bernstein.core.process_utils import cmdline_matches, process_cwd
 from bernstein.core.runtime_state import read_supervisor_state
 
@@ -148,9 +148,9 @@ def return_claimed_to_open() -> int:
     """Move all claimed backlog tickets back to open.
 
     Files in ``.sdd/backlog/claimed/`` are moved to ``.sdd/backlog/open/``
-    so they can be picked up by the next run.  Files whose ticket number
-    already exists in ``backlog/closed/`` (i.e. duplicate of a completed
-    task) are silently deleted instead.
+    so they can be picked up by the next run.  A ticket that is already in
+    ``backlog/closed/`` or ``backlog/done/`` moves there instead.  Nothing is
+    overwritten, see :func:`~bernstein.core.persistence.tickets.move_ticket`.
 
     Returns:
         Number of files moved back to open.
@@ -162,26 +162,20 @@ def return_claimed_to_open() -> int:
 
     open_dir.mkdir(parents=True, exist_ok=True)
 
-    closed_nums: set[str] = set()
-    closed_dir = Path(".sdd/backlog/closed")
-    if closed_dir.exists():
-        closed_nums = {f.name.split("-")[0] for f in (*closed_dir.glob(_YAML_GLOB), *closed_dir.glob("*.md"))}
-    # Also check backlog/done/ which some codepaths use
-    done_dir = Path(".sdd/backlog/done")
-    if done_dir.exists():
-        closed_nums |= {f.name.split("-")[0] for f in (*done_dir.glob(_YAML_GLOB), *done_dir.glob("*.md"))}
+    # Some codepaths use backlog/done/ instead of backlog/closed/.
+    completed = {
+        ticket_key(f): f.parent
+        for directory in (Path(".sdd/backlog/done"), Path(".sdd/backlog/closed"))
+        for f in (*directory.glob(_YAML_GLOB), *directory.glob("*.md"))
+    }
 
     count = 0
     for f in (*claimed_dir.glob(_YAML_GLOB), *claimed_dir.glob("*.md")):
-        if not f.exists():
-            continue
-        num = f.name.split("-")[0]
-        with contextlib.suppress(FileNotFoundError):
-            if num in closed_nums:
-                f.unlink()  # already completed - remove duplicate
-            else:
-                f.rename(open_dir / f.name)
-                count += 1
+        finished = completed.get(ticket_key(f))
+        if finished is not None:
+            move_ticket(f, finished, rename=True)
+        elif move_ticket(f, open_dir):
+            count += 1
     return count
 
 
@@ -784,25 +778,23 @@ def _find_port_pids_unix(port: int) -> list[int]:
 
 
 def _cleanup_runtime_artifacts() -> None:
-    """Remove stale PID files and agents.json so the next stop is clean."""
-    for path in (
-        Path(_AGENTS_JSON_PATH),
-        Path(".sdd/runtime/draining"),
-        Path(".sdd/runtime/supervisor_state.json"),
-        Path(".sdd/runtime/watchdog_state.json"),
-        Path(".sdd/runtime/bernstein.pid"),
-        Path(SDD_PID_SERVER),
-        Path(SDD_PID_SPAWNER),
-        Path(SDD_PID_WATCHDOG),
-    ):
-        path.unlink(missing_ok=True)
-    signals_dir = Path(".sdd/runtime/signals")
-    if signals_dir.is_dir():
-        shutil.rmtree(signals_dir, ignore_errors=True)
-    pids_dir = Path(".sdd/runtime/pids")
-    if pids_dir.is_dir():
-        for f in pids_dir.glob("*.json"):
-            f.unlink(missing_ok=True)
+    """Remove stale PID files and agents.json so the next stop is clean.
+
+    Files that the repository tracks stay: someone committed those.
+    """
+    from bernstein.core.git.git_hygiene import clean_runtime
+
+    clean_runtime(
+        Path(),
+        "agents.json",
+        "draining",
+        "supervisor_state.json",
+        "watchdog_state.json",
+        "bernstein.pid",
+        *(Path(pid_file).name for pid_file in (SDD_PID_SERVER, SDD_PID_SPAWNER, SDD_PID_WATCHDOG)),
+        "pids/*.json",
+        signals=True,
+    )
 
 
 def _count_reaped(killed_pids: set[int]) -> int:

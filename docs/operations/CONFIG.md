@@ -127,6 +127,26 @@ export BERNSTEIN_INTERNAL_LLM_PROVIDER=qwen
 export BERNSTEIN_INTERNAL_LLM_MODEL=coder-model
 ```
 
+A CLI provider answers one prompt and is not an agent. It starts in an empty
+temporary directory, so it picks up no project settings, instruction files or
+`.env` from where it runs, and it gets a filtered environment. The common
+sign-in, endpoint, proxy and certificate variables of the CLI are passed, not
+every variable it knows; name any other one it needs, key or not, in
+`BERNSTEIN_ALLOWED_API_KEY_ENVS` (comma separated). It runs without
+auto-approval. `claude` gets no built-in tools and no MCP servers, `gemini` a
+policy that denies every tool, `qwen` no tool calls, and `aider` runs in ask
+mode; what stays for `codex` and `goose` is listed below.
+
+The prompt holds text from tasks and diffs. `claude` expands a file named there
+as `@path`; this is turned off from CLI 2.1.299. Older versions still expand
+it, before 2.1.257 also for files outside the working directories, which include
+any your own settings add. `codex` has its shell, web search, goals,
+`request_user_input` and the other feature flags Bernstein names switched off,
+but can still offer `apply_patch` (in a read-only sandbox) and `tool_search`, and
+starts the MCP servers of your own `config.toml`. `gemini` still starts your own hooks, extensions and
+MCP servers (every tool call is denied), `goose` is only set to chat mode, and a
+CLI not listed in the table gets the directory and the environment only.
+
 ### `role_model_policy` - Per-role agent configuration
 
 Each role can use a different CLI adapter and model:
@@ -231,6 +251,7 @@ into `QualityGatesConfig`. The defaults apply when a
 | `large_file_threshold` | Integer (lines) | `500` |
 | `migration_reversibility_check` | Boolean | `false` |
 | `test_expansion` | Boolean | `false` |
+| `env_passthrough` | List of environment variable names | `[]` |
 
 For example, this seed enables the large-file and mutation gates, warns on
 changed files longer than 400 lines, and sets the minimum mutation score to 75%.
@@ -244,6 +265,10 @@ quality_gates:
   mutation_threshold: 0.75
 ```
 
+Gate commands run with a filtered environment. `env_passthrough` names the
+extra variables they receive; Bernstein's own credentials are withheld even when
+listed. See [environment of gate commands](../architecture/quality-pipeline.md#environment-of-gate-commands).
+
 `intent_verification` is a nested mapping. Its defaults are shown below.
 Set `enabled: true` inside this mapping to enable the intent check.
 
@@ -252,7 +277,7 @@ goal: Configure intent verification
 quality_gates:
   intent_verification:
     enabled: false
-    model: "google/gemini-flash-1.5"
+    model: "google/gemini-3.5-flash-lite"
     provider: "openrouter"
     max_diff_chars: 8000
     max_tokens: 256
@@ -260,6 +285,10 @@ quality_gates:
     block_on_partial: false
     fork_from_context: null
 ```
+
+When the model cannot be reached or its reply cannot be read, the gate is
+`inconclusive`. It then blocks if the gate is required and `block_on_no` or
+`block_on_partial` is on.
 
 The seed parser checks the types before a run starts. For example, each of
 `mutation_timeout_s: true`, `test_expansion: 1` and `intent_verification: true`

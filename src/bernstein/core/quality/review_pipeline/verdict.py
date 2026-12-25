@@ -7,12 +7,19 @@ final :class:`PipelineVerdict`.
 
 Strict-superset rule: a 1-stage / 1-agent pipeline using ``strategy=any``
 reproduces today's single-pass cross-model verifier behaviour.
+
+Missing reviews: an agent whose call failed, or whose reply could not be read,
+is ``inconclusive``. It stays in the total and is not an approval. A stage or
+pipeline that reaches its threshold without it still approves. One that would
+have been rejected even with the missing approval is ``request_changes``, as
+decided by the reviewers that did answer. Anything in between is
+``inconclusive``.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from bernstein.core.quality.review_pipeline.schema import (
@@ -24,7 +31,8 @@ from bernstein.core.quality.review_pipeline.schema import (
 )
 
 #: Final verdict literal - matches CrossModelVerdict for drop-in compatibility.
-FinalVerdict = Literal["approve", "request_changes"]
+#: ``inconclusive`` means no review took place; it is never an approval.
+FinalVerdict = Literal["approve", "request_changes", "inconclusive"]
 
 
 @dataclass(frozen=True)
@@ -34,11 +42,14 @@ class AgentVerdict:
     Attributes:
         role: Agent role (mirrors :attr:`AgentSpec.role`).
         model: Model identifier the agent ran with.
-        verdict: ``approve`` or ``request_changes``.
+        verdict: ``approve``, ``request_changes``, or ``inconclusive`` when
+            the agent gave no usable review.
         feedback: One-or-two-sentence rationale.
         issues: Specific issues (empty when approved).
         confidence: Self-reported 0.0-1.0 confidence; defaults to 1.0 when
             the underlying reviewer does not return one.
+        inconclusive_reason: Reason code for an ``inconclusive`` verdict;
+            empty otherwise.
     """
 
     role: str
@@ -47,6 +58,7 @@ class AgentVerdict:
     feedback: str = ""
     issues: list[str] = field(default_factory=list[str])
     confidence: float = 1.0
+    inconclusive_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -55,10 +67,10 @@ class StageVerdict:
 
     Attributes:
         stage: Stage name.
-        verdict: ``approve`` or ``request_changes``.
+        verdict: ``approve``, ``request_changes`` or ``inconclusive``.
         approve_count: Number of agents that approved.
-        total_count: Total agents that voted (excludes adapter failures
-            already filtered upstream - those default to ``approve``).
+        total_count: Total agents in the stage, including those that gave no
+            usable review.
         pass_score: Fraction of approval weight, in [0.0, 1.0].
         agents: Per-agent verdicts, in stage spawn order.
         feedback: Short summary of how the verdict was reached.
@@ -78,7 +90,7 @@ class PipelineVerdict:
     """Final pipeline verdict.
 
     Attributes:
-        verdict: ``approve`` or ``request_changes``.
+        verdict: ``approve``, ``request_changes`` or ``inconclusive``.
         feedback: Short pipeline-level summary.
         pass_score: Fraction of stages that passed, in [0.0, 1.0].
         stages: All stage verdicts in execution order.
@@ -106,6 +118,16 @@ class PipelineVerdict:
                     if not agent.issues and agent.feedback:
                         out.append(f"{stage.stage}/{agent.role}: {agent.feedback}")
         return out
+
+    @property
+    def missing_reviews(self) -> list[str]:
+        """One line per agent that gave no usable review, with its reason code."""
+        return [
+            f"{stage.stage}/{agent.role} ({agent.model}): {agent.inconclusive_reason or 'unknown'}"
+            for stage in self.stages
+            for agent in stage.agents
+            if agent.verdict == "inconclusive"
+        ]
 
     @property
     def reviewer_models(self) -> list[str]:
@@ -150,6 +172,15 @@ def aggregate_stage(
         stage.aggregator,
         threshold,
     )
+    if approves < total and any(v.verdict == "inconclusive" for v in agent_verdicts):
+        # Would the stage have passed had the missing reviewers approved?
+        _, best_case = _apply_strategy(
+            stage.aggregator.strategy,
+            [replace(v, verdict="approve") if v.verdict == "inconclusive" else v for v in agent_verdicts],
+            stage.aggregator,
+            threshold,
+        )
+        verdict = _with_missing_reviews(verdict, best_case, approvals=approves)
     feedback = _summarise_stage(stage.name, verdict, approves, total, score)
     return StageVerdict(
         stage=stage.name,
@@ -160,6 +191,26 @@ def aggregate_stage(
         agents=agent_verdicts.copy(),
         feedback=feedback,
     )
+
+
+def _with_missing_reviews(verdict: FinalVerdict, best_case: FinalVerdict, *, approvals: int) -> FinalVerdict:
+    """Settle a verdict when at least one review is missing.
+
+    Args:
+        verdict: The outcome with every missing review counted as no approval.
+        best_case: The outcome had every missing review been an approval.
+        approvals: How many real approvals there are.
+
+    Returns:
+        ``request_changes`` when the reviews that exist already decide against
+        the change, ``approve`` when real approvals suffice, and
+        ``inconclusive`` otherwise.
+    """
+    if best_case != "approve":
+        return best_case
+    # A threshold of 0 passes without a single approval; with reviews missing
+    # that would be an approval nobody gave.
+    return "approve" if verdict == "approve" and approvals > 0 else "inconclusive"
 
 
 def _apply_strategy(
@@ -244,8 +295,24 @@ def _summarise_stage(
     score: float,
 ) -> str:
     """Compose a short human-readable line for a stage verdict."""
-    state = "approved" if verdict == "approve" else "request_changes"
+    state = "approved" if verdict == "approve" else verdict
     return f"stage {name!r} {state} ({approves}/{total} agents, score={score:.2f})"
+
+
+def _fold_stages(pipeline: ReviewPipeline, outcomes: list[FinalVerdict]) -> FinalVerdict:
+    """Apply the pipeline rule to stage outcomes; only ``approve`` passes."""
+    # A stage configured with strategy=="all" is treated as a hard gate:
+    # if it fails, the pipeline fails regardless of upstream tolerance.
+    # This matches operator intent for the "final_gate" pattern (a single
+    # authoritative reviewer that must approve).
+    hard_gate_failure = any(
+        outcome != "approve" and pipeline.stages[idx].aggregator.strategy == "all"
+        for idx, outcome in enumerate(outcomes)
+    )
+    score = outcomes.count("approve") / len(outcomes)
+    if hard_gate_failure or score < pipeline.pass_threshold:
+        return "request_changes"
+    return "approve"
 
 
 def aggregate_pipeline(
@@ -259,7 +326,9 @@ def aggregate_pipeline(
     A pipeline approves when the fraction of approving stages meets the
     pipeline-level ``pass_threshold``.  When ``pass_threshold`` is the
     default (0.5) and exactly one stage runs, this matches today's
-    single-pass verifier semantics.
+    single-pass verifier semantics.  An inconclusive stage does not count as
+    passed; it makes the pipeline inconclusive when its approval would have
+    changed the outcome.
 
     Args:
         pipeline: The pipeline spec.
@@ -280,24 +349,13 @@ def aggregate_pipeline(
         )
 
     total = len(stage_verdicts)
-    passed = sum(1 for s in stage_verdicts if s.verdict == "approve")
+    outcomes = [s.verdict for s in stage_verdicts]
+    passed = outcomes.count("approve")
     score = passed / total
-
-    # A stage configured with strategy=="all" is treated as a hard gate:
-    # if it fails, the pipeline fails regardless of upstream tolerance.
-    # This matches operator intent for the "final_gate" pattern (a single
-    # authoritative reviewer that must approve).
-    hard_gate_failure = any(
-        s.verdict == "request_changes" and pipeline.stages[idx].aggregator.strategy == "all"
-        for idx, s in enumerate(stage_verdicts)
-    )
-
-    score_pass = score >= pipeline.pass_threshold
-
-    if hard_gate_failure or not score_pass:
-        verdict: FinalVerdict = "request_changes"
-    else:
-        verdict = "approve"
+    verdict = _fold_stages(pipeline, outcomes)
+    if "inconclusive" in outcomes:
+        best_case = _fold_stages(pipeline, ["approve" if o == "inconclusive" else o for o in outcomes])
+        verdict = _with_missing_reviews(verdict, best_case, approvals=passed)
 
     feedback = (
         f"pipeline {verdict} ({passed}/{total} stages passed, "

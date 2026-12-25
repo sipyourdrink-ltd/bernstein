@@ -22,6 +22,7 @@ import pytest
 from click.testing import CliRunner
 
 from bernstein.cli.commands.sandbox_cmd import sandbox_group
+from bernstein.core.git.salvage import mark_as_ours
 from bernstein.core.sandbox.leak_sweep import (
     SandboxLeakVerdict,
     SandboxSweepUnavailableError,
@@ -754,6 +755,7 @@ def live_worktree(tmp_path: Path) -> Path:
     wt = tmp_path / ".sdd/runtime/worktrees/live"
     wt.parent.mkdir(parents=True)
     git("worktree", "add", "-b", "lane", str(wt), "main")
+    mark_as_ours(wt)
     pids = tmp_path / ".sdd/runtime/pids"
     pids.mkdir()
     (pids / "live.json").write_text(json.dumps({"worker_pid": os.getpid(), "task_id": "T-1"}))
@@ -1327,6 +1329,7 @@ def test_partial_apply_reports_every_lane_and_fails(
             check=True,
             capture_output=True,
         )
+        mark_as_ours(path)
         (tmp_path / f".sdd/runtime/pids/{name}.json").write_text(json.dumps({"task_id": "T-1"}))
     lanes = _lane_api("sweep_leaked_lanes")(tmp_path)
     assert len(lanes) == 3

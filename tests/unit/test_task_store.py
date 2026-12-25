@@ -117,6 +117,126 @@ async def test_replay_jsonl_reconstructs_latest_task_state(tmp_path: Path) -> No
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("outcome", ["done", "failed", "closed"])
+async def test_replay_jsonl_terminal_times_survive_two_restarts(tmp_path: Path, outcome: str) -> None:
+    from bernstein.core.server.server_app import task_to_response
+
+    path = tmp_path / "tasks.jsonl"
+    store = TaskStore(path, archive_path=tmp_path / "archive.jsonl")
+    task = await store.create(_task_request())
+    await store.claim_by_id(task.id, expected_version=task.version, claimed_by_session="a")
+    if outcome == "failed":
+        await store.fail(task.id, "synthetic failure")
+    else:
+        await store.complete(task.id, "Parser shipped")
+        if outcome == "closed":
+            await store.close(task.id)
+    await store.flush_buffer()
+    before = task_to_response(task)
+    assert before.status == outcome
+    assert before.completed_at is not None
+    assert (before.closed_at is not None) == (outcome == "closed")
+    journal = path.read_bytes()
+    for _ in range(2):
+        fresh = TaskStore(path)
+        fresh.replay_jsonl()
+        restored = fresh.get_task(task.id)
+        assert restored is not None
+        after = task_to_response(restored)
+        assert (after.status, after.version, after.created_at) == (before.status, before.version, before.created_at)
+        assert (after.claimed_at, after.claimed_by_session) == (before.claimed_at, before.claimed_by_session)
+        assert (after.completed_at, after.closed_at) == (before.completed_at, before.closed_at)
+        assert path.read_bytes() == journal
+    assert all(json.loads(row).get("created_at") == before.created_at for row in journal.splitlines())
+
+
+@pytest.mark.anyio
+async def test_replay_jsonl_reopen_clears_completion_then_records_new_attempt(tmp_path: Path) -> None:
+    path = tmp_path / "tasks.jsonl"
+    archive = tmp_path / "archive.jsonl"
+    store = TaskStore(path, archive_path=archive)
+    task = await store.create(_task_request())
+    await store.claim_by_id(task.id, claimed_by_session="first")
+    await store.complete(task.id, "First attempt")
+    await store.reopen(task.id, "retry")
+    await store.flush_buffer()
+
+    retry = TaskStore(path, archive_path=archive)
+    retry.replay_jsonl()
+    reopened = retry.get_task(task.id)
+    assert reopened is not None and reopened.status == TaskStatus.OPEN
+    assert reopened.priority == task.priority == 0
+    assert reopened.created_at == task.created_at
+    assert reopened.completed_at is None and reopened.claimed_at is None
+    assert reopened.claimed_by_session is None
+    assert reopened.metadata["janitor_reopen_count"] == 1
+    await retry.claim_by_id(task.id, expected_version=reopened.version, claimed_by_session="second")
+    failed = await retry.fail(task.id, "Second attempt")
+    await retry.flush_buffer()
+    final = TaskStore(path)
+    final.replay_jsonl()
+    restored = final.get_task(task.id)
+    assert restored is not None and restored.status == TaskStatus.FAILED
+    assert restored.claimed_by_session == "second"
+    assert restored.created_at == task.created_at
+    assert restored.completed_at == failed.completed_at and restored.completed_at is not None
+    assert restored.version == failed.version
+
+
+@pytest.mark.parametrize("bad", [None, True, -1, "not a clock", float("nan"), float("inf"), 10**400])
+def test_replay_jsonl_sparse_and_malformed_times(tmp_path: Path, bad: object) -> None:
+    path = tmp_path / "tasks.jsonl"
+    base = {"id": "t", "title": "t", "description": "d", "role": "backend"}
+    rows = [
+        {**base, "status": "open", "created_at": bad},
+        {"id": "t", "status": "done", "created_at": 100.5, "completed_at": 105.5},
+        {"id": "t", "status": "done", "created_at": bad, "completed_at": bad},
+        {"id": "t", "status": "done", "version": 4},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    store = TaskStore(path)
+    store.replay_jsonl()
+    task = store.get_task("t")
+    assert task is not None and task.version == 4
+    assert task.created_at == 100.5
+    assert task.completed_at == (None if bad is None else 105.5)
+
+
+@pytest.mark.anyio
+async def test_replay_jsonl_legacy_time_is_unknown_not_elapsed(tmp_path: Path) -> None:
+    from bernstein.core.tasks.priority_aging import apply_aging
+
+    path = tmp_path / "tasks.jsonl"
+    base = {"title": "t", "description": "d", "role": "backend", "priority": 3}
+    rows = [
+        {**base, "id": "old", "status": "open"},
+        {"id": "old", "status": "failed", "completed_at": 123.5},
+        {**base, "id": "waiting", "status": "waiting_for_subtasks"},
+        {**base, "id": "manager", "role": "manager", "status": "claimed"},
+        {**base, "id": "unrelated", "status": "open", "created_at": 4_000_000_000.5},
+        {**base, "id": "pending", "status": "open"},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    for _ in range(2):
+        store = TaskStore(path, archive_path=tmp_path / "archive.jsonl")
+        store.replay_jsonl()
+        old = store.get_task("old")
+        assert old is not None and old.created_at == 0.0 and old.completed_at == 123.5
+        pending = store.get_task("pending")
+        assert pending is not None and pending.created_at == 0.0
+        assert apply_aging([pending], now=100_000.0) == []
+        assert await store.check_subtask_timeouts(timeout_s=1) == []
+    unrelated = store.get_task("unrelated")
+    assert unrelated is not None and unrelated.created_at == 4_000_000_000.5
+    planner = await store.complete("manager", "Unrelated work must not count as a child")
+    assert planner.status == TaskStatus.FAILED
+    await store.claim_by_id("pending")
+    await store.fail("pending", "legacy")
+    await store.flush_buffer()
+    assert store.read_archive(limit=1)[0]["duration_seconds"] == 0.0
+
+
+@pytest.mark.anyio
 async def test_replay_jsonl_preserves_claim_for_cooperative_stop(tmp_path: Path) -> None:
     jsonl_path = tmp_path / "runtime" / "tasks.jsonl"
     store = TaskStore(jsonl_path)

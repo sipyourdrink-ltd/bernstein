@@ -353,6 +353,24 @@ python3 -c "import yaml; yaml.safe_load(open('bernstein.yaml'))"
 
 **Resolution:** Correct each line the message lists. The comment at the top of this repository's own [`.bernstein/rules.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/rules.yaml) lists every field.
 
+### 10b. `git could not produce the diff`
+
+**Symptom:** A `forbidden_pattern` rule is violated with `git could not produce the whole diff`, the janitor rejects a task with `guardrail:readable_diff`, or `bernstein policy check` fails with a message from git.
+
+**Cause:** Git failed, so the check has not seen the change. Examples are a git setting with an invalid value, a file above 1 GB, a repository that git refuses to open, and, for rules and policies, a directory that is no git repository.
+
+**Resolution:** Find the reason, correct it and run the task again.
+
+- Rule: the log has a warning `git diff ... failed in ...`, which ends with git's message.
+- `bernstein policy check`: its output contains git's message.
+- Janitor: the log has a warning `Failed to get git diff`, which names the git command but not the reason. Run that command in the repository to see git's message. If there is no such warning, run `git status` and `git log` there.
+
+### 10c. A rule or guardrail matches in a file the task did not write
+
+**Cause:** Checks read binary files as text, so a pattern can match in one. The janitor also charges a merge commit that names the task with everything it brings in that the run branch did not have, which can include changes of the main line or of other tasks.
+
+**Resolution:** For a binary file, limit the rule with `files` or `exclude`. If the agent merged a main line that was ahead of the run branch, bring the run branch up to date before the next merge. That does not help if several tasks share a branch, or if the work is judged without a merge preview or lands by fast-forward.
+
 ---
 
 ## 11. MCP Server Connection Failures
@@ -493,6 +511,14 @@ The `bernstein stop` command cleans these up, but hard kills (SIGKILL, power los
 ---
 
 ## 17. JSONL State File Corruption
+
+Older task journals can lack `created_at` even when every row is intact.
+Replay reports `0.0` for an unknown creation time. If a task with that
+marker finishes, its numeric archive duration is also `0.0` and should be
+excluded from elapsed-time calculations. A later valid timestamp can fill
+the gap. Missing fields retain the last known value. An explicit `null`
+clears a nullable timestamp, including completion when a task reopens.
+Keep the original journal. Do not substitute restart time for missing history.
 
 **Symptom:** Task server fails to start with a JSON parse error. A JSONL state file (for example `.sdd/metrics/tasks.jsonl`) contains incomplete lines, or the shared JSON backlog `.sdd/runtime/task-backlog.json` fails to parse.
 
@@ -698,6 +724,42 @@ grep -n "ruff\|uv run" .sdd/runtime/<session>.log   # which command was run
       applies_to: []   # empty = every role
   ```
   The top-level `recommendations:` key is required; a bare list is ignored.
+
+---
+
+## 24. Task Fails with "finished without changing anything"
+
+**Symptom:** A task is retried, and in the end fails, with the reason `Agent
+<session> finished without changing anything: git sees no commits and no edited
+or new files in its worktree`. `bernstein status` shows the reason. See issue
+[#8472](https://github.com/sipyourdrink-ltd/bernstein/issues/8472).
+
+**Cause:** The task has no completion signals, so only its agent said that it
+was done, and git found no change in the agent's worktree. Files that a
+`.gitignore` rule matches do not count: they are never merged back.
+
+An agent with several tasks has one branch, so the work of one task can be
+merged together with another. The retry then has nothing left to change and can
+end as failed. The reason then adds `Merge <commit> of agent <session>, which
+also had task <id>, may already contain this work`. Check that commit before you
+run the task again. The merge is not named after the orchestrator has restarted
+or dropped that agent's session.
+
+A task may end without a change when:
+
+- its role plans or judges: `manager`, `vp`, `visionary`, `analyst`, `reviewer`
+  or `adversary`;
+- its role is `architect`, `qa` or `security`, it names no files, and its type
+  is not `fix`;
+- its type is `research` or `upgrade_proposal`;
+- it has completion signals or delivers an artifact, which are checked instead;
+- it was split into subtasks, or is a chunk of a swarm migration.
+
+**Resolution:**
+- Read `.sdd/runtime/<session>.log`. The agent may have found the work already
+  done, or may have described the change without making it.
+- If the result is something other than a change in the repository, declare it
+  in the plan with `completion_signals` or an [`artifact_spec`](artifacts.md).
 
 ---
 

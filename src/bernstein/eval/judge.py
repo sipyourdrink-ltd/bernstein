@@ -12,6 +12,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import Literal, cast
 
+from bernstein.core.defaults import JUDGE_MODEL_CLAUDE
+
 logger = logging.getLogger(__name__)
 
 
@@ -154,7 +156,7 @@ class EvalJudge:
     def __init__(
         self,
         *,
-        model: str = "anthropic/claude-sonnet-4",
+        model: str = JUDGE_MODEL_CLAUDE,
         provider: str = "openrouter_free",
         backoff_schedule: tuple[float, ...] = _BACKOFF_SCHEDULE,
         circuit_breaker_threshold: int = _CIRCUIT_BREAKER_THRESHOLD,
@@ -290,7 +292,7 @@ async def judge_code_change(
     task_description: str,
     git_diff: str,
     test_results: str = "",
-    model: str = "anthropic/claude-sonnet-4",
+    model: str = JUDGE_MODEL_CLAUDE,
     provider: str = "openrouter_free",
 ) -> JudgeVerdict:
     """Judge a code change using an LLM with resilience.

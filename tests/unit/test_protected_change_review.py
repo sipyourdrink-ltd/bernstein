@@ -104,6 +104,18 @@ def add_workflow_with_non_ascii_name(tree: Path) -> None:
     (tree / ".github" / "workflows" / "prüfen.yml").write_text("on: push\n", encoding="utf-8")
 
 
+def add_hook_to_cli_settings(tree: Path) -> None:
+    (tree / ".claude").mkdir(exist_ok=True)
+    (tree / ".claude" / "settings.json").write_text('{"hooks": {}}\n', encoding="utf-8")
+
+
+def add_role_template(tree: Path) -> None:
+    template = tree / "templates" / "roles" / "backend" / "system_prompt.md"
+    template.parent.mkdir(parents=True)
+    template.write_text("You are a backend specialist.\n", encoding="utf-8")
+    _git(tree, "add", "--force", "templates")
+
+
 def ordinary_work(tree: Path) -> None:
     (tree / "feature.txt").write_text("done\n", encoding="utf-8")
 
@@ -116,6 +128,8 @@ PROTECTED_CHANGES = pytest.mark.parametrize(
         move_file_into_workflows,
         add_workflow_in_other_letter_case,
         add_workflow_with_non_ascii_name,
+        add_hook_to_cli_settings,
+        add_role_template,
     ],
 )
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 from bernstein.core.models import Scope, Task
@@ -14,6 +15,16 @@ from bernstein.core.worktree_claude_md import (
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _commit_all(checkout: Path) -> None:
+    """Only a committed ``CLAUDE.md`` is replaced: git can bring that one back."""
+    for command in (
+        ["init"],
+        ["add", "-A"],
+        ["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", "rules"],
+    ):
+        subprocess.run(["git", *command], cwd=checkout, check=True, capture_output=True)
 
 
 def _make_task(
@@ -149,6 +160,7 @@ class TestWriteClaudeMd:
 
     def test_overwrites_existing(self, tmp_path: Path) -> None:
         (tmp_path / "CLAUDE.md").write_text("old content", encoding="utf-8")
+        _commit_all(tmp_path)
         task = _make_task()
         write_claude_md(
             tmp_path,
@@ -166,6 +178,7 @@ class TestWriteClaudeMd:
         # would truncate AGENTS.md, which skip-worktree does not cover.
         (tmp_path / "AGENTS.md").write_text("project instructions", encoding="utf-8")
         (tmp_path / "CLAUDE.md").symlink_to("AGENTS.md")
+        _commit_all(tmp_path)
         write_claude_md(
             tmp_path,
             [_make_task()],

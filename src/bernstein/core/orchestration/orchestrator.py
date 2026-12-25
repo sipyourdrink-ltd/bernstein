@@ -37,6 +37,7 @@ import httpx
 from bernstein.core.agent_lifecycle import (
     reap_dead_agents,
     refresh_agent_states,
+    release_moved_holds,
 )
 from bernstein.core.agent_recycling import (
     check_kill_signals,
@@ -77,6 +78,7 @@ from bernstein.core.fast_path import (
     load_fast_path_config,
 )
 from bernstein.core.file_locks import FileLockManager
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.hook_events import HookEvent
 from bernstein.core.incident import IncidentManager
 from bernstein.core.knowledge.task_graph import TaskGraph
@@ -140,6 +142,7 @@ from bernstein.core.orchestration.tick_pipeline import (
     fetch_active_holds,
     fetch_all_tasks,
     group_by_role,
+    known_task_epoch,
     parse_backlog_file,
 )
 from bernstein.core.orchestration.tick_pipeline import (
@@ -498,6 +501,8 @@ class Orchestrator:
         self.session_id: str = _uuid.uuid4().hex[:16]  # Unique ID for this orchestrator session
         self._task_to_session: dict[str, str] = {}  # task_id -> agent_id (reverse index)
         self._batch_sessions: dict[str, AgentSession] = {}
+        # Done tasks waiting for their agent to finish its other tasks.
+        self._held_done_tasks: set[str] = set()
         self._processed_done_tasks: collections.OrderedDict[str, None] = collections.OrderedDict()  # FIFO eviction
         self._retried_task_ids: set[str] = set()  # tasks that already have a retry queued
         self._decomposed_task_ids: set[str] = set()  # large tasks queued for decomposition
@@ -1725,6 +1730,13 @@ class Orchestrator:
 
         # Record tick start for deterministic replay
         self._recorder.record("tick_start", tick=self._tick_count)
+
+        # Requests to stop an agent need no task server, so they come before
+        # every early return below.
+        try:
+            self._check_kill_signals(result)
+        except Exception:
+            logger.exception("Processing kill signals failed")
         if self._quota_poller is not None:
             self._quota_poller.maybe_poll()
 
@@ -1898,7 +1910,10 @@ class Orchestrator:
         # 1b-i.5. Release claimed tasks stuck without a live agent (every normal tick)
         if _run_normal:
             try:
-                self._release_stale_claims(tasks_by_status.get("claimed", []))
+                self._release_stale_claims(
+                    tasks_by_status.get("claimed", [])
+                    + [t for t in tasks_by_status.get("in_progress", []) if self._holder_died(t.id)]
+                )
             except Exception as exc:
                 logger.warning("Stale claim release failed: %s", exc)
 
@@ -2067,7 +2082,7 @@ class Orchestrator:
             task.id: max(1, task.priority - 1) for task in ready_tasks if task.id in critical_path_ids
         }
         # Build task creation timestamp map for fair scheduling
-        task_created_at = {task.id: task.created_at for task in ready_tasks}
+        task_created_at = {task.id: task.created_at for task in ready_tasks if task.created_at > 0}
         batches = group_by_role(
             ready_tasks,
             self._config.max_tasks_per_agent,
@@ -2206,10 +2221,12 @@ class Orchestrator:
 
         # 4. Check done tasks, run janitor, record evolution metrics
         process_completed_tasks(self, done_tasks, result)
+        release_moved_holds(self, done_tasks)
 
         # 4x. Periodic git hygiene
         # Gated behind _run_slow - git operations are IO-heavy.
-        # Held worktrees belong to no live agent, so hygiene would remove them (#8476).
+        # Held worktrees belong to no live agent, so hygiene and the GC below
+        # would remove them (#8476).
         if _run_slow and len(done_tasks) > 0 and not journal_holds_work(self):
             with contextlib.suppress(Exception):
                 from bernstein.core.git_hygiene import run_hygiene
@@ -2218,7 +2235,7 @@ class Orchestrator:
 
         # 4x-ii. Periodic worktree garbage collection
         # Gated behind _run_slow - worktree GC is IO-heavy.
-        if _run_slow:
+        if _run_slow and not journal_holds_work(self):
             try:
                 cleaned = self._spawner.prune_orphan_worktrees(self._worktree_holders(tasks_by_status))
                 if cleaned:
@@ -4229,25 +4246,29 @@ class Orchestrator:
             if src.is_dir():
                 has_wip = False
                 try:
+                    git_args, git_env = agent_git(["status", "--porcelain"], src)
                     status = subprocess.run(
-                        ["git", "status", "--porcelain"],
+                        ["git", *git_args],
                         cwd=src,
                         capture_output=True,
                         text=True,
                         timeout=5,
                         check=False,
+                        **git_env,
                     )
                     has_wip = status.returncode == 0 and bool(status.stdout.strip())
                     if not has_wip:
                         # Also preserve if the branch has commits not in
                         # the parent (covers ``git commit`` without push).
+                        git_args, git_env = agent_git(["log", "-1", "--format=%H"], src)
                         rev = subprocess.run(
-                            ["git", "log", "-1", "--format=%H"],
+                            ["git", *git_args],
                             cwd=src,
                             capture_output=True,
                             text=True,
                             timeout=5,
                             check=False,
+                            **git_env,
                         )
                         has_wip = rev.returncode == 0 and bool(rev.stdout.strip())
                 except (OSError, subprocess.SubprocessError) as exc:
@@ -4323,11 +4344,13 @@ class Orchestrator:
 
         Scans ``.sdd/worktrees/`` for directories whose name is not in the
         current run's active sessions.  For any such directory with a
-        non-empty ``git status --porcelain`` the directory is renamed into
+        non-empty ``git status --porcelain`` git moves the worktree to
         ``.sdd/worktrees/preserved/<session_id>-<timestamp>`` and a bulletin
         message is posted so a fresh agent can pick it up.  Worktrees with
         a clean status are left untouched -- the normal zombie cleanup will
-        remove them.
+        remove them.  So are those that a live process uses, those that a
+        person made, and those that git cannot move: a plain rename would
+        cut them off from their index and detached commits.
 
         Errors are logged at debug level and swallowed; this runs on the
         startup hot-path and must never block orchestrator boot.
@@ -4336,6 +4359,10 @@ class Orchestrator:
             List of preserved worktree paths (after the move).
         """
         import subprocess
+
+        from bernstein.core.git.git_basic import run_git
+        from bernstein.core.git.salvage import made_by_us
+        from bernstein.core.git.worktree import session_in_use
 
         worktree_base = self._workdir / ".sdd" / "worktrees"
         if not worktree_base.is_dir():
@@ -4351,16 +4378,18 @@ class Orchestrator:
             # Skip bookkeeping dirs (.locks) and the preserved root itself
             if entry.name.startswith(".") or entry.name == "preserved":
                 continue
-            if entry.name in active_session_ids:
+            if entry.name in active_session_ids or session_in_use(self._workdir, entry.name, ignore_own_lock=True):
                 continue
             try:
+                git_args, git_env = agent_git(["status", "--porcelain"], entry)
                 result = subprocess.run(
-                    ["git", "status", "--porcelain"],
+                    ["git", *git_args],
                     cwd=entry,
                     capture_output=True,
                     text=True,
                     timeout=5,
                     check=False,
+                    **git_env,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 logger.debug("git status failed for %s: %s", entry, exc)
@@ -4370,11 +4399,16 @@ class Orchestrator:
                 continue
 
             try:
+                if (entry / ".git").is_file() and not made_by_us(entry, entry.name):
+                    continue  # A person works there and expects it to stay in its place.
                 preserved_root.mkdir(parents=True, exist_ok=True)
                 dest = preserved_root / f"{entry.name}-{int(time.time())}"
-                entry.rename(dest)
-            except OSError as exc:
+                moved = run_git(["worktree", "move", str(entry), str(dest)], self._workdir)
+            except (OSError, subprocess.SubprocessError) as exc:
                 logger.debug("Failed to preserve worktree %s: %s", entry, exc)
+                continue
+            if not moved.ok:
+                logger.warning("Leaving %s with uncommitted work in its place: %s", entry, moved.stderr.strip())
                 continue
 
             preserved.append(dest)
@@ -4442,6 +4476,7 @@ class Orchestrator:
         failed and retried under a new id.
         """
         live = {s.id for s in self._agents.values() if s.status != "dead"}
+        live |= {self._task_to_session[tid] for tid in self._held_done_tasks if tid in self._task_to_session}
         finished = {t.id for status in LANE_FINISHED_STATUSES for t in tasks_by_status.get(status.value, [])}
         return live | {
             worktree.name for task_id, worktree in self._preserved_worktrees.items() if task_id not in finished
@@ -4787,10 +4822,12 @@ class Orchestrator:
 
         transition_agent(session, "dead", actor="orchestrator", reason="max_cost_per_agent exceeded")
         self._release_file_ownership(session.id)
-        self._release_task_to_session(session.task_ids)
+        held = not self._held_done_tasks.isdisjoint(session.task_ids)
+        if not held:
+            self._release_task_to_session(session.task_ids)
         self._record_provider_health(session, success=False)
 
-        for task_id in list(session.task_ids):
+        for task_id in [] if held else list(session.task_ids):
             with contextlib.suppress(Exception):
                 retry_or_fail_task(
                     task_id,
@@ -4915,7 +4952,7 @@ class Orchestrator:
         check_stale_agents(self)
 
     def _check_kill_signals(self, result: TickResult) -> None:
-        """Delegate to agent_lifecycle.check_kill_signals."""
+        """Delegate to agent_recycling.check_kill_signals."""
         check_kill_signals(self, result)
 
     def _send_shutdown_signals(self, reason: str) -> None:
@@ -5109,6 +5146,14 @@ class Orchestrator:
             )
         return unclaimed
 
+    def _holder_died(self, task_id: str) -> bool:
+        """True when the agent this orchestrator tracks for *task_id* is dead.
+
+        An untracked holder is not dead here: it may be a remote worker.
+        """
+        agent = self._agents.get(self._task_to_session.get(task_id, ""))
+        return agent is not None and agent.status == "dead"
+
     def _release_stale_claims(self, claimed_tasks: list[Task]) -> int:
         """Release claimed tasks whose agent is dead or whose claim is stale.
 
@@ -5121,7 +5166,8 @@ class Orchestrator:
           ``stale_claim_timeout_s`` has passed after that budget ran out.
 
         Args:
-            claimed_tasks: Tasks with status "claimed" from the current tick.
+            claimed_tasks: Tasks with status "claimed" from the current tick, and
+                those "in_progress" whose agent is known to be dead.
 
         Returns:
             Number of tasks released.
@@ -5170,7 +5216,10 @@ class Orchestrator:
             # the end of the agent's budget: this check runs before the reaper in
             # the tick, and the reaper may still extend that budget.
             if agent is not None:
-                claim_epoch = task.claimed_at if task.claimed_at is not None else task.created_at
+                claim_epoch = known_task_epoch(task.claimed_at if task.claimed_at is not None else task.created_at)
+                if not claim_epoch:
+                    # No measured age. The reaper still enforces the live agent's runtime budget.
+                    continue
                 age_s = now - claim_epoch
                 budget_s = agent.timeout_s if agent.timeout_s is not None else self._config.max_agent_runtime_s
                 if min(age_s, now - agent.spawn_ts - budget_s) < timeout:
@@ -5669,7 +5718,15 @@ class Orchestrator:
             if (claimed_dir / backlog_file.name).exists():
                 continue
 
-            content = backlog_file.read_text(encoding="utf-8")
+            try:
+                content = backlog_file.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                logger.warning("ingest_backlog: %s is not UTF-8 - skipping", backlog_file.name)
+                self._claim_backlog_file(backlog_file, open_dir, claimed_dir)
+                continue
+            except OSError as exc:
+                logger.warning("ingest_backlog: could not read %s - %s", backlog_file.name, exc)
+                continue
             try:
                 parsed_task = parse_backlog_text(backlog_file.name, content)
             except BacklogParseError as exc:

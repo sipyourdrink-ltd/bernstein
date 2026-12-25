@@ -7,9 +7,11 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 from bernstein.core.agents import agent_lifecycle
+from bernstein.core.defaults import ORCHESTRATOR
 from bernstein.core.replay import journal as journal_mod
 from bernstein.core.replay.journal import (
     ALLOW_JOURNAL_GAPS_FILE,
@@ -24,6 +26,7 @@ from bernstein.core.replay.journal import (
 )
 from bernstein.core.tasks import task_lifecycle
 from bernstein.core.tasks.models import TaskStatus
+from tests.unit.test_orchestrator import _build_orchestrator, _mock_transport
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -165,7 +168,7 @@ def test_finished_tasks_wait_for_the_journal(
 
     monkeypatch.setattr(task_lifecycle, "_process_single_completed_task", _process)
     monkeypatch.setattr(task_lifecycle, "_enqueue_alive_exit_janitor_pass", lambda *_a, **_k: None)
-    orch = _orch(journal, _processed_done_tasks={})
+    orch = _orch(journal, _processed_done_tasks={}, _find_session_for_task=lambda _tid: None, _agents={})
     tasks: Any = [SimpleNamespace(id=tid, status=TaskStatus.DONE) for tid in ("t1", "t2")]
 
     task_lifecycle.process_completed_tasks(orch, tasks, None)
@@ -176,6 +179,53 @@ def test_finished_tasks_wait_for_the_journal(
     journal.record("tick_start")
     task_lifecycle.process_completed_tasks(orch, tasks, None)
     assert merged == ["t1", "t2"]
+
+
+def test_tasks_of_a_branch_that_landed_are_settled_before_the_hold(
+    journal: EventJournal, disk: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Held back, the second task of the agent would merge the same branch again later."""
+    settled: list[str] = []
+
+    def _process(_orch: Any, task: Any, _futures: Any, _result: Any, **_kwargs: Any) -> None:
+        settled.append(task.id)
+        disk.broken = True
+        journal.record("lost while the branch merges")
+
+    monkeypatch.setattr(task_lifecycle, "_process_single_completed_task", _process)
+    monkeypatch.setattr(task_lifecycle, "_enqueue_alive_exit_janitor_pass", lambda *_a, **_k: None)
+    monkeypatch.setattr(task_lifecycle, "note_worktree_change", lambda *_a: True)
+    monkeypatch.setattr(
+        task_lifecycle, "_check_shared_branch", lambda _orch, shared, *_a: {task.id: object() for task in shared}
+    )
+    agents = {"t1": "s1", "t2": "s1", "t3": "s2"}
+    orch = _orch(
+        journal,
+        _processed_done_tasks={},
+        _find_session_for_task=lambda tid: SimpleNamespace(id=agents[tid], status="working", task_ids=[tid]),
+        _agents={},
+    )
+    tasks: Any = [SimpleNamespace(id=tid, status=TaskStatus.DONE) for tid in agents]
+
+    task_lifecycle.process_completed_tasks(orch, tasks, None, wait_for_siblings=False)
+
+    assert settled == ["t1", "t2"]
+    assert list(orch._processed_done_tasks) == ["t1", "t2"]
+
+
+@pytest.mark.parametrize("broken", [True, False])
+def test_periodic_cleanup_waits_for_the_journal(tmp_path: Path, disk: SimpleNamespace, broken: bool) -> None:
+    """A held worktree has no live agent, so the periodic cleanup would take it for an orphan."""
+    orch = _build_orchestrator(tmp_path, _mock_transport({"GET /tasks": httpx.Response(200, json=[])}))
+    prune = MagicMock(return_value=0)
+    orch._spawner.prune_orphan_worktrees = prune  # type: ignore[method-assign]
+    orch._check_server_health = lambda: True  # type: ignore[method-assign]
+    orch._tick_count = ORCHESTRATOR.slow_tick_phase - 1
+    disk.broken = broken
+
+    orch.tick()
+
+    assert prune.called is not broken
 
 
 def test_dead_agent_with_accepted_work_keeps_its_worktree(

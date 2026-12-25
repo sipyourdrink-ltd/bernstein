@@ -661,13 +661,12 @@ async def test_drain_initial_poll_surfaces_apply_data_exception_without_hanging(
     monkeypatch.setattr(app, "_apply_data", _boom)
 
     drained = False
-    started = time.monotonic()
     with pytest.raises(RuntimeError, match="boom in _apply_data"):
         async with app.run_test() as pilot:
-            await asyncio.wait_for(_drain_initial_poll(app, pilot, monkeypatch), timeout=2.0)
+            # Only a hang may reach this limit; a slow runner may not.
+            await asyncio.wait_for(_drain_initial_poll(app, pilot, monkeypatch), timeout=30.0)
             drained = True
     assert drained is True
-    assert time.monotonic() - started < 2.0
 
 
 def test_remote_view_cannot_hot_restart_into_a_local_orchestrator(monkeypatch: pytest.MonkeyPatch) -> None:

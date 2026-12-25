@@ -14,9 +14,10 @@ Three buttons per pending entry drive the decision:
 
 from __future__ import annotations
 
-import contextlib
+import logging
 from typing import TYPE_CHECKING, ClassVar
 
+from rich.markup import escape
 from rich.text import Text
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical
@@ -25,17 +26,29 @@ from textual.widgets import Button, Static
 
 from bernstein.core.approval.models import (
     ApprovalDecision,
+    ApprovalPrincipal,
     PendingApproval,
+    ResolvedApproval,
     local_shell_principal,
 )
-from bernstein.core.approval.queue import ApprovalQueue, get_default_queue
+from bernstein.core.approval.queue import (
+    ApprovalQueue,
+    QueueLockTimeout,
+    get_default_queue,
+    settle_within_limit,
+)
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
 
+logger = logging.getLogger(__name__)
+
 
 class ApprovalResolved(Message):
-    """Emitted when an operator resolves an approval from the panel.
+    """Emitted when a decision made in the panel is recorded.
+
+    It is not emitted when the panel had stopped waiting for the record, or
+    had dropped the row, by then.
 
     Attributes:
         approval_id: Id of the resolved approval.
@@ -55,6 +68,8 @@ class ApprovalRow(Static):
         super().__init__()
         self._approval = approval
         self._queue = queue
+        #: Set until the recording thread ends, also when nobody waits for it.
+        self._recording = False
 
     def compose(self) -> ComposeResult:
         """Lay out the approval summary and the three action buttons."""
@@ -72,7 +87,7 @@ class ApprovalRow(Static):
             yield Button("Always", id=f"always-{self._approval.id}", variant="primary")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Translate a button click into a queue resolution + panel message."""
+        """Start recording the decision the operator clicked, unless one is on its way."""
         bid = event.button.id or ""
         if bid.startswith("approve-"):
             decision = ApprovalDecision.ALLOW
@@ -82,15 +97,52 @@ class ApprovalRow(Static):
             decision = ApprovalDecision.ALWAYS
         else:
             return
-        # The principal is resolved before the race guard below: a decision
-        # this process cannot attribute is an error to surface, not one of the
-        # concurrent-resolver outcomes the panel shrugs off.
+        if self._recording:
+            self.app.notify("Your first choice is still being recorded. This one was ignored.", severity="warning")
+            return
+        # A decision this process cannot attribute is an error to surface, not
+        # one of the outcomes reported below.
         principal = local_shell_principal()
-        # Another resolver (web UI, CLI) may win the race; swallow the
-        # KeyError so the panel just refreshes on its next tick.
-        with contextlib.suppress(KeyError):
-            self._queue.resolve(self._approval.id, decision, principal=principal, reason="tui")
-        self.post_message(ApprovalResolved(self._approval.id, decision))
+        self._recording = True
+        # A worker of this row would be cancelled when the row goes away, which
+        # can happen before the operator is told the outcome.
+        self.app.run_worker(self._record(decision, principal))
+
+    async def _record(self, decision: ApprovalDecision, principal: ApprovalPrincipal) -> None:
+        """Record *decision* off the event loop and tell the operator what came of it."""
+        approval_id = self._approval.id
+
+        def resolve() -> ResolvedApproval:
+            try:
+                return self._queue.resolve(approval_id, decision, principal=principal, reason="tui")
+            finally:
+                self._recording = False
+
+        try:
+            resolution = await settle_within_limit(resolve, name=f"panel-resolve-{approval_id}")
+        except KeyError:
+            self.app.notify("Not recorded: the request is no longer open.", severity="warning")
+        except QueueLockTimeout:
+            self.app.notify("Not recorded: another process keeps the approval queue locked.", severity="error")
+        except TimeoutError:
+            self.app.notify(
+                "Not recorded yet. The call runs only if an approval is recorded in time.", severity="warning"
+            )
+        except Exception as exc:
+            logger.warning("Could not record the decision on %s (%s)", approval_id, type(exc).__name__)
+            self.app.notify(f"The decision could not be recorded ({type(exc).__name__}).", severity="error")
+        else:
+            # An earlier decision is returned unchanged. Only a new one carries
+            # this very principal object.
+            if resolution.principal is principal:
+                self.app.notify(f"Recorded: {decision.value} {escape(self._approval.tool_name)}.")
+                self.post_message(ApprovalResolved(approval_id, decision))
+            else:
+                self.app.notify(
+                    f"Already decided by {escape(resolution.principal.identifier)}: {resolution.decision.value}. "
+                    "Your choice was not recorded.",
+                    severity="warning",
+                )
 
 
 class ApprovalPanel(Vertical):

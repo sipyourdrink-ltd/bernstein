@@ -2256,7 +2256,7 @@ def exec_restart() -> None:
             "double an explicit falsy _restart_on_exit."
         )
 
-    argv = [sys.executable, "-m", "bernstein.cli.main", "run"]
+    argv = [sys.executable, "-P", "-m", "bernstein.cli.main", "run"]
     if sys.platform == "win32":
         # Windows: execv creates a child process and the parent stays alive,
         # so we spawn explicitly and exit the current process.
