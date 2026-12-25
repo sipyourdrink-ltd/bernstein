@@ -832,6 +832,7 @@ class TestLlmReview:
         settings = jsonlib.loads(cmd[cmd.index("--settings") + 1])
         assert settings["disableAllHooks"] is True
         assert settings["autoMemoryEnabled"] is False
+        assert settings["env"] == {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
         assert settings["permissions"] == {"blockReadsOutsideWorkingDirectories": True}
 
     def test_review_tools_are_read_only(self, tmp_path: Path) -> None:

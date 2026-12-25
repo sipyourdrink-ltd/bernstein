@@ -2369,10 +2369,13 @@ def _check_file_contains(spec: str, workdir: Path) -> bool:
 #
 # The settings cover what the sources leave open: a user hook with a relative
 # command would run the tree's file, and auto memory is shared with the worker's
-# sessions.
+# sessions. The variable is there because CLAUDE_CODE_DISABLE_AUTO_MEMORY=0 in the
+# operator's environment would win over the setting. The block on outside reads
+# needs CLI 2.1.257; an older one ignores that key without an error.
 _LLM_REVIEW_SETTINGS: dict[str, Any] = {
     "disableAllHooks": True,
     "autoMemoryEnabled": False,
+    "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"},
     "permissions": {"blockReadsOutsideWorkingDirectories": True},
 }
 _LLM_REVIEW_FLAGS: tuple[str, ...] = (
