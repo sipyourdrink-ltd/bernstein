@@ -5,6 +5,6 @@ environment as the run that produced the bundle instead of everything in your
 shell. The code still runs on your machine as your user, and the command's help
 says so.
 
-A check whose program is outside `/usr/local/bin:/usr/bin:/bin` is now refused
+A check that names a program found only through your own `PATH` is now refused
 with `gate_not_executable`, and a check that needs a variable from your shell
 now fails.
