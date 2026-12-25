@@ -266,7 +266,7 @@ Con Codex, usa `--model` para elegir un modelo disponible en tu cuenta. Al final
 Con Aider, los archivos existentes que una tarea declara en `owned_files` se abren para edición sin pedir confirmación.
 
 ### más allá de la portada
-<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
+<!-- l10n: en="beyond the front page" hash="sha256:3c79b285e236" -->
 
 Todo lo profundo vive en el [sitio de documentación](https://docs.bernstein.run/):
 
@@ -274,6 +274,7 @@ Todo lo profundo vive en el [sitio de documentación](https://docs.bernstein.run
 |---|---|
 | [capabilities](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | la lista completa de capacidades: modo servidor MCP, tarjetas de agente firmadas, backends de sandbox, sumideros de artefactos, mapeos regulatorios |
 | [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
+| [OASF 1.2.0](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md#publish-for-discovery) | exportación local de descubrimiento opcional; las publicaciones antiguas guardadas siguen siendo verificables |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [who this is for](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | dónde reside el valor y dónde Bernstein es la herramienta equivocada |
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | DAGs declarativos en YAML de nodos de agente / comando / bucle |

@@ -266,7 +266,7 @@ Codex के साथ अपने खाते में उपलब्ध �
 Aider के साथ, कोई कार्य `owned_files` में जिन मौजूदा फ़ाइलों का नाम देता है, वे बिना पुष्टि माँगे संपादन के लिए खुलती हैं।
 
 ### पहले पन्ने से आगे
-<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
+<!-- l10n: en="beyond the front page" hash="sha256:3c79b285e236" -->
 
 गहराई की हर चीज़ [डॉक्स साइट](https://docs.bernstein.run/) पर रहती है:
 
@@ -274,6 +274,7 @@ Aider के साथ, कोई कार्य `owned_files` में जि
 |---|---|
 | [कैपेबिलिटी](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) | पूरी कैपेबिलिटी सूची: MCP सर्वर मोड, हस्ताक्षरित एजेंट कार्ड, सैंडबॉक्स बैकएंड, आर्टिफ़ैक्ट सिंक, नियामक मैपिंग |
 | [Agent Manifest export](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-manifest.md) | `bernstein manifest export-agent` · `composition-only` · `0.2` COSE · `agent-manifest==0.15.0` |
+| [OASF 1.2.0](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md#publish-for-discovery) | चुनने पर स्थानीय खोज रिकॉर्ड का निर्यात; सहेजे गए पुराने प्रकाशनों का सत्यापन जारी रहता है |
 | [`bernstein_create_task`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md) | `POST /api/v1/tasks` → `bernstein_claim` → `bernstein_complete` |
 | [यह किसके लिए है](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/use-cases.md) | कहाँ इसका मूल्य बनता है, और कहाँ Bernstein ग़लत औज़ार है |
 | [वर्कफ़्लो](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | एजेंट / कमांड / लूप नोड्स के घोषणात्मक YAML DAG |

@@ -222,8 +222,8 @@ def verify(
     type=click.Choice(PUBLISH_SURFACES),
     help=(
         "Registry surface to emit (repeatable). Defaults to the A2A card and "
-        "MCP registry surfaces; pass 'agntcy-ads' to also emit an OASF "
-        "descriptor with Sigstore provenance."
+        "MCP registry surfaces. Select 'agntcy-ads' for a local OASF 1.2.0 "
+        "record signed with a separate Ed25519 key."
     ),
 )
 @click.option("--version", "version", default=None, help="Version to publish. Defaults to the installed version.")

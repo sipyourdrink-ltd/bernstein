@@ -12,6 +12,9 @@ Bernstein speaks the [Agent Client Protocol](https://agentclientprotocol.org)
 > **Legacy REST surface:** The FastAPI REST routes in
 > `src/bernstein/core/routes/acp.py` (`/.well-known/acp.json`, `/acp/v0/*`)
 > are a separate legacy REST v0 surface and do not carry ACP v1 JSON-RPC.
+> They preserve Bernstein's historical run format, not an editor-discovery
+> contract. BeeAI's Agent Communication Protocol has [joined A2A](https://agentcommunicationprotocol.dev/introduction/welcome);
+> use [A2A](../operations/a2a-server.md) for new agent-to-agent integrations.
 >
 > **Server runner:** `bernstein acp serve --stdio` runs the embedded workspace
 > runner with live `EventJournal` -> `session/update` projection, runtime

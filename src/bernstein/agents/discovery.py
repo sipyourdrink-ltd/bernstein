@@ -579,9 +579,8 @@ class ResolvedCapability:
             advertised.
         surface: The record's surface (``a2a-card``, ``mcp-registry``,
             ``agntcy-ads``).
-        trust_root: How the record was authenticated -
-            ``ed25519-card`` for the card-anchored surfaces, or the ADS
-            provenance trust root (``sigstore`` / ``ed25519-fallback``).
+        trust_root: The record's declared trust root. A ``sigstore`` bundle
+            requires separate verification by the consumer.
         endpoint: The endpoint peers send A2A traffic to (when present).
         publisher_fingerprint: The card key fingerprint the record verified
             against, or ``None`` when the card could not be parsed.
@@ -610,9 +609,9 @@ def resolve_publication_record(
     confirm capability`` (the remaining ``send task -> verify receipt`` half is
     the A2A message + receipt path). It verifies the record offline via
     :func:`~bernstein.core.protocols.a2a.publish.verify_publication_record`
-    (which, for an ADS record, checks the OASF descriptor against the pinned
-    schema version and validates its Sigstore provenance), then confirms the
-    requested capability is advertised.
+    (which checks the ADS projection and wrapper digest), then confirms the
+    requested capability is advertised. Consumers of a supplied Sigstore
+    bundle must independently verify its signature and subject binding.
 
     Args:
         record: A record produced by one of the ``build_*`` publication
@@ -652,19 +651,14 @@ def resolve_publication_record(
     except (ValueError, TypeError) as exc:
         errors.append(f"capabilityCard is not parseable: {exc}")
 
-    # An ADS consumer reads the capability from the OASF descriptor it
-    # resolved; verification has already proven that descriptor equals the
-    # deterministic projection of the card, so the two agree.
+    # OASF skills use taxonomy names, which are not callable tool names.
+    # Keep the exact advertised tools from the signed card: verification has
+    # already bound the descriptor to that card (including legacy records).
     trust_root = "ed25519-card"
     if surface == "agntcy-ads":
         provenance = record.get("provenance")
         if isinstance(provenance, dict):
             trust_root = str(provenance.get("trust_root", ""))
-        descriptor = record.get("descriptor")
-        if isinstance(descriptor, dict) and isinstance(descriptor.get("skills"), list):
-            advertised = tuple(
-                str(skill["name"]) for skill in descriptor["skills"] if isinstance(skill, dict) and "name" in skill
-            )
 
     if require_capability is not None and require_capability not in advertised:
         errors.append(f"record does not advertise the required capability {require_capability!r}")
