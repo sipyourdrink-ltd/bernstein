@@ -16,6 +16,12 @@ not apply or roll back an upgrade.
 
 `bernstein evolve run` needs an initialised workspace. In a directory with no `.sdd/`, it exits before starting rather than creating state behind your back.
 
+## Environment of sandbox tests
+
+`bernstein evolve run` tests each proposal it may apply in a temporary git worktree. The tests run code the proposal changed, so they get the same filtered environment as quality-gate commands: provider keys, `DATABASE_URL` and `SSH_AUTH_SOCK` are withheld, and Bernstein's own credentials always are. To hand over a variable the tests need, list its name under `quality_gates.env_passthrough` in `bernstein.yaml`; see [environment of gate commands](../../architecture/quality-pipeline.md#environment-of-gate-commands). If `quality_gates` cannot be read, the command warns and passes nothing extra.
+
+The worktree is not a security sandbox: the tests run as your user and can read your files.
+
 ## Exporting a report
 
 `bernstein evolve export [OUTPUT]` reads evolution data from the project selected by `--dir` (the project root containing `.sdd/`). The optional `OUTPUT` argument selects the report's path; it is independent of `--dir`. `OUTPUT` defaults to `evolution_report` and `--format` defaults to HTML. With both omitted, the command writes `evolution_report.html` in the current working directory. Relative output paths are also resolved from the current working directory, not from the project directory selected with `--dir`.

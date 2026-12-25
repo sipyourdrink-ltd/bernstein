@@ -17,6 +17,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from bernstein.core.git_ops import (
     apply_diff as git_apply_diff,
@@ -26,7 +27,11 @@ from bernstein.core.git_ops import (
     worktree_add,
     worktree_remove,
 )
+from bernstein.core.quality.gate_env import GateEnvironment, withheld_hint
 from bernstein.evolution.types import RiskLevel, SandboxResult, UpgradeProposal
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 # Re-export for backwards compatibility (already imported above)
 __all__ = ["SANDBOX_TIMEOUT", "SandboxValidator"]
@@ -53,18 +58,24 @@ class SandboxValidator:
     For L0 proposals only simple schema validation is performed - no
     git worktree is needed for pure config changes.
 
+    The worktree separates files, nothing more. The tests run as the same user
+    on the same host, with the filtered environment of quality-gate commands.
+
     Args:
         repo_root: Path to the repository root.
         test_command: Command to run tests (default: "uv run python scripts/run_tests.py -x").
+        env_passthrough: Extra environment variables the tests receive, by name.
     """
 
     def __init__(
         self,
         repo_root: Path,
         test_command: str = "uv run python scripts/run_tests.py -x",
+        env_passthrough: Iterable[str] = (),
     ) -> None:
         self.repo_root = repo_root
         self.test_command = test_command
+        self._environment = GateEnvironment(env_passthrough)
 
     # ------------------------------------------------------------------
     # Primary public API
@@ -322,6 +333,7 @@ class SandboxValidator:
     ) -> tuple[int, int, int, str]:
         """Run the test suite and return (passed, failed, total, output)."""
         command = cmd or self.test_command
+        env, withheld = self._environment.build()
         try:
             # SECURITY: shell=True required because command is a developer-configured
             # test command string (e.g. "pytest tests/ -x") that may use shell features
@@ -330,6 +342,7 @@ class SandboxValidator:
                 command,
                 shell=True,  # nosemgrep: python.lang.security.audit.subprocess-shell-true.subprocess-shell-true
                 cwd=worktree,
+                env=env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -349,6 +362,8 @@ class SandboxValidator:
                         failed = int(m_failed.group(1))
                     total = passed + failed
 
+            if result.returncode != 0 and withheld:
+                logger.warning("Sandbox tests failed. %s", withheld_hint(withheld, output))
             return passed, failed, total, output
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"Tests timed out after {SANDBOX_TIMEOUT}s") from None

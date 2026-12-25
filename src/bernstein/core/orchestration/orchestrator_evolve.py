@@ -714,7 +714,8 @@ def make_evolution_loop(orch: Any, **kwargs: Any) -> Any:
 
     Passes the orchestrator's governor so the evolution loop shares the
     same weight history and governance log as the orchestrator's evolve
-    cycles.  Any extra keyword arguments are forwarded to ``EvolutionLoop``.
+    cycles, and the run's ``quality_gates.env_passthrough``.  Any extra keyword
+    arguments are forwarded to ``EvolutionLoop``.
 
     Args:
         orch: The orchestrator instance.
@@ -725,6 +726,8 @@ def make_evolution_loop(orch: Any, **kwargs: Any) -> Any:
     """
     from bernstein.evolution.loop import EvolutionLoop
 
+    if orch._quality_gate_config is not None:
+        kwargs.setdefault("env_passthrough", orch._quality_gate_config.env_passthrough)
     return EvolutionLoop(
         state_dir=orch._workdir / ".sdd",
         repo_root=orch._workdir,
