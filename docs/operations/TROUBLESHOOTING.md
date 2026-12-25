@@ -727,6 +727,42 @@ grep -n "ruff\|uv run" .sdd/runtime/<session>.log   # which command was run
 
 ---
 
+## 24. Task Fails with "finished without changing anything"
+
+**Symptom:** A task is retried, and in the end fails, with the reason `Agent
+<session> finished without changing anything: git sees no commits and no edited
+or new files in its worktree`. `bernstein status` shows the reason. See issue
+[#8472](https://github.com/sipyourdrink-ltd/bernstein/issues/8472).
+
+**Cause:** The task has no completion signals, so only its agent said that it
+was done, and git found no change in the agent's worktree. Files that a
+`.gitignore` rule matches do not count: they are never merged back.
+
+An agent with several tasks has one branch, so the work of one task can be
+merged together with another. The retry then has nothing left to change and can
+end as failed. The reason then adds `Merge <commit> of agent <session>, which
+also had task <id>, may already contain this work`. Check that commit before you
+run the task again. The merge is not named after the orchestrator has restarted
+or dropped that agent's session.
+
+A task may end without a change when:
+
+- its role plans or judges: `manager`, `vp`, `visionary`, `analyst`, `reviewer`
+  or `adversary`;
+- its role is `architect`, `qa` or `security`, it names no files, and its type
+  is not `fix`;
+- its type is `research` or `upgrade_proposal`;
+- it has completion signals or delivers an artifact, which are checked instead;
+- it was split into subtasks, or is a chunk of a swarm migration.
+
+**Resolution:**
+- Read `.sdd/runtime/<session>.log`. The agent may have found the work already
+  done, or may have described the change without making it.
+- If the result is something other than a change in the repository, declare it
+  in the plan with `completion_signals` or an [`artifact_spec`](artifacts.md).
+
+---
+
 ## Quick Reference: Exit Codes
 
 | Exit code | Meaning | Likely cause |

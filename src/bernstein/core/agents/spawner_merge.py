@@ -878,6 +878,11 @@ def merge_and_cleanup_worktree(
     if worktree_path is None or worktree_mgr is None:
         return None
 
+    # Look before the merge and the removal hide what the agent did (#8472).
+    from bernstein.core.tasks.unchanged_work import note_worktree
+
+    note_worktree(session, worktree_path)  # pyright: ignore[reportUnknownArgumentType]
+
     merge_result: MergeResult | None = None
     if not skip_merge:
         merge_result = _do_merge(
@@ -889,6 +894,11 @@ def merge_and_cleanup_worktree(
             quality_gate_config=quality_gate_config,
             run_id=run_id,
         )
+        if merge_result is not None and merge_result.success:
+            session.merge_commit = merge_result.merge_commit
+        # A process that outlived the reap may have committed while the merge
+        # waited for its lock or its gates; this reading then drops "no change".
+        note_worktree(session, worktree_path)  # pyright: ignore[reportUnknownArgumentType]
 
     if not defer_cleanup:
         _do_cleanup(session.id, worktree_mgr, warm_pool_entries, warm_pool)
