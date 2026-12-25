@@ -61,21 +61,31 @@ _SPDX_RE = re.compile(
     re.IGNORECASE,
 )
 
+
+def _with_version(name: str, version: str) -> re.Pattern[str]:
+    """Match *name* followed by *version* with no semicolon between them.
+
+    Tried once between two semicolons, at the first *name*: with a try at every
+    *name*, the time grows with the square of the length of the line.
+    """
+    return re.compile(rf"(?:^|;)(?>[^;]*?{name})[^;]*version\s+{version}", re.IGNORECASE)
+
+
 # Prose patterns for copyleft license boilerplate text.
 # Order matters: more-specific patterns (with version) appear before generic ones.
 # Each entry: (canonical_label, compiled_pattern, copyleft_strength)
 _PROSE_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ("AGPL-3.0", re.compile(r"GNU Affero General Public License", re.IGNORECASE), "strong"),
-    ("GPL-3.0", re.compile(r"GNU General Public License[^;]*version\s+3", re.IGNORECASE), "strong"),
-    ("GPL-2.0", re.compile(r"GNU General Public License[^;]*version\s+2", re.IGNORECASE), "strong"),
+    ("GPL-3.0", _with_version(r"GNU General Public License", r"3"), "strong"),
+    ("GPL-2.0", _with_version(r"GNU General Public License", r"2"), "strong"),
     ("GPL", re.compile(r"GNU General Public License", re.IGNORECASE), "strong"),
-    ("LGPL-3.0", re.compile(r"GNU (?:Lesser|Library) General Public License[^;]*version\s+3", re.IGNORECASE), "weak"),
+    ("LGPL-3.0", _with_version(r"GNU (?:Lesser|Library) General Public License", r"3"), "weak"),
     (
         "LGPL-2.1",
-        re.compile(r"GNU (?:Lesser|Library) General Public License[^;]*version\s+2\.1", re.IGNORECASE),
+        _with_version(r"GNU (?:Lesser|Library) General Public License", r"2\.1"),
         "weak",
     ),
-    ("LGPL-2.0", re.compile(r"GNU (?:Lesser|Library) General Public License[^;]*version\s+2", re.IGNORECASE), "weak"),
+    ("LGPL-2.0", _with_version(r"GNU (?:Lesser|Library) General Public License", r"2"), "weak"),
     ("LGPL", re.compile(r"GNU (?:Lesser|Library) General Public License", re.IGNORECASE), "weak"),
     ("MPL-2.0", re.compile(r"Mozilla Public License", re.IGNORECASE), "weak"),
     ("EUPL", re.compile(r"European Union Public License", re.IGNORECASE), "weak"),

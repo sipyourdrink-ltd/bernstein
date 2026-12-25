@@ -24,8 +24,8 @@ import httpx
 from bernstein import _BUNDLED_TEMPLATES_DIR  # type: ignore[reportPrivateUsage]
 from bernstein.core.completion_budget import CompletionBudget
 from bernstein.core.git.agent_worktree import agent_git
-from bernstein.core.git.git_basic import FULL_TEXT, binary_files_last, decode_diff
-from bernstein.core.guardrails import GuardrailsConfig, run_guardrails
+from bernstein.core.git.git_basic import FULL_TEXT, binary_files_last, commit_exists, decode_diff
+from bernstein.core.guardrails import GuardrailsConfig, record_guardrail_event, run_guardrails
 from bernstein.core.llm import call_llm
 from bernstein.core.models import (
     CompletionSignal,
@@ -1232,14 +1232,27 @@ async def run_janitor(
                         sorted(t.value for t in _NOOP_TASK_TYPES),
                     )
 
-        diff = _get_git_diff(task, workdir, attributed_commits=attributed_commits)
-        guardrail_results: list[GuardrailResult] = run_guardrails(
-            diff,
-            task,
-            _guardrails,
-            workdir,
-            bypass_enabled=_bypass_guardrails,
-        )
+        # Without a git repo there is nothing to compare, as in the guard above.
+        diff = _read_git_diff(task, workdir, attributed_commits=attributed_commits) if _attribution_possible else ""
+        guardrail_results: list[GuardrailResult]
+        if diff is None:
+            guardrail_results = [
+                GuardrailResult(
+                    check="readable_diff",
+                    passed=False,
+                    blocked=True,
+                    detail="git could not produce the diff, so no guardrail was checked",
+                )
+            ]
+            record_guardrail_event(task.id, "readable_diff", "blocked", workdir)
+        else:
+            guardrail_results = run_guardrails(
+                diff,
+                task,
+                _guardrails,
+                workdir,
+                bypass_enabled=_bypass_guardrails,
+            )
 
         blocked_guards = [r for r in guardrail_results if r.blocked and not r.passed]
         if blocked_guards:
@@ -1437,8 +1450,8 @@ def _get_judge_retry_count(task: Task) -> int:
     return int(match.group(1)) if match else 0
 
 
-def _get_git_diff(task: Task, workdir: Path, *, attributed_commits: list[str] | None = None) -> str:
-    """Get git diff for the task's work, truncated for cost control.
+def _read_git_diff(task: Task, workdir: Path, *, attributed_commits: list[str] | None = None) -> str | None:
+    """Return the whole diff of the task's work, or ``None`` if git could not produce it.
 
     When *attributed_commits* is provided (commits whose message references
     the task id), the diff is the content of exactly those commits -- the
@@ -1462,13 +1475,24 @@ def _get_git_diff(task: Task, workdir: Path, *, attributed_commits: list[str] | 
             capture_output=True,
             timeout=30,
         )
-        diff = binary_files_last(decode_diff(result.stdout).strip())
-        if len(diff) > JUDGE_MAX_DIFF_CHARS:
-            diff = diff[:JUDGE_MAX_DIFF_CHARS] + "\n... (truncated for cost cap)"
-        return diff or "(no diff available)"
+        # A first commit has no HEAD~1; that is an empty diff, not a failed one.
+        if result.returncode != 0 and (attributed_commits or commit_exists("HEAD~1", workdir)):
+            logger.warning("Failed to get git diff: %s", result.stderr.decode("utf-8", errors="replace").strip())
+            return None
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.warning("Failed to get git diff: %s", exc)
+        return None
+    return binary_files_last(decode_diff(result.stdout).strip())
+
+
+def _get_git_diff(task: Task, workdir: Path) -> str:
+    """Get git diff for the judge's prompt, truncated for cost control."""
+    diff = _read_git_diff(task, workdir)
+    if diff is None:
         return "(failed to get git diff)"
+    if len(diff) > JUDGE_MAX_DIFF_CHARS:
+        diff = diff[:JUDGE_MAX_DIFF_CHARS] + "\n... (truncated for cost cap)"
+    return diff or "(no diff available)"
 
 
 def _render_judge_prompt(task: Task, diff: str, criteria: str) -> str:

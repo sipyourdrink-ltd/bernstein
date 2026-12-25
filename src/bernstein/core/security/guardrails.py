@@ -277,14 +277,16 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"),
     ),
     ("pgp_private", re.compile(r"-----BEGIN PGP PRIVATE KEY BLOCK-----")),
-    # JWT tokens (embedded)
+    # JWT tokens (embedded). Tried once per word, at its first ``eyJ``: with a try
+    # at every ``eyJ``, the time grows with the square of the length of the word.
     (
         "jwt_token",
-        re.compile(r"eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}"),
+        re.compile(r"(?<![\w-])(?>[\w-]*?eyJ)[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}"),
     ),
     # Azure
     ("azure_storage_key", re.compile(r"(?i)AccountKey=[a-z\d+/=]{44,}")),
-    ("azure_connection_string", re.compile(r"(?i)DefaultEndpointsProtocol=https?;.*AccountKey=")),
+    # Tried once per line, for the same reason.
+    ("azure_connection_string", re.compile(r"(?im)^(?>.*?DefaultEndpointsProtocol=https?;).*AccountKey=")),
     # Stripe
     ("stripe_live_key", re.compile(r"sk_live_[A-Za-z\d]{24,}")),
     ("stripe_restricted", re.compile(r"rk_live_[A-Za-z\d]{24,}")),
@@ -383,19 +385,16 @@ def _parse_new_files(diff: str) -> list[str]:
     return new_files
 
 
-def _is_file_deleted(diff: str, filepath: str) -> bool:
-    """Return True if *filepath* was deleted in the diff."""
-    header_prefix = f"diff --git a/{filepath}"
-    in_file = False
+def _parse_deleted_files(diff: str) -> set[str]:
+    """Extract file paths that are deleted in a git diff."""
+    deleted: set[str] = set()
+    header = ""
     for line in diff_lines(diff):
         if line.startswith(_DIFF_GIT_PREFIX):
-            in_file = line.startswith(header_prefix)
-        elif in_file and line.startswith("deleted file mode"):
-            return True
-        elif in_file and line.startswith("@@"):
-            # Past the extended header - no deletion marker
-            break
-    return False
+            header = line
+        elif line.startswith("deleted file mode"):
+            deleted.update(_parse_diff_files(header))
+    return deleted
 
 
 def _calc_deletion_pct(added: int, removed: int) -> int:
@@ -576,9 +575,10 @@ def check_dangerous_operations(
     """
     issues: list[str] = []
     changed_files = _parse_diff_files(diff)
+    deleted_files = _parse_deleted_files(diff)
 
     for filepath in changed_files:
-        if not _is_file_deleted(diff, filepath):
+        if filepath not in deleted_files:
             continue
         filename = Path(filepath).name
         if filename in _CRITICAL_FILENAMES:

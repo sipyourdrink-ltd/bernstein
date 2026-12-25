@@ -6,13 +6,15 @@ import asyncio
 import json
 import logging
 import os
+import random
+import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
-from bernstein.core.models import Task
+from bernstein.core.models import CompletionSignal, JanitorResult, Task
 
 from bernstein.cli.commands.security_review_cmd import _resolve_diff_text
 from bernstein.core.agents.spawner_merge import _incoming_change
@@ -25,8 +27,14 @@ from bernstein.core.quality.readme_reminder import detect_api_changes
 from bernstein.core.quality.review_rubric import _fetch_diff
 from bernstein.core.security import policy_engine, rule_enforcer
 from bernstein.core.security.dlp_scanner import scan_diff_for_dlp
-from bernstein.core.security.guardrails import _parse_deletion_pct_per_file
-from bernstein.core.security.license_scanner import check_license_obligations
+from bernstein.core.security.guardrails import (
+    _SECRET_PATTERNS,
+    GuardrailsConfig,
+    _parse_deletion_pct_per_file,
+    check_dangerous_operations,
+    check_secrets,
+)
+from bernstein.core.security.license_scanner import _PROSE_PATTERNS, check_license_obligations
 from bernstein.core.security.pii_output_gate import scan_diff
 from bernstein.core.security.policy_engine import (
     DecisionType,
@@ -100,7 +108,7 @@ _COMMITTED_READERS: dict[str, Callable[[Path], str]] = {
     "integration-tests": integration_test_gen._get_diff,
     "dead-code": lambda repo: dead_code_detector._get_diff(repo, ["app.py"]),
     "janitor": lambda repo: janitor._get_git_diff(_TASK, repo),
-    "janitor-commits": lambda repo: janitor._get_git_diff(_TASK, repo, attributed_commits=["HEAD"]),
+    "janitor-commits": lambda repo: janitor._read_git_diff(_TASK, repo, attributed_commits=["HEAD"]) or "",
     "security-review": lambda repo: _resolve_diff_text(None, None, repo, "main"),
     "security-review-task": _task_diff,
 }
@@ -335,9 +343,13 @@ def test_a_file_name_is_not_cut_short(separator: str) -> None:
     assert extract_paths_from_unified_diff(diff) == (name,)
 
 
-def _lose_the_new_content(repo: Path) -> None:
-    blob = _git(repo, "rev-parse", "HEAD:app.py")
+def _lose_the_content(repo: Path, rev: str) -> None:
+    blob = _git(repo, "rev-parse", f"{rev}:app.py")
     (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+
+
+def _lose_the_new_content(repo: Path) -> None:
+    _lose_the_content(repo, "HEAD")
 
 
 def _set_an_unknown_algorithm(repo: Path) -> None:
@@ -418,3 +430,180 @@ def test_a_secret_scan_that_could_not_run_is_logged(tmp_path: Path, caplog: pyte
         check_guardrail_violations(orchestrator, SimpleNamespace(reaped=[]))
 
     assert f"agent {_SESSION} was not scanned for secrets" in caplog.text
+
+
+_SECRET = "AKIA" + "Z" * 16
+
+
+def _janitor_result(repo: Path, *, attributed: bool, message: str = "work") -> JanitorResult:
+    """Commit the state of *repo* and return the janitor's result for it."""
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", f"{message} {_TASK.id}" if attributed else message)
+    return _judged(repo)
+
+
+def _judged(repo: Path) -> JanitorResult:
+    signal = CompletionSignal(type="path_exists", value="app.py")
+    task = Task(
+        id=_TASK.id, title="t", description="d", role="backend", owned_files=["app.py"], completion_signals=[signal]
+    )
+    # The role may not change app.py; that check is not what these tests are about.
+    config = GuardrailsConfig(file_permissions=False)
+    return asyncio.run(janitor.run_janitor([task], repo, guardrails_config=config))[0]
+
+
+@pytest.mark.parametrize("attributed", [True, False])
+def test_the_janitor_finds_a_secret_at_the_end_of_a_long_diff(tmp_path: Path, attributed: bool) -> None:
+    repo = _repository(tmp_path)
+    (repo / "app.py").write_text("x = 1\n" * 5_000 + f"key = '{_SECRET}'\n", "utf-8")
+
+    result = _janitor_result(repo, attributed=attributed)
+
+    assert not result.passed
+    assert "guardrail:secret_detection" in [name for name, _, _ in result.signal_results]
+
+
+def test_the_judge_still_reads_only_the_beginning_of_a_long_diff(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    _commit_app(repo, "x = 1\n" * 5_000)
+
+    diff = janitor._get_git_diff(_TASK, repo)
+
+    assert janitor.JUDGE_MAX_DIFF_CHARS < len(diff) < janitor.JUDGE_MAX_DIFF_CHARS + 100
+    assert diff.endswith("(truncated for cost cap)")
+
+
+@pytest.mark.parametrize("attributed", [True, False])
+def test_the_janitor_rejects_work_whose_diff_it_could_not_read(tmp_path: Path, attributed: bool) -> None:
+    repo = _repository(tmp_path)
+    (repo / "app.py").write_text(_ADDED + "\n", "utf-8")
+    assert _janitor_result(repo, attributed=attributed).passed
+    # Without a commit of its own, the task's work is read from the working tree,
+    # so git needs only the old content from the repository.
+    _lose_the_content(repo, "HEAD~1")
+
+    result = _judged(repo)
+
+    assert not result.passed
+    assert "guardrail:readable_diff" in [name for name, _, _ in result.signal_results]
+
+
+def test_the_janitor_takes_a_first_commit_for_an_empty_diff(tmp_path: Path) -> None:
+    assert janitor._read_git_diff(_TASK, _repository(tmp_path)) == ""
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("unit", ["eyJ", "DefaultEndpointsProtocol=http;", "GNU General Public License "])
+def test_a_long_line_does_not_stall_the_checks(unit: str) -> None:
+    diff = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -0,0 +1 @@\n+" + unit * (
+        4_000_000 // len(unit)
+    )
+
+    assert check_secrets(diff)[0].type is DecisionType.ALLOW
+    assert check_license_obligations(diff)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXZhbHVl",
+        "prefix-eyJeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXZhbHVl",
+        "a.eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXZhbHVl",
+        "x = 'DefaultEndpointsProtocol=https;AccountName=a;AccountKey=b'",
+        "defaultendpointsprotocol=http;DefaultEndpointsProtocol=https;AccountKey=b",
+    ],
+)
+def test_the_secret_patterns_still_match(line: str) -> None:
+    assert check_secrets(f"+ {line}\n")[0].type is DecisionType.SAFETY
+
+
+@pytest.mark.parametrize(
+    ("line", "found"),
+    [
+        ("the GNU General Public License as published by the FSF, version 3", "GPL-3.0"),
+        ("GNU General Public License; GNU General Public License, version 2", "GPL-2.0"),
+        ("GNU General Public License; either version 3", "GPL"),
+        ("the GNU Lesser General Public License, version 2.1", "LGPL-2.1"),
+        ("the GNU Library General Public License, version 2", "LGPL-2.0"),
+    ],
+)
+def test_the_license_patterns_still_match(line: str, found: str) -> None:
+    decision = check_license_obligations(f"diff --git a/app.py b/app.py\n+++ b/app.py\n+# {line}\n")[0]
+
+    assert f": {found}. " in decision.reason
+
+
+# The simple form of each pattern that is written for speed: what its match starts
+# with, what follows, and texts for each part of a match.
+_GNU = "GNU General Public License"
+_LESSER = "GNU (?:Lesser|Library) General Public License"
+_BETWEEN = [" ", ", ", " as published by the FSF, either ", " version 2, version 3, ", "\n", " " + _GNU + " "]
+_NUMBERS = [["version", "Version"], [" ", "  ", "\n"], ["2", "3", "2.1", "3.0"]]
+_GNU_PARTS = [[_GNU, _GNU.lower()], _BETWEEN, *_NUMBERS]
+_LESSER_PARTS = [[_LESSER.replace("(?:Lesser|Library)", kind) for kind in ("Lesser", "library")], _BETWEEN, *_NUMBERS]
+_WORDS = ["hbGciOiJIUzI1NiJ9", "0123456789", "a-b_c-d_e-f", "eyJeyJeyJeyJ", "short", "\u00e9" * 10]
+_SIMPLE_PATTERNS: dict[str, tuple[str, str, list[list[str]]]] = {
+    "jwt_token": (
+        "eyJ",
+        r"[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}",
+        [["eyJ", "x-eyJ", ".eyJ"], _WORDS, ["."], ["eyJ"], _WORDS, ["."], _WORDS],
+    ),
+    "azure_connection_string": (
+        "(?i:DefaultEndpointsProtocol=https?;)",
+        "(?i:.*AccountKey=)",
+        [
+            ["DefaultEndpointsProtocol=", "defaultendpointsprotocol="],
+            ["http", "https"],
+            [";"],
+            ["", "AccountName=a;", "\r", "DefaultEndpointsProtocol=http;", "AccountKey=a;"],
+            ["AccountKey=", "accountkey="],
+        ],
+    ),
+    "GPL-3.0": (_GNU, r"[^;]*version\s+3", _GNU_PARTS),
+    "GPL-2.0": (_GNU, r"[^;]*version\s+2", _GNU_PARTS),
+    "LGPL-3.0": (_LESSER, r"[^;]*version\s+3", _LESSER_PARTS),
+    "LGPL-2.1": (_LESSER, r"[^;]*version\s+2\.1", _LESSER_PARTS),
+    "LGPL-2.0": (_LESSER, r"[^;]*version\s+2", _LESSER_PARTS),
+}
+
+
+def _damaged(rng: random.Random, text: str) -> str:
+    """Return *text* with one character removed, repeated or replaced."""
+    at = rng.randrange(len(text))
+    return text[:at] + rng.choice(["", text[at] * 2, *";.\n -x"]) + text[at + 1 :]
+
+
+@pytest.mark.parametrize("name", list(_SIMPLE_PATTERNS))
+def test_a_pattern_written_for_speed_finds_what_its_simple_form_finds(name: str) -> None:
+    start, rest, parts = _SIMPLE_PATTERNS[name]
+    flags = 0 if name == "jwt_token" else re.IGNORECASE
+    first, simple = re.compile(start, flags), re.compile(start + rest, flags)
+    fast = {**dict(_SECRET_PATTERNS), **{label: pattern for label, pattern, _ in _PROSE_PATTERNS}}[name]
+    rng = random.Random(name)
+    matched = 0
+    for _ in range(3_000):
+        text = rng.choice(["", " ", ";", "\n"]).join(
+            "".join(rng.choice(part) for part in parts) for _ in range(rng.randint(1, 3))
+        )
+        for _ in range(rng.randint(0, 3)):
+            text = _damaged(rng, text)
+        expected = [match.span() for match in simple.finditer(text)]
+        # The fast form may begin earlier on the line; the part that counts begins at *start*.
+        found = [(first.search(text, match.start()).start(), match.end()) for match in fast.finditer(text)]  # type: ignore[union-attr]
+        assert found == expected, text
+        matched += bool(expected)
+
+    # Both outcomes are common, so the comparison means something.
+    assert 600 < matched < 2_900
+
+
+def test_only_the_deleted_test_files_of_a_diff_are_reported() -> None:
+    names = [f"tests/test_{number}.py" for number in range(4)]
+    diff = "".join(
+        f"diff --git a/{name} b/{name}\n{mode}--- a/{name}\n+++ {new}\n@@ -1,3 +1,3 @@\n x = 1\n-y = 1\n+y = 2\n"
+        for name, mode, new in zip(
+            names, ["", "deleted file mode 100644\n"] * 2, [f"b/{names[0]}", "/dev/null"] * 2, strict=True
+        )
+    )
+
+    assert check_dangerous_operations(diff, GuardrailsConfig())[0].files == (names[1], names[3])

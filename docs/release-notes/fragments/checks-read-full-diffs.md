@@ -10,11 +10,16 @@ A carriage return, a form feed or a similar character inside a changed line no
 longer hides the rest of that line from rules, policies, guardrails and the
 dead-code check.
 
+The janitor's guardrails read the whole diff instead of its first 10,000
+characters, so they can find more in a long one. The limit remains for the judge's
+prompt.
+
 Files that really are binary are therefore read too, and a pattern can match in
 one: limit a rule with `files` or `exclude` where that is not wanted. Reviews
 with a length limit read such files last.
 
 If git cannot produce the diff, for example because of a file above 1 GB or a
-broken setting, a `forbidden_pattern` rule now counts as violated and
-`bernstein policy check` fails with the reason. This includes a directory that is
-no git repository. A secret scan of a running agent that could not run is logged.
+broken setting, a `forbidden_pattern` rule now counts as violated,
+`bernstein policy check` fails with the reason and the janitor rejects the task.
+For rules and policies, this includes a directory that is no git repository. A
+secret scan of a running agent that could not run is logged.
