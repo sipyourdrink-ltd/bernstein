@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from bernstein.core.defaults import REVIEWER_MODEL_CLAUDE, REVIEWER_MODEL_GEMINI
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT, binary_files_last
 from bernstein.core.knowledge.conventions import (
     file_review_finding,
     get_active_conventions,
@@ -232,7 +233,7 @@ def select_reviewer_model(writer_model: str, override: str | None = None) -> str
 def _get_diff(worktree_path: Path, owned_files: list[str]) -> str:
     """Get the git diff from a worktree, truncation handled by caller."""
     try:
-        cmd = ["git", "diff", "HEAD~1", "--"]
+        cmd = ["git", "diff", *FULL_TEXT, "HEAD~1", "--"]
         if owned_files:
             cmd.extend(owned_files)
         git_args, git_env = agent_git(cmd[1:], worktree_path)
@@ -249,7 +250,7 @@ def _get_diff(worktree_path: Path, owned_files: list[str]) -> str:
         diff = result.stdout.strip()
         if not diff:
             # Fallback: uncommitted staged changes
-            git_args, git_env = agent_git(["diff", "HEAD", "--"], worktree_path)
+            git_args, git_env = agent_git(["diff", *FULL_TEXT, "HEAD", "--"], worktree_path)
             result = subprocess.run(
                 ["git", *git_args],
                 cwd=worktree_path,
@@ -261,7 +262,7 @@ def _get_diff(worktree_path: Path, owned_files: list[str]) -> str:
                 **git_env,
             )
             diff = result.stdout.strip()
-        return diff or "(no diff available)"
+        return binary_files_last(diff) or "(no diff available)"
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.warning("cross_model_verifier: git diff failed: %s", exc)
         return "(failed to get git diff)"

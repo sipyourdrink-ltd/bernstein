@@ -25,6 +25,7 @@ import fnmatch
 import re
 from dataclasses import dataclass, field
 
+from bernstein.core.diff_paths import classify_diff_lines, extract_paths_from_unified_diff
 from bernstein.core.policy_engine import DecisionType, PermissionDecision
 
 # ---------------------------------------------------------------------------
@@ -73,21 +74,15 @@ class ArchConformanceConfig:
 # Diff parsing helpers
 # ---------------------------------------------------------------------------
 
-# Matches the "diff --git a/... b/..." header line to capture the file path.
-_DIFF_FILE_HEADER = re.compile(r"^\+\+\+ b/(.+)$", re.MULTILINE)
-
-# Matches import lines added by the diff (lines starting with '+' but not '+++').
-_ADDED_IMPORT_LINE = re.compile(
-    r"^\+(?!\+\+)\s*(?:from\s+([\w.]+)|import\s+([\w.,\s]+))",
-    re.MULTILINE,
-)
+# Matches an import line; of "import X, Y" it captures X.
+_IMPORT_LINE = re.compile(r"\s*(?:from|import)\s+([\w.]+)")
 
 
 def _extract_added_imports_per_file(diff: str) -> dict[str, list[str]]:
     """Parse a git diff and return import statements added per file.
 
-    Only imports on added lines (prefixed with ``+`` but not ``+++``) are
-    returned, so removed imports don't trigger false violations.
+    Only imports on added lines are returned, so removed imports don't trigger
+    false violations. A renamed file counts under its new name.
 
     Args:
         diff: Raw git diff output.
@@ -98,27 +93,13 @@ def _extract_added_imports_per_file(diff: str) -> dict[str, list[str]]:
         (e.g. ``"bernstein.cli"`` for ``from bernstein.cli import foo``).
     """
     result: dict[str, list[str]] = {}
-    # Split diff into per-file chunks using the +++ b/<path> marker.
-    chunks = re.split(r"(?=^\+\+\+ b/)", diff, flags=re.MULTILINE)
-
-    for chunk in chunks:
-        m = _DIFF_FILE_HEADER.match(chunk)
-        if not m:
-            continue
-        filepath = m.group(1)
+    filepath = ""
+    for kind, line in classify_diff_lines(diff):
+        if kind == "other" and line.startswith("+++ "):
+            filepath = next(iter(extract_paths_from_unified_diff(line)), "")
         # Only look at Python files
-        if not filepath.endswith(".py"):
-            continue
-
-        imports: list[str] = []
-        for im in _ADDED_IMPORT_LINE.finditer(chunk):
-            # "from X import Y" → X; "import X, Y" → X (first token)
-            module = im.group(1) or im.group(2).split(",")[0].strip().split()[0]
-            if module:
-                imports.append(module)
-
-        if imports:
-            result[filepath] = imports
+        elif kind == "added" and filepath.endswith(".py") and (found := _IMPORT_LINE.match(line, 1)):
+            result.setdefault(filepath, []).append(found.group(1))
 
     return result
 

@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from bernstein.core.defaults import GATE, REVIEWER_MODEL_GEMINI
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT, binary_files_last
 from bernstein.core.quality.cross_model_verifier import (
     REVIEW_CALL_FAILED,
     REVIEW_OUTAGE_HOLDS_MERGE,
@@ -374,7 +375,7 @@ class IntentVerdict:
 def _get_intent_diff(worktree_path: Path, owned_files: list[str]) -> str:
     """Return the git diff for intent verification (HEAD~1 or staged)."""
     try:
-        cmd = ["git", "diff", "HEAD~1", "--"]
+        cmd = ["git", "diff", *FULL_TEXT, "HEAD~1", "--"]
         if owned_files:
             cmd.extend(owned_files)
         git_args, git_env = agent_git(cmd[1:], worktree_path)
@@ -390,7 +391,7 @@ def _get_intent_diff(worktree_path: Path, owned_files: list[str]) -> str:
         )
         diff = result.stdout.strip()
         if not diff:
-            git_args, git_env = agent_git(["diff", "HEAD", "--"], worktree_path)
+            git_args, git_env = agent_git(["diff", *FULL_TEXT, "HEAD", "--"], worktree_path)
             result = subprocess.run(
                 ["git", *git_args],
                 cwd=worktree_path,
@@ -402,7 +403,7 @@ def _get_intent_diff(worktree_path: Path, owned_files: list[str]) -> str:
                 **git_env,
             )
             diff = result.stdout.strip()
-        return diff or "(no diff available)"
+        return binary_files_last(diff) or "(no diff available)"
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.warning("intent_verification: git diff failed: %s", exc)
         return "(failed to get git diff)"

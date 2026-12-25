@@ -21,6 +21,29 @@ logger = logging.getLogger(__name__)
 
 _CONVENTIONAL_COMMIT_RE = re.compile(r"^(feat|fix|chore|docs|test|refactor)(\([a-z0-9._/-]+\))?: .+")
 
+# For a diff that decides something. In a command prepared by ``agent_git``, no
+# setting, attribute, replacement ref or graft then changes the output.
+FULL_TEXT: tuple[str, ...] = (
+    # Otherwise ``.gitattributes`` can mark a file as binary or select a converter
+    # for it, and git then leaves out the changed lines. Files that really are
+    # binary come out as text too.
+    "--text",
+    "--no-textconv",
+    "--no-ext-diff",
+    # The defaults of git, which the settings of the user or of the repository can
+    # change. Such a diff can lack files, or lines that the checks look for.
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--no-relative",
+    "--find-renames",
+    "--submodule=short",
+    "--ignore-submodules=untracked",
+    "--unified=3",
+    "--inter-hunk-context=0",
+    "-O/dev/null",
+)
+
 # Paths that must NEVER be staged, even via explicit add.
 #
 # Extended (defect 28 - decoy commit / secret leak): the previous list
@@ -113,12 +136,8 @@ def run_git(
         subprocess.CalledProcessError: When *check* is True and the command fails.
         subprocess.TimeoutExpired: When the command exceeds *timeout*.
     """
-    # ``env`` is passed only when a caller supplied one, so the subprocess
-    # call for the other ~200 call sites is byte-identical to before.
-    # tests/unit/test_git_ops.py:75 and :103 assert the exact kwargs of this
-    # call with no ``env`` key present; an unconditional ``env=None`` would
-    # change both for no behavioural reason.
-    # In a worktree that a container could write to, ``agent_git`` changes both.
+    # ``agent_git`` sets the environment, and changes both in a worktree that a
+    # container could write to.
     argv, extra = agent_git(args, cwd, env)
     result = subprocess.run(
         ["git", *argv],
@@ -284,6 +303,51 @@ def diff_head(cwd: Path, files: list[str] | None = None, refs: str = "HEAD~1") -
         cmd.extend(files)
     r = run_git(cmd, cwd, timeout=30)
     return r.stdout.strip()
+
+
+def decode_diff(output: bytes) -> str:
+    """Return the output of ``git diff`` as text in which only a newline ends a line.
+
+    ``text=True`` would also end a line at a carriage return, and the rest of
+    the line would no longer look changed. Many languages do end a line there,
+    so the rest becomes a line of its own, with the same ``+`` or ``-``. A
+    ``\\r\\n`` becomes a plain newline.
+    """
+    lines = output.decode("utf-8", errors="replace").replace("\r\n", "\n").split("\n")
+    return "\n".join(line.replace("\r", "\n" + line[0]) if "\r" in line else line for line in lines)
+
+
+def commit_exists(rev: str, cwd: Path) -> bool:
+    """Return ``False`` only if git says that *rev* names no commit.
+
+    For a caller whose diff against *rev* failed: any other answer, also an
+    error, means that the diff itself is the problem.
+    """
+    git_args, git_env = agent_git(["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], cwd)
+    probe = subprocess.run(["git", *git_args], cwd=cwd, capture_output=True, timeout=30, **git_env)
+    return probe.returncode != 1
+
+
+def base_revision(name: str, cwd: Path) -> str:
+    """Return the full name of the local branch *name*, or *name* if there is none.
+
+    Git itself prefers a tag of that name. A full commit id and ``HEAD`` stay as
+    they are, as in git, even if a branch is called that.
+    """
+    branch = f"refs/heads/{name}"
+    is_branch = name != "HEAD" and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", name) and commit_exists(branch, cwd)
+    return branch if is_branch else name
+
+
+def binary_files_last(diff: str) -> str:
+    """Return a :data:`FULL_TEXT` *diff* for a reader that only takes its beginning.
+
+    Files with NUL bytes go to the end, so that a length limit cuts them before
+    any text. The NUL bytes are replaced, because a prompt can be a command
+    argument, which cannot hold one.
+    """
+    files = re.split(r"^(?=diff --git )", diff, flags=re.MULTILINE)
+    return "".join(sorted(files, key=lambda file: "\0" in file)).replace("\0", "\N{REPLACEMENT CHARACTER}")
 
 
 def rev_parse_head(cwd: Path) -> str:

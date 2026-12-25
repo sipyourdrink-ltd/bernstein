@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from bernstein.core.defaults import REVIEWER_MODEL_GEMINI
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT, binary_files_last
 from bernstein.core.quality.gate_env import current_gate_env
 
 if TYPE_CHECKING:
@@ -127,7 +128,7 @@ def _extract_python_code(raw: str) -> str:
 def _get_diff(run_dir: Path, base_ref: str = "HEAD~1") -> str:
     """Return a git diff of changed Python files."""
     try:
-        git_args, git_env = agent_git(["diff", base_ref, "--", "*.py"], run_dir)
+        git_args, git_env = agent_git(["diff", *FULL_TEXT, base_ref, "--", "*.py"], run_dir)
         result = subprocess.run(
             ["git", *git_args],
             capture_output=True,
@@ -140,7 +141,7 @@ def _get_diff(run_dir: Path, base_ref: str = "HEAD~1") -> str:
         )
         if result.returncode != 0:
             # Fall back to staged diff
-            git_args, git_env = agent_git(["diff", "--cached", "--", "*.py"], run_dir)
+            git_args, git_env = agent_git(["diff", *FULL_TEXT, "--cached", "--", "*.py"], run_dir)
             result = subprocess.run(
                 ["git", *git_args],
                 capture_output=True,
@@ -151,7 +152,7 @@ def _get_diff(run_dir: Path, base_ref: str = "HEAD~1") -> str:
                 timeout=30,
                 **git_env,
             )
-        return result.stdout or ""
+        return binary_files_last(result.stdout or "")
     except Exception as exc:
         logger.warning("Failed to get diff for integration test gen: %s", exc)
         return ""
