@@ -110,14 +110,15 @@ def get_client(provider: str) -> AsyncOpenAI:
 
 # Known CLI binaries: the arguments before the prompt, the model flag, and the
 # arguments that keep the call to a single answer. The prompts hold text from the
-# project and from agents, so each CLI gets no tools and no auto-approval as far
-# as it has an option for that:
+# project and from agents, so each CLI gets as few tools as it has options to
+# leave, and no auto-approval:
 #
 # * claude: no built-in tools, no MCP servers, only the operator's own settings,
 #   no hooks, no auto memory and no "@path" file mentions.
-# * codex: the features in _CODEX_OFF disabled, read-only sandbox, no execpolicy
-#   rules. It has no option that turns off the MCP servers of the operator's
-#   config.toml alone.
+# * codex: the features in _CODEX_OFF and web search disabled, read-only sandbox,
+#   no execpolicy rules. apply_patch, tool_search, request_user_input and goals
+#   are still offered, and it has no option that turns off the MCP servers of the
+#   operator's config.toml alone.
 # * gemini: a policy that denies every tool (added per call, see _GEMINI_DENY).
 # * qwen: no customizations, and the first tool call ends the run.
 # * aider: ask mode, which edits nothing.
@@ -145,7 +146,8 @@ _CLAUDE_SETTINGS = json.dumps(
     }
 )
 
-# Tool sources of codex that are on by default.
+# Features of codex that bring tools and are on by default. Web search is not a
+# feature flag; it is turned off with a config value in _CLI_FLAGS.
 _CODEX_OFF: tuple[str, ...] = (
     "shell_tool",
     "apps",
@@ -175,6 +177,8 @@ _CLI_FLAGS: dict[str, tuple[str, str, list[str]]] = {
             "--sandbox",
             "read-only",
             *(arg for feature in _CODEX_OFF for arg in ("--disable", feature)),
+            "-c",
+            'web_search="disabled"',
             "--skip-git-repo-check",
             "--ignore-rules",
             "--ephemeral",
@@ -302,6 +306,12 @@ _CLI_ENV_KEYS: dict[str, tuple[str, ...]] = {
         "ANTHROPIC_ORGANIZATION_ID",
         "ANTHROPIC_WORKSPACE_ID",
         "ANTHROPIC_BEDROCK_BASE_URL",
+        "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+        "ANTHROPIC_BEDROCK_REGION_PREFIX",
+        "ANTHROPIC_GOOGLE_CLOUD_BASE_URL",
+        "ANTHROPIC_GOOGLE_CLOUD_PROJECT",
+        "ANTHROPIC_GOOGLE_CLOUD_LOCATION",
+        "ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID",
         "ANTHROPIC_VERTEX_BASE_URL",
         "ANTHROPIC_VERTEX_PROJECT_ID",
         "ANTHROPIC_FOUNDRY_API_KEY",
@@ -315,6 +325,10 @@ _CLI_ENV_KEYS: dict[str, tuple[str, ...]] = {
         "CLAUDE_CODE_USE_FOUNDRY",
         "CLAUDE_CODE_USE_MANTLE",
         "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+        "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+        "CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH",
+        "CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH",
+        "CLAUDE_CODE_SKIP_MANTLE_AUTH",
         "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
         "CLAUDE_CODE_SKIP_VERTEX_AUTH",
         "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
@@ -330,6 +344,7 @@ _CLI_ENV_KEYS: dict[str, tuple[str, ...]] = {
         "OPENAI_ORG_ID",
         "AZURE_OPENAI_API_KEY",
         "CODEX_API_KEY",
+        "CODEX_CA_CERTIFICATE",
         "CODEX_HOME",
     ),
     "gemini": (*_GOOGLE_KEYS, "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA", "GEMINI_CLI_HOME"),
@@ -357,7 +372,9 @@ _CLI_ENV_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 # Families of names, one per model or per setting.
-_CLI_ENV_PREFIXES: dict[str, tuple[str, ...]] = {"claude": ("ANTHROPIC_AWS_", "VERTEX_REGION_CLAUDE_")}
+_CLI_ENV_PREFIXES: dict[str, tuple[str, ...]] = {
+    "claude": ("ANTHROPIC_AWS_", "ANTHROPIC_DEFAULT_", "VERTEX_REGION_CLAUDE_"),
+}
 
 # Part of the base allowlist for coding agents, of no use for one answer.
 _NOT_FOR_ONE_ANSWER: tuple[str, ...] = (

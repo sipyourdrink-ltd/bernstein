@@ -129,17 +129,19 @@ export BERNSTEIN_INTERNAL_LLM_MODEL=coder-model
 
 A CLI provider answers one prompt and is not an agent. It starts in an empty
 temporary directory, so it picks up no project settings, instruction files or
-`.env` from where it runs, and it gets a filtered environment. Sign-in,
-endpoint, proxy and certificate variables of the CLI are passed; name any other
-variable it needs, key or not, in `BERNSTEIN_ALLOWED_API_KEY_ENVS` (comma
-separated). Where the CLI has an option for it, it also runs without tools and
-without auto-approval.
+`.env` from where it runs, and it gets a filtered environment. The common
+sign-in, endpoint, proxy and certificate variables of the CLI are passed, not
+every variable it knows; name any other one it needs, key or not, in
+`BERNSTEIN_ALLOWED_API_KEY_ENVS` (comma separated). It runs without
+auto-approval, and with as few tools as the CLI has options to leave.
 
 The prompt holds text from tasks and diffs. `claude` expands a file named there
 as `@path`; this is turned off from CLI 2.1.299. Older versions still expand
 it, before 2.1.257 also for files outside the working directories, which include
-any your own settings add. `codex` still starts the MCP servers of
-your own `config.toml`, `gemini` still starts your own hooks, extensions and
+any your own settings add. `codex` has its shell, web search and the other
+tool features switched off, but still offers `apply_patch` (in a read-only
+sandbox), `tool_search`, `request_user_input` and goals, and starts the MCP
+servers of your own `config.toml`. `gemini` still starts your own hooks, extensions and
 MCP servers (every tool call is denied), `goose` is only set to chat mode, and a
 CLI not listed in the table gets the directory and the environment only.
 

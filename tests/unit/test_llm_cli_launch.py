@@ -133,6 +133,7 @@ async def test_codex_runs_non_interactively_read_only_without_a_shell_tool(launc
     disabled = {argv[i + 1] for i, arg in enumerate(argv) if arg == "--disable"}
     assert {"shell_tool", "apps", "plugins", "multi_agent", "view_image", "browser_use", "computer_use"} <= disabled
     assert {"--skip-git-repo-check", "--ignore-rules", "--ephemeral"} <= set(argv)
+    assert 'web_search="disabled"' in [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
 
 
 async def test_gemini_is_given_a_policy_that_denies_every_tool(launch: Any) -> None:
@@ -204,6 +205,21 @@ async def test_claude_gets_no_file_mentions_whatever_the_parent_says(
         ("aider", "AWS_WEB_IDENTITY_TOKEN_FILE"),
         ("goose", "AWS_CONTAINER_CREDENTIALS_FULL_URI"),
         ("claude", "AWS_CA_BUNDLE"),
+        ("claude", "CLAUDE_CODE_SKIP_MANTLE_AUTH"),
+        ("claude", "CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH"),
+        ("claude", "ANTHROPIC_BEDROCK_MANTLE_BASE_URL"),
+        ("claude", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD"),
+        ("claude", "CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH"),
+        ("claude", "ANTHROPIC_GOOGLE_CLOUD_BASE_URL"),
+        ("claude", "ANTHROPIC_GOOGLE_CLOUD_PROJECT"),
+        ("claude", "ANTHROPIC_GOOGLE_CLOUD_LOCATION"),
+        ("claude", "ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID"),
+        ("claude", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
+        ("claude", "ANTHROPIC_DEFAULT_SONNET_MODEL"),
+        ("claude", "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+        ("claude", "ANTHROPIC_DEFAULT_FABLE_MODEL"),
+        ("claude", "ANTHROPIC_BEDROCK_REGION_PREFIX"),
+        ("codex", "CODEX_CA_CERTIFICATE"),
     ],
 )
 async def test_variables_that_select_the_endpoint_or_sign_in_are_passed(
