@@ -21,7 +21,8 @@ logger = logging.getLogger(__name__)
 
 _CONVENTIONAL_COMMIT_RE = re.compile(r"^(feat|fix|chore|docs|test|refactor)(\([a-z0-9._/-]+\))?: .+")
 
-# For a diff that decides something: the output depends on the commits alone.
+# For a diff that decides something. In a command prepared by ``agent_git``, no
+# setting, attribute, replacement ref or graft then changes the output.
 FULL_TEXT: tuple[str, ...] = (
     # Otherwise ``.gitattributes`` can mark a file as binary or select a converter
     # for it, and git then leaves out the changed lines. Files that really are
@@ -135,12 +136,8 @@ def run_git(
         subprocess.CalledProcessError: When *check* is True and the command fails.
         subprocess.TimeoutExpired: When the command exceeds *timeout*.
     """
-    # ``env`` is passed only when a caller supplied one, so the subprocess
-    # call for the other ~200 call sites is byte-identical to before.
-    # tests/unit/test_git_ops.py:75 and :103 assert the exact kwargs of this
-    # call with no ``env`` key present; an unconditional ``env=None`` would
-    # change both for no behavioural reason.
-    # In a worktree that a container could write to, ``agent_git`` changes both.
+    # ``agent_git`` sets the environment, and changes both in a worktree that a
+    # container could write to.
     argv, extra = agent_git(args, cwd, env)
     result = subprocess.run(
         ["git", *argv],

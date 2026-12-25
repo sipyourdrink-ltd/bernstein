@@ -26,6 +26,7 @@ from pathlib import Path
 import click
 
 from bernstein.cli.helpers import console
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.git_basic import FULL_TEXT
 
 
@@ -44,8 +45,9 @@ def _git_diff(workdir: Path, base: str) -> str:
     """
     for args in ([f"{base}...HEAD"], []):
         try:
+            git_args, git_env = agent_git(["diff", *FULL_TEXT, *args], workdir)
             out = subprocess.run(
-                ["git", "diff", *FULL_TEXT, *args],
+                ["git", *git_args],
                 cwd=workdir,
                 capture_output=True,
                 text=True,
@@ -53,6 +55,7 @@ def _git_diff(workdir: Path, base: str) -> str:
                 errors="replace",
                 check=False,
                 timeout=30,
+                **git_env,
             )
         except (OSError, subprocess.SubprocessError):
             return ""

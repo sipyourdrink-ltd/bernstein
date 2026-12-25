@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 from bernstein.core.worktree import WorktreeError, WorktreeManager, WorktreeSetupConfig, setup_worktree_env
@@ -104,6 +104,7 @@ class TestCreate:
                     errors="replace",
                     timeout=30,
                     input=None,
+                    env=ANY,
                 ),
             ]
         )
@@ -169,6 +170,7 @@ class TestCleanup:
                 errors="replace",
                 timeout=30,
                 input=None,
+                env=ANY,
             ),
             call(
                 [
@@ -186,6 +188,7 @@ class TestCleanup:
                 encoding="utf-8",
                 errors="replace",
                 timeout=30,
+                env=ANY,
             ),
             call(
                 ["git", "branch", "-D", "agent/sess1"],
@@ -196,6 +199,7 @@ class TestCleanup:
                 errors="replace",
                 timeout=10,
                 input=None,
+                env=ANY,
             ),
         ]
         mock_run.assert_has_calls(expected_calls)

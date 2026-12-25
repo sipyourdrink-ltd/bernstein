@@ -16,9 +16,13 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from bernstein.core.models import CompletionSignal, JanitorResult, Task
 
+from bernstein.cli.commands.pr_cmd import _diff_bytes
 from bernstein.cli.commands.security_review_cmd import _resolve_diff_text
 from bernstein.core.agents.spawner_merge import _incoming_change
 from bernstein.core.diff_paths import extract_paths_from_unified_diff, git_diff_paths
+from bernstein.core.git.git_basic import run_git, run_git_z
+from bernstein.core.git.worktree import _count_orphan_commits, _count_unmerged_commits
+from bernstein.core.lineage.merge_provenance import _git_bytes
 from bernstein.core.observability.circuit_breaker import (
     _get_worktree_changed_files,
     _get_worktree_diff,
@@ -29,6 +33,7 @@ from bernstein.core.quality.arch_conformance import _extract_added_imports_per_f
 from bernstein.core.quality.quality_gates import _extract_agent_test_files, _get_intent_diff
 from bernstein.core.quality.readme_reminder import detect_api_changes
 from bernstein.core.quality.review_rubric import _fetch_diff
+from bernstein.core.review import receipt
 from bernstein.core.security import policy_engine, rule_enforcer
 from bernstein.core.security.dlp_scanner import scan_diff_for_dlp
 from bernstein.core.security.guardrails import (
@@ -48,6 +53,7 @@ from bernstein.core.security.policy_engine import (
     build_policy_diff,
 )
 from bernstein.core.security.rule_enforcer import RulesConfig, RuleSpec, run_rule_enforcement
+from bernstein.core.server import api_compat_checker
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -760,11 +766,11 @@ def test_the_header_of_a_file_is_not_an_added_line(tmp_path: Path) -> None:
 _NAMES = ["my app.py", " app.py", "été.py", "été app.py", 'say "hi".py', "a\tb.py", "a\rb.py", "a b/c.py"]
 
 
-def _commit_file(repo: Path, name: str, content: str) -> None:
+def _commit_file(repo: Path, name: str, content: str, *, message: str = "work") -> None:
     (repo / name).parent.mkdir(exist_ok=True)
     (repo / name).write_text(content, "utf-8")
     _git(repo, "add", ".")
-    _git(repo, "commit", "-q", "-m", "work")
+    _git(repo, "commit", "-q", "-m", message)
 
 
 @pytest.mark.parametrize("name", _NAMES)
@@ -1125,3 +1131,78 @@ def test_a_policy_base_can_still_be_any_revision(tmp_path: Path, base: str) -> N
         base = sha[:10]
 
     assert f"+{_ADDED}" in build_policy_diff(repo, base_ref=base).diff_text
+
+
+def _work_with_a_replaced_file(tmp_path: Path) -> Path:
+    """Return a repository in which git shows the old app.py in place of the committed one."""
+    repo = _repository(tmp_path)
+    _commit_file(repo, "app.py", f"{_ADDED}\nkey = '{_SECRET}'\n")
+    _git(repo, "replace", "HEAD:app.py", "HEAD~1:app.py")
+    return repo
+
+
+@pytest.mark.parametrize("reader", [name for name in _COMMITTED_READERS if name != "blast-radius"])
+def test_a_check_reads_the_committed_file_not_its_replacement(tmp_path: Path, reader: str) -> None:
+    assert f"+{_ADDED}" in _COMMITTED_READERS[reader](_work_with_a_replaced_file(tmp_path))
+
+
+def test_the_merge_gate_reads_the_committed_file_not_its_replacement(tmp_path: Path) -> None:
+    repo = _work_with_a_replaced_file(tmp_path)
+    _git(repo, "switch", "-q", "main")
+
+    assert f"+{_ADDED}" in _incoming_change(repo, f"agent/{_SESSION}")[1]
+
+
+_OTHER_READERS: dict[str, Callable[[Path], str | bytes]] = {
+    "run_git": lambda repo: run_git(["show", "HEAD:app.py"], repo).stdout,
+    "run_git_z": lambda repo: "".join(run_git_z(["show", "HEAD:app.py"], repo)[0] or []),
+    "api-compatibility": lambda repo: api_compat_checker._git_show(repo, "HEAD", "app.py"),
+    "merge-record": lambda repo: _git_bytes(["show", "HEAD:app.py"], repo),
+    "review-receipt": lambda repo: receipt._git(repo, "show", "HEAD:app.py").stdout,
+    "pull-request": lambda repo: _diff_bytes(repo, "main", "HEAD")[0],
+}
+
+
+@pytest.mark.parametrize("reader", list(_OTHER_READERS))
+def test_other_readers_get_the_committed_file_too(tmp_path: Path, reader: str) -> None:
+    content = _OTHER_READERS[reader](_work_with_a_replaced_file(tmp_path))
+
+    assert _ADDED in (content.decode() if isinstance(content, bytes) else content)
+
+
+def _cut_off_with_a_replacement(repo: Path) -> None:
+    _git(repo, "replace", "--graft", "HEAD")
+
+
+def _cut_off_with_a_graft(repo: Path) -> None:
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "grafts").write_text(_git(repo, "rev-parse", "HEAD") + "\n", "utf-8")
+
+
+_HISTORY_CHECKS: dict[str, Callable[[Path], bool]] = {
+    "rule": lambda repo: _rule_hits(repo) == [["app.py"]],
+    "policy": lambda repo: f"+{_ADDED}" in build_policy_diff(repo).diff_text,
+    "janitor": lambda repo: "guardrail:secret_detection" in [name for name, _, _ in _judged(repo).signal_results],
+}
+
+
+@pytest.mark.parametrize("check", list(_HISTORY_CHECKS))
+@pytest.mark.parametrize("cut_off", [_cut_off_with_a_replacement, _cut_off_with_a_graft])
+def test_a_check_reads_the_real_history(tmp_path: Path, cut_off: Callable[[Path], None], check: str) -> None:
+    repo = _repository(tmp_path)
+    _commit_file(repo, "app.py", _ADDED + "\n")
+    _commit_file(repo, "leak.py", f"key = '{_SECRET}'\n", message=f"work {_TASK.id}")
+    _commit_file(repo, "later.txt", "x = 1\n")
+    cut_off(repo)
+
+    assert _HISTORY_CHECKS[check](repo)
+
+
+def test_a_branch_whose_work_only_seems_merged_still_has_work(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    _commit_app(repo, _ADDED + "\n")
+    branch = f"agent/{_SESSION}"
+    _git(repo, "replace", "--graft", "main", branch)
+
+    assert _count_orphan_commits(repo, branch) == 1
+    assert _count_unmerged_commits(repo, branch) == 1

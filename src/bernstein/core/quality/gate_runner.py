@@ -106,12 +106,8 @@ def _effective_base_ref(workdir: Path, base_ref: str) -> str:
     from bernstein.core.git.git_basic import current_branch
 
     try:
-        probe = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"],
-            cwd=workdir,
-            capture_output=True,
-            timeout=10,
-        )
+        git_args, git_env = agent_git(["rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"], workdir)
+        probe = subprocess.run(["git", *git_args], cwd=workdir, capture_output=True, timeout=10, **git_env)
     except (OSError, subprocess.TimeoutExpired):
         return base_ref
     if probe.returncode == 0:
@@ -1512,14 +1508,18 @@ class GateRunner:
         temp_parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="complexity-base-", dir=temp_parent) as temp_dir:
             temp_path = Path(temp_dir)
+            git_args, git_env = agent_git(
+                ["worktree", "add", "--detach", str(temp_path), self._base_ref], self._workdir
+            )
             add_proc = subprocess.run(
-                ["git", "worktree", "add", "--detach", str(temp_path), self._base_ref],
+                ["git", *git_args],
                 cwd=self._workdir,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=60,
+                **git_env,
             )
             if add_proc.returncode != 0:
                 return None, add_proc.stderr.strip() or f"Failed to create baseline worktree for {self._base_ref}"

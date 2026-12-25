@@ -45,7 +45,7 @@ from bernstein.core.quality.verifier_ladder import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from bernstein.core.lineage.gate import GateResult
     from bernstein.core.persistence.lineage import LineageVerificationResult
@@ -197,6 +197,11 @@ def _has_git_directory(workdir: Path) -> bool:
     return any(os.path.lexists(folder / ".git") for folder in (path, *path.parents))
 
 
+def _run_git(args: Sequence[str], workdir: Path, *, check: bool = False) -> subprocess.CompletedProcess[bytes]:
+    prepared, git_env = agent_git(args, workdir)
+    return subprocess.run(["git", *prepared], cwd=workdir, capture_output=True, timeout=30, check=check, **git_env)
+
+
 def _diff_of_commits(commits: list[str], workdir: Path, *options: str) -> bytes:
     """Return the diffs of *commits*, which HEAD contains, one after the other.
 
@@ -212,7 +217,7 @@ def _diff_of_commits(commits: list[str], workdir: Path, *options: str) -> bytes:
     """
 
     def git(*args: str) -> bytes:
-        return subprocess.run(["git", *args], cwd=workdir, capture_output=True, timeout=30, check=True).stdout
+        return _run_git(args, workdir, check=True).stdout
 
     def revisions(*args: str) -> list[str]:
         return git("rev-list", *args).decode().split()
@@ -247,10 +252,7 @@ def _commits_that_name(task_id: str, workdir: Path) -> list[str]:
     if not commit_exists("HEAD", workdir):
         return []
     search = [f"--max-count={_ATTRIBUTION_MAX_COMMITS}", "--encoding=UTF-8", "--fixed-strings", f"--grep={task_id}"]
-    found = subprocess.run(
-        ["git", "rev-list", *search, "HEAD"], cwd=workdir, capture_output=True, timeout=30, check=True
-    )
-    return found.stdout.decode().split()
+    return _run_git(["rev-list", *search, "HEAD"], workdir, check=True).stdout.decode().split()
 
 
 def _attribute_task_work(task: Task, workdir: Path) -> tuple[list[str], list[str], str]:
@@ -305,20 +307,14 @@ def _attribute_task_work(task: Task, workdir: Path) -> tuple[list[str], list[str
             "nothing attributable to this task (unscoped last-commit diff would "
             "misattribute another task's work)",
         )
-    cmd = ["git", "diff", *FULL_TEXT, "HEAD~1", "--name-only", "--", *task.owned_files]
     try:
-        diff_result = subprocess.run(
-            cmd,
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        diff_result = _run_git(["diff", *FULL_TEXT, "HEAD~1", "--name-only", "--", *task.owned_files], workdir)
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.warning("janitor attribution: fallback diff failed for task=%s: %s", task.id, exc)
         return [], [], f"attribution failed: no task-id commits and fallback diff errored ({exc})"
 
-    files = [line.strip() for line in diff_result.stdout.splitlines() if line.strip()]
+    names = diff_result.stdout.decode("utf-8", errors="replace")
+    files = [line.strip() for line in names.splitlines() if line.strip()]
     scope = f"owned_files={task.owned_files}" if task.owned_files else "all files (no owned_files)"
     reason = (
         f"fallback last-commit diff over {scope}: {len(files)} changed file(s); "
@@ -1513,15 +1509,7 @@ def _read_git_diff(task: Task, workdir: Path, *, attributed_commits: list[str] |
             # The commits themselves are already attributed to this task --
             # no owned_files path filter, their full content IS the work.
             return binary_files_last(decode_diff(_diff_of_commits(attributed_commits, workdir)).strip())
-        cmd = ["git", "diff", *FULL_TEXT, "HEAD~1", "--"]
-        if task.owned_files:
-            cmd.extend(task.owned_files)
-        result = subprocess.run(
-            cmd,
-            cwd=workdir,
-            capture_output=True,
-            timeout=30,
-        )
+        result = _run_git(["diff", *FULL_TEXT, "HEAD~1", "--", *(task.owned_files or [])], workdir)
         # A first commit has no HEAD~1; that is an empty diff, not a failed one.
         if result.returncode != 0 and commit_exists("HEAD~1", workdir):
             logger.warning("Failed to get git diff: %s", result.stderr.decode("utf-8", errors="replace").strip())
