@@ -409,7 +409,7 @@ class ClmAdapter(CLIAdapter):
             # Route through the launcher so httpx.Client defaults are
             # patched with the customer client cert before aider imports
             # the OpenAI SDK. The launcher then execs into aider's main.
-            cmd = [sys.executable, "-m", "bernstein.adapters.clm_tls_launcher", *aider_args]
+            cmd = [sys.executable, "-P", "-m", "bernstein.adapters.clm_tls_launcher", *aider_args]
         else:
             cmd = aider_args
 

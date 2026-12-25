@@ -26,7 +26,9 @@ task batch and assigns one of three levels:
 A task is **never** fast-pathed regardless of text match when any of these
 hold: `role` is `manager`, `architect`, or `security`; `complexity` is
 `HIGH`; `scope` is `LARGE`; `priority == 1`; or the task explicitly requests
-`model: opus`. After these exclusions, classification checks L0 title patterns,
+`model: opus`. A task that declares `completion_signals` is not matched against
+the L0 patterns, because the fast path completes without checking those
+signals; it can still be L1. After these exclusions, classification checks L0 title patterns,
 then L1 title-and-description patterns, then the metadata fallback: a task with
 `complexity: LOW` and `scope: SMALL` is L1 even if it matches no pattern. Tasks
 that meet none of those rules are L2.

@@ -15,6 +15,7 @@ import re
 import shlex
 import subprocess
 import uuid
+from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -23,7 +24,10 @@ import httpx
 
 from bernstein import _BUNDLED_TEMPLATES_DIR  # type: ignore[reportPrivateUsage]
 from bernstein.core.completion_budget import CompletionBudget
-from bernstein.core.guardrails import GuardrailsConfig, run_guardrails
+from bernstein.core.defaults import JUDGE_MODEL_CLAUDE
+from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT, binary_files_last, commit_exists, decode_diff
+from bernstein.core.guardrails import GuardrailsConfig, record_guardrail_event, run_guardrails
 from bernstein.core.llm import call_llm
 from bernstein.core.models import (
     CompletionSignal,
@@ -42,7 +46,7 @@ from bernstein.core.quality.verifier_ladder import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from bernstein.core.lineage.gate import GateResult
     from bernstein.core.persistence.lineage import LineageVerificationResult
@@ -59,7 +63,7 @@ MAX_JUDGE_RETRIES = 2
 # hardcoded to these, billing Claude via OpenRouter regardless of the
 # run's configured model -- see judge_task()/run_janitor() for the
 # resolution order.
-JUDGE_MODEL = "anthropic/claude-sonnet-4-20250514"
+JUDGE_MODEL = JUDGE_MODEL_CLAUDE
 JUDGE_PROVIDER = "openrouter"
 JUDGE_MAX_DIFF_CHARS = 10_000  # Truncate diff to control cost
 JUDGE_MAX_TOKENS = 1024  # Response token limit (~$0.015 output at Sonnet rates)
@@ -188,13 +192,77 @@ def _is_git_repo(workdir: Path) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "true"
 
 
+def _has_git_directory(workdir: Path) -> bool:
+    """True when *workdir* is in a repository, also in one that git cannot open."""
+    path = workdir.resolve()
+    return any(os.path.lexists(folder / ".git") for folder in (path, *path.parents))
+
+
+def _run_git(args: Sequence[str], workdir: Path, *, check: bool = False) -> subprocess.CompletedProcess[bytes]:
+    prepared, git_env = agent_git(args, workdir)
+    return subprocess.run(["git", *prepared], cwd=workdir, capture_output=True, timeout=30, check=check, **git_env)
+
+
+def _diff_of_commits(commits: list[str], workdir: Path, *options: str) -> bytes:
+    """Return the diffs of *commits*, which HEAD contains, one after the other.
+
+    ``git show`` prints nothing for a merge without conflicts. The diff of a
+    merge is what its branch had by then and the main line had not, before that
+    branch landed. So a task is charged with what it merged, but not with the
+    main line when it merged that into its branch. The main line is the chain of
+    first parents from HEAD, because work lands there with ``--no-ff``.
+
+    Raises:
+        subprocess.SubprocessError: Git failed or took too long.
+        OSError: Git could not start.
+    """
+
+    def git(*args: str) -> bytes:
+        return _run_git(args, workdir, check=True).stdout
+
+    def revisions(*args: str) -> list[str]:
+        return git("rev-list", *args).decode().split()
+
+    def lands(merge: str, commit: str) -> bool:
+        return not revisions("--max-count=1", merge, f"^{commit}")
+
+    merges = revisions("--no-walk=unsorted", "--merges", *commits)
+    ordinary = revisions("--no-walk=unsorted", "--no-merges", *commits)
+    diffs = [git("show", *FULL_TEXT, "--root", *options, "--format=", *ordinary)] if ordinary else []
+    for merge in merges:
+        landing = merge
+        if merge not in revisions("--first-parent", "HEAD"):
+            later = revisions("--first-parent", "--reverse", "HEAD", f"^{merge}")
+            landing = later[bisect_left(later, True, key=lambda commit: lands(merge, commit))]
+        diffs.append(git("diff", *FULL_TEXT, *options, f"{landing}^1...{merge}"))
+    return b"".join(diffs)
+
+
+def _commits_that_name(task_id: str, workdir: Path) -> list[str]:
+    """Return the newest commits on HEAD whose message contains *task_id*.
+
+    ``git rev-list`` rather than ``git log``, which a setting of the user or of
+    the repository can stop. The encoding is fixed for the same reason: with
+    another one no message matches.
+
+    Raises:
+        subprocess.SubprocessError: Git failed or took too long, which is not
+            the same as finding no commit.
+        OSError: Git could not start.
+    """
+    if not commit_exists("HEAD", workdir):
+        return []
+    search = [f"--max-count={_ATTRIBUTION_MAX_COMMITS}", "--encoding=UTF-8", "--fixed-strings", f"--grep={task_id}"]
+    return _run_git(["rev-list", *search, "HEAD"], workdir, check=True).stdout.decode().split()
+
+
 def _attribute_task_work(task: Task, workdir: Path) -> tuple[list[str], list[str], str]:
     """Attribute concrete repo work to *the task being judged*.
 
     Resolution order (each step logged):
-      1. Commits on HEAD whose message contains the task id (fixed-string
-         ``git log --grep``) -- the strongest signal that a commit belongs to
-         this task. Changed files are the union across those commits.
+      1. Commits on HEAD whose message contains the task id (fixed string)
+         -- the strongest signal that a commit belongs to this task. Changed
+         files are the union across those commits.
       2. Fallback: files changed in the last commit, restricted to the
          task's ``owned_files`` when set. This is explicitly weaker (it can
          see another task's landing commit) and the returned reason says so.
@@ -206,50 +274,25 @@ def _attribute_task_work(task: Task, workdir: Path) -> tuple[list[str], list[str
     Returns:
         Tuple of (attributed commit shas, attributed changed files, human
         reason describing HOW attribution was decided).
-    """
-    try:
-        log_result = subprocess.run(
-            [
-                "git",
-                "log",
-                f"--max-count={_ATTRIBUTION_MAX_COMMITS}",
-                "--format=%H",
-                "--fixed-strings",
-                f"--grep={task.id}",
-            ],
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        logger.warning("janitor attribution: git log --grep failed for task=%s: %s", task.id, exc)
-        log_result = None
 
-    if log_result is not None and log_result.returncode == 0:
-        commits = [line.strip() for line in log_result.stdout.splitlines() if line.strip()]
-        if commits:
-            files: list[str] = []
-            for sha in commits:
-                try:
-                    show = subprocess.run(
-                        ["git", "show", "--name-only", "--format=", sha],
-                        cwd=workdir,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                except (subprocess.TimeoutExpired, OSError) as exc:
-                    logger.warning("janitor attribution: git show %s failed: %s", sha, exc)
-                    continue
-                if show.returncode == 0:
-                    files.extend(line.strip() for line in show.stdout.splitlines() if line.strip())
-            unique_files = sorted(set(files))
-            reason = (
-                f"commit-message match: {len(commits)} commit(s) reference task id {task.id!r} "
-                f"({[c[:12] for c in commits]}), {len(unique_files)} changed file(s)"
-            )
-            return commits, unique_files, reason
+    Raises:
+        subprocess.SubprocessError: Git could not search the commits.
+        OSError: Git could not start for that search.
+    """
+    commits = _commits_that_name(task.id, workdir)
+    if commits:
+        files: list[str] = []
+        try:
+            shown = _diff_of_commits(commits, workdir, "--name-only").decode("utf-8", errors="replace")
+            files.extend(line.strip() for line in shown.splitlines() if line.strip())
+        except (subprocess.SubprocessError, OSError) as exc:
+            logger.warning("janitor attribution: no file names for task=%s: %s", task.id, exc)
+        unique_files = sorted(set(files))
+        reason = (
+            f"commit-message match: {len(commits)} commit(s) reference task id {task.id!r} "
+            f"({[c[:12] for c in commits]}), {len(unique_files)} changed file(s)"
+        )
+        return commits, unique_files, reason
 
     # Fallback: last-commit diff scoped to owned_files. Weaker attribution --
     # says the repo moved in this task's file territory, not that THIS task
@@ -265,20 +308,14 @@ def _attribute_task_work(task: Task, workdir: Path) -> tuple[list[str], list[str
             "nothing attributable to this task (unscoped last-commit diff would "
             "misattribute another task's work)",
         )
-    cmd = ["git", "diff", "HEAD~1", "--name-only", "--", *task.owned_files]
     try:
-        diff_result = subprocess.run(
-            cmd,
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        diff_result = _run_git(["diff", *FULL_TEXT, "HEAD~1", "--name-only", "--", *task.owned_files], workdir)
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.warning("janitor attribution: fallback diff failed for task=%s: %s", task.id, exc)
         return [], [], f"attribution failed: no task-id commits and fallback diff errored ({exc})"
 
-    files = [line.strip() for line in diff_result.stdout.splitlines() if line.strip()]
+    names = diff_result.stdout.decode("utf-8", errors="replace")
+    files = [line.strip() for line in names.splitlines() if line.strip()]
     scope = f"owned_files={task.owned_files}" if task.owned_files else "all files (no owned_files)"
     reason = (
         f"fallback last-commit diff over {scope}: {len(files)} changed file(s); "
@@ -1118,6 +1155,7 @@ async def run_janitor(
     # workdirs (unit tests, dry runs) skip the empty-diff guard entirely --
     # signals-only judgment there is unchanged behavior.
     _attribution_possible = _is_git_repo(workdir)
+    _repository_unreadable = not _attribution_possible and _has_git_directory(workdir)
     lineage_gate_result = None
     if lineage_audit_chain is not None:
         lineage_gate_result = verify_lineage_tool_call_gate(
@@ -1134,7 +1172,8 @@ async def run_janitor(
         # and produced no JanitorResult at all -- neither accepted nor
         # rejected (#4562). Skip only when nothing whatsoever can be checked:
         # no signals, no lineage gate, and no git repo to attribute work in.
-        if not task.completion_signals and lineage_gate_result is None and not _attribution_possible:
+        checkable = _attribution_possible or _repository_unreadable or lineage_gate_result is not None
+        if not task.completion_signals and not checkable:
             continue
 
         judge_verdict: JudgeVerdict | None = None
@@ -1163,8 +1202,14 @@ async def run_janitor(
         attributed_commits: list[str] = []
         attributed_files: list[str] = []
         attribution_reason = "attribution skipped: workdir is not a git repo"
+        diff_unreadable = _repository_unreadable
         if _attribution_possible:
-            attributed_commits, attributed_files, attribution_reason = _attribute_task_work(task, workdir)
+            try:
+                attributed_commits, attributed_files, attribution_reason = _attribute_task_work(task, workdir)
+            except (subprocess.SubprocessError, OSError) as exc:
+                # The last commit is no substitute here: the task may have others.
+                diff_unreadable = True
+                attribution_reason = f"attribution failed: git could not search the commits ({exc})"
             logger.info(
                 "janitor attribution: task=%s commits=%s files=%s reason=%s",
                 task.id,
@@ -1230,14 +1275,29 @@ async def run_janitor(
                         sorted(t.value for t in _NOOP_TASK_TYPES),
                     )
 
-        diff = _get_git_diff(task, workdir, attributed_commits=attributed_commits)
-        guardrail_results: list[GuardrailResult] = run_guardrails(
-            diff,
-            task,
-            _guardrails,
-            workdir,
-            bypass_enabled=_bypass_guardrails,
-        )
+        # Without a git repo there is nothing to compare, as in the guard above.
+        diff = None if diff_unreadable else ""
+        if _attribution_possible and not diff_unreadable:
+            diff = _read_git_diff(task, workdir, attributed_commits=attributed_commits)
+        guardrail_results: list[GuardrailResult]
+        if diff is None:
+            guardrail_results = [
+                GuardrailResult(
+                    check="readable_diff",
+                    passed=False,
+                    blocked=True,
+                    detail="git could not produce the diff, so no guardrail was checked",
+                )
+            ]
+            record_guardrail_event(task.id, "readable_diff", "blocked", workdir)
+        else:
+            guardrail_results = run_guardrails(
+                diff,
+                task,
+                _guardrails,
+                workdir,
+                bypass_enabled=_bypass_guardrails,
+            )
 
         blocked_guards = [r for r in guardrail_results if r.blocked and not r.passed]
         if blocked_guards:
@@ -1435,8 +1495,8 @@ def _get_judge_retry_count(task: Task) -> int:
     return int(match.group(1)) if match else 0
 
 
-def _get_git_diff(task: Task, workdir: Path, *, attributed_commits: list[str] | None = None) -> str:
-    """Get git diff for the task's work, truncated for cost control.
+def _read_git_diff(task: Task, workdir: Path, *, attributed_commits: list[str] | None = None) -> str | None:
+    """Return the whole diff of the task's work, or ``None`` if git could not produce it.
 
     When *attributed_commits* is provided (commits whose message references
     the task id), the diff is the content of exactly those commits -- the
@@ -1449,27 +1509,26 @@ def _get_git_diff(task: Task, workdir: Path, *, attributed_commits: list[str] | 
         if attributed_commits:
             # The commits themselves are already attributed to this task --
             # no owned_files path filter, their full content IS the work.
-            cmd = ["git", "show", "--format=", *attributed_commits]
-        else:
-            cmd = ["git", "diff", "HEAD~1", "--"]
-            if task.owned_files:
-                cmd.extend(task.owned_files)
-        result = subprocess.run(
-            cmd,
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-        )
-        diff = result.stdout.strip()
-        if len(diff) > JUDGE_MAX_DIFF_CHARS:
-            diff = diff[:JUDGE_MAX_DIFF_CHARS] + "\n... (truncated for cost cap)"
-        return diff or "(no diff available)"
-    except (subprocess.TimeoutExpired, OSError) as exc:
+            return binary_files_last(decode_diff(_diff_of_commits(attributed_commits, workdir)).strip())
+        result = _run_git(["diff", *FULL_TEXT, "HEAD~1", "--", *(task.owned_files or [])], workdir)
+        # A first commit has no HEAD~1; that is an empty diff, not a failed one.
+        if result.returncode != 0 and commit_exists("HEAD~1", workdir):
+            logger.warning("Failed to get git diff: %s", result.stderr.decode("utf-8", errors="replace").strip())
+            return None
+    except (subprocess.SubprocessError, OSError) as exc:
         logger.warning("Failed to get git diff: %s", exc)
+        return None
+    return binary_files_last(decode_diff(result.stdout).strip())
+
+
+def _get_git_diff(task: Task, workdir: Path) -> str:
+    """Get git diff for the judge's prompt, truncated for cost control."""
+    diff = _read_git_diff(task, workdir)
+    if diff is None:
         return "(failed to get git diff)"
+    if len(diff) > JUDGE_MAX_DIFF_CHARS:
+        diff = diff[:JUDGE_MAX_DIFF_CHARS] + "\n... (truncated for cost cap)"
+    return diff or "(no diff available)"
 
 
 def _render_judge_prompt(task: Task, diff: str, criteria: str) -> str:
@@ -1805,12 +1864,14 @@ def _gitignore_exclusion(path_str: str, workdir: Path) -> str | None:
         except ValueError:
             return None
     try:
+        git_args, git_env = agent_git(["check-ignore", "--verbose", "--", str(candidate)], workdir)
         result = subprocess.run(
-            ["git", "check-ignore", "--verbose", "--", str(candidate)],
+            ["git", *git_args],
             cwd=workdir,
             capture_output=True,
             text=True,
             timeout=10,
+            **git_env,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.debug("janitor: git check-ignore failed for %r in %s: %s", path_str, workdir, exc)
@@ -2361,12 +2422,53 @@ def _check_file_contains(spec: str, workdir: Path) -> bool:
         return False
 
 
+# The review runs on the host, in a tree that holds an agent's work. Only the
+# operator's own settings apply there: no project settings, hooks, CLAUDE.md,
+# AGENTS.md or MCP servers from the tree. The reviewer can read files and nothing
+# else. A CLI that lacks one of these flags exits with an error, which fails the
+# review.
+#
+# The settings cover what the sources leave open: a user hook with a relative
+# command would run the tree's file, and auto memory is shared with the worker's
+# sessions. The block on outside reads needs CLI 2.1.257; an older one ignores that
+# key without an error.
+#
+# The CLI replaces "@path" in a prompt with the content of that file before the
+# model runs. The tool list does not cover that, and the block on outside reads covers
+# only paths it refuses. The criterion comes from the task, so mentions are off. This
+# needs CLI 2.1.299; an older one ignores the variable without an error.
+#
+# The variables go into the settings and into the environment of the process: under the
+# Claude desktop app or a self-hosted runner an inherited value wins over --settings.
+_LLM_REVIEW_ENV: dict[str, str] = {
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1",
+}
+_LLM_REVIEW_SETTINGS: dict[str, Any] = {
+    "disableAllHooks": True,
+    "autoMemoryEnabled": False,
+    "env": _LLM_REVIEW_ENV,
+    "permissions": {"blockReadsOutsideWorkingDirectories": True},
+}
+_LLM_REVIEW_FLAGS: tuple[str, ...] = (
+    "--setting-sources",
+    "user",
+    "--settings",
+    json.dumps(_LLM_REVIEW_SETTINGS),
+    "--strict-mcp-config",
+    "--tools",
+    "Read,Grep,Glob",
+    "--permission-mode",
+    "dontAsk",
+)
+
+
 def _check_llm_review(spec: str, workdir: Path) -> tuple[bool, str]:
     """Spawn a claude CLI call to review files against a spec.
 
     Args:
         spec: The review instruction (e.g. "Check that the API has proper error handling").
-        workdir: Project root -- claude runs from here.
+        workdir: Tree under review -- claude runs from here, without loading its configuration.
 
     Returns:
         Tuple of (passed, detail) where detail is the one-line reason from the LLM.
@@ -2378,8 +2480,9 @@ def _check_llm_review(spec: str, workdir: Path) -> tuple[bool, str]:
     )
     try:
         result = subprocess.run(
-            ["claude", "-p", prompt, "--model", "sonnet"],
+            ["claude", "-p", prompt, "--model", "sonnet", *_LLM_REVIEW_FLAGS],
             cwd=workdir,
+            env={**os.environ, **_LLM_REVIEW_ENV},
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -2387,6 +2490,10 @@ def _check_llm_review(spec: str, workdir: Path) -> tuple[bool, str]:
             timeout=60,
         )
         stdout = result.stdout.strip()
+        if result.returncode != 0:
+            # A failed login is printed on stdout, often with a warning on stderr.
+            reasons = [text[:200] for text in (stdout, result.stderr.strip()) if text]
+            return False, f"claude exited {result.returncode}: {' | '.join(reasons)}"
         if not stdout:
             return False, "llm returned empty output"
         first_line = stdout.splitlines()[0].strip()

@@ -436,6 +436,36 @@ def test_injected_hook_command_signs_with_the_agents_secret(
     assert _post_hook(server, body, signature) == 200
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the hook command needs a POSIX shell")
+@pytest.mark.parametrize("prefix", ["", "(stdin)= ", "SHA2-256(stdin)= "], ids=["libressl", "openssl-1", "openssl-3"])
+def test_injected_hook_command_reads_every_openssl_output_format(tmp_path: Path, prefix: str) -> None:
+    """LibreSSL prints the bare digest; OpenSSL puts a label in front of it."""
+    ClaudeCodeAdapter._inject_hooks_config(tmp_path, "backend-1")
+    settings = json.loads((tmp_path / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
+    command = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+    env = build_filtered_env()
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    for name, script in {
+        "curl": 'printf "%s\\n" "$@" > "$CURL_ARGS"',
+        "openssl": f'cat > /dev/null; printf "%s\\n" "{prefix}0a1b2c"',
+    }.items():
+        stub = stub_dir / name
+        stub.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+        stub.chmod(0o755)
+    recorded = tmp_path / "curl-args"
+
+    subprocess.run(
+        ["sh", "-c", command],
+        input=b"{}",
+        env={**env, "PATH": f"{stub_dir}{os.pathsep}{env['PATH']}", "CURL_ARGS": str(recorded)},
+        check=True,
+        timeout=30,
+    )
+
+    assert f"{_SIGNATURE_HEADER}: sha256=0a1b2c" in recorded.read_text(encoding="utf-8").splitlines()
+
+
 def test_hook_secret_is_not_an_api_credential(server: TestClient) -> None:
     secret = build_filtered_env()["BERNSTEIN_HOOK_SECRET"]
 

@@ -39,6 +39,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from bernstein.core.defaults import JUDGE_MODEL_CLAUDE
+
 logger = logging.getLogger(__name__)
 
 
@@ -59,7 +61,7 @@ class JudgeSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    model: str = "anthropic/claude-sonnet-4"
+    model: str = JUDGE_MODEL_CLAUDE
     provider: str = "openrouter_free"
     rubric: str = ""
     weight: float = Field(default=1.0, ge=0.0, le=1.0)

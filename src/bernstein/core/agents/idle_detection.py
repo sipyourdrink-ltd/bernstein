@@ -12,6 +12,8 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from bernstein.core.git.agent_worktree import agent_git
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -118,8 +120,9 @@ def _check_git_changes(workdir: Path, session_id: str) -> bool:
 
     try:
         # Check for uncommitted changes
+        git_args, git_env = agent_git(["status", "--porcelain"], workdir)
         result = subprocess.run(
-            ["git", "status", "--porcelain"],
+            ["git", *git_args],
             cwd=workdir,
             capture_output=True,
             text=True,
@@ -127,13 +130,15 @@ def _check_git_changes(workdir: Path, session_id: str) -> bool:
             errors="replace",
             timeout=10,
             check=False,
+            **git_env,
         )
         if result.stdout.strip():
             return True
 
         # Check for recent commits (last 5 minutes)
+        git_args, git_env = agent_git(["log", "--since=5 minutes ago", "--oneline"], workdir)
         result = subprocess.run(
-            ["git", "log", "--since=5 minutes ago", "--oneline"],
+            ["git", *git_args],
             cwd=workdir,
             capture_output=True,
             text=True,
@@ -141,6 +146,7 @@ def _check_git_changes(workdir: Path, session_id: str) -> bool:
             errors="replace",
             timeout=10,
             check=False,
+            **git_env,
         )
         if result.stdout.strip():
             return True

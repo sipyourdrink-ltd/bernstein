@@ -36,6 +36,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core.defaults import APPROVAL
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.identity.grants import GrantLedger, install_grant_signer
 from bernstein.core.security.approval_decision import DecisionCheck, inspect_decisions, new_request_nonce
 from bernstein.core.security.audit import load_or_create_audit_key
@@ -186,14 +187,16 @@ def _has_no_diff(worktree_path: Path, base_branch: str) -> bool:
     import subprocess
 
     try:
+        git_args, git_env = agent_git(["diff", "--quiet", f"{base_branch}...HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "diff", "--quiet", f"{base_branch}...HEAD"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             timeout=10,
+            **git_env,
         )
         return result.returncode == 0
-    except (subprocess.TimeoutExpired, OSError):
+    except (subprocess.TimeoutExpired, OSError, ValueError):
         return False
 
 
@@ -398,6 +401,8 @@ class ApprovalGate:
         cost_usd: float = 0.0,
         test_summary: str = "",
         commit: str = "",
+        also: list[Task] | None = None,
+        other_task_ids: list[str] | None = None,
     ) -> str:
         """Push the agent branch and open a GitHub PR.
 
@@ -429,6 +434,11 @@ class ApprovalGate:
             cost_usd: Cost in USD (part of interface).
             test_summary: One-line test result summary (e.g. ``"12 passed, 0 failed"``).
             commit: The commit to publish. Without one, the worktree's HEAD.
+            also: Further tasks whose work is on the same branch. With any,
+                the body lists every task the pull request is for.
+            other_task_ids: Tasks of the same agent that the pull request is
+                not for. The body names them, as the branch may hold commits
+                for them.
 
         Returns:
             PR URL on success, empty string on failure (failure -- including
@@ -447,6 +457,8 @@ class ApprovalGate:
                 cost_usd=cost_usd,
                 test_summary=test_summary,
                 commit=commit,
+                also=also,
+                other_task_ids=other_task_ids,
             )
         except Exception:
             logger.error(
@@ -477,6 +489,8 @@ class ApprovalGate:
         cost_usd: float,
         test_summary: str,
         commit: str = "",
+        also: list[Task] | None = None,
+        other_task_ids: list[str] | None = None,
     ) -> str:
         """Do the actual push+PR-creation work. Exceptions propagate to create_pr()."""
         _ = session_id  # Part of interface (logging/metadata parity)
@@ -513,7 +527,13 @@ class ApprovalGate:
         pr_result: PullRequestResult = create_fn(
             cwd=self._workdir,
             title=task.title,
-            body=self._pr_body(task, test_summary=test_summary, diff_stats=diff_stats),
+            body=self._pr_body(
+                task,
+                test_summary=test_summary,
+                diff_stats=diff_stats,
+                also=also,
+                other_task_ids=other_task_ids,
+            ),
             head=pr_branch,
             base=base_branch,
             labels=effective_labels,
@@ -814,14 +834,16 @@ class ApprovalGate:
         """Extract the list of changed filenames from git diff --stat."""
         import subprocess
 
+        git_args, git_env = agent_git(["diff", "--stat", f"{base_branch}...HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "diff", "--stat", f"{base_branch}...HEAD"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         files: list[str] = []
         if result.returncode == 0 and result.stdout.strip():
@@ -839,14 +861,16 @@ class ApprovalGate:
         import re
         import subprocess
 
+        git_args, git_env = agent_git(["diff", "--shortstat", f"{base_branch}...HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "diff", "--shortstat", f"{base_branch}...HEAD"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         if result.returncode != 0 or not result.stdout.strip():
             return
@@ -864,6 +888,8 @@ class ApprovalGate:
         *,
         test_summary: str = "",
         diff_stats: dict[str, Any] | None = None,
+        also: list[Task] | None = None,
+        other_task_ids: list[str] | None = None,
     ) -> str:
         """Build a clean PR body with Summary and Changes sections."""
         lines = ["## Summary", ""]
@@ -874,6 +900,16 @@ class ApprovalGate:
         else:
             lines.append(task.title)
         lines.append("")
+
+        if also:
+            lines.extend(("## Tasks", ""))
+            lines.extend(f"- `{t.id}`: {t.title}" for t in (task, *also))
+            lines.append("")
+
+        if other_task_ids:
+            named = ", ".join(f"`{task_id}`" for task_id in other_task_ids)
+            lines.append(f"The same agent also had {named}. This branch may hold unfinished commits for that work.")
+            lines.append("")
 
         # Changes section with file stats
         if diff_stats and diff_stats.get("files", 0) > 0:

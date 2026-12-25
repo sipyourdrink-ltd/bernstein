@@ -162,7 +162,11 @@ plugins:
 
 Bernstein imports the module, instantiates the class, and registers it at
 startup.  The package must be importable in the Python environment where
-`bernstein run` is executed.
+`bernstein run` is executed.  The project root is not added to the import
+path of the processes Bernstein starts: install the package, or name a folder
+that holds only the plugin in `PYTHONPATH`, not the project root.  A plugin
+that has already failed to load stays
+[quarantined](../operations/declaration-quarantine.md) until you re-enable it.
 
 ### Option B: entry points (distributable plugins)
 
@@ -243,6 +247,12 @@ process. Diagnostic discovery honors active markers without writing new ones.
 ---
 
 ## Example plugins
+
+The `examples.plugins.*` entries below name files in the Bernstein repository.
+They are not part of the installed package, and the project root is not on the
+import path: copy the plugin file into a folder of its own, name that folder in
+`PYTHONPATH`, and use the file name as the module name, for example
+`logging_plugin:LoggingPlugin`.
 
 ### Logging notifier
 

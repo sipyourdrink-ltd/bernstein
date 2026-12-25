@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -52,6 +53,8 @@ from bernstein.core.git_ops import (
 )
 
 REPO = Path("/fake/repo")
+# What every git command gets: neither a replacement ref nor a graft counts.
+_REAL_HISTORY = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": ""}
 
 
 def _mock_run(returncode: int = 0, stdout: str = "", stderr: str = "") -> MagicMock:
@@ -81,6 +84,7 @@ class TestRunGit:
             errors="replace",
             timeout=30,
             input=None,
+            env=os.environ | _REAL_HISTORY,
         )
 
     @patch("bernstein.core.git.git_basic.subprocess.run")
@@ -109,6 +113,7 @@ class TestRunGit:
             errors="replace",
             timeout=30,
             input="diff content",
+            env=os.environ | _REAL_HISTORY,
         )
 
     @patch("bernstein.core.git.git_basic.subprocess.run")

@@ -17,6 +17,8 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
+from bernstein.core.git.own_files import write_own_file
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -309,7 +311,7 @@ def _update_settings_json(
     }
 
     try:
-        settings_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+        write_own_file(worktree_path, settings_path, json.dumps(existing, indent=2) + "\n")
         logger.debug("Updated settings.local.json with Bernstein context at %s", settings_path)
     except OSError as exc:
         logger.warning("Failed to write settings.local.json: %s", exc)

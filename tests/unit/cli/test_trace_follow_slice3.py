@@ -577,11 +577,14 @@ async def test_live_cli_waits_for_the_active_run_of_a_reused_task_id(
     try:
         # Read the real loop-entry notice before touching the active ledger.
         # A separate reader thread can miss its scheduling window on a busy runner.
+        # The deadline is a hang guard, not a startup budget: the wait is almost
+        # all interpreter start and CLI imports, seconds on an idle machine and
+        # past 15s on a loaded macOS runner.
         assert process.stderr is not None
         try:
-            notice = await asyncio.wait_for(process.stderr.readline(), timeout=15)
+            notice = await asyncio.wait_for(process.stderr.readline(), timeout=120)
         except TimeoutError:
-            pytest.fail(f"trace follow produced no startup notice in 15s (exit={process.returncode})")
+            pytest.fail(f"trace follow produced no startup notice in 120s (exit={process.returncode})")
         assert notice, "trace follow closed stderr before reporting readiness"
         assert notice.startswith(b"--- following "), notice
         assert process.returncode is None, "trace follow exited before the active run completed"

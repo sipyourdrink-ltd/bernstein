@@ -90,7 +90,7 @@ class TestGeminiAdapterSpawn:
             )
         cmd = popen.call_args.args[0]
         assert cmd[0] == sys.executable
-        assert cmd[1:3] == ["-m", "bernstein.core.orchestration.worker"]
+        assert cmd[1:4] == ["-P", "-m", "bernstein.core.orchestration.worker"]
         inner = _inner_cmd(cmd)
         assert inner[0] == binary
 

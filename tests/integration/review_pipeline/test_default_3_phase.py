@@ -97,7 +97,7 @@ def test_default_3_phase_propagates_findings_to_senior(fixture_diff: DiffSource)
     async def caller(*, prompt: str, model: str, **_: object) -> str:
         captured.append(prompt)
         # First stage's lint role rejects so senior must see the finding.
-        if "gemini-flash-1.5" in model and "lint issue" not in prompt:
+        if "gemini" in model and "lint issue" not in prompt:
             return _reject_text("lint")
         return _approve_text(model)
 

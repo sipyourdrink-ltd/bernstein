@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from bernstein.cli.stop_cmd import _unregister_mcp_discovery
@@ -21,7 +22,7 @@ def test_register_creates_mcp_json(tmp_path: Path) -> None:
     assert "bernstein" in data["mcpServers"]
     entry = data["mcpServers"]["bernstein"]
     assert entry["command"] == sys.executable
-    assert entry["args"] == ["-m", "bernstein.mcp.server"]
+    assert entry["args"] == ["-P", "-m", "bernstein.mcp.server"]
 
 
 def test_register_merges_with_existing(tmp_path: Path) -> None:
@@ -117,7 +118,7 @@ def test_register_skips_rewrite_when_command_only_differs(tmp_path: Path) -> Non
     mcp_path = tmp_path / ".claude" / "mcp.json"
     mcp_path.parent.mkdir(parents=True)
     committed = {
-        "mcpServers": {"bernstein": {"command": "/other/machine/python", "args": ["-m", "bernstein.mcp.server"]}}
+        "mcpServers": {"bernstein": {"command": "/other/machine/python", "args": ["-P", "-m", "bernstein.mcp.server"]}}
     }
     original_text = json.dumps(committed, indent=2) + "\n"
     mcp_path.write_text(original_text)
@@ -201,3 +202,78 @@ def test_register_then_unregister_roundtrip(tmp_path: Path) -> None:
     mcp_path = tmp_path / ".claude" / "mcp.json"
     data = json.loads(mcp_path.read_text())
     assert "bernstein" not in data.get("mcpServers", {})
+
+
+def test_an_entry_without_safe_path_is_upgraded_once(tmp_path: Path) -> None:
+    mcp_path = tmp_path / ".claude" / "mcp.json"
+    mcp_path.parent.mkdir(parents=True)
+    old = {"command": "/other/machine/python", "args": ["-m", "bernstein.mcp.server"]}
+    mcp_path.write_text(json.dumps({"mcpServers": {"bernstein": old}}))
+
+    _register_mcp_discovery(tmp_path)
+    upgraded = mcp_path.read_text()
+    _register_mcp_discovery(tmp_path)
+
+    assert json.loads(upgraded)["mcpServers"]["bernstein"]["args"] == ["-P", "-m", "bernstein.mcp.server"]
+    assert mcp_path.read_text() == upgraded
+
+
+def test_upgrading_an_entry_changes_only_its_args(tmp_path: Path) -> None:
+    mcp_path = tmp_path / ".claude" / "mcp.json"
+    mcp_path.parent.mkdir(parents=True)
+    old = {
+        "command": "/opt/tools/wrapped-python",
+        "args": ["-m", "bernstein.mcp.server"],
+        "env": {"EXAMPLE_SETTING": "kept"},
+        "notInOurSchema": True,
+    }
+    mcp_path.write_text(json.dumps({"mcpServers": {"bernstein": old}}))
+
+    _register_mcp_discovery(tmp_path)
+    upgraded = mcp_path.read_text()
+    with patch.object(Path, "write_text") as write:
+        _register_mcp_discovery(tmp_path)
+
+    assert json.loads(upgraded)["mcpServers"]["bernstein"] == {**old, "args": ["-P", "-m", "bernstein.mcp.server"]}
+    assert not any(call.args[0].startswith("{") for call in write.call_args_list)
+    assert mcp_path.read_text() == upgraded
+
+
+@pytest.mark.parametrize("entry", [None, "text", ["list"]])
+def test_an_entry_that_is_not_an_object_is_written_in_full(tmp_path: Path, entry: object) -> None:
+    mcp_path = tmp_path / ".claude" / "mcp.json"
+    mcp_path.parent.mkdir(parents=True)
+    mcp_path.write_text(json.dumps({"mcpServers": {"bernstein": entry}}))
+
+    _register_mcp_discovery(tmp_path)
+
+    written = json.loads(mcp_path.read_text())["mcpServers"]["bernstein"]
+    assert written == {"command": sys.executable, "args": ["-P", "-m", "bernstein.mcp.server"]}
+
+
+def test_a_command_that_is_not_a_python_is_replaced_with_its_args(tmp_path: Path) -> None:
+    """``bernstein mcp`` takes no interpreter flags (docs/observability/side-channel.md)."""
+    mcp_path = tmp_path / ".claude" / "mcp.json"
+    mcp_path.parent.mkdir(parents=True)
+    old = {"command": "bernstein", "args": ["mcp"], "env": {"EXAMPLE_SETTING": "kept"}}
+    mcp_path.write_text(json.dumps({"mcpServers": {"bernstein": old}}))
+
+    _register_mcp_discovery(tmp_path)
+
+    assert json.loads(mcp_path.read_text())["mcpServers"]["bernstein"] == {
+        "command": sys.executable,
+        "args": ["-P", "-m", "bernstein.mcp.server"],
+        "env": {"EXAMPLE_SETTING": "kept"},
+    }
+
+
+def test_an_entry_that_names_a_url_is_left_alone(tmp_path: Path) -> None:
+    mcp_path = tmp_path / ".claude" / "mcp.json"
+    mcp_path.parent.mkdir(parents=True)
+    entry = {"type": "http", "url": "http://127.0.0.1:8053/mcp"}
+    original = json.dumps({"mcpServers": {"bernstein": entry}})
+    mcp_path.write_text(original)
+
+    _register_mcp_discovery(tmp_path)
+
+    assert mcp_path.read_text() == original

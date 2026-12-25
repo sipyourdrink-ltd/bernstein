@@ -263,7 +263,7 @@ _GOOD_JSON = json.dumps(
 class TestEvalJudgeInit:
     def test_defaults(self) -> None:
         judge = EvalJudge()
-        assert judge.model == "anthropic/claude-sonnet-4"
+        assert judge.model == "anthropic/claude-sonnet-4.5"
         assert judge.provider == "openrouter_free"
         assert judge.circuit_breaker_threshold == 3
         assert judge.consecutive_failures == 0

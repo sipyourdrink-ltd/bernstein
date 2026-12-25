@@ -54,7 +54,12 @@ from bernstein.core.agents.attachment_dispatch import (
     rebuild_context_for_resume,
     stamp_dispatch,
 )
-from bernstein.core.agents.container import ContainerConfig, ContainerError, ContainerManager
+from bernstein.core.agents.container import (
+    ContainerConfig,
+    ContainerError,
+    ContainerManager,
+    WorkspaceProtectionError,
+)
 from bernstein.core.agents.context_attachments import (
     collect_declared_context_files,
     resolve_context_attachments,
@@ -123,6 +128,7 @@ from bernstein.core.context import TaskContextBuilder
 from bernstein.core.context_recommendations import RecommendationEngine
 from bernstein.core.defaults import SDD_SERVER_PORT, SPAWN
 from bernstein.core.evidence.run_artifacts import record_persistent_agent_step
+from bernstein.core.git.own_files import write_own_file
 from bernstein.core.git.protected_changes import ProtectedChangeGate, commit_of
 from bernstein.core.git_ops import MergeResult
 from bernstein.core.lessons import gather_lessons_for_context
@@ -153,6 +159,11 @@ from bernstein.core.security.executor_admission import (
     AdmissionSubject,
 )
 from bernstein.core.security.external_policy_hook import HookRequest, HookVerdict, PolicyHookRegistry
+from bernstein.core.security.permission_rules import (
+    PermissionRulesError,
+    blocking_rule_ids,
+    require_permission_rules,
+)
 from bernstein.core.security.role_adapter_policy import RoleAdapterDenied, enforce_for_workdir
 from bernstein.core.tasks.artifact_completion import needs_git_worktree
 from bernstein.core.team_state import TeamStateStore
@@ -169,6 +180,7 @@ if TYPE_CHECKING:
     from bernstein.agents.catalog import CatalogAgent, CatalogRegistry
     from bernstein.core.agency_loader import AgencyAgent
     from bernstein.core.agents.context_receipt import ContextReceipt
+    from bernstein.core.agents.in_process_agent import _ThreadResult
     from bernstein.core.agents.warm_pool import PoolSlot, WarmPool
     from bernstein.core.bulletin import BulletinBoard
     from bernstein.core.config.platform_compat import ProcessReapReceipt
@@ -207,6 +219,8 @@ _read_cached = _project_context.read_cached
 # whole daily log. Module-level (not per-spawner) so multiple spawner
 # instances in one process share the same critical section.
 _SANDBOX_AUDIT_LOCK = threading.Lock()
+_POST_EXIT_TIMEOUT_S = 1.0
+_STOP_FINISH_REASONS = ("kill_requested", "kill_requested_after_abort")
 
 
 @dataclass
@@ -220,6 +234,33 @@ class _SessionExecution:
     observe: Callable[[], bool]
     cleanup: Callable[[], None]
     completed: bool = False
+    spawn_result: SpawnResult | None = None
+    thread_result: _ThreadResult | None = None
+    outcome_collected: bool = False
+
+
+def _post_exit_incomplete(result: SpawnResult) -> bool:
+    """Only explicitly optional bookkeeping may run past finalization."""
+    thread = result.post_exit_thread
+    checked = getattr(result, "post_exit_outcome_checked", None)
+    if checked is None and getattr(result, "post_exit_bookkeeping_only", False) is True:
+        return False
+    if thread is None:
+        return checked is not None and checked is not True
+    try:
+        thread.join(timeout=_POST_EXIT_TIMEOUT_S)
+        # Read after joining. A terminated callback can also have failed to check.
+        return thread.is_alive() or getattr(result, "post_exit_outcome_checked", None) is not True
+    except RuntimeError:
+        # An unstarted thread or a self-join cannot confirm completion.
+        return True
+
+
+def _adapter_abort_error(session: AgentSession) -> str:
+    """Ignore only the stop recorded by cleanup itself after a provider result."""
+    if session.abort_reason == AbortReason.SHUTDOWN_SIGNAL and session.finish_reason == "kill_requested":
+        return ""
+    return (session.abort_detail or str(session.abort_reason)) if session.abort_reason else ""
 
 
 def _in_process_observer(spawner: Any, session: AgentSession) -> Callable[[], bool] | None:
@@ -908,7 +949,7 @@ def _inject_scheduled_tasks(
         ]
     }
     try:
-        tasks_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        write_own_file(workdir, tasks_path, json.dumps(payload, indent=2) + "\n")
         logger.debug(
             "Injected scheduled health-check task (interval=%dm) → %s",
             health_interval_minutes,
@@ -2456,6 +2497,17 @@ class AgentSpawner:
             warm_pool=self._warm_pool,
         )
 
+    def _finalize_failed_spawn_call(self, record: Any, session: Any, exc: Exception) -> None:
+        """Close the model-call record of a spawn that started nothing."""
+        from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
+
+        if record is not None and isinstance(getattr(self, "_workdir", None), Path):
+            finalize_session_model_call_on_cleanup(
+                self._workdir / ".sdd",
+                session,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
     # -- Merge and reap (delegated to spawner_merge) ---------------------------
 
     def set_merge_queue(self, merge_queue: Any) -> None:
@@ -2632,6 +2684,53 @@ class AgentSpawner:
         stray = manager_stray_writes(self._workdir, baseline)
         return quarantine_manager_stray_writes(self._workdir, session.id, stray)
 
+    def collect_adapter_outcome(
+        self, session: AgentSession, *, outcome: _CompletionMarkerOutcome | None = None
+    ) -> None:
+        """Consume this dispatch's post-exit evidence before recording a terminal call."""
+        execution = self._session_executions.get(session.id)
+        if execution is None or execution.session is not session or execution.outcome_collected:
+            return
+        # The in-process wrapper initially returns a synthetic PID. Its captured
+        # handle publishes the actual adapter result and survives registry cleanup.
+        handle = execution.thread_result
+        result = execution.spawn_result
+        if execution.in_process:
+            result = handle.spawn_result if handle is not None else None
+        incomplete = ""
+        if result is not None:
+            if _post_exit_incomplete(result):
+                incomplete = "adapter post-exit callback incomplete"
+            if result.abort_reason is not None:
+                if session.abort_reason is None:
+                    session.abort_reason = result.abort_reason
+                    session.abort_detail = result.abort_detail
+                elif session.abort_reason == result.abort_reason and not session.abort_detail:
+                    session.abort_detail = result.abort_detail
+            if not session.finish_reason and result.finish_reason:
+                session.finish_reason = result.finish_reason
+        # wait() can time out before spawn returns or while the invocation is
+        # still running. A success marker alone cannot settle either case.
+        if execution.in_process and (handle is None or result is None or handle.thread.is_alive()):
+            incomplete = "in-process adapter outcome unavailable"
+        if incomplete and session.abort_reason is None:
+            provider_error = outcome[1] if isinstance(outcome, tuple) else ""
+            if provider_error:
+                session.abort_reason, session.abort_detail = AbortReason.PROVIDER_ERROR, provider_error
+            elif execution.in_process and session.exit_code not in (None, 0):
+                # The adapter may have exited before it returned a result.
+                from bernstein.core.agents.agent_lifecycle import classify_agent_abort_reason
+
+                session.abort_reason, session.abort_detail = classify_agent_abort_reason(session)
+            else:
+                session.abort_reason, session.abort_detail = AbortReason.UNKNOWN, incomplete
+            logger.warning("%s for session %s", incomplete, session.id)
+        if handle is not None and result is not None:
+            handle.spawn_result = None
+        execution.spawn_result = None
+        execution.thread_result = None
+        execution.outcome_collected = True
+
     def _model_call_exit_before_cleanup(self, session: AgentSession) -> tuple[int | None, bool]:
         """Observe the owned process before the reaper can change its exit status."""
         prior = session.exit_code
@@ -2679,8 +2778,8 @@ class AgentSpawner:
         cleanup_requested = (
             session.abort_reason == AbortReason.SHUTDOWN_SIGNAL and session.finish_reason == "kill_requested"
         )
-        if session.abort_reason and not cleanup_requested:
-            return output, session.abort_detail or str(session.abort_reason)
+        if abort_error := _adapter_abort_error(session):
+            return output, abort_error
         if cleanup_requested and exit_code in (-signal.SIGTERM, 128 + signal.SIGTERM):
             exit_code = None
         error = "" if subtype == "success" else subtype
@@ -2710,11 +2809,13 @@ class AgentSpawner:
         """Finish cleanup and report whether an explicit provider result is durable."""
         from bernstein.core.cost.model_call_ledger import ModelCallLedger, finalize_session_model_call_on_cleanup
 
+        # The marker can predate both process exit and the adapter callback.
+        abort_error = _adapter_abort_error(session)
         if isinstance(outcome, _UnreadCompletionMarker):
             # A clean process exit cannot confirm an inconclusive provider result.
-            if outcome.observed_exit not in (None, 0):
+            if abort_error or outcome.observed_exit not in (None, 0):
                 finalize_session_model_call_on_cleanup(
-                    self._workdir / ".sdd", session, error=f"exit_code={outcome.observed_exit}"
+                    self._workdir / ".sdd", session, error=abort_error or f"exit_code={outcome.observed_exit}"
                 )
             logger.warning(
                 "Retaining unread completion marker for model call %s on %s", session.model_call_id, session.id
@@ -2728,7 +2829,7 @@ class AgentSpawner:
         output, provider_error = outcome
         try:
             stored = ModelCallLedger(self._workdir / ".sdd").finalize_call(
-                session.model_call_id, output_text=output, error=provider_error
+                session.model_call_id, output_text=output, error=abort_error or provider_error
             )
             return stored is not None and stored.status in ("succeeded", "failed")
         except Exception:
@@ -2779,6 +2880,7 @@ class AgentSpawner:
         )
         self.revoke_agent_token(session.id)
         try:
+            self.collect_adapter_outcome(session, outcome=outcome)
             if retain_output:
                 termination_codes = (-signal.SIGTERM, 128 + signal.SIGTERM)
                 if prior_exit not in (None, 0) or (
@@ -5815,6 +5917,11 @@ class AgentSpawner:
 
             remote_spawned = False
             if self._runtime_bridge is not None:
+                try:
+                    self._bind_permission_rules(self._adapter)
+                except SpawnError:
+                    self._release_warm_pool_slot(session_id)
+                    raise
                 # Same capability gate as the local adapter loop below: the
                 # bridge spawn request has no way to carry sampling/endpoint
                 # overrides, so requesting them alongside a configured bridge
@@ -6059,8 +6166,6 @@ class AgentSpawner:
 
                         # Policy refusal is outside every adapter retry handler:
                         # failure to authorize or audit B cannot select C instead.
-                        from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
-
                         spawned_in_process = self._in_process is not None and self._backend == AgentBackend.IN_PROCESS
                         direct_spawn = not (
                             spawned_in_process
@@ -6090,6 +6195,12 @@ class AgentSpawner:
                             cap = _task_turn_override(target_adapter, tasks)
                             if cap is not None:
                                 _resolved_spawn_params["explicit_max_turns"] = cap
+                        # Before the ledger record: a refusal launches nothing.
+                        try:
+                            self._bind_permission_rules(recording_adapter)
+                        except SpawnError:
+                            self._release_warm_pool_slot(session_id)
+                            raise
                         _spawn_call_record = (
                             self._begin_spawn_model_call(
                                 session,
@@ -6261,12 +6372,7 @@ class AgentSpawner:
                                 session.endpoint_base_url = openclaw_endpoint
                             break
                         except RateLimitError as exc:
-                            if _spawn_call_record is not None and isinstance(getattr(self, "_workdir", None), Path):
-                                finalize_session_model_call_on_cleanup(
-                                    self._workdir / ".sdd",
-                                    session,
-                                    error=f"{type(exc).__name__}: {exc}",
-                                )
+                            self._finalize_failed_spawn_call(_spawn_call_record, session, exc)
                             attempt_errors.append(f"{adapter_name}: {exc}")
                             self._adapter_health.record_failure(adapter_name)
                             logger.warning(
@@ -6288,16 +6394,15 @@ class AgentSpawner:
                                 model_config = decision.model_config
                             except RouterError:
                                 provider_name = None
-                        except RoleAdapterDenied:
+                        except (RoleAdapterDenied, WorkspaceProtectionError) as exc:
+                            # Nothing was started, so this is no failure of the
+                            # adapter or provider, and another one would not help.
+                            if isinstance(exc, WorkspaceProtectionError):
+                                self._finalize_failed_spawn_call(_spawn_call_record, session, exc)
                             self._release_warm_pool_slot(session_id)
                             raise
                         except Exception as exc:
-                            if _spawn_call_record is not None and isinstance(getattr(self, "_workdir", None), Path):
-                                finalize_session_model_call_on_cleanup(
-                                    self._workdir / ".sdd",
-                                    session,
-                                    error=f"{type(exc).__name__}: {exc}",
-                                )
+                            self._finalize_failed_spawn_call(_spawn_call_record, session, exc)
                             categorized = classify_spawn_error(exc, provider=provider_name)
                             # Re-derive the failure reason from the runner's own
                             # per-session log instead of trusting str(exc), which
@@ -6426,7 +6531,9 @@ class AgentSpawner:
                     register_stdin_pipe(session_id, proc_stdin)
 
             if not remote_spawned and session.container_id is None and session.id not in self._sandbox_exec_handles:
-                self._capture_session_execution(session, in_process=spawned_in_process, adapter=target_adapter)
+                self._capture_session_execution(
+                    session, in_process=spawned_in_process, adapter=target_adapter, spawn_result=result
+                )
 
             self._persist_initial_trace(session, tasks)
 
@@ -6503,6 +6610,51 @@ class AgentSpawner:
         if self._container_mgr is not None:
             return "a container"
         return None
+
+    def _bind_permission_rules(self, adapter: CLIAdapter, *, direct: bool = False) -> None:
+        """Give *adapter* the project's ``permission_rules:``, or refuse the spawn.
+
+        A deny or ask rule the spawn path cannot apply to a tool call stops the
+        spawn: running would let the operator believe in a rule that is not
+        there.
+
+        Args:
+            adapter: The adapter that will launch the agent.
+            direct: The caller launches through ``adapter.spawn`` itself, so a
+                configured container, sandbox or bridge does not apply.
+
+        Raises:
+            SpawnError: When a rule is malformed or cannot be applied.
+        """
+        workdir = getattr(self, "_workdir", None)
+        if not isinstance(workdir, Path):
+            return
+        try:
+            rules = require_permission_rules(workdir)
+        except PermissionRulesError as exc:
+            raise SpawnError(str(exc)) from exc
+        capable = getattr(adapter, "enforces_permission_rules", False) is True
+        blocking = blocking_rule_ids(rules)
+        if blocking:
+            route: str | None = None
+            if not direct:
+                if self._runtime_bridge is not None:
+                    route = f"the {self._runtime_bridge.name()} runtime bridge"
+                elif self._sandbox_session_routing_active():
+                    route = "a sandbox session"
+                elif self._sandbox is not None:
+                    route = "a Docker/Podman sandbox"
+                elif self._container_mgr is not None:
+                    route = "a container"
+            if route is not None or not capable:
+                raise SpawnError(
+                    f"Cannot apply {workdir / '.bernstein' / 'rules.yaml'}: permission rule "
+                    f"'{blocking[0]}' needs a tool call to be stopped, and "
+                    f"{route or f'adapter {adapter.name()!r}'} cannot do that. Use the claude "
+                    "adapter without container or sandbox isolation, or remove the deny and ask rules."
+                )
+        if capable:
+            adapter.set_permission_rules(rules, workdir)
 
     def _resolve_and_stamp_attachments(
         self,
@@ -6639,6 +6791,8 @@ class AgentSpawner:
                 adapter_name=resume_adapter_name,
                 adapter=resume_adapter,
             )
+
+        self._bind_permission_rules(resume_adapter, direct=True)
 
         # Build resume context prefix
         files_list = "\n".join(f"  - {f}" for f in changed_files) if changed_files else "  (none)"
@@ -6954,7 +7108,7 @@ class AgentSpawner:
         if result.proc is not None:
             self._procs[session_id] = result.proc  # type: ignore[assignment]
 
-        self._capture_session_execution(session, in_process=False, adapter=resume_adapter)
+        self._capture_session_execution(session, in_process=False, adapter=resume_adapter, spawn_result=result)
         self._persist_initial_trace(session, tasks)
 
         # Track worktree so reap_completed_agent can merge+clean up
@@ -6983,7 +7137,8 @@ class AgentSpawner:
 
         Builds the adapter command, then runs it inside a container
         managed by the ContainerManager.  Falls back to direct subprocess
-        spawn if container creation fails.
+        spawn if container creation fails, but not when the workspace must not
+        be given to a container: :class:`WorkspaceProtectionError` passes on.
 
         Args:
             session_id: Agent session ID.
@@ -8030,7 +8185,9 @@ class AgentSpawner:
             return False
         return self._adapter.is_alive(session.pid)
 
-    def _capture_session_execution(self, session: AgentSession, *, in_process: bool, adapter: CLIAdapter) -> None:
+    def _capture_session_execution(
+        self, session: AgentSession, *, in_process: bool, adapter: CLIAdapter, spawn_result: SpawnResult | None = None
+    ) -> None:
         """Capture an actual dispatch once; record identity acts as its epoch."""
         owner = self._in_process
         handle = owner.active_sessions.get(session.id) if in_process and owner is not None else None
@@ -8083,7 +8240,9 @@ class AgentSpawner:
             if proc is not None and self._procs.get(session.id) is proc:
                 self._procs.pop(session.id)
 
-        record = _SessionExecution(session, in_process, pgid, request, observe, cleanup)
+        record = _SessionExecution(
+            session, in_process, pgid, request, observe, cleanup, spawn_result=spawn_result, thread_result=handle
+        )
         self._session_executions[session.id] = record
 
     def _cooperative_group_sender(self, session: AgentSession) -> Callable[[int, int], bool]:
@@ -8195,7 +8354,7 @@ class AgentSpawner:
         Args:
             session: Agent session to kill.
         """
-        if session.status == "dead" and session.finish_reason == "kill_requested" and session.model_call_id:
+        if session.status == "dead" and session.model_call_id and session.finish_reason in _STOP_FINISH_REASONS:
             # The previous stop completed even if its ledger write failed.
             # Recover a retained result without signaling the old PID again.
             marker = self._workdir / ".sdd" / "runtime" / "completed" / session.id
@@ -8282,6 +8441,7 @@ class AgentSpawner:
         model_call_outcome: _CompletionMarkerOutcome | None = None,
     ) -> bool:
         """Transition session to dead and update team state."""
+        self.collect_adapter_outcome(session, outcome=model_call_outcome)
         if session.status != "dead":
             transition_agent(
                 session,
@@ -8289,9 +8449,9 @@ class AgentSpawner:
                 actor="spawner",
                 reason=reason,
                 transition_reason=TransitionReason.ABORTED,
-                abort_reason=AbortReason.SHUTDOWN_SIGNAL,
-                abort_detail=detail,
-                finish_reason="kill_requested",
+                abort_reason=session.abort_reason or AbortReason.SHUTDOWN_SIGNAL,
+                abort_detail=(session.abort_detail or str(session.abort_reason)) if session.abort_reason else detail,
+                finish_reason="kill_requested_after_abort" if session.abort_reason else "kill_requested",
             )
         self.revoke_agent_token(session.id)
         recorded = self._finalize_cleanup_call(

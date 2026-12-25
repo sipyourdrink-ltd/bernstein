@@ -293,6 +293,7 @@ def spawn_detached(root: Path, run_id: str, *, per_task_delay: float = 0.0) -> i
     log_handle = supervisor_log_path(sdd, run_id).open("ab")
     cmd = [
         sys.executable,
+        "-P",
         "-m",
         "bernstein",
         "run-service",

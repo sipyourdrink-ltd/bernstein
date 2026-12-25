@@ -35,6 +35,8 @@ def check_policies() -> None:
         diff = build_policy_diff(workdir)
     except subprocess.TimeoutExpired as exc:
         raise click.ClickException("Timed out reading the repository diff for policy checks.") from exc
+    except OSError as exc:
+        raise click.ClickException(f"Could not read the repository diff for policy checks: {exc}") from exc
     violations = engine.check(subject, diff)
     if not violations:
         click.echo("Policy check passed.")

@@ -150,7 +150,7 @@ def test_internal_llm_provider_path_uses_the_run_subcommand() -> None:
     """
     prompt_flag, model_flag, extra = _CLI_FLAGS["goose"]
     argv = ["goose", *shlex.split(prompt_flag), "PROMPT", *shlex.split(model_flag), "MODEL", *extra]
-    assert argv == ["goose", "run", "--text", "PROMPT", "--model", "MODEL"]
+    assert argv == ["goose", "run", "--text", "PROMPT", "--model", "MODEL", "--no-session"]
 
 
 def test_spawn_passes_output_format_stream_json(tmp_path: Path) -> None:

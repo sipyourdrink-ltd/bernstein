@@ -15,6 +15,9 @@ The runner walks a :class:`ReviewPipeline` stage by stage:
 Strict-superset rule: a 1-stage / 1-agent pipeline using strategy
 ``any`` reproduces today's single-pass cross-model verifier output, so
 existing janitor flows do not silently change.
+
+An agent whose call fails or whose reply cannot be read is ``inconclusive``.
+It never counts as an approval, and the stage's audit event names it.
 """
 
 from __future__ import annotations
@@ -36,6 +39,8 @@ from bernstein.core.quality.cross_model_verifier import (
     _MAX_DIFF_CHARS,
     _MAX_TOKENS,
     _PROVIDER,
+    REVIEW_CALL_FAILED,
+    REVIEW_OUTAGE_HOLDS_MERGE,
     _build_prompt,
     _get_diff,
     _parse_response,
@@ -260,7 +265,7 @@ def _format_prior_context(stage_verdicts: list[StageVerdict]) -> str:
         return ""
     lines: list[str] = ["", "## Prior stage findings", ""]
     for sv in stage_verdicts:
-        marker = "approved" if sv.verdict == "approve" else "request_changes"
+        marker = "approved" if sv.verdict == "approve" else sv.verdict
         lines.append(f"### {sv.stage} - {marker}")
         for av in sv.agents:
             head = f"- {av.role} ({av.model}): {av.verdict}"
@@ -323,8 +328,8 @@ async def _run_one_agent(
 ) -> AgentVerdict:
     """Run a single agent and return its verdict.
 
-    On adapter / LLM failure, defaults to ``approve`` so a transient outage
-    never permanently blocks merge - same behaviour as today's verifier.
+    A failed call or an unreadable reply yields ``inconclusive``: no review
+    took place, so there is nothing to count as an approval.
     """
     # Cost-aware routing - if the spec pinned a model use it; otherwise let
     # the cascade pick one based on writer style ("low" effort → cheap).
@@ -342,9 +347,11 @@ async def _run_one_agent(
             max_tokens=max_tokens,
             temperature=0.0,
         )
-    except (TimeoutError, RuntimeError, OSError) as exc:
+    except (TimeoutError, RuntimeError, OSError, ValueError) as exc:
+        # ValueError is how the client reports a missing API key; a rejected
+        # key arrives as RuntimeError. Both mean the same here.
         logger.warning(
-            "review_pipeline: agent %s/%s LLM call failed: %s - defaulting to approve",
+            "review_pipeline: agent %s/%s LLM call failed: %s - no review took place",
             agent.role,
             model,
             exc,
@@ -352,10 +359,11 @@ async def _run_one_agent(
         return AgentVerdict(
             role=agent.role,
             model=model,
-            verdict="approve",
+            verdict="inconclusive",
             feedback=f"reviewer call failed: {exc}",
             issues=[],
             confidence=0.0,
+            inconclusive_reason=REVIEW_CALL_FAILED,
         )
 
     parsed = _parse_response(raw, model)
@@ -374,6 +382,8 @@ async def _run_one_agent(
         verdict=parsed.verdict,
         feedback=parsed.feedback,
         issues=list(parsed.issues),
+        confidence=0.0 if parsed.verdict == "inconclusive" else 1.0,
+        inconclusive_reason=parsed.inconclusive_reason,
     )
 
 
@@ -548,6 +558,7 @@ async def run_pipeline(
                                 "model": a.model,
                                 "verdict": a.verdict,
                                 "issues": a.issues,
+                                "inconclusive_reason": a.inconclusive_reason,
                             }
                             for a in sv.agents
                         ],
@@ -568,6 +579,7 @@ async def run_pipeline(
                     "pass_score": final.pass_score,
                     "stages_passed": sum(1 for s in stage_verdicts if s.verdict == "approve"),
                     "stages_total": len(stage_verdicts),
+                    "missing_reviews": final.missing_reviews,
                     "elapsed_sec": round(time.monotonic() - pipeline_started, 3),
                     "block_on_fail": final.block_on_fail,
                     "ruleset_digest": rules.digest,
@@ -604,9 +616,12 @@ def should_block_merge(verdict: PipelineVerdict) -> bool:
     """Return True when the pipeline should block the janitor merge gate.
 
     Mirrors the cross-model verifier's ``block_on_issues`` behaviour:
-    ``request_changes`` + ``block_on_fail`` → block.
+    ``request_changes`` + ``block_on_fail`` → block. ``inconclusive`` blocks
+    the same way while ``REVIEW_OUTAGE_HOLDS_MERGE`` is set.
     """
-    return verdict.verdict == "request_changes" and verdict.block_on_fail
+    if not verdict.block_on_fail:
+        return False
+    return verdict.verdict == "request_changes" or (verdict.verdict == "inconclusive" and REVIEW_OUTAGE_HOLDS_MERGE)
 
 
 def to_cross_model_verdict(verdict: PipelineVerdict) -> Any:
@@ -623,9 +638,11 @@ def to_cross_model_verdict(verdict: PipelineVerdict) -> Any:
     issues = verdict.issues
     feedback = verdict.feedback
     reviewer_model = ", ".join(verdict.reviewer_models) or "review_pipeline"
+    reasons = [a.inconclusive_reason for s in verdict.stages for a in s.agents if a.inconclusive_reason]
     return CrossModelVerdict(
         verdict=verdict.verdict,
         feedback=feedback,
         issues=issues,
         reviewer_model=reviewer_model,
+        inconclusive_reason=reasons[0] if verdict.verdict == "inconclusive" and reasons else "",
     )

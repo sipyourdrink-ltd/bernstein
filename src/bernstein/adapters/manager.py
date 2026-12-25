@@ -53,6 +53,7 @@ class ManagerAdapter(CLIAdapter):
 
         cmd = [
             sys.executable,
+            "-P",
             "-m",
             "bernstein.core.orchestration.manager",
             "--port",

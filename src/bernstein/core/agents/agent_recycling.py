@@ -9,12 +9,14 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core import heartbeat as heartbeat_protocol  # type: ignore[attr-defined]  # meta-path redirect
 from bernstein.core.agents.agent_reaping import (
     _dispose_dead_worktree,
+    _post_progress,
     _propagate_abort_to_children,
     _save_partial_work,
 )
@@ -222,12 +224,17 @@ def _reap_completed_agent(orch: Any, session: AgentSession, completion_file: Pat
         if isinstance(call_id, str) and call_id
         else None
     )
-    _save_partial_work(
-        orch._spawner,
-        session,
-        recorder=getattr(orch, "_recorder", None),
-        reason="completed",
-    )
+    from bernstein.core.agents.agent_lifecycle import has_held_tasks
+
+    held = has_held_tasks(orch, session)
+    if not held:
+        _save_partial_work(
+            orch._spawner,
+            session,
+            recorder=getattr(orch, "_recorder", None),
+            reason="completed",
+            report=partial(_post_progress, orch, session),
+        )
     remove_marker = outcome is None
     with contextlib.suppress(Exception):
         if outcome is None:
@@ -266,8 +273,9 @@ def _reap_completed_agent(orch: Any, session: AgentSession, completion_file: Pat
         session.id,
         _preserved_dir if _preserved_dir is not None else "nothing to preserve",
     )
-    with contextlib.suppress(Exception):
-        orch._spawner.cleanup_worktree(session.id)
+    if not held:
+        with contextlib.suppress(Exception):
+            orch._spawner.cleanup_worktree(session.id)
     get_collector().end_agent(session.id)
 
 
@@ -347,8 +355,10 @@ def _recycle_or_kill(orch: Any, session: AgentSession, now: float, reason: str) 
 def check_kill_signals(orch: Any, result: Any) -> None:
     """Process ``.kill`` signal files from the runtime directory.
 
-    For each ``<session_id>.kill`` file found, terminates the matching
-    agent (if alive) and removes the signal file.
+    For each ``<session_id>.kill`` file, stops the matching live agent and
+    removes the file.  A file for an unknown session, or for an agent that is
+    already dead or has exited, is removed without a kill, so an exit is still
+    handled as usual.  A file whose kill raised stays for the next tick.
 
     Args:
         orch: Orchestrator instance.
@@ -359,20 +369,32 @@ def check_kill_signals(orch: Any, result: Any) -> None:
         return
     for kill_file in runtime_dir.glob("*.kill"):
         session_id = kill_file.stem
-        # Remove the signal file first (idempotent)
+        try:
+            _apply_kill_signal(orch, result, session_id)
+        except Exception:
+            logger.exception("Could not stop agent %s; retrying next tick", session_id)
+            continue
         with contextlib.suppress(OSError):
             kill_file.unlink()
-        session = orch._agents.get(session_id)
-        if session is None or session.status == "dead":
-            continue
-        logger.info("Kill signal received for %s, terminating", session_id)
-        orch._spawner.kill(session)
-        # Bug fix (2026-07-04): reap the heartbeat loop on every forced kill
-        # (see _reap_completed_agent above for full rationale).
-        with contextlib.suppress(Exception):
-            heartbeat_protocol._reap_session_heartbeat_loop(orch, session, reason="kill_signal")
+
+
+def _apply_kill_signal(orch: Any, result: Any, session_id: str) -> None:
+    """Stop the agent named by one kill request, if it is running."""
+    session = orch._agents.get(session_id)
+    if session is None:
+        logger.warning("Kill signal for unknown session %r dropped", session_id)
+        return
+    if session.status == "dead" or not orch._spawner.check_alive(session):
+        return
+    logger.info("Kill signal received for %s, terminating", session_id)
+    orch._spawner.kill(session)
+    result.reaped.append(session_id)
+    # Bug fix (2026-07-04): reap the heartbeat loop on every forced kill
+    # (see _reap_completed_agent above for full rationale).
+    with contextlib.suppress(Exception):
+        heartbeat_protocol._reap_session_heartbeat_loop(orch, session, reason="kill_signal")
+    with contextlib.suppress(Exception):
         _propagate_abort_to_children(orch, session_id)
-        result.reaped.append(session_id)
 
 
 def send_shutdown_signals(orch: Any, reason: str, stagger_delay_s: float = 0.0) -> None:

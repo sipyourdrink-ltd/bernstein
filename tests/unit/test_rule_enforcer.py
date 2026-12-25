@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -434,6 +435,7 @@ class TestMistakeInRulesFile:
         _write_rules_yaml(tmp_path, text)
         config = load_rules_config(tmp_path)
 
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
         assert config is None or run_rule_enforcement(_make_task(), tmp_path, tmp_path, config).passed
 
     def test_an_exclude_list_left_empty_excludes_nothing(self, tmp_path: Path) -> None:
@@ -486,7 +488,8 @@ class TestRunRuleEnforcement:
     def test_no_violations_passes(self, tmp_path: Path) -> None:
         config = RulesConfig(rules=[RuleSpec(id="no-todo", type="forbidden_pattern", pattern=r"\bTODO\b")])
         task = _make_task()
-        # No diff to inspect (empty repo or no changes)
+        # No diff to inspect (empty repo)
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
         result = run_rule_enforcement(task, tmp_path, tmp_path, config)
         assert result.passed
 

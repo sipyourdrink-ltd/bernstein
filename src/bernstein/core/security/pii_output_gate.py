@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatch
 from typing import TYPE_CHECKING
 
+from bernstein.core.diff_paths import classify_diff_lines
 from bernstein.core.security.credential_patterns import (
     ANTHROPIC_KEY,
     OPENAI_PROJECT_KEY,
@@ -512,8 +513,8 @@ def scan_diff(
     # Only a line feed ends a line of a diff: the text of one can have other line ends in it.
     added = [
         (diff_line_num, part)
-        for diff_line_num, raw_line in enumerate(diff_text.split("\n"), start=1)
-        if raw_line.startswith("+") and not raw_line.startswith("+++")
+        for diff_line_num, (kind, raw_line) in enumerate(classify_diff_lines(diff_text), start=1)
+        if kind == "added"
         for part in f"{raw_line[1:]}\n".splitlines(keepends=True)
     ]
     return _scan_lines(added, allowlist_prefixes)

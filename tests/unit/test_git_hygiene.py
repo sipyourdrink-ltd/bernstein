@@ -13,7 +13,6 @@ from bernstein.core.git_hygiene import (
     _clean_stale_runtime,
     _clean_stale_worktrees,
     _delete_merged_agent_branches,
-    _drop_stale_stashes,
     run_hygiene,
 )
 
@@ -26,10 +25,7 @@ def test_clean_stale_worktrees_removes_only_untracked_dirs(tmp_path: Path) -> No
     tracked.mkdir(parents=True)
     stale.mkdir(parents=True)
 
-    with patch(
-        "bernstein.core.git_hygiene.run_git",
-        return_value=GitResult(0, f"worktree {tracked}\n", ""),
-    ):
+    with patch("bernstein.core.git.salvage.run_git_z", return_value=([f"worktree {tracked}"], "")):
         cleaned = _clean_stale_worktrees(tmp_path)
 
     assert cleaned == 1
@@ -113,6 +109,8 @@ def test_force_unmerged_true_deletes_unmerged_branch(tmp_path: Path) -> None:
             GitResult(0, "agent/unmerged\n", ""),
             # ancestry probe -> not merged
             GitResult(1, "", ""),
+            # no rescue ref of that name yet
+            GitResult(1, "", ""),
             # rescue ref update
             GitResult(0, "", ""),
             # forced delete
@@ -123,9 +121,10 @@ def test_force_unmerged_true_deletes_unmerged_branch(tmp_path: Path) -> None:
 
     assert deleted == 1
     assert skipped == 0
-    assert mock_run_git.call_args_list[2].args[0][0] == "update-ref"
-    assert mock_run_git.call_args_list[2].args[0][1].startswith("refs/rescue/")
-    assert mock_run_git.call_args_list[3].args[0] == ["branch", "-D", "agent/unmerged"]
+    assert mock_run_git.call_args_list[2].args[0][0] == "rev-parse"
+    assert mock_run_git.call_args_list[3].args[0][0] == "update-ref"
+    assert mock_run_git.call_args_list[3].args[0][1].startswith("refs/rescue/")
+    assert mock_run_git.call_args_list[4].args[0] == ["branch", "-D", "agent/unmerged"]
 
 
 def test_failed_rescue_ref_refuses_to_delete_unmerged_branch(tmp_path: Path) -> None:
@@ -136,6 +135,8 @@ def test_failed_rescue_ref_refuses_to_delete_unmerged_branch(tmp_path: Path) -> 
             GitResult(0, "agent/unmerged\n", ""),
             # ancestry probe -> not merged
             GitResult(1, "", ""),
+            # no rescue ref of that name yet
+            GitResult(1, "", ""),
             # rescue ref update FAILS (e.g. namespace collision or disk full)
             GitResult(1, "", "fatal: cannot lock ref"),
         ],
@@ -144,9 +145,9 @@ def test_failed_rescue_ref_refuses_to_delete_unmerged_branch(tmp_path: Path) -> 
 
     assert deleted == 0
     assert skipped == 1
-    # Exactly 3 git calls: list, ancestry, failed update-ref (never executes branch -D)
-    assert len(mock_run_git.call_args_list) == 3
-    assert mock_run_git.call_args_list[2].args[0][0] == "update-ref"
+    # Exactly 4 git calls: list, ancestry, ref lookup, failed update-ref (never executes branch -D)
+    assert len(mock_run_git.call_args_list) == 4
+    assert mock_run_git.call_args_list[3].args[0][0] == "update-ref"
 
 
 def test_delete_mix_of_branches(tmp_path: Path) -> None:
@@ -189,18 +190,6 @@ def test_non_agent_branches_are_ignored(tmp_path: Path) -> None:
     assert len(mock_run_git.call_args_list) == 1
 
 
-def test_drop_stale_stashes_counts_entries_and_clears_when_present(tmp_path: Path) -> None:
-    """_drop_stale_stashes returns stash count and clears the stash list."""
-    with patch(
-        "bernstein.core.git_hygiene.run_git",
-        side_effect=[GitResult(0, "stash@{0}: WIP\nstash@{1}: WIP\n", ""), GitResult(0, "", "")],
-    ) as mock_run_git:
-        dropped = _drop_stale_stashes(tmp_path)
-
-    assert dropped == 2
-    assert mock_run_git.call_args_list[1].args[0] == ["stash", "clear"]
-
-
 def test_clean_stale_runtime_removes_pid_files_and_agents_json(tmp_path: Path) -> None:
     """_clean_stale_runtime clears stale pid files and persisted agents state."""
     runtime = tmp_path / ".sdd" / "runtime" / "pids"
@@ -220,7 +209,6 @@ def test_run_hygiene_full_accumulates_counts_and_runs_full_cleanup(tmp_path: Pat
     with (
         patch("bernstein.core.git.git_hygiene._clean_stale_worktrees", return_value=2),
         patch("bernstein.core.git.git_hygiene._delete_merged_agent_branches", return_value=(3, 1)),
-        patch("bernstein.core.git.git_hygiene._drop_stale_stashes", return_value=1),
         patch("bernstein.core.git.git_hygiene._clean_stale_runtime") as mock_runtime,
         patch("bernstein.core.git.git_hygiene.run_git", return_value=GitResult(0, "", "")),
     ):
@@ -230,7 +218,7 @@ def test_run_hygiene_full_accumulates_counts_and_runs_full_cleanup(tmp_path: Pat
         "worktrees_cleaned": 2,
         "branches_deleted": 3,
         "branches_skipped": 1,
-        "stash_dropped": 1,
+        "stash_dropped": 0,
     }
     mock_runtime.assert_called_once_with(tmp_path)
 

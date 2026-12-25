@@ -457,12 +457,15 @@ class TraceStore:
                 # Single field, top-level, JSON-serialisable.  Doesn't
                 # collide with any existing ``AgentTrace`` field name.
                 payload["_rev"] = header["_rev"]
-        # Keep the generated lookup key as structure. Every other field passes
-        # through the same redactor, including nested fields named trace_id.
+        # Keep the generated lookup keys as structure: an all-digit id can pass
+        # the card checksum. Every other field passes through the same redactor,
+        # including nested fields with these names.
         clean_payload = _redact_trace_value(payload)
         _omit_cross_field_redactions(clean_payload)
-        if isinstance(trace.trace_id, str) and re.fullmatch(r"[0-9a-f]{16}", trace.trace_id):
-            clean_payload["trace_id"] = trace.trace_id
+        for name in ("trace_id", "model_call_id"):
+            generated_id = payload.get(name)
+            if isinstance(generated_id, str) and re.fullmatch(r"[0-9a-f]{16}", generated_id):
+                clean_payload[name] = generated_id
         data = json.dumps(clean_payload)
 
         # Write per-trace file (overwrites on update)

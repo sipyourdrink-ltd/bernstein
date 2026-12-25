@@ -421,9 +421,9 @@ def is_workspace_trusted(workdir: Path) -> bool:
         return False
     try:
         data = _json.loads(trust_path.read_text(encoding="utf-8"))
-        return bool(data.get("trusted", False))
-    except (OSError, _json.JSONDecodeError):
+    except (OSError, ValueError):
         return False
+    return isinstance(data, dict) and bool(cast("dict[str, object]", data).get("trusted", False))
 
 
 def grant_workspace_trust(workdir: Path, *, granted_by: str = "operator") -> None:
