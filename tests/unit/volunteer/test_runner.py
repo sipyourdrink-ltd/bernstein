@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import pytest
 
 from bernstein.adapters._contract import AuthBasis
+from bernstein.core.git.worktree import WorktreeManager
 from bernstein.core.volunteer.manifest import load_manifest
 from bernstein.core.volunteer.runner import (
     AgentInvocation,
@@ -742,6 +743,30 @@ def test_a_budget_shared_across_phases_is_spent_down_rather_than_refreshed(fixtu
     assert first.reason == "wall_clock_exceeded"
     assert isinstance(second, TaskRefusal)
     assert second.reason == "budget_exhausted", "the second phase was handed a fresh ceiling"
+
+
+@pytest.mark.parametrize("time_left", [True, False])
+def test_an_unread_base_commit_is_blamed_on_the_budget_only_when_it_is_spent(
+    fixture_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, time_left: bool
+) -> None:
+    """A slow machine must not be reported as a repository without a commit."""
+    create = WorktreeManager.create
+
+    def create_then_fail(self: WorktreeManager, *args: Any, **kwargs: Any) -> Path:
+        worktree = create(self, *args, **kwargs)
+        if time_left:
+            (worktree / ".git").write_text("gitdir: /nonexistent\n", encoding="utf-8")
+        else:
+            monkeypatch.setattr(WallClockBudget, "remaining_seconds", property(lambda _: 0.0))
+        return worktree
+
+    monkeypatch.setattr(WorktreeManager, "create", create_then_fail)
+
+    outcome = _run(fixture_repo, tmp_path, agent_argv=_python_agent("pass\n"))
+
+    assert isinstance(outcome, TaskRefusal)
+    assert outcome.stage == RefusalStage.WORKTREE
+    assert outcome.reason == ("base_commit_unreadable" if time_left else "budget_exhausted")
 
 
 def test_a_caller_supplied_budget_can_only_tighten_the_profile_ceiling() -> None:
