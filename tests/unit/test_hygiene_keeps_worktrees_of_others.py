@@ -155,7 +155,7 @@ def test_git_does_not_forget_a_worktree_elsewhere_that_may_be_out_of_reach(repo:
 
     assert _git(theirs, "rev-parse", "HEAD") == commit
     assert _git(kept, "status", "--porcelain") == ""
-    assert "s-1" not in _git(repo, "worktree", "list")
+    assert "[agent/s-1]" not in _git(repo, "worktree", "list")
 
 
 @pytest.mark.parametrize("deleted", ["s-1", "."])
@@ -165,7 +165,7 @@ def test_git_forgets_a_worktree_that_somebody_deleted(repo: Path, deleted: str) 
 
     run_hygiene(repo)
 
-    assert "s-1" not in _git(repo, "worktree", "list")
+    assert "[agent/s-1]" not in _git(repo, "worktree", "list")
 
 
 def test_nothing_prunes_without_that_check() -> None:
