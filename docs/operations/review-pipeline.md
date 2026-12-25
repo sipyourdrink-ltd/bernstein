@@ -72,12 +72,12 @@ stages:
       strategy: majority
     agents:
       - role: lint
-        model: google/gemini-flash-1.5
+        model: google/gemini-3.5-flash-lite
         adapter: gemini
         prompt_template: lint.md
         effort: low
       - role: security
-        model: anthropic/claude-haiku-4-5-20251001
+        model: anthropic/claude-haiku-4.5
         adapter: claude
         prompt_template: security.md
         effort: low
@@ -88,7 +88,7 @@ stages:
       strategy: any
     agents:
       - role: senior_reviewer
-        model: anthropic/claude-opus-4-5-20250514
+        model: anthropic/claude-opus-4.5
         adapter: claude
         prompt_template: senior_synthesis.md
         effort: high

@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from bernstein.core.defaults import REVIEWER_MODEL_GEMINI
 from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.quality.gate_env import current_gate_env
 
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_MODEL = "google/gemini-flash-1.5"
+_DEFAULT_MODEL = REVIEWER_MODEL_GEMINI
 _DEFAULT_PROVIDER = "openrouter"
 _MAX_DIFF_CHARS = 12_000
 _MAX_TOKENS = 2_048

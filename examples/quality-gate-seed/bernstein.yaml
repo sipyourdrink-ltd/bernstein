@@ -8,7 +8,7 @@ quality_gates:
   test_expansion: true
   intent_verification:
     enabled: true
-    model: google/gemini-flash-1.5
+    model: google/gemini-3.5-flash-lite
     provider: openrouter
     max_diff_chars: 4000
     max_tokens: 128

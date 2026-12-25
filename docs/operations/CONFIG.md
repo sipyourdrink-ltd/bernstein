@@ -277,7 +277,7 @@ goal: Configure intent verification
 quality_gates:
   intent_verification:
     enabled: false
-    model: "google/gemini-flash-1.5"
+    model: "google/gemini-3.5-flash-lite"
     provider: "openrouter"
     max_diff_chars: 8000
     max_tokens: 256
