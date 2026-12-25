@@ -26,7 +26,9 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -41,7 +43,7 @@ from bernstein.core.approval.models import (
     ResolvedApproval,
     internal_principal,
 )
-from bernstein.core.approval.queue import ApprovalQueue
+from bernstein.core.approval.queue import ApprovalQueue, QueueLockTimeout, settle_within_limit
 from bernstein.core.config.platform_compat import IS_WINDOWS, kill_process_group, reap_process_group
 from bernstein.core.protocols.acp.handlers import (
     ACPHandlerRegistry,
@@ -313,19 +315,21 @@ class _NotifyingApprovalQueue(ApprovalQueue):
         source: str = "cli",
         channel: str | None = None,
     ) -> ResolvedApproval:
+        resolution = super().resolve(
+            approval_id,
+            decision,
+            principal=principal,
+            reason=reason,
+            nonce=nonce,
+            source=source,
+            channel=channel,
+        )
         with self._lock:
-            resolution = super().resolve(
-                approval_id,
-                decision,
-                principal=principal,
-                reason=reason,
-                nonce=nonce,
-                source=source,
-                channel=channel,
-            )
-            # Keep the authoritative snapshot protected if publication fails.
-            self._in_process_ids.discard(approval_id)
-            return resolution
+            # Keep the authoritative snapshot protected if publication fails,
+            # or if the id was pushed again meanwhile.
+            if approval_id not in self._pending:
+                self._in_process_ids.discard(approval_id)
+        return resolution
 
     def _read_published(self, pending: PendingApproval) -> ResolvedApproval | None:
         """Ignore disk decisions for in-process ids; only the ACP client answers those."""
@@ -365,23 +369,48 @@ class ACPApprovalGateBridge:
         self._handled_ids: set[str] = set()
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        #: The turn's own wait for a decision, which also reads the queue.
+        self.gate_task: asyncio.Task[ResolvedApproval | None] | None = None
 
     def start(self) -> None:
         """Start background watcher forwarding queued approvals to the ACP client."""
         self._task = asyncio.create_task(self._watch_loop())
 
-    def reject_all_pending(self, reason: str) -> None:
-        """Reject any open pending approvals for this session on cancel/shutdown.
+    async def reject_all_pending(self, reason: str) -> None:
+        """Reject any open pending approvals for this session as its turn ends.
 
-        A rejection that cannot be recorded is logged, not raised: the caller
-        still has to try the other requests and stop the worker. The request
-        stays pending, and its timeout denies it.
+        Stop the worker first: recording a rejection can wait for a lock that
+        another process holds. This waits at most ``SETTLE_LIMIT_SECONDS``,
+        and the recording goes on in its thread after that.
+        """
+        # The turn is over: nothing more is forwarded, and no decision that is
+        # still being recorded can let the call through.
+        self._stop_event.set()
+        self._wake_event.set()
+        if self.gate_task is not None:
+            self.gate_task.cancel()
+        # A late recording can run during the session's next turn, whose
+        # requests it must leave alone.
+        record = partial(self._record_rejections, reason, asked_until=time.time())
+        try:
+            await settle_within_limit(record, name=f"acp-reject-{self._session.session_id}")
+        except TimeoutError:
+            logger.warning("ACP cancel: the rejection of pending approvals is still waiting to be recorded")
+
+    def _record_rejections(self, reason: str, *, asked_until: float) -> None:
+        """Reject what this session asked up to *asked_until*, waiting for any lock on the way.
+
+        A rejection that cannot be recorded is logged, not raised, so that the
+        other requests are still tried. The request stays pending, and its
+        timeout denies it.
         """
         try:
             self.queue.refresh_from_disk()
         except OSError as exc:
             logger.warning("ACP cancel: could not re-read pending approvals (%s)", type(exc).__name__)
         for pending in self.queue.list_pending(session_id=self._session.session_id):
+            if pending.created_at > asked_until:
+                continue
             try:
                 self.queue.resolve(
                     pending.id,
@@ -396,6 +425,50 @@ class ACPApprovalGateBridge:
                 # The last two are an audit key that is missing or unusable.
                 logger.warning("ACP cancel: approval %s was not rejected (%s)", pending.id, type(exc).__name__)
 
+    async def _record_decision(
+        self,
+        pending: PendingApproval,
+        decision: ApprovalDecision,
+        *,
+        principal: ApprovalPrincipal,
+        reason: str,
+        source: str,
+        channel: str,
+    ) -> None:
+        """Record the answer to *pending* without waiting for a lock on the event loop.
+
+        The gate allows the call only once the decision is recorded, and denies
+        it when its own time runs out first. The client is asked only once, so
+        a busy queue lock is tried again for as long as the gate waits.
+        """
+        resolve = partial(
+            self.queue.resolve,
+            pending.id,
+            decision,
+            principal=principal,
+            reason=reason,
+            nonce=pending.nonce,
+            source=source,
+            channel=channel,
+        )
+
+        def record() -> ResolvedApproval:
+            while True:
+                try:
+                    return resolve()
+                except QueueLockTimeout:
+                    if pending.is_expired() or self._turn_is_ending():
+                        raise
+
+        try:
+            await settle_within_limit(record, name=f"acp-resolve-{pending.id}")
+        except (KeyError, ApprovalNonceExpired) as exc:  # no longer pending, already decided or expired
+            logger.warning("ACP permission: the decision on %s was not recorded: %s", pending.id, exc)
+        except QueueLockTimeout:
+            logger.warning("ACP permission: the decision on %s was not recorded: the queue is locked", pending.id)
+        except TimeoutError:
+            logger.warning("ACP permission: the decision on %s is not recorded yet", pending.id)
+
     async def stop(self) -> None:
         """Stop background watcher cleanly, interrupting any in-flight permission RPC."""
         self._stop_event.set()
@@ -406,10 +479,17 @@ class ACPApprovalGateBridge:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
 
+    def _turn_is_ending(self) -> bool:
+        """Return whether :meth:`reject_all_pending` settles whatever is still open."""
+        cancel_event = self._session.active_cancel_event
+        return self._stop_event.is_set() or (cancel_event is not None and cancel_event.is_set())
+
     async def _watch_loop(self) -> None:
-        while not self._stop_event.is_set():
+        while not self._turn_is_ending():
             self.queue.refresh_from_disk()
             for pending in self.queue.list_pending(session_id=self._session.session_id):
+                if self._turn_is_ending():
+                    return
                 if pending.id in self._handled_ids:
                     continue
                 self._handled_ids.add(pending.id)
@@ -444,17 +524,17 @@ class ACPApprovalGateBridge:
             locations=locations,
             options=options,
         )
+        if self._turn_is_ending():
+            return
         if selected_kind == "transport_unsupported":
-            with contextlib.suppress(KeyError, ApprovalNonceExpired):
-                self.queue.resolve(
-                    pending.id,
-                    ApprovalDecision.REJECT,
-                    principal=_TRANSPORT_DENY_PRINCIPAL,
-                    reason=_UNSUPPORTED_TRANSPORT_PERMISSION_REASON,
-                    nonce=pending.nonce,
-                    source="acp-transport",
-                    channel="acp-http" if is_http_peer(self._session.peer) else "acp",
-                )
+            await self._record_decision(
+                pending,
+                ApprovalDecision.REJECT,
+                principal=_TRANSPORT_DENY_PRINCIPAL,
+                reason=_UNSUPPORTED_TRANSPORT_PERMISSION_REASON,
+                source="acp-transport",
+                channel="acp-http" if is_http_peer(self._session.peer) else "acp",
+            )
             return
 
         if selected_kind == "allow_always":
@@ -474,16 +554,14 @@ class ACPApprovalGateBridge:
         channel = (
             "acp-stdio" if self._session.peer == "stdio" else "acp-http" if is_http_peer(self._session.peer) else "acp"
         )
-        with contextlib.suppress(KeyError, ApprovalNonceExpired):
-            self.queue.resolve(
-                pending.id,
-                mapped,
-                principal=principal,
-                reason=f"ACP permission outcome: {selected_kind}",
-                nonce=pending.nonce,
-                source="acp",
-                channel=channel,
-            )
+        await self._record_decision(
+            pending,
+            mapped,
+            principal=principal,
+            reason=f"ACP permission outcome: {selected_kind}",
+            source="acp",
+            channel=channel,
+        )
 
 
 def resolve_embedded_adapter_name(explicit: str | None = None) -> str:
@@ -533,6 +611,12 @@ class EmbeddedOrchestratorRunner:
         init=False,
         repr=False,
     )
+    #: Keeps a reference to each running task, as the event loop does not.
+    _rejecting: set[asyncio.Task[None]] = field(
+        default_factory=set["asyncio.Task[None]"],
+        init=False,
+        repr=False,
+    )
 
     def _pop_active_worker(self, session_id: str) -> _ActiveWorker | None:
         with self._workers_lock:
@@ -558,13 +642,19 @@ class EmbeddedOrchestratorRunner:
         return PromptResult(session_id=task.id, accepted=True)
 
     async def cancel_session(self, session_id: str, reason: str) -> bool:
-        """Drain pending approvals and reap the entire active worker process group."""
+        """Reap the entire active worker process group, then start rejecting pending approvals.
+
+        The stdio transport reads no other frame until this returns, so it does
+        not wait for the rejections. The cancelled turn does.
+        """
         bridge = self._active_bridges.get(session_id)
-        if bridge is not None:
-            bridge.reject_all_pending(reason)
         worker = self._pop_active_worker(session_id)
         if worker is not None:
             await asyncio.to_thread(_reap_worker, worker)
+        if bridge is not None:
+            rejecting = asyncio.create_task(bridge.reject_all_pending(reason))
+            self._rejecting.add(rejecting)
+            rejecting.add_done_callback(self._rejecting.discard)
         return True
 
     async def run_prompt(
@@ -643,10 +733,10 @@ class EmbeddedOrchestratorRunner:
 
         async def _settle_cancelled(task_id: str, reason: str) -> PromptRunOutcome:
             nonlocal settled
-            bridge.reject_all_pending(reason)
             worker = self._pop_active_worker(session.session_id)
             if worker is not None:
                 await asyncio.to_thread(_reap_worker, worker)
+            await bridge.reject_all_pending(reason)
             with contextlib.suppress(KeyError, ValueError):
                 await store.cancel(task_id, reason)
             await store.flush_buffer()
@@ -713,6 +803,7 @@ class EmbeddedOrchestratorRunner:
                     config=effective_cfg,
                 )
             )
+            bridge.gate_task = gate_task
             cancel_wait = asyncio.create_task(cancel_event.wait())
             try:
                 done, _ = await asyncio.wait(
@@ -720,16 +811,14 @@ class EmbeddedOrchestratorRunner:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if cancel_wait in done or cancel_event.is_set():
-                    reason_str = _cancel_reason()
-                    bridge.reject_all_pending(reason_str)
                     if not gate_task.done():
                         gate_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, ApprovalTimeoutError):
                         await gate_task
-                    return await _settle_cancelled(task.id, reason_str)
+                    return await _settle_cancelled(task.id, _cancel_reason())
                 resolution = await gate_task
             except ApprovalTimeoutError as exc:
-                bridge.reject_all_pending("approval timeout")
+                await bridge.reject_all_pending("approval timeout")
                 await bridge.stop()
                 await store.fail(task.id, str(exc))
                 await store.flush_buffer()
@@ -821,10 +910,10 @@ class EmbeddedOrchestratorRunner:
             return PromptRunOutcome(stop_reason="end_turn", usage=projector.usage_summary())
         except asyncio.CancelledError:
             if created_task_id is not None and not settled:
-                bridge.reject_all_pending("transport closed")
                 worker = self._pop_active_worker(session.session_id)
                 if worker is not None:
                     _reap_worker(worker)
+                await bridge.reject_all_pending("transport closed")
                 with contextlib.suppress(KeyError, ValueError):
                     await store.cancel(created_task_id, "transport closed")
                 await store.flush_buffer()
@@ -834,10 +923,10 @@ class EmbeddedOrchestratorRunner:
             raise
         except Exception as exc:
             if created_task_id is not None and not settled:
-                bridge.reject_all_pending(str(exc))
                 worker = self._pop_active_worker(session.session_id)
                 if worker is not None:
                     await asyncio.to_thread(_reap_worker, worker)
+                await bridge.reject_all_pending(str(exc))
                 with contextlib.suppress(KeyError, ValueError):
                     await store.fail(created_task_id, str(exc))
                 await store.flush_buffer()

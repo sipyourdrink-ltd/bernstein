@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -367,12 +369,85 @@ async def test_timeout_denies_while_the_rejection_cannot_finish(
             await asyncio.wait_for(waiting.wait_for(pending.id, timeout_seconds=0), timeout=10)
         # The denial came first. On the event loop it would come after the wait.
         assert not lock_wait_over.is_set()
+        # Readers do not wait for the thread, and see no decision yet.
+        assert waiting.get_resolution(pending.id) is None
+        assert [item.id for item in waiting.list_pending()] == [pending.id]
     finally:
         release.set()
-    # The queue is free again once the thread is done.
-    resolution = await asyncio.to_thread(waiting.get_resolution, pending.id)
-    assert resolution is not None
+    # The next resolver does wait, and gets the decision that came first.
+    resolution = await asyncio.to_thread(waiting.resolve, pending.id, ApprovalDecision.ALLOW, principal=_ALICE)
     assert resolution.decision is ApprovalDecision.REJECT
+    assert waiting.get_resolution(pending.id) == resolution
+    assert [decision for _, decision in _audited(waiting)] == ["reject"]
+
+
+@pytest.mark.asyncio
+async def test_a_recording_that_fails_after_the_limit_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    release = threading.Event()
+
+    def fail_late() -> None:
+        release.wait(timeout=30)
+        raise PermissionError("audit log")
+
+    monkeypatch.setattr(queue_module, "SETTLE_LIMIT_SECONDS", 0.1)
+    with caplog.at_level(logging.WARNING, logger=queue_module.__name__):
+        with pytest.raises(TimeoutError):
+            await queue_module.settle_within_limit(fail_late, name="late-recording")
+        assert caplog.text == ""
+        threads = [thread for thread in threading.enumerate() if thread.name == "late-recording"]
+        release.set()
+        for thread in threads:
+            await asyncio.to_thread(thread.join, 30)
+
+    assert len(threads) == 1
+    assert "late-recording failed after the wait for it had ended (PermissionError)" in caplog.text
+
+
+def test_a_request_pushed_during_a_recording_does_not_inherit_the_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = _open(tmp_path)
+    earlier = _push(queue)
+    later = replace(earlier, nonce=b"n" * 16)
+    record = queue_module._record_human_approval_decision
+
+    def push_then_record(*args: Any, **kwargs: Any) -> None:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(queue.push, later).result(timeout=20)
+        record(*args, **kwargs)
+
+    monkeypatch.setattr(queue_module, "_record_human_approval_decision", push_then_record)
+    queue.resolve(earlier.id, ApprovalDecision.ALLOW, principal=_ALICE, nonce=earlier.nonce)
+
+    assert queue.get_resolution(later.id) is None
+    assert queue.get(later.id) == later
+
+
+def test_a_request_pushed_after_the_first_check_is_not_decided_without_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the lock file, another process could record a second decision on it."""
+    queue = _open(tmp_path)
+    request = PendingApproval(session_id="S-1", tool_name="Bash", tool_args={"command": "make deploy"})
+    decision_lock = queue._decision_lock
+
+    @contextmanager
+    def push_after_the_check(approval_id: str) -> Iterator[bool]:
+        with decision_lock(approval_id) as exclusive:
+            queue.push(request)
+            yield exclusive
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "_decision_lock", push_after_the_check)
+        with pytest.raises(KeyError):
+            queue.resolve(request.id, ApprovalDecision.ALLOW, principal=_ALICE)
+
+    assert _audited(queue) == []
+    assert queue.get(request.id) == request
+    assert queue.resolve(request.id, ApprovalDecision.REJECT, principal=_BOB).principal == _BOB
+    assert _audited(queue) == [(_BOB.identifier, "reject")]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="an open file cannot be deleted")
