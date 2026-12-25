@@ -14,6 +14,7 @@ from bernstein.core.models import AgentSession, CompletionSignal, ModelConfig, T
 from bernstein.core.orchestrator import TickResult
 
 from bernstein.cli.commands import diff_cmd
+from bernstein.cli.display import compare_screen
 from bernstein.core.agents import agent_lifecycle, container, spawner_core
 from bernstein.core.agents.spawn_analyzer import SpawnAnalyzer
 from bernstein.core.agents.spawner_core import AgentSpawner
@@ -21,7 +22,9 @@ from bernstein.core.git import agent_worktree, salvage
 from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.git_basic import run_git, run_git_z
 from bernstein.core.orchestration import drain
+from bernstein.core.quality import gate_runner
 from bernstein.core.sandbox import DockerSandbox
+from bernstein.core.security import approval, policy_engine, rule_enforcer
 from bernstein.core.tasks import task_lifecycle, unchanged_work
 from tests.unit.test_spawner_explicit_container_runtime import FakeAdapter
 from tests.unit.test_task_lifecycle import _claim_orch
@@ -320,6 +323,57 @@ def test_the_diff_command_reads_the_project_repository(tmp_path: Path) -> None:
     assert not at.marker.exists()
     assert "+work" in diff
     assert "new.txt" in stat
+
+
+def _changed_files_for_approval(at: Layout) -> str:
+    files = approval.ApprovalGate._get_diff_file_list(at.worktree, "main")
+    stats: dict[str, int] = {}
+    approval.ApprovalGate._fill_shortstat(stats, at.worktree, "main")
+    assert stats == {"files": 1, "insertions": 1}
+    # Now the planted repository says that nothing changed.
+    _git(at.worktree, f"--git-dir={at.worktree / 'evil'}", "update-ref", "refs/heads/main", "refs/heads/other")
+    assert not approval._has_no_diff(at.worktree, "main")
+    return " ".join(files)
+
+
+def _changed_files_for_gates(at: Layout) -> str:
+    runner = object.__new__(gate_runner.GateRunner)
+    runner._base_ref = "main"
+    return " ".join(runner._git_diff_changed_files(at.worktree) or [])
+
+
+RANGE_DIFFS: dict[str, Callable[[Layout], str]] = {
+    "approval": _changed_files_for_approval,
+    "compare": lambda at: compare_screen._run_git(["diff", "main...HEAD", "--"], at.worktree),
+    "gates": _changed_files_for_gates,
+    "policy": lambda at: policy_engine.build_policy_diff(at.worktree).diff_text,
+    "rules": lambda at: rule_enforcer._get_git_diff(at.worktree),
+}
+
+
+@pytest.mark.parametrize("reader", list(RANGE_DIFFS))
+def test_a_diff_between_commits_comes_from_the_project_repository(tmp_path: Path, reader: str) -> None:
+    at = Layout(tmp_path)
+    (at.worktree / "new.txt").write_text("work\n")
+    _git(at.worktree, "add", "new.txt")
+    _git(at.worktree, "commit", "-qm", "work")
+    at.give_to_container()
+    at.replace_pointer()
+    # The planted repository has a ``main`` and a ``HEAD`` of its own, and a program for the diff between them.
+    planted = (f"--git-dir={at.worktree / 'evil'}", f"--work-tree={at.worktree}", "-c", f"core.hooksPath={os.devnull}")
+    _git(at.worktree, *planted, "symbolic-ref", "HEAD", "refs/heads/main")
+    _git(at.worktree, *planted, "commit", "-qm", "base", "--allow-empty")
+    _git(at.worktree, *planted, "symbolic-ref", "HEAD", "refs/heads/other")
+    _git(at.worktree, *planted, "add", "-f", "a.txt")
+    _git(at.worktree, *planted, "commit", "-qm", "planted")
+    _git(at.worktree, *planted, "config", "diff.external", str(at.worktree / "tool.sh"))
+    at.marker.unlink(missing_ok=True)
+
+    found = RANGE_DIFFS[reader](at)
+
+    assert not at.marker.exists()
+    assert "new.txt" in found
+    assert "a.txt" not in found
 
 
 def test_a_submodule_path_stays_as_recorded_when_the_host_commits(tmp_path: Path) -> None:

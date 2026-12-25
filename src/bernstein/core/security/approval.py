@@ -36,6 +36,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core.defaults import APPROVAL
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.identity.grants import GrantLedger, install_grant_signer
 from bernstein.core.security.approval_decision import DecisionCheck, inspect_decisions, new_request_nonce
 from bernstein.core.security.audit import load_or_create_audit_key
@@ -186,14 +187,16 @@ def _has_no_diff(worktree_path: Path, base_branch: str) -> bool:
     import subprocess
 
     try:
+        git_args, git_env = agent_git(["diff", "--quiet", f"{base_branch}...HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "diff", "--quiet", f"{base_branch}...HEAD"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             timeout=10,
+            **git_env,
         )
         return result.returncode == 0
-    except (subprocess.TimeoutExpired, OSError):
+    except (subprocess.TimeoutExpired, OSError, ValueError):
         return False
 
 
@@ -831,14 +834,16 @@ class ApprovalGate:
         """Extract the list of changed filenames from git diff --stat."""
         import subprocess
 
+        git_args, git_env = agent_git(["diff", "--stat", f"{base_branch}...HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "diff", "--stat", f"{base_branch}...HEAD"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         files: list[str] = []
         if result.returncode == 0 and result.stdout.strip():
@@ -856,14 +861,16 @@ class ApprovalGate:
         import re
         import subprocess
 
+        git_args, git_env = agent_git(["diff", "--shortstat", f"{base_branch}...HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "diff", "--shortstat", f"{base_branch}...HEAD"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         if result.returncode != 0 or not result.stdout.strip():
             return
