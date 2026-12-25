@@ -50,8 +50,8 @@ class AwaySummary:
 # ---------------------------------------------------------------------------
 
 
-def _read_jsonl(filepath: Path, since_ts: float) -> list[dict[str, Any]]:
-    """Return JSONL records whose 'timestamp' field is >= since_ts.
+def _read_jsonl(filepath: Path, since_ts: float | None = None) -> list[dict[str, Any]]:
+    """Return JSONL object records with an optional timestamp cutoff.
 
     Returns an empty list when the file does not exist or is empty.
     """
@@ -67,7 +67,10 @@ def _read_jsonl(filepath: Path, since_ts: float) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             logger.warning("Skipping malformed JSONL line in %s", filepath)
             continue
-        if record.get("timestamp", 0.0) >= since_ts:
+        if not isinstance(record, dict):
+            continue
+        timestamp = record.get("timestamp", 0.0)
+        if since_ts is None or (isinstance(timestamp, (int, float)) and timestamp >= since_ts):
             records.append(record)
     return records
 
@@ -104,12 +107,36 @@ def _estimate_cost_from_api_usage(usage_records: list[dict[str, Any]]) -> float:
 
 
 def _fetch_task_completion_events(workdir: Path, since_ts: float) -> list[dict[str, Any]]:
-    """Read task completion events from the main JSONL store."""
+    """Read final task outcomes from the append-only task store."""
     tasks_jsonl = workdir / ".sdd" / "runtime" / "tasks.jsonl"
-    if not tasks_jsonl.exists():
-        return []
-    records = [rec for rec in _read_jsonl(tasks_jsonl, since_ts) if rec.get("status") in {"done", "failed"}]
-    return records
+    latest: dict[object, dict[str, Any]] = {}
+    for record in _read_jsonl(tasks_jsonl):
+        task_id = record.get("id")
+        # Legacy rows without an ID represent separate events.
+        key = task_id if isinstance(task_id, str) and task_id else object()
+        latest[key] = record
+
+    return [
+        record
+        for record in latest.values()
+        if record.get("status") in ("done", "failed")
+        and (completed_at := _completion_time(record)) is not None
+        and completed_at >= since_ts
+    ]
+
+
+def _completion_time(record: dict[str, Any]) -> float | None:
+    """When a terminal task row finished, or ``None`` when the row does not say.
+
+    The TaskStore writes ``completed_at``; a row read only for ``timestamp`` counted as never having
+    finished, so a recent task was left out of the recap (#7944). An older row that carries only
+    ``timestamp`` still counts by it.
+    """
+    for key in ("completed_at", "timestamp"):
+        value = record.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
 
 
 def _build_summary_text(
