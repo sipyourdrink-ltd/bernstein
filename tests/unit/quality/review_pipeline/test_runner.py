@@ -91,7 +91,7 @@ class TestSingleStageParallel:
         verdict = run_pipeline_sync(pipeline, _diff_src(), llm_caller=caller)
         assert verdict.verdict == "approve"
 
-    def test_llm_failure_defaults_approve(self) -> None:
+    def test_llm_failure_is_inconclusive(self) -> None:
         async def caller(*, prompt: str, model: str, **_: object) -> str:
             raise RuntimeError("boom")
 
@@ -103,7 +103,7 @@ class TestSingleStageParallel:
         )
         pipeline = ReviewPipeline(stages=[stage])
         verdict = run_pipeline_sync(pipeline, _diff_src(), llm_caller=caller)
-        assert verdict.verdict == "approve"
+        assert verdict.verdict == "inconclusive"
         assert verdict.stages[0].agents[0].confidence == 0.0
 
 
@@ -244,3 +244,133 @@ class TestHMACAuditBreakdown:
         names = sorted(r["details"]["stage"] for r in stage_rows)
         assert names == ["cheap", "senior"]
         assert all("agents" in r["details"] and isinstance(r["details"]["agents"], list) for r in stage_rows)
+
+
+def _raising(exc: Exception) -> Any:
+    async def caller(*, prompt: str, model: str, **_: object) -> str:
+        raise exc
+
+    return caller
+
+
+def _one_agent_pipeline(strategy: str = "any", *, block_on_fail: bool = True) -> ReviewPipeline:
+    stage = StageSpec(
+        name="s",
+        agents=[AgentSpec(role="r", model="m")],
+        aggregator=AggregatorConfig(strategy=strategy),  # type: ignore[arg-type]
+    )
+    return ReviewPipeline(stages=[stage], block_on_fail=block_on_fail)
+
+
+class TestReviewThatDidNotHappen:
+    """A failed call or an unreadable reply is never counted as an approval."""
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            RuntimeError("provider down"),
+            TimeoutError("too slow"),
+            OSError("connection reset"),
+            ValueError("OPENROUTER_API_KEY is not set"),
+        ],
+        ids=["runtime", "timeout", "os", "missing-key"],
+    )
+    @pytest.mark.parametrize("strategy", ["any", "all", "majority", "weighted"])
+    def test_failed_call_is_inconclusive(self, exc: Exception, strategy: str) -> None:
+        verdict = run_pipeline_sync(_one_agent_pipeline(strategy), _diff_src(), llm_caller=_raising(exc))
+
+        agent = verdict.stages[0].agents[0]
+        assert agent.verdict == "inconclusive"
+        assert agent.inconclusive_reason == "runner-died-before-output"
+        assert verdict.stages[0].approve_count == 0
+        assert verdict.verdict == "inconclusive"
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "",
+            "not json",
+            '[{"verdict": "approve"}]',
+            '"approve"',
+            '{"feedback": "no verdict"}',
+            '{"verdict": "maybe"}',
+            '{"verdict": null}',
+        ],
+        ids=["empty", "prose", "list", "string", "missing", "unknown", "null"],
+    )
+    def test_unreadable_reply_is_inconclusive(self, raw: str) -> None:
+        verdict = run_pipeline_sync(_one_agent_pipeline(), _diff_src(), llm_caller=_make_stub({"m": raw}))
+
+        agent = verdict.stages[0].agents[0]
+        assert agent.verdict == "inconclusive"
+        assert agent.inconclusive_reason == "evidence-unreadable"
+        assert verdict.verdict == "inconclusive"
+
+    def test_inconclusive_holds_the_merge_only_when_the_pipeline_blocks(self) -> None:
+        down = _raising(RuntimeError("down"))
+        assert should_block_merge(run_pipeline_sync(_one_agent_pipeline(), _diff_src(), llm_caller=down)) is True
+        advisory = run_pipeline_sync(_one_agent_pipeline(block_on_fail=False), _diff_src(), llm_caller=down)
+        assert should_block_merge(advisory) is False
+
+    def test_adapted_verdict_stays_inconclusive(self) -> None:
+        verdict = run_pipeline_sync(_one_agent_pipeline(), _diff_src(), llm_caller=_raising(RuntimeError("down")))
+        adapted = to_cross_model_verdict(verdict)
+        assert adapted.verdict == "inconclusive"
+        assert adapted.inconclusive_reason == "runner-died-before-output"
+        assert adapted.issues == []
+
+    def test_next_stage_is_told_that_the_review_did_not_happen(self) -> None:
+        prompts: dict[str, str] = {}
+
+        async def caller(*, prompt: str, model: str, **_: object) -> str:
+            prompts[model] = prompt
+            if model == "m1":
+                raise RuntimeError("down")
+            return _approve_response()
+
+        pipeline = ReviewPipeline(
+            stages=[
+                StageSpec(name="first", agents=[AgentSpec(role="lint", model="m1")]),
+                StageSpec(name="second", agents=[AgentSpec(role="senior", model="m2")]),
+            ]
+        )
+        run_pipeline_sync(pipeline, _diff_src(), llm_caller=caller)
+
+        assert "### first - inconclusive" in prompts["m2"]
+        assert "### first - approved" not in prompts["m2"]
+
+    def test_audit_names_the_reviewer_that_failed_in_an_approving_stage(self, tmp_path: Path) -> None:
+        from bernstein.core.security.audit import AuditLog
+
+        key_path = tmp_path / "audit.key"
+        key_path.write_text("00" * 32)
+        key_path.chmod(0o600)
+        log = AuditLog(audit_dir=tmp_path / "audit", key_path=key_path)
+
+        async def caller(*, prompt: str, model: str, **_: object) -> str:
+            if model == "m3":
+                raise RuntimeError("secret-looking provider text")
+            return _approve_response()
+
+        stage = StageSpec(
+            name="cheap",
+            parallelism=5,
+            agents=[AgentSpec(role=f"role{i}", model=f"m{i}") for i in range(1, 6)],
+            aggregator=AggregatorConfig(strategy="majority"),
+        )
+        verdict = run_pipeline_sync(ReviewPipeline(stages=[stage]), _diff_src(), llm_caller=caller, audit_log=log)
+
+        assert verdict.verdict == "approve"
+        assert (verdict.stages[0].approve_count, verdict.stages[0].total_count) == (4, 5)
+
+        text = "".join(f.read_text() for f in sorted((tmp_path / "audit").glob("*.jsonl")))
+        events = [json.loads(line) for line in text.splitlines() if line.strip()]
+        row = next(e for e in events if e["event_type"] == "review_pipeline.stage")
+        failed = [a for a in row["details"]["agents"] if a["verdict"] == "inconclusive"]
+        assert [(a["role"], a["model"], a["inconclusive_reason"]) for a in failed] == [
+            ("role3", "m3", "runner-died-before-output")
+        ]
+        assert "secret-looking provider text" not in text
+        complete = next(e for e in events if e["event_type"] == "review_pipeline.complete")
+        assert complete["details"]["verdict"] == "approve"
+        assert complete["details"]["missing_reviews"] == ["cheap/role3 (m3): runner-died-before-output"]

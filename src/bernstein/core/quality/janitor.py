@@ -24,6 +24,7 @@ import httpx
 
 from bernstein import _BUNDLED_TEMPLATES_DIR  # type: ignore[reportPrivateUsage]
 from bernstein.core.completion_budget import CompletionBudget
+from bernstein.core.defaults import JUDGE_MODEL_CLAUDE
 from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.git_basic import FULL_TEXT, binary_files_last, commit_exists, decode_diff
 from bernstein.core.guardrails import GuardrailsConfig, record_guardrail_event, run_guardrails
@@ -62,7 +63,7 @@ MAX_JUDGE_RETRIES = 2
 # hardcoded to these, billing Claude via OpenRouter regardless of the
 # run's configured model -- see judge_task()/run_janitor() for the
 # resolution order.
-JUDGE_MODEL = "anthropic/claude-sonnet-4-20250514"
+JUDGE_MODEL = JUDGE_MODEL_CLAUDE
 JUDGE_PROVIDER = "openrouter"
 JUDGE_MAX_DIFF_CHARS = 10_000  # Truncate diff to control cost
 JUDGE_MAX_TOKENS = 1024  # Response token limit (~$0.015 output at Sonnet rates)

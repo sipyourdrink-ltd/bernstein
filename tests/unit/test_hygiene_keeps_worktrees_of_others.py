@@ -44,6 +44,23 @@ if TYPE_CHECKING:
 # --- What cannot be read --------------------------------------------------------------------
 
 
+@pytest.fixture(scope="module")
+def one_file_for_two_tests(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("shared") / "worktrees"
+    path.write_text("only copy\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("test", ["first", "second"])
+def test_a_later_test_on_the_same_path_is_warned_too(
+    one_file_for_two_tests: Path, test: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING"):
+        salvage.worktree_directories(one_file_for_two_tests)
+
+    assert str(one_file_for_two_tests) in caplog.text
+
+
 @contextlib.contextmanager
 def _moved_away(base: Path, stand_in: Callable[[Path], object]) -> Iterator[None]:
     away = base.rename(base.parent.parent.parent / "away")
@@ -138,7 +155,7 @@ def test_git_does_not_forget_a_worktree_elsewhere_that_may_be_out_of_reach(repo:
 
     assert _git(theirs, "rev-parse", "HEAD") == commit
     assert _git(kept, "status", "--porcelain") == ""
-    assert "s-1" not in _git(repo, "worktree", "list")
+    assert "[agent/s-1]" not in _git(repo, "worktree", "list")
 
 
 @pytest.mark.parametrize("deleted", ["s-1", "."])
@@ -148,7 +165,7 @@ def test_git_forgets_a_worktree_that_somebody_deleted(repo: Path, deleted: str) 
 
     run_hygiene(repo)
 
-    assert "s-1" not in _git(repo, "worktree", "list")
+    assert "[agent/s-1]" not in _git(repo, "worktree", "list")
 
 
 def test_nothing_prunes_without_that_check() -> None:

@@ -21,7 +21,7 @@ import uuid
 from typing import TYPE_CHECKING
 
 from bernstein.core.cost import _MODEL_COST_USD_PER_1K  # pyright: ignore[reportPrivateUsage]
-from bernstein.core.cost.model_prices import is_free_route
+from bernstein.core.cost.model_prices import blended_rate_per_1k, is_free_route
 from bernstein.core.defaults import COST, PLAN
 from bernstein.core.models import (
     Complexity,
@@ -214,12 +214,8 @@ def _estimate_task_cost(task: Task) -> TaskCostEstimate:
     if (cli and cli.lower() in _FREE_ADAPTERS) or is_free_route(model):
         rate: float = 0.0
     else:
-        rate = COST.fallback_cost_per_1k_tokens
-        model_lower = model.lower()
-        for key, cost in _MODEL_COST_USD_PER_1K.items():
-            if key in model_lower:
-                rate = cost
-                break
+        known_rate = blended_rate_per_1k(model, _MODEL_COST_USD_PER_1K)
+        rate = known_rate if known_rate is not None else COST.fallback_cost_per_1k_tokens
 
     estimated_cost = (estimated_tokens / 1000.0) * rate
 

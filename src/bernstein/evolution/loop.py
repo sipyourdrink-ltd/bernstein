@@ -86,6 +86,7 @@ from bernstein.evolution.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
     from bernstein.core.github import GitHubClient
@@ -116,6 +117,8 @@ class EvolutionLoop:
         community_mode: If True, scan for community ``evolve-candidate`` /
             ``feature-request`` issues and prioritise them in the evolve queue.
             Implies ``github_sync=True``.
+        env_passthrough: Extra environment variables sandbox tests receive, by
+            name (``quality_gates.env_passthrough``).
     """
 
     def __init__(
@@ -128,6 +131,7 @@ class EvolutionLoop:
         github_sync: bool = False,
         community_mode: bool = False,
         governor: AdaptiveGovernor | None = None,
+        env_passthrough: Iterable[str] = (),
     ) -> None:
         self._state_dir = state_dir
         self._repo_root = repo_root or state_dir.parent
@@ -155,7 +159,7 @@ class EvolutionLoop:
             backlog_dir=state_dir / "backlog",
         )
         self._proposal_generator = ProposalGenerator()
-        self._sandbox = SandboxValidator(self._repo_root)
+        self._sandbox = SandboxValidator(self._repo_root, env_passthrough=env_passthrough)
         self._evolution_dir = state_dir / "evolution"
         self._gate = ApprovalGate(decisions_dir=self._evolution_dir)
         self._breaker = CircuitBreaker(state_dir=self._evolution_dir)

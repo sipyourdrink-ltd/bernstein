@@ -2,7 +2,7 @@
 
 Bernstein exposes a task-server HTTP API on `http://127.0.0.1:8052` by default. The full OpenAPI 3.1 specification is available at `/openapi.json` when the server is running.
 
-This page is a hand-maintained tour of the FastAPI route modules under `src/bernstein/core/routes/`, plus 13 MCP tools. Endpoints requiring authentication are marked with `Y` in the **Auth** column. `docs/reference/openapi.json` is the complete machine-readable list; where the two disagree, the JSON wins.
+This page is a hand-maintained tour of the FastAPI route modules under `src/bernstein/core/routes/`, plus 13 MCP tools. Endpoints requiring authentication are marked with `Y` in the **Auth** column. [`docs/reference/openapi.json`](openapi.json) is the complete machine-readable list; where the two disagree, the JSON wins.
 
 ## Generating the spec
 

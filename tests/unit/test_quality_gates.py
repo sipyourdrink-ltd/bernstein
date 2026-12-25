@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from bernstein.core.gate_runner import GatePipelineStep
+from bernstein.core.gate_runner import GatePipelineStep, GateRunner
 from bernstein.core.models import Complexity, Scope, Task
 from bernstein.core.quality_gates import (
     IntentVerdict,
@@ -791,15 +793,26 @@ class TestParseIntentResponse:
         result = _parse_intent_response(raw, "m")
         assert result.verdict == "no"
 
-    def test_unparseable_defaults_to_yes(self) -> None:
+    def test_unparseable_is_inconclusive(self) -> None:
         result = _parse_intent_response("not json at all", "m")
-        assert result.verdict == "yes"
-        assert "defaulting to yes" in result.reason
+        assert result.verdict == "inconclusive"
+        assert "no verification took place" in result.reason
 
-    def test_unknown_verdict_defaults_to_yes(self) -> None:
+    def test_cut_off_reply_says_so(self) -> None:
+        result = _parse_intent_response('{"verdict": "no", "reason": "The task asked for', "m")
+        assert result.verdict == "inconclusive"
+        assert "cut off" in result.reason
+
+    def test_unknown_verdict_is_inconclusive(self) -> None:
         raw = '{"verdict": "maybe", "reason": "who knows"}'
         result = _parse_intent_response(raw, "m")
-        assert result.verdict == "yes"
+        assert result.verdict == "inconclusive"
+
+    @pytest.mark.parametrize("raw", ["", '[{"verdict": "yes"}]', '"yes"', '{"reason": "no verdict"}'])
+    def test_reply_without_a_verdict_is_inconclusive(self, raw: str) -> None:
+        result = _parse_intent_response(raw, "m")
+        assert result.verdict == "inconclusive"
+        assert result.inconclusive_reason == "evidence-unreadable"
 
 
 # ---------------------------------------------------------------------------
@@ -938,3 +951,110 @@ class TestIntentVerificationConfig:
     def test_default_model_is_cheap(self) -> None:
         cfg = IntentVerificationConfig()
         assert "flash" in cfg.model or "haiku" in cfg.model
+
+
+# ---------------------------------------------------------------------------
+# Intent verification: the check could not be made
+# ---------------------------------------------------------------------------
+
+
+class TestIntentVerificationOutage:
+    """A verifier that did not answer gives ``inconclusive``, never a pass."""
+
+    @staticmethod
+    def _config(*, required: bool = True, **intent: bool) -> QualityGatesConfig:
+        return QualityGatesConfig(
+            enabled=True,
+            lint=False,
+            type_check=False,
+            tests=False,
+            cache_enabled=True,
+            intent_verification=IntentVerificationConfig(enabled=True, **intent),
+            pipeline=[GatePipelineStep(name="intent_verification", required=required, condition="always")],
+        )
+
+    @pytest.mark.parametrize(
+        ("llm", "reason"),
+        [
+            ({"side_effect": RuntimeError("401 rejected key")}, "runner-died-before-output"),
+            ({"side_effect": ValueError("OPENROUTER_API_KEY is not set")}, "runner-died-before-output"),
+            ({"side_effect": TimeoutError()}, "runner-died-before-output"),
+            ({"return_value": "not json"}, "evidence-unreadable"),
+            ({"return_value": '[{"verdict": "yes"}]'}, "evidence-unreadable"),
+            ({"return_value": '{"verdict": "maybe"}'}, "evidence-unreadable"),
+        ],
+        ids=["rejected-key", "missing-key", "timeout", "prose", "list", "unknown-verdict"],
+    )
+    def test_blocks_a_required_gate(self, tmp_path: Path, llm: dict[str, object], reason: str) -> None:
+        with patch("bernstein.core.llm.call_llm", new=AsyncMock(**llm)):
+            result = run_quality_gates(_make_task(), tmp_path, tmp_path, self._config())
+
+        gate = next(r for r in result.gate_results if r.gate == "intent_verification")
+        assert gate.status == "inconclusive"
+        assert not gate.passed
+        assert gate.blocked
+        assert not result.passed
+        report = json.loads((tmp_path / ".sdd" / "runtime" / "gates" / "T-001.json").read_text(encoding="utf-8"))
+        assert [r["reason"] for r in report["results"]] == [reason]
+
+    def test_does_not_block_an_optional_gate(self, tmp_path: Path) -> None:
+        with patch("bernstein.core.llm.call_llm", new=AsyncMock(side_effect=RuntimeError("down"))):
+            result = run_quality_gates(_make_task(), tmp_path, tmp_path, self._config(required=False))
+
+        gate = result.gate_results[0]
+        assert (gate.status, gate.passed, gate.blocked) == ("inconclusive", False, False)
+        assert result.passed
+
+    def test_does_not_block_a_gate_that_blocks_on_no_verdict(self, tmp_path: Path) -> None:
+        with patch("bernstein.core.llm.call_llm", new=AsyncMock(side_effect=RuntimeError("down"))):
+            result = run_quality_gates(_make_task(), tmp_path, tmp_path, self._config(block_on_no=False))
+
+        assert result.gate_results[0].status == "inconclusive"
+        assert result.passed
+
+    def test_next_run_asks_the_verifier_again(self, tmp_path: Path) -> None:
+        """Neither an outage nor a pass recorded for one by an older version is replayed."""
+        (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+        config = self._config()
+        assert config.pipeline is not None
+        step = config.pipeline[0]
+        runner = GateRunner(config, tmp_path)
+        old_payload = {
+            "step": {
+                "name": step.name,
+                "required": step.required,
+                "condition": step.condition,
+                "command_override": step.command_override,
+                "base_ref": runner._base_ref,
+                "timeout_s": config.timeout_s,
+            },
+            "files": [{"path": "a.py", "sha256": hashlib.sha256(b"x = 1\n").hexdigest()}],
+        }
+        old_key = hashlib.sha256(json.dumps(old_payload, sort_keys=True).encode("utf-8")).hexdigest()
+        cache = tmp_path / ".sdd" / "caching" / "gate_cache.json"
+        cache.parent.mkdir(parents=True)
+        cache.write_text(
+            json.dumps(
+                {
+                    old_key: {
+                        "name": step.name,
+                        "status": "pass",
+                        "required": True,
+                        "blocked": False,
+                        "duration_ms": 1,
+                        "details": "Intent verdict: yes - Verifier call failed: down - defaulting to yes",
+                        "metadata": {},
+                        "scope": None,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        async def run() -> list[str]:
+            return [(await runner.run_gate(step, _make_task(), tmp_path, ["a.py"])).status for _ in range(2)]
+
+        replies = AsyncMock(side_effect=[RuntimeError("down"), '{"verdict": "yes", "reason": "ok"}'])
+        with patch("bernstein.core.llm.call_llm", new=replies):
+            assert asyncio.run(run()) == ["inconclusive", "pass"]
+        assert replies.await_count == 2

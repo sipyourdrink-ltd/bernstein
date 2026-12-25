@@ -978,10 +978,9 @@ class ACPHandlerRegistry:
 
     async def cancel_active_sessions(self, reason: str = "transport_eof") -> None:
         """Signal cancellation on all sessions with an active turn (e.g. on EOF)."""
-        for session in list(self.sessions):
-            if not session.has_active_turn:
-                continue
-            session.request_cancel(reason)
+        # Signal every turn first, so that none waits for another one's worker.
+        signalled = [session for session in list(self.sessions) if session.request_cancel(reason)]
+        for session in signalled:
             task_id = session.claim_cancel_task_id()
             if task_id is not None:
                 with contextlib.suppress(Exception):
