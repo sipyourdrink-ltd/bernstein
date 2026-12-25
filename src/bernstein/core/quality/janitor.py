@@ -2362,12 +2362,24 @@ def _check_file_contains(spec: str, workdir: Path) -> bool:
 
 
 # The review runs on the host, in a tree that holds an agent's work. Only the
-# operator's own settings apply there: no project settings, hooks, CLAUDE.md or
-# MCP servers from the tree. The reviewer can read files and nothing else. A CLI
-# that lacks one of these flags exits with an error, which fails the review.
+# operator's own settings apply there: no project settings, hooks, CLAUDE.md,
+# AGENTS.md or MCP servers from the tree. The reviewer can read files and nothing
+# else. A CLI that lacks one of these flags exits with an error, which fails the
+# review.
+#
+# The settings cover what the sources leave open: a user hook with a relative
+# command would run the tree's file, and auto memory is shared with the worker's
+# sessions.
+_LLM_REVIEW_SETTINGS: dict[str, Any] = {
+    "disableAllHooks": True,
+    "autoMemoryEnabled": False,
+    "permissions": {"blockReadsOutsideWorkingDirectories": True},
+}
 _LLM_REVIEW_FLAGS: tuple[str, ...] = (
     "--setting-sources",
     "user",
+    "--settings",
+    json.dumps(_LLM_REVIEW_SETTINGS),
     "--strict-mcp-config",
     "--tools",
     "Read,Grep,Glob",
@@ -2403,8 +2415,9 @@ def _check_llm_review(spec: str, workdir: Path) -> tuple[bool, str]:
         )
         stdout = result.stdout.strip()
         if result.returncode != 0:
-            reason = (result.stderr.strip() or stdout)[:200]
-            return False, f"claude exited {result.returncode}: {reason}"
+            # A failed login is printed on stdout, often with a warning on stderr.
+            reasons = [text[:200] for text in (stdout, result.stderr.strip()) if text]
+            return False, f"claude exited {result.returncode}: {' | '.join(reasons)}"
         if not stdout:
             return False, "llm returned empty output"
         first_line = stdout.splitlines()[0].strip()

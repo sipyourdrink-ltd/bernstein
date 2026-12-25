@@ -818,8 +818,8 @@ class TestLlmReview:
         assert call_args[1]["timeout"] == 60
         assert call_args[1]["cwd"] == tmp_path
 
-    def test_ignores_configuration_of_the_reviewed_tree(self, tmp_path: Path) -> None:
-        """The review runs on the host, so the tree under review must not configure it."""
+    def test_asks_cli_to_ignore_configuration_of_the_reviewed_tree(self, tmp_path: Path) -> None:
+        """The review runs on the host, so the CLI is told to load nothing from the tree under review."""
         mock_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="PASS: looks good\n", stderr="")
         with patch("bernstein.core.quality.janitor.subprocess.run", return_value=mock_result) as mock_run:
             passed, _ = evaluate_signal(CompletionSignal(type="llm_review", value="Check error handling"), tmp_path)
@@ -829,6 +829,10 @@ class TestLlmReview:
         assert cmd[cmd.index("--setting-sources") + 1] == "user"
         assert "--strict-mcp-config" in cmd
         assert "--mcp-config" not in cmd
+        settings = jsonlib.loads(cmd[cmd.index("--settings") + 1])
+        assert settings["disableAllHooks"] is True
+        assert settings["autoMemoryEnabled"] is False
+        assert settings["permissions"] == {"blockReadsOutsideWorkingDirectories": True}
 
     def test_review_tools_are_read_only(self, tmp_path: Path) -> None:
         """The reviewer can find and read files; nothing it may call writes or runs a command."""
@@ -860,6 +864,17 @@ class TestLlmReview:
             passed, detail = evaluate_signal(CompletionSignal(type="llm_review", value="Check something"), tmp_path)
         assert passed is False
         assert "exited 1" in detail
+
+    def test_reports_stdout_and_stderr_of_a_failed_run(self, tmp_path: Path) -> None:
+        """A warning on stderr does not hide the reason that the CLI prints on stdout."""
+        mock_result = subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="Not logged in\n", stderr="warning: old version\n"
+        )
+        with patch("bernstein.core.quality.janitor.subprocess.run", return_value=mock_result):
+            passed, detail = evaluate_signal(CompletionSignal(type="llm_review", value="Check something"), tmp_path)
+        assert passed is False
+        assert "Not logged in" in detail
+        assert "warning: old version" in detail
 
 
 # --- verify_task ---
