@@ -136,6 +136,15 @@ def test_unknown_clock_does_not_keep_a_confirmed_dead_claim(make_task: Any) -> N
     fail.assert_not_called()
 
 
+def test_a_running_task_is_released_only_when_its_own_agent_is_known_dead() -> None:
+    orch = _orch_with_live_agent(runtime_s=1, timeout_s=1_800)
+    assert not Orchestrator._holder_died(orch, "T-live")
+
+    orch._agents["A-1"].status = "dead"
+    assert Orchestrator._holder_died(orch, "T-live")
+    assert not Orchestrator._holder_died(orch, "T-of-a-remote-worker")
+
+
 def test_live_agent_long_past_its_budget_loses_its_claim(make_task: Any) -> None:
     """The reaper should have extended or killed it by now, so the claim is given up."""
     task = make_task(id="T-live", title="t", description="d", status=TaskStatus.CLAIMED)

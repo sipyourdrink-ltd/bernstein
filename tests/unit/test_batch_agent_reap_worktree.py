@@ -190,23 +190,26 @@ def test_rejected_approval_merges_nothing(tmp_path: Path) -> None:
     assert orch._spawner.get_worktree_path(_SID) is None
 
 
-def test_closing_a_held_task_disposes_of_its_dead_agent(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unfinished", ["claimed", "in_progress"])
+def test_closing_a_held_task_disposes_of_its_dead_agent(tmp_path: Path, unfinished: str) -> None:
     orch, session, adapter, repo, server = _setup(tmp_path)
     assert "T-1" in orch._held_done_tasks
     _exit(orch, session, adapter)
-    server.statuses["T-1"] = "closed"
+    server.statuses.update({"T-1": "closed", "T-2": unfinished})
 
     assert orch.tick().verified == []
 
     assert session.status == "dead"
     assert not orch._held_done_tasks
     assert "T-1" not in orch._task_to_session
-    assert "T-2" not in orch._task_to_session
     assert orch._spawner.get_worktree_path(_SID) is None
     assert _SID not in orch._worktree_holders({})
     assert _merged(repo) == {".gitignore"}
     assert _kept(repo, "one.txt")
     assert _kept(repo, "two-uncommitted.txt")
+
+    _tick(orch)
+    assert len(_retries(server)) == 1
 
 
 def test_reopened_held_task_runs_again(tmp_path: Path) -> None:

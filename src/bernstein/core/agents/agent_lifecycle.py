@@ -580,7 +580,7 @@ def _has_held_tasks(orch: Any, session: AgentSession) -> bool:
     Such a session keeps its task mapping and worktree, and nothing is merged
     here: ``process_completed_tasks`` handles the dead session in its usual
     place, where the gates and approval decide the merge. A task the agent left
-    claimed is retried or failed by ``_release_stale_claims``.
+    unfinished is retried or failed by ``_release_stale_claims``.
     """
     held = getattr(orch, "_held_done_tasks", None)
     return isinstance(held, set) and not held.isdisjoint(session.task_ids)
@@ -619,10 +619,9 @@ def release_moved_holds(orch: Any, done_tasks: list[Task]) -> None:
         if _has_accepted_task(orch, session):
             continue
         _dispose_dead_worktree(orch, session, reason="held_task_released")
-        # A task claimed again since then keeps its new agent's mapping.
-        _release_task_to_session(
-            orch, [tid for tid in session.task_ids if orch._task_to_session.get(tid) == session.id]
-        )
+        # A task claimed again since then keeps its new agent's mapping, and an
+        # unfinished one keeps this session's: it shows that its agent died.
+        _release_task_to_session(orch, [tid for tid in moved if orch._task_to_session.get(tid) == session.id])
 
 
 def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> None:

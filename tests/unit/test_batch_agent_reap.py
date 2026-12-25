@@ -91,8 +91,9 @@ def _tick(orch: Orchestrator, times: int = 1) -> list[str]:
     return verified
 
 
-def test_first_completion_leaves_the_agent_and_its_other_task_alone(tmp_path: Path) -> None:
-    server = _Server(T_1="done", T_2="claimed")
+@pytest.mark.parametrize("unfinished", ["claimed", "in_progress", "suspended"])
+def test_first_completion_leaves_the_agent_and_its_other_task_alone(tmp_path: Path, unfinished: str) -> None:
+    server = _Server(T_1="done", T_2=unfinished)
     orch, session, _adapter, reap = _run(tmp_path, server)
 
     verified = _tick(orch, _TICKS)
@@ -126,8 +127,9 @@ def test_a_failed_sibling_holds_nothing_back(tmp_path: Path) -> None:
     assert reap.call_count == 1
 
 
-def test_an_agent_that_dies_releases_the_held_task(tmp_path: Path) -> None:
-    server = _Server(T_1="done", T_2="claimed")
+@pytest.mark.parametrize("unfinished", ["claimed", "in_progress"])
+def test_an_agent_that_dies_releases_the_held_task(tmp_path: Path, unfinished: str) -> None:
+    server = _Server(T_1="done", T_2=unfinished)
     orch, session, adapter, _reap = _run(tmp_path, server)
     assert _tick(orch) == []
 

@@ -5525,8 +5525,9 @@ def _sibling_still_held(orch: Any, session: AgentSession, task_id: str) -> bool:
         logger.warning("Could not read task %s of agent %s (%s); waiting for it", task_id, session.id, exc)
         return True
     # DONE here means it finished after this tick's snapshot: look again on the
-    # next tick, when both are in the list.
-    return status in (TaskStatus.CLAIMED, TaskStatus.IN_PROGRESS, TaskStatus.DONE)
+    # next tick, when both are in the list. SUSPENDED with a live agent is a wait
+    # for a message, after which the agent goes on with the task.
+    return status in (TaskStatus.CLAIMED, TaskStatus.IN_PROGRESS, TaskStatus.SUSPENDED, TaskStatus.DONE)
 
 
 def _waits_for_sibling_tasks(orch: Any, task_id: str, done_ids: set[str]) -> bool:
