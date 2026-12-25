@@ -18,6 +18,7 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.quality.janitor import _NOOP_TASK_TYPES  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
 from bernstein.core.tasks.artifact_completion import is_artifact_mode
 from bernstein.core.tasks.models import TaskType
@@ -138,14 +139,16 @@ def _is_merged(worktree: Path, start: str) -> bool:
 
 def _git(worktree: Path, *args: str) -> tuple[int, str]:
     """Run git in *worktree* and return its exit code and output; raises when it could not run."""
+    git_args, git_env = agent_git(args, worktree)
     done = subprocess.run(
-        ["git", *args],
+        ["git", *git_args],
         cwd=worktree,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=15,
+        **git_env,
     )
     return done.returncode, done.stdout.strip()
 

@@ -21,7 +21,7 @@ from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.git_basic import run_git, run_git_z
 from bernstein.core.orchestration import drain
 from bernstein.core.sandbox import DockerSandbox
-from bernstein.core.tasks import task_lifecycle
+from bernstein.core.tasks import task_lifecycle, unchanged_work
 from tests.unit.test_spawner_explicit_container_runtime import FakeAdapter
 from tests.unit.test_task_lifecycle import _claim_orch
 
@@ -198,7 +198,12 @@ def _drain_status(at: Layout) -> None:
     drain._run_git(["status", "--porcelain"], at.worktree)
 
 
-HOST_STEPS = [_verify, _commit, _salvage, _drain_status]
+def _judge(at: Layout) -> None:
+    unchanged_work.fork_point(at.worktree)
+    unchanged_work.note_worktree(AgentSession(id="s1", role="backend"), at.worktree)
+
+
+HOST_STEPS = [_verify, _commit, _salvage, _drain_status, _judge]
 ATTACKS: dict[str, Callable[[Layout], None]] = {
     "replaced-pointer": Layout.replace_pointer,
     "fake-git-directory": Layout.fake_git_directory,
@@ -217,6 +222,25 @@ def test_host_git_runs_nothing_that_was_planted(tmp_path: Path, attack: str, ste
 
     step(at)
 
+    assert not at.marker.exists()
+
+
+@pytest.mark.parametrize("attack", ["replaced-pointer", "fake-git-directory"])
+def test_a_contained_worktree_is_judged_by_the_project_repository(tmp_path: Path, attack: str) -> None:
+    """What the agent did is read from the project, not from a repository it made up."""
+    at = Layout(tmp_path)
+    fork = _git(at.repo, "rev-parse", "HEAD")
+    at.give_to_container()
+    ATTACKS[attack](at)
+
+    with patch.object(unchanged_work.subprocess, "run", wraps=subprocess.run) as run:
+        assert unchanged_work.fork_point(at.worktree) == fork
+        assert unchanged_work.worktree_changed(at.worktree) is True
+        assert unchanged_work._is_merged(at.worktree, fork) is False
+
+    registered = os.path.realpath(at.repo / ".git" / "worktrees" / "s1")
+    assert {call.kwargs["env"]["GIT_DIR"] for call in run.call_args_list if "env" in call.kwargs} == {registered}
+    assert all("env" in call.kwargs for call in run.call_args_list)
     assert not at.marker.exists()
 
 
