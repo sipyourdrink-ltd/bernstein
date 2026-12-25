@@ -3257,6 +3257,21 @@ _ADAPTER_GITIGNORE_PREFIX = ".aider"
 _ORCHESTRATOR_WORKTREE_DIRS: tuple[str, ...] = (".sdd/",)
 
 
+def _literal_git(worktree_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run git in an agent's worktree, taking every path as it is written."""
+    git_args, git_env = agent_git(["--literal-pathspecs", *args], worktree_path)
+    return subprocess.run(
+        ["git", *git_args],
+        cwd=str(worktree_path),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=5,
+        **git_env,
+    )
+
+
 def _satisfied_on_base_is_safe(worktree_path: Path, task: Task) -> bool:
     """Require path-bearing gates to be satisfiable by committed content.
 
@@ -3296,13 +3311,12 @@ def _satisfied_on_base_is_safe(worktree_path: Path, task: Task) -> bool:
                 target = parts[0].strip()
                 if (worktree_path / target).is_symlink():
                     return False
-            git_command = ["git", "--literal-pathspecs"]
             if completion_signal.type == "glob_exists":
                 # The janitor always expands glob_exists as a pattern (never
                 # literal-first), so a tracked file that matches satisfies it
                 # even when an ignored literal of the same name exists only in
                 # the worktree. Require a tracked match.
-                if not _has_tracked_glob_candidate(worktree_path, target, git_command):
+                if not _has_tracked_glob_candidate(worktree_path, target):
                     return False
                 continue
             # path_exists / file_contains are literal-first, exactly like the
@@ -3324,43 +3338,19 @@ def _satisfied_on_base_is_safe(worktree_path: Path, task: Task) -> bool:
                         relative_target = str(resolved.relative_to(worktree_path.resolve()))
                     except (OSError, RuntimeError, ValueError):
                         return False
-                    result = subprocess.run(
-                        [*git_command, "ls-files", "-z", "--", relative_target],
-                        cwd=str(worktree_path),
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=5,
-                    )
+                    result = _literal_git(worktree_path, "ls-files", "-z", "--", relative_target)
                     if result.returncode != 0 or not result.stdout:
                         return False
-                result = subprocess.run(
-                    [*git_command, "ls-files", "-z", "--", target],
-                    cwd=str(worktree_path),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=5,
-                )
+                result = _literal_git(worktree_path, "ls-files", "-z", "--", target)
                 if result.returncode != 0 or not result.stdout:
                     return False
                 if completion_signal.type == "file_contains":
-                    result = subprocess.run(
-                        [*git_command, "diff", "--quiet", "HEAD", "--", target],
-                        cwd=str(worktree_path),
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=5,
-                    )
+                    result = _literal_git(worktree_path, "diff", "--quiet", "HEAD", "--", target)
                     if result.returncode != 0:
                         return False
             elif completion_signal.type == "path_exists" and any(c in "*?[" for c in target):
                 # Literal miss + glob syntax: the janitor expands the pattern.
-                if not _has_tracked_glob_candidate(worktree_path, target, git_command):
+                if not _has_tracked_glob_candidate(worktree_path, target):
                     return False
             else:
                 # Literal miss with no path_exists glob pattern (or a missing
@@ -3371,7 +3361,7 @@ def _satisfied_on_base_is_safe(worktree_path: Path, task: Task) -> bool:
     return True
 
 
-def _has_tracked_glob_candidate(worktree_path: Path, pattern: str, git_command: list[str]) -> bool:
+def _has_tracked_glob_candidate(worktree_path: Path, pattern: str) -> bool:
     """Whether a glob pattern matches at least one tracked path in the worktree.
 
     Mirrors the janitor's Python glob semantics (``*`` does not span ``/``,
@@ -3381,15 +3371,7 @@ def _has_tracked_glob_candidate(worktree_path: Path, pattern: str, git_command: 
     """
     for candidate in glob.glob(str(worktree_path / pattern), recursive=True):
         relative_path = str(Path(candidate).relative_to(worktree_path))
-        result = subprocess.run(
-            [*git_command, "ls-files", "-z", "--", relative_path],
-            cwd=str(worktree_path),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-        )
+        result = _literal_git(worktree_path, "ls-files", "-z", "--", relative_path)
         if result.returncode != 0:
             return False
         if result.stdout:
