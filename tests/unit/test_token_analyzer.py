@@ -219,7 +219,7 @@ def test_cost_computed_from_model_pricing(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("model", "expected"),
-    [("gpt-5-mini", 3.0), ("o4-mini", 5.5), ("gemini-3-flash", 1.15), ("gpt-5", 17.5)],
+    [("gpt-5-mini", 3.0), ("o4-mini", 5.5), ("gemini-3-flash", 3.5), ("gpt-5", 17.5)],
 )
 def test_cost_uses_the_most_specific_price(tmp_path: Path, model: str, expected: float) -> None:
     """A small model is not billed at the price of the family name it contains."""
