@@ -15,8 +15,13 @@ same filtered environment and the same `quality_gates.env_passthrough`. **If the
 tests need a variable that is not listed, they fail and evolve mode stops
 committing.** The warning names up to six withheld variables. The cycle's changes
 stay staged. An uncommitted edit to a tracked `bernstein.yaml` is reverted when
-these tests fail, as before: commit the edit when you add a name, then restart the
-run.
+these tests fail, as before.
+
+To add a name, commit that file alone and push it (`git commit bernstein.yaml`,
+then `git push`), then restart the run. A plain `git commit` would include the
+staged work of the failed cycle, and without the push evolve mode refuses to push
+later commits. Your push also sends commits that evolve mode held back for
+approval: check `git log origin/main..` first.
 
 The sandbox is a separate git worktree. It does not stop the tests from reading
 your user's files.

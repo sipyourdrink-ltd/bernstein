@@ -22,7 +22,17 @@ not apply or roll back an upgrade.
 
 A test command that ends with an error counts as a failed validation, even when it reports no failed test. The command is `uv run python scripts/run_tests.py -x`, so in a project without that script no proposal passes. The worktree is not a security sandbox: the tests run as your user and can read your files.
 
-An orchestrator in evolve mode starts the project's tests and linter with the same environment. If the tests before its automatic commit fail, it commits nothing, and the warning names up to six withheld variables. The cycle's changes stay staged. An uncommitted edit to a tracked `bernstein.yaml` is reverted at that point, so commit the edit when you add a name, then restart the run.
+An orchestrator in evolve mode starts the project's tests and linter with the same environment. If the tests before its automatic commit fail, it commits nothing, and the warning names up to six withheld variables. The cycle's changes stay staged. An uncommitted edit to a tracked `bernstein.yaml` is reverted at that point.
+
+To add a name while evolve mode is in use, edit `bernstein.yaml`, commit that file alone and push it, then restart the run:
+
+```sh
+git commit bernstein.yaml
+git log origin/main..   # what the push will send
+git push
+```
+
+A plain `git commit` would include the staged work of the failed cycle. Without the push, evolve mode refuses to push its own later commits, because `bernstein.yaml` needs a person's approval. Your push also sends any commit that evolve mode held back for approval, so read the list first.
 
 ## Exporting a report
 
