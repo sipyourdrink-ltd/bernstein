@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 import httpx
+import pytest
 from bernstein.core.models import AgentSession
 
 from bernstein.core.orchestration.orchestrator_cleanup import drain_before_cleanup
@@ -25,6 +26,12 @@ if TYPE_CHECKING:
     from bernstein.core.orchestration.orchestrator import Orchestrator
 
 _TICKS = 12  # more than one normal tick, where stale claims are released
+
+
+@pytest.fixture(autouse=True)
+def _no_settle_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tick with only finished tasks otherwise sleeps before confirming the run is over."""
+    monkeypatch.setenv("BERNSTEIN_QUIESCENCE_SETTLE_S", "0")
 
 
 class _Server:
@@ -47,6 +54,9 @@ class _Server:
             task_id, _, action = path.removeprefix("/tasks/").partition("/")
             if task_id in self.statuses and action in ("fail", "reopen"):
                 self.statuses[task_id] = "failed" if action == "fail" else "open"
+            return httpx.Response(200, json={})
+        if path == "/status":
+            # A normal tick stops early when this fails, before stale claims are released.
             return httpx.Response(200, json={})
         if path == "/tasks":
             wanted = request.url.params.get("status")

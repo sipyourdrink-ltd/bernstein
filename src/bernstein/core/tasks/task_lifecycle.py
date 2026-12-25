@@ -15,6 +15,7 @@ import os
 import re
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -4198,6 +4199,7 @@ def _reap_and_cleanup_session(
     cache_diff_lines: int,
     *,
     preserve_worktree: bool = False,
+    reaped: dict[str, MergeResult | None] | None = None,
 ) -> tuple[bool, int, bool]:
     """Reap agent, handle merge, cleanup worktree.
 
@@ -4210,7 +4212,12 @@ def _reap_and_cleanup_session(
     ``preserve_worktree`` defers immediate cleanup when verification was
     interrupted or a bounded gate-repair task needs this session's branch.
     The existing orphan sweep may later retain the work on a salvage branch.
+
+    ``reaped`` is shared by the tasks of one agent that land together: the
+    first call stops the agent, merges its branch and removes the worktree, and
+    the later ones settle their task against that same merge result.
     """
+    first = reaped is None or session.id not in reaped
     # issue #2365: capture the task diff as a content-addressed review artifact
     # (the bytes a reviewer inspects on the board), for merged and unmerged
     # tasks alike. It runs before the reap because the reap merges the branch
@@ -4221,24 +4228,34 @@ def _reap_and_cleanup_session(
     # completion.
     _capture_review_diff(orch, task, session)
 
-    merge_result: MergeResult | None = orch._spawner.reap_completed_agent(
-        session,
-        skip_merge=skip_merge,
-        defer_cleanup=True,
-    )
-    if session.status != "dead":
-        transition_agent(session, "dead", actor="task_lifecycle", reason="task completed, process reaped")
-    logger.info("Agent %s finished task %s, process reaped", session.id, task.id)
+    merge_result: MergeResult | None
+    if first:
+        merge_result = orch._spawner.reap_completed_agent(
+            session,
+            skip_merge=skip_merge,
+            defer_cleanup=True,
+        )
+        if reaped is not None:
+            reaped[session.id] = merge_result
+        if session.status != "dead":
+            transition_agent(session, "dead", actor="task_lifecycle", reason="task completed, process reaped")
+        logger.info("Agent %s finished task %s, process reaped", session.id, task.id)
 
-    try:
-        TeamStateStore(orch._workdir / ".sdd").on_complete(session.id)
-    except Exception as exc:
-        logger.debug("Team state on_complete failed: %s", exc)
+        try:
+            TeamStateStore(orch._workdir / ".sdd").on_complete(session.id)
+        except Exception as exc:
+            logger.debug("Team state on_complete failed: %s", exc)
 
-    _cleanup_batch_session(orch, session)
+        _cleanup_batch_session(orch, session)
+    else:
+        assert reaped is not None
+        merge_result = reaped[session.id]
     cache_verified = janitor_passed and session.exit_code == 0 and cache_diff_lines > 0
     _record_ab_test_outcome(orch, task, session, janitor_passed)
-    merge_ok = _handle_merge_result(orch, task, result, merge_result, janitor_passed, skip_merge)
+    if not first and merge_result is not None and merge_result.conflicting_files:
+        merge_ok = False  # the first task of this branch already asked for a resolver
+    else:
+        merge_ok = _handle_merge_result(orch, task, result, merge_result, janitor_passed, skip_merge)
 
     if janitor_passed and not skip_merge and merge_ok:
         _close_completed_task(orch, task)
@@ -4326,7 +4343,7 @@ def _reap_and_cleanup_session(
             task.id,
             session.id,
         )
-    else:
+    elif first:
         orch._spawner.cleanup_worktree(session.id)
     return cache_verified, cache_diff_lines, merge_failed
 
@@ -5570,8 +5587,13 @@ def process_completed_tasks(
             verify_futures[task.id] = future
 
     # Fan-in: collect results then run sequential post-verification steps.
+    checked = _check_shared_branches(orch, new_tasks, verify_futures, result)
+    reaped: dict[str, MergeResult | None] = {}
     for task in new_tasks:
-        _process_single_completed_task(orch, task, verify_futures, result)
+        if task.id in checked:
+            _process_single_completed_task(orch, task, verify_futures, result, checked=checked[task.id], reaped=reaped)
+        else:
+            _process_single_completed_task(orch, task, verify_futures, result)
 
 
 def _resolve_janitor_result(
@@ -5595,17 +5617,31 @@ def _resolve_janitor_result(
     return passed
 
 
-def _process_single_completed_task(
+@dataclass
+class _Checked:
+    """What the checks found for one done task, before anything lands."""
+
+    session: AgentSession | None
+    janitor_passed: bool
+    completion_data: CompletionData | None
+    cache_diff_lines: int
+    qg_result: Any
+    gate_repair_task_id: str | None
+    gate_interrupted: bool
+    agent_just_reaped: bool
+    skip_merge: bool | None = None  # None: the approval gate has not been asked yet
+
+
+def _check_completed_task(
     orch: Any,
     task: Task,
     verify_futures: dict[str, Any],
     result: Any,
-) -> None:
-    """Process a single completed task through verification and post-merge pipeline."""
-    cache_verified = False
+) -> _Checked:
+    """Run the janitor verdict and the verification gates for one done task."""
     cache_diff_lines = 0
     qg_result: Any = None
-    merge_failed = False
+    gate_interrupted = False
     gate_repair_task_id: str | None = None
 
     # DEFECT 30 FIX: the alive-exit /complete path runs the janitor+verdict
@@ -5654,7 +5690,6 @@ def _process_single_completed_task(
         if worktree is not None:
             cache_diff_lines = _get_git_diff_line_count_in_worktree(worktree)
 
-        gate_interrupted = False
         try:
             janitor_passed, qg_result = _run_verification_gates(orch, task, session, result, janitor_passed)
         except Exception:
@@ -5679,7 +5714,87 @@ def _process_single_completed_task(
             if qg_result is not None and not qg_result.passed
             else None
         )
+    return _Checked(
+        session=session,
+        janitor_passed=janitor_passed,
+        completion_data=completion_data,
+        cache_diff_lines=cache_diff_lines,
+        qg_result=qg_result,
+        gate_repair_task_id=gate_repair_task_id,
+        gate_interrupted=gate_interrupted,
+        agent_just_reaped=agent_just_reaped,
+    )
 
+
+def _check_shared_branches(
+    orch: Any,
+    tasks: list[Task],
+    verify_futures: dict[str, Any],
+    result: Any,
+) -> dict[str, _Checked]:
+    """Check all the tasks one agent finished before any of them lands.
+
+    They share a branch and a worktree, so there is one merge: it happens only
+    if every task passes and none is held by the approval gate. Tasks that are
+    alone on their branch are left to the per-task pipeline.
+    """
+    find_session = getattr(orch, "_find_session_for_task", None)
+    if len(tasks) < 2 or not callable(find_session):
+        return {}
+    branches: dict[str, list[Task]] = {}
+    for task in tasks:
+        session = find_session(task.id)
+        if session is not None:
+            branches.setdefault(session.id, []).append(task)
+
+    checked: dict[str, _Checked] = {}
+    for shared in branches.values():
+        if len(shared) < 2:
+            continue
+        found = [(task, _check_completed_task(orch, task, verify_futures, result)) for task in shared]
+        refused = not all(check.janitor_passed for _task, check in found)
+        interrupted = any(check.gate_interrupted for _task, check in found)
+        held = refused
+        for task, check in found:
+            if refused and check.janitor_passed:
+                check.janitor_passed = False
+                _fail_verification(result, task.id, ["shares_branch_with_refused_task"])
+            elif not refused and check.session is not None:
+                skip = _evaluate_approval_gate(orch, task, check.session, check.completion_data, True)
+                held = held or skip
+        for index, (task, check) in enumerate(found):
+            check.gate_interrupted = interrupted
+            check.skip_merge = held
+            check.agent_just_reaped = check.agent_just_reaped and index == 0
+            checked[task.id] = check
+    return checked
+
+
+def _process_single_completed_task(
+    orch: Any,
+    task: Task,
+    verify_futures: dict[str, Any],
+    result: Any,
+    *,
+    checked: _Checked | None = None,
+    reaped: dict[str, MergeResult | None] | None = None,
+) -> None:
+    """Process a single completed task through verification and post-merge pipeline."""
+    if checked is None:
+        checked = _check_completed_task(orch, task, verify_futures, result)
+    session = checked.session
+    janitor_passed = checked.janitor_passed
+    completion_data = checked.completion_data
+    cache_diff_lines = checked.cache_diff_lines
+    qg_result = checked.qg_result
+    gate_repair_task_id = checked.gate_repair_task_id
+    gate_interrupted = checked.gate_interrupted
+    agent_just_reaped = checked.agent_just_reaped
+    cache_verified = False
+    merge_failed = False
+    shared_reap: dict[str, Any] = {} if reaped is None else {"reaped": reaped}
+
+    if session is not None:
         if gate_interrupted and session.status != "dead":
             # Stop the live session without merging, while preserving its work.
             # Otherwise an idle recycler can later consume its completion marker
@@ -5694,9 +5809,12 @@ def _process_single_completed_task(
                 _completion_data=completion_data,
                 cache_diff_lines=cache_diff_lines,
                 preserve_worktree=True,
+                **shared_reap,
             )
         elif not gate_interrupted:
-            skip_merge = _evaluate_approval_gate(orch, task, session, completion_data, janitor_passed)
+            skip_merge = checked.skip_merge
+            if skip_merge is None:
+                skip_merge = _evaluate_approval_gate(orch, task, session, completion_data, janitor_passed)
             cache_verified, cache_diff_lines, merge_failed = _reap_and_cleanup_session(
                 orch,
                 task,
@@ -5707,6 +5825,7 @@ def _process_single_completed_task(
                 completion_data,
                 cache_diff_lines,
                 preserve_worktree=gate_repair_task_id is not None,
+                **shared_reap,
             )
 
     task_m, cost_usd = _record_completion_metrics(

@@ -13,8 +13,9 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
-from bernstein.core.models import AgentSession
+from bernstein.core.models import AgentSession, OrchestratorConfig
 
+from bernstein.core.approval import ApprovalGate, ApprovalMode
 from bernstein.core.tasks import task_lifecycle
 from tests.unit.test_batch_agent_reap import _Server
 from tests.unit.test_orchestrator import _build_orchestrator, _mock_adapter
@@ -25,6 +26,12 @@ if TYPE_CHECKING:
     from bernstein.core.orchestration.orchestrator import Orchestrator
 
 _SID = "backend-batch"
+
+
+@pytest.fixture(autouse=True)
+def _no_settle_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tick with only finished tasks otherwise sleeps before confirming the run is over."""
+    monkeypatch.setenv("BERNSTEIN_QUIESCENCE_SETTLE_S", "0")
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -49,10 +56,16 @@ def _setup(tmp_path: Path) -> tuple[Orchestrator, AgentSession, MagicMock, Path,
     (repo / ".gitignore").write_text(".sdd/\ntemplates/\n", encoding="utf-8")
     _git(repo, "add", ".gitignore")
     _git(repo, "commit", "-q", "-m", "seed")
+    # Agent work is never merged onto the default branch without an override.
+    _git(repo, "checkout", "-q", "-b", "run")
 
     server = _Server(T_1="done", T_2="claimed")
     adapter = _mock_adapter()
-    orch = _build_orchestrator(repo, httpx.MockTransport(server.handler), adapter=adapter)
+    # Direct merge: the default strategy opens a pull request, and there is no remote here.
+    config = OrchestratorConfig(
+        max_agents=6, max_tasks_per_agent=3, server_url="http://testserver", merge_strategy="direct"
+    )
+    orch = _build_orchestrator(repo, httpx.MockTransport(server.handler), adapter=adapter, config=config)
     spawner = orch._spawner
     worktree = spawner._worktree_mgr.create(_SID)  # type: ignore[union-attr]
     spawner._worktree_paths[_SID] = worktree
@@ -73,7 +86,8 @@ def _setup(tmp_path: Path) -> tuple[Orchestrator, AgentSession, MagicMock, Path,
 
 
 def _exit(orch: Orchestrator, session: AgentSession, adapter: MagicMock) -> None:
-    adapter.is_alive.return_value = False
+    # Only this agent's process: one the orchestrator starts afterwards stays up.
+    adapter.is_alive.side_effect = lambda pid: pid != session.pid
 
 
 def _time_out(orch: Orchestrator, session: AgentSession, adapter: MagicMock) -> None:
@@ -87,10 +101,8 @@ def _merged(repo: Path) -> set[str]:
 
 def _kept(repo: Path, name: str) -> bool:
     """True when some salvage or graveyard ref still holds *name*."""
-    refs = _git(repo, "for-each-ref", "--format=%(refname)").splitlines()
-    return any(
-        name in _git(repo, "ls-tree", "-r", "--name-only", ref).splitlines() for ref in refs if ref != "refs/heads/main"
-    )
+    refs = _git(repo, "for-each-ref", "--format=%(refname)", "refs/heads/salvage", "refs/graveyard").splitlines()
+    return any(name in _git(repo, "ls-tree", "-r", "--name-only", ref).splitlines() for ref in refs)
 
 
 def _tick(orch: Orchestrator, times: int = 12) -> list[str]:
@@ -99,6 +111,23 @@ def _tick(orch: Orchestrator, times: int = 12) -> list[str]:
     for _ in range(times):
         verified += orch.tick().verified
     return verified
+
+
+def _redo_and_land(orch: Orchestrator, repo: Path, server: _Server) -> None:
+    """The agent the orchestrator started for the reopened task finishes it."""
+    redo = orch._task_to_session["T-1"]
+    assert redo != _SID
+    assert orch._agents[redo].status != "dead"
+    worktree = orch._spawner.get_worktree_path(redo)
+    assert worktree is not None
+    _commit(worktree, "redo.txt")
+    server.statuses["T-1"] = "done"
+
+    with patch.object(task_lifecycle, "_run_verification_gates", wraps=task_lifecycle._run_verification_gates) as gates:
+        assert _tick(orch) == ["T-1"]
+
+    assert gates.call_count == 1
+    assert "redo.txt" in _merged(repo)
 
 
 def _retries(server: _Server) -> list[str]:
@@ -139,24 +168,7 @@ def test_refused_task_is_checked_once_and_its_redo_is_checked_and_merged(tmp_pat
     assert orch._spawner.get_worktree_path(_SID) is None
     assert len(_retries(server)) == 1
 
-    redo = "backend-redo"
-    spawner = orch._spawner
-    worktree = spawner._worktree_mgr.create(redo)  # type: ignore[union-attr]
-    spawner._worktree_paths[redo] = worktree
-    spawner._worktree_roots[redo] = repo.resolve()
-    adapter.is_alive.return_value = True
-    orch._agents[redo] = AgentSession(
-        id=redo, role="backend", pid=12, task_ids=["T-1"], status="working", spawn_ts=time.time()
-    )
-    orch._task_to_session["T-1"] = redo
-    _commit(worktree, "redo.txt")
-    server.statuses["T-1"] = "done"
-
-    with patch.object(task_lifecycle, "_run_verification_gates", wraps=task_lifecycle._run_verification_gates) as gates:
-        assert _tick(orch) == ["T-1"]
-
-    assert gates.call_count == 1
-    assert "redo.txt" in _merged(repo)
+    _redo_and_land(orch, repo, server)
 
 
 def test_rejected_approval_merges_nothing(tmp_path: Path) -> None:
@@ -200,26 +212,85 @@ def test_reopened_held_task_runs_again(tmp_path: Path) -> None:
 
     assert _tick(orch) == []
     assert not orch._held_done_tasks
-    assert "T-1" not in orch._task_to_session
+    assert orch._task_to_session.get("T-1") != _SID
     assert "T-1" not in orch._processed_done_tasks
     assert orch._spawner.get_worktree_path(_SID) is None
     assert _merged(repo) == {".gitignore"}
 
-    redo = "backend-redo"
-    spawner = orch._spawner
-    worktree = spawner._worktree_mgr.create(redo)  # type: ignore[union-attr]
-    spawner._worktree_paths[redo] = worktree
-    spawner._worktree_roots[redo] = repo.resolve()
-    adapter.is_alive.return_value = True
-    orch._agents[redo] = AgentSession(
-        id=redo, role="backend", pid=12, task_ids=["T-1"], status="working", spawn_ts=time.time()
-    )
-    orch._task_to_session["T-1"] = redo
-    _commit(worktree, "redo.txt")
-    server.statuses["T-1"] = "done"
+    _redo_and_land(orch, repo, server)
 
-    assert _tick(orch) == ["T-1"]
-    assert "redo.txt" in _merged(repo)
+
+def _finish_both(orch: Orchestrator, server: _Server) -> None:
+    """The agent commits the rest of its work and reports the second task done too."""
+    worktree = orch._spawner.get_worktree_path(_SID)
+    assert worktree is not None
+    _git(worktree, "add", "two-uncommitted.txt")
+    _git(worktree, "commit", "-q", "-m", "rest")
+    server.statuses["T-2"] = "done"
+
+
+@pytest.mark.parametrize("refused", ["T-1", "T-2", None])
+def test_two_tasks_done_together_land_only_if_both_pass(tmp_path: Path, refused: str | None) -> None:
+    orch, _session, _adapter, repo, server = _setup(tmp_path)
+    _finish_both(orch, server)
+    had_worktree: list[bool] = []
+
+    def gates(o, task, session, result, passed):  # type: ignore[no-untyped-def]
+        had_worktree.append(o._spawner.get_worktree_path(session.id) is not None)
+        return task.id != refused, None
+
+    reap = MagicMock(wraps=orch._spawner.reap_completed_agent)
+    orch._spawner.reap_completed_agent = reap  # type: ignore[method-assign]
+    with patch.object(task_lifecycle, "_run_verification_gates", side_effect=gates):
+        verified = orch.tick().verified
+
+    assert had_worktree == [True, True]
+    assert reap.call_count == 1
+    if refused is None:
+        assert verified == ["T-1", "T-2"]
+        assert {"one.txt", "two-committed.txt", "two-uncommitted.txt"} <= _merged(repo)
+    else:
+        assert verified == []
+        assert _merged(repo) == {".gitignore"}
+        assert [server.statuses[tid] for tid in ("T-1", "T-2")] == ["open", "open"]
+        assert not [w for w in server.writes if w.endswith("/close {}")]
+        assert _kept(repo, "one.txt")
+        assert _kept(repo, "two-uncommitted.txt")
+
+
+def test_approval_rejected_for_the_second_task_merges_nothing(tmp_path: Path) -> None:
+    orch, _session, _adapter, repo, server = _setup(tmp_path)
+    _finish_both(orch, server)
+    gate = MagicMock()
+    gate.evaluate.side_effect = lambda task, **_kw: MagicMock(rejected=task.id == "T-2", approved=True)
+    orch._approval_gate = gate
+
+    orch.tick()
+
+    assert gate.evaluate.call_count == 2
+    assert _merged(repo) == {".gitignore"}
+    assert not [w for w in server.writes if w.endswith("/close {}")]
+    assert _kept(repo, "one.txt")
+    assert _kept(repo, "two-uncommitted.txt")
+
+
+@pytest.mark.parametrize("both", [True, False], ids=["both-done", "agent-exits"])
+def test_no_pull_request_keeps_the_commits(tmp_path: Path, both: bool) -> None:
+    orch, session, adapter, repo, server = _setup(tmp_path)
+    # The repository has no remote, so the push for the pull request fails.
+    orch._approval_gate = ApprovalGate(mode=ApprovalMode.PR, workdir=repo)
+    if both:
+        _finish_both(orch, server)
+    else:
+        _exit(orch, session, adapter)
+
+    with patch("time.sleep"):
+        _tick(orch, 1)
+
+    assert _merged(repo) == {".gitignore"}
+    assert _kept(repo, "one.txt")
+    assert _kept(repo, "two-committed.txt")
+    assert _kept(repo, "two-uncommitted.txt")
 
 
 def test_held_task_waits_out_an_unreadable_server(tmp_path: Path) -> None:
