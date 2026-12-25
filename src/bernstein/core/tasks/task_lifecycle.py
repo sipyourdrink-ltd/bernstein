@@ -30,6 +30,7 @@ from bernstein.core.completion_budget import CompletionBudget
 from bernstein.core.context import append_decision
 from bernstein.core.context_recommendations import RecommendationEngine
 from bernstein.core.cross_model_verifier import (
+    REVIEW_OUTAGE_HOLDS_MERGE,
     CrossModelVerifierConfig,
     run_cross_model_verification_sync,
 )
@@ -3578,11 +3579,17 @@ def _maybe_schedule_gate_repair(
     branch from main.
 
     Returns the new task's id, or ``None`` when no repair was scheduled
-    (switch off, already attempted, no worktree to resume, no server, or the
-    create call failed) -- callers treat ``None`` as "handle this exactly as
-    before".
+    (switch off, already attempted, no worktree to resume, no server, nothing
+    to repair because only an unanswered intent check blocked, or the create
+    call failed) -- callers treat ``None`` as "handle this exactly as before".
     """
     if qg_result is None or qg_result.passed:
+        return None
+    blocking = [r for r in qg_result.gate_results if r.blocked and not r.passed]
+    if blocking and all(
+        r.gate == "intent_verification" and getattr(r, "status", None) == "inconclusive" for r in blocking
+    ):
+        logger.info("gate_repair: task=%s action=skip reason=intent_check_unanswered", task.id)
         return None
     if not _gate_repair_enabled(orch):
         return None
@@ -3781,7 +3788,11 @@ def _run_cross_model_check(
     session: AgentSession,
     result: Any,
 ) -> bool:
-    """Run cross-model verification and queue fix task if blocked.
+    """Run cross-model verification and queue fix task if changes are requested.
+
+    A review that did not take place blocks like a requested change while
+    ``REVIEW_OUTAGE_HOLDS_MERGE`` is set, but queues no fix task: there is no
+    issue to fix.
 
     Returns False if blocked, True otherwise.
     """
@@ -3796,6 +3807,24 @@ def _run_cross_model_check(
     cmv_path = worktree if worktree is not None else orch._workdir
     verdict = run_cross_model_verification_sync(task, cmv_path, session.model_config.model, cmv_config)
 
+    if verdict.verdict == "inconclusive":
+        # Not a verdict on the agent's work, so the degradation detector does
+        # not see it: it is no reject and must not reset the reject streak.
+        blocks = cmv_config.block_on_issues and REVIEW_OUTAGE_HOLDS_MERGE
+        logger.warning(
+            "Cross-model review of task %s: no review took place (%s, reviewer=%s), %s: %s",
+            task.id,
+            verdict.inconclusive_reason,
+            verdict.reviewer_model,
+            "merge held" if blocks else "continuing without one",
+            verdict.feedback,
+        )
+        if not blocks:
+            return True
+        failure = f"cross_model_review:inconclusive ({verdict.inconclusive_reason}): no review took place"
+        _fail_verification(result, task.id, [failure])
+        return False
+
     # Feed the verdict into the context-degradation detector so consecutive
     # rejects can trigger a SHUTDOWN-and-restart in the next tick.
     detector = getattr(orch, "_context_degradation", None)
@@ -3805,11 +3834,20 @@ def _run_cross_model_check(
         except Exception as exc:
             logger.debug("context_degradation: record_verdict failed: %s", exc)
 
-    if verdict.verdict != "request_changes" or not cmv_config.block_on_issues:
+    if verdict.verdict != "request_changes":
         logger.info("Cross-model review approved task %s (reviewer=%s)", task.id, verdict.reviewer_model)
         return True
 
     issues_str = "; ".join(verdict.issues) if verdict.issues else verdict.feedback
+    if not cmv_config.block_on_issues:
+        logger.info(
+            "Cross-model review requested changes in task %s (non-blocking, reviewer=%s): %s",
+            task.id,
+            verdict.reviewer_model,
+            issues_str,
+        )
+        return True
+
     with contextlib.suppress(ValueError):
         result.verified.remove(task.id)
     result.verification_failures.append((task.id, [f"cross_model_review:{issues_str}"]))

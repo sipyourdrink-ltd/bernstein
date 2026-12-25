@@ -286,6 +286,10 @@ quality_gates:
     fork_from_context: null
 ```
 
+When the model cannot be reached or its reply cannot be read, the gate is
+`inconclusive`. It then blocks if the gate is required and `block_on_no` or
+`block_on_partial` is on.
+
 The seed parser checks the types before a run starts. For example, each of
 `mutation_timeout_s: true`, `test_expansion: 1` and `intent_verification: true`
 under `quality_gates` raises a `SeedError` naming the field. See the

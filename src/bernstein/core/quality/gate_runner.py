@@ -435,9 +435,13 @@ class GateRunner:
             run_dir,
             self._config.intent_verification,
         )
+        status: GateStatus = "fail" if blocked else "pass"
+        if verdict.verdict == "inconclusive":
+            status = "inconclusive"
         return GateResult(
             name="intent_verification",
-            status="fail" if blocked else "pass",
+            status=status,
+            reason=verdict.inconclusive_reason if status == "inconclusive" else None,
             required=step.required,
             blocked=step.required and blocked,
             cached=False,
@@ -1956,6 +1960,10 @@ class GateRunner:
         }
         for field_name in _gate_config_fields.get(name, []):
             base[field_name] = getattr(cfg, field_name, None)
+        if name == "intent_verification":
+            # Entries written before this rule may hold a "pass" for a check
+            # that never took place; a new key keeps them from being replayed.
+            base["verdict_rule"] = "unanswered-is-inconclusive"
         return base
 
     def _make_cache_key_sync(

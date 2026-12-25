@@ -62,7 +62,8 @@ flagged set.
 `record_verdict()` itself is called from `_run_cross_model_check()`
 (`task_lifecycle.py`) immediately after every cross-model review completes,
 so the detector only ever sees data when cross-model verification is
-enabled and actually runs.
+enabled and actually runs. A review that did not take place (`inconclusive`)
+is not recorded: it neither adds to nor resets the run of rejects.
 
 ## Configuration
 
