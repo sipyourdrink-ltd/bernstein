@@ -135,9 +135,10 @@ variable it needs, key or not, in `BERNSTEIN_ALLOWED_API_KEY_ENVS` (comma
 separated). Where the CLI has an option for it, it also runs without tools and
 without auto-approval.
 
-The prompt holds text from tasks and diffs. `claude` reads a file named there
-as `@path` unless that is turned off, which takes CLI 2.1.299 or newer; older
-versions ignore the setting silently. `codex` still starts the MCP servers of
+The prompt holds text from tasks and diffs. `claude` expands a file named there
+as `@path`; this is turned off from CLI 2.1.299. Older versions still expand
+it, before 2.1.257 also for files outside the working directories, which include
+any your own settings add. `codex` still starts the MCP servers of
 your own `config.toml`, `gemini` still starts your own hooks, extensions and
 MCP servers (every tool call is denied), `goose` is only set to chat mode, and a
 CLI not listed in the table gets the directory and the environment only.

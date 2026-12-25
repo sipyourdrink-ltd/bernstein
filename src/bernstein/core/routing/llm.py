@@ -126,11 +126,12 @@ def get_client(provider: str) -> AsyncOpenAI:
 # A CLI too old to know one of these options exits with an error.
 #
 # The claude CLI replaces "@path" in a prompt with the content of that file before
-# the model runs, and neither the tool list nor the block on outside reads covers
-# that. The variable that turns it off needs CLI 2.1.299, the block 2.1.257; older
-# ones ignore them without an error. The variables go into the settings and into
-# the environment of the process: a value that the operator exports wins over the
-# one in --settings.
+# the model runs. The tool list does not cover that, and the block on outside reads
+# covers only paths it refuses, so not the working directory or the directories the
+# operator's settings add. The variable that turns mentions off needs CLI 2.1.299,
+# the block 2.1.257; older ones ignore them without an error. The variables go into
+# the settings and into the environment of the process: when the desktop app or a
+# self-hosted runner starts the process, an inherited value wins over --settings.
 _CLAUDE_ENV: dict[str, str] = {
     "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
     "CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1",

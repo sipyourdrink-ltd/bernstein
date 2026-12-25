@@ -5,9 +5,9 @@ temporary directory, with a filtered environment, and as far as the CLI allows
 with no tools and no auto-approval. Project settings, instruction files and
 `.env` files in the project are no longer picked up by these calls.
 
-- `claude` also gets `@path` file mentions turned off. This needs CLI 2.1.299;
-  older versions ignore it silently and still read files named in the prompt.
-  The block on reads outside the working directory needs 2.1.257.
+- `claude` also gets `@path` file mentions turned off. This needs CLI 2.1.299:
+  older versions still expand them, and before 2.1.257 also for files outside
+  the working directories, which include any your own settings add.
 - A variable your CLI needs that is not passed (for example the key of a custom
   provider) can be named in `BERNSTEIN_ALLOWED_API_KEY_ENVS`.
 - `qwen` is no longer started with `-y`, and `codex` is started as `codex exec`.
