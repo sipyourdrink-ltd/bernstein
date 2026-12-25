@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core.arch_conformance import ArchConformanceConfig, check_arch_conformance
-from bernstein.core.diff_paths import diff_lines
+from bernstein.core.diff_paths import classify_diff_lines, diff_lines
 from bernstein.core.models import GuardrailResult, Task
 from bernstein.core.security.always_allow import (
     AlwaysAllowEngine,
@@ -414,22 +414,22 @@ def _extract_file_from_diff_header(line: str) -> str | None:
 def _parse_deletion_pct_per_file(diff: str) -> dict[str, int]:
     """Estimate deletion percentage per file from diff change lines.
 
-    For each file, counts lines starting with '-' vs '+' (excluding headers)
+    For each file, counts removed vs added lines (excluding headers)
     and returns the fraction that are removals as an integer 0-100.
     """
     pct: dict[str, int] = {}
     current_file: str | None = None
     added = removed = 0
 
-    for line in diff_lines(diff):
-        if line.startswith(_DIFF_GIT_PREFIX):
+    for kind, line in classify_diff_lines(diff):
+        if kind == "file":
             if current_file is not None and (added + removed) > 0:
                 pct[current_file] = _calc_deletion_pct(added, removed)
             current_file = _extract_file_from_diff_header(line)
             added = removed = 0
-        elif line.startswith("+") and not line.startswith("+++"):
+        elif kind == "added":
             added += 1
-        elif line.startswith("-") and not line.startswith("---"):
+        elif kind == "removed":
             removed += 1
 
     if current_file is not None and (added + removed) > 0:

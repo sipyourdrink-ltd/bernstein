@@ -31,9 +31,12 @@ from __future__ import annotations
 import re
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-from bernstein.core.diff_paths import diff_lines
+from bernstein.core.diff_paths import classify_diff_lines
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 __all__ = [
     "DLPCategory",
@@ -465,15 +468,6 @@ class DLPScanner:
         return rule_block_default
 
     @staticmethod
-    def _extract_line_for_scan(raw_line: str, diff_mode: bool) -> str | None:
-        """Extract the scannable line content, or None to skip this line."""
-        if not diff_mode:
-            return raw_line
-        if not raw_line.startswith("+") or raw_line.startswith("+++"):
-            return None
-        return raw_line[1:]  # strip leading "+"
-
-    @staticmethod
     def _build_redacted_excerpt(line: str, m: re.Match[str]) -> str:
         """Build a redacted excerpt around a regex match."""
         start = max(0, m.start() - 15)
@@ -486,12 +480,11 @@ class DLPScanner:
             redacted = redacted[:77] + "..."
         return redacted
 
-    def _scan_lines(self, lines: list[str], *, diff_mode: bool = False) -> list[DLPFinding]:
-        """Scan a list of text lines and return findings."""
+    def _scan_lines(self, lines: Iterable[str | None]) -> list[DLPFinding]:
+        """Scan text lines and return findings; ``None`` stands for a line to skip."""
         findings: list[DLPFinding] = []
 
-        for line_num, raw_line in enumerate(lines, 1):
-            line = self._extract_line_for_scan(raw_line, diff_mode)
+        for line_num, line in enumerate(lines, 1):
             if line is None or _is_allowlisted_line(line, self._config):
                 continue
             benign = _benign_spans(line, self._config)
@@ -530,7 +523,7 @@ class DLPScanner:
             return DLPScanResult.empty()
 
         lines = text.splitlines()
-        findings = self._scan_lines(lines, diff_mode=False)
+        findings = self._scan_lines(lines)
         return _make_result(findings)
 
     def scan_diff(self, diff_text: str) -> DLPScanResult:
@@ -548,8 +541,8 @@ class DLPScanner:
         if not self._config.enabled:
             return DLPScanResult.empty()
 
-        lines = diff_lines(diff_text)
-        findings = self._scan_lines(lines, diff_mode=True)
+        lines = (line[1:] if kind == "added" else None for kind, line in classify_diff_lines(diff_text))
+        findings = self._scan_lines(lines)
         return _make_result(findings)
 
 

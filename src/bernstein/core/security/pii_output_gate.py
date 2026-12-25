@@ -28,7 +28,7 @@ import re
 from dataclasses import dataclass
 from fnmatch import fnmatch
 
-from bernstein.core.diff_paths import diff_lines
+from bernstein.core.diff_paths import classify_diff_lines
 from bernstein.core.security.luhn import luhn_check
 
 logger = logging.getLogger(__name__)
@@ -436,13 +436,10 @@ def scan_diff(
     """
     findings: list[SecretFinding] = []
     seen_matches: set[tuple[str, int, int, int]] = set()
-    diff_line_num = 0
 
-    for raw_line in diff_lines(diff_text):
-        diff_line_num += 1
-
+    for diff_line_num, (kind, raw_line) in enumerate(classify_diff_lines(diff_text), 1):
         # Only scan added lines (skip diff headers, context, removals)
-        if not raw_line.startswith("+") or raw_line.startswith("+++"):
+        if kind != "added":
             continue
 
         line = raw_line[1:]  # strip the leading "+"

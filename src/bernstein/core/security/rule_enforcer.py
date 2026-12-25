@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
-from bernstein.core.diff_paths import diff_lines
+from bernstein.core.diff_paths import classify_diff_lines
 from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.git_basic import FULL_TEXT, commit_exists, decode_diff
 
@@ -314,7 +314,6 @@ def _get_git_diff(run_dir: Path) -> str | None:
 def _parse_diff_additions(diff: str, file_glob: str | None) -> dict[str, list[str]]:
     """Extract lines added in *diff*, grouped by file.
 
-    Only lines beginning with ``+`` (but not ``+++``) are collected.
     If *file_glob* is given, only files matching that glob are included.
 
     Args:
@@ -329,8 +328,16 @@ def _parse_diff_additions(diff: str, file_glob: str | None) -> dict[str, list[st
     additions: dict[str, list[str]] = {}
     current_file: str | None = None
 
-    for line in diff_lines(diff):
-        current_file = _process_diff_line(line, current_file, additions, file_glob, fnmatch)
+    for kind, line in classify_diff_lines(diff):
+        if kind == "file":
+            fpath = _extract_file_from_diff_header(line)
+            if fpath is None:
+                continue
+            current_file = fpath if file_glob is None or fnmatch(fpath, file_glob) else None
+            if current_file is not None:
+                additions.setdefault(current_file, [])
+        elif kind == "added" and current_file is not None:
+            additions[current_file].append(line[1:])  # strip leading +
 
     return additions
 
@@ -345,33 +352,6 @@ def _extract_file_from_diff_header(header: str) -> str | None:
     if len(parts) < 3:
         return None
     return parts[2].removeprefix("a/")
-
-
-def _process_diff_line(
-    line: str,
-    current_file: str | None,
-    additions: dict[str, list[str]],
-    file_glob: str | None,
-    fnmatch: Any,
-) -> str | None:
-    """Process a single diff line, updating *additions* in place.
-
-    Returns:
-        The updated ``current_file`` tracker.
-    """
-    if line.startswith("diff --git "):
-        fpath = _extract_file_from_diff_header(line)
-        if fpath is None:
-            return current_file
-        if file_glob is None or fnmatch(fpath, file_glob):
-            additions.setdefault(fpath, [])
-            return fpath
-        return None
-
-    if current_file is not None and line.startswith("+") and not line.startswith("+++"):
-        additions[current_file].append(line[1:])  # strip leading +
-
-    return current_file
 
 
 # ---------------------------------------------------------------------------

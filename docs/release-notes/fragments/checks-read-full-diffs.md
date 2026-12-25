@@ -8,7 +8,9 @@ lines out, so these checks did not see them. They now read every file as text.
 
 A carriage return, a form feed or a similar character inside a changed line no
 longer hides the rest of that line from rules, policies, guardrails and the
-dead-code check.
+dead-code check. Rules, the license check and the check for large deletions no
+longer skip a changed line that git prints like a file header, such as an added
+line that starts with `++`.
 
 The janitor's guardrails read the whole diff instead of its first 10,000
 characters, so they can find more in a long one. The limit remains for the judge's

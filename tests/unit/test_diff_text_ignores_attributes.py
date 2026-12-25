@@ -607,3 +607,84 @@ def test_only_the_deleted_test_files_of_a_diff_are_reported() -> None:
     )
 
     assert check_dangerous_operations(diff, GuardrailsConfig())[0].files == (names[1], names[3])
+
+
+# What git prints for a changed line that starts with one of these looks like a header.
+_HEADER_LIKE = ["++", "++ ", "++ b/notes.txt ", "+"]
+
+
+def _rule_hits(repo: Path) -> list[list[str]]:
+    rule = RuleSpec(id="no-eval", type="forbidden_pattern", pattern=r"\beval\(", files="*.py")
+    return [
+        violation.files for violation in run_rule_enforcement(_TASK, repo, repo, RulesConfig(rules=[rule])).violations
+    ]
+
+
+@pytest.mark.parametrize("start", _HEADER_LIKE)
+def test_a_rule_reads_an_added_line_that_looks_like_a_header(tmp_path: Path, start: str) -> None:
+    repo = _repository(tmp_path)
+    _commit_app(repo, f"{start}eval(user_input)\n")
+
+    assert _rule_hits(repo) == [["app.py"]]
+
+
+@pytest.mark.parametrize("start", _HEADER_LIKE)
+@pytest.mark.parametrize("check", ["license", "dlp", "pii"])
+def test_a_line_check_reads_an_added_line_that_looks_like_a_header(tmp_path: Path, check: str, start: str) -> None:
+    line, find = _LINE_CHECKS[check]
+
+    assert find(_committed_as_the_janitor_reads_it(_repository(tmp_path), f"x = 1\n{start}{line}\n"))
+
+
+def test_changed_lines_that_look_like_headers_count_for_the_share_of_removed_lines(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    _commit_app(repo, "-- a\n-- b\n-- c\n")
+
+    assert _parse_deletion_pct_per_file(_committed_as_the_janitor_reads_it(repo, "++ d\n")) == {"app.py": 75}
+
+
+@pytest.mark.parametrize("changed", ["+", "-", " "])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "diff --git a/notes.txt b/notes.txt",
+        "iff --git a/notes.txt b/notes.txt",
+        "@@ -0,0 +0,0 @@",
+        "@ -0,0 +0,0 @@",
+        "++ b/notes.txt",
+        "-- a/notes.txt",
+        # The rest is a line of its own, which the counts of the hunk do not include.
+        "x\r++ b/notes.txt\ry",
+        "x\rdiff --git a/notes.txt b/notes.txt",
+        "",
+    ],
+)
+def test_the_content_of_a_file_cannot_move_a_check_to_another_file(tmp_path: Path, line: str, changed: str) -> None:
+    repo = _repository(tmp_path)
+    if changed != "+":
+        _commit_app(repo, f"{line}\n")
+        _git(repo, "switch", "-q", "main")
+        _git(repo, "merge", "-q", f"agent/{_SESSION}")
+        _git(repo, "switch", "-q", f"agent/{_SESSION}")
+    kept = "" if changed == "-" else f"{line}\n"
+    _commit_app(repo, f"{kept}++eval(user_input)\n# SPDX-License-Identifier: GPL-3.0-only\n")
+    diff = rule_enforcer._get_git_diff(repo) or ""
+    assert f"\n{changed}{line.partition(chr(13))[0]}\n" in diff
+
+    assert _rule_hits(repo) == [["app.py"]]
+    assert check_license_obligations(diff)[0].files == ("app.py",)
+    assert list(_parse_deletion_pct_per_file(diff)) == ["app.py"]
+
+
+def test_the_header_of_a_file_is_not_an_added_line(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    (repo / "eval(1).py").write_text("x = 1\n", "utf-8")
+    (repo / "ssn-123-45-6789.txt").write_text("x = 1\n", "utf-8")
+    _commit_app(repo, "x = 1\n")
+    diff = rule_enforcer._get_git_diff(repo) or ""
+
+    assert "+++ b/eval(1).py" in diff
+    assert _rule_hits(repo) == []
+    assert not scan_diff_for_dlp(diff).findings
+    assert not scan_diff(diff)
+    assert _parse_deletion_pct_per_file(diff) == {"app.py": 66, "eval(1).py": 0, "ssn-123-45-6789.txt": 0}
