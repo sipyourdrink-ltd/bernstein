@@ -18,6 +18,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from bernstein.core.security.credential_patterns import (
+    ANTHROPIC_KEY,
+    OPENAI_PROJECT_KEY,
+    key_matches,
+    private_keys,
+    replaced,
+)
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -43,6 +51,8 @@ _OUTPUT_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
     ("credit_card", re.compile(r"\b(?:4\d{12}(?:\d{3})?|5[1-5]\d{14}|3[47]\d{13})\b")),
+    ("anthropic_key", ANTHROPIC_KEY),
+    ("openai_project_key", OPENAI_PROJECT_KEY),
 ]
 
 _REDACTED = "[REDACTED]"
@@ -105,6 +115,34 @@ class EnforcementResult:
 # ---------------------------------------------------------------------------
 
 
+def _redact(text: str) -> tuple[str, list[str]]:
+    """Return *text* without its secrets, and the names of the patterns found."""
+    spans: list[tuple[int, int]] = []
+
+    def hide(match: re.Match[str]) -> str:
+        spans.append(match.span())
+        # No pattern matches NUL, and what is behind it stays in its place.
+        return "\0" * len(match[0])
+
+    found: list[str] = []
+    rest = text
+    for name, pattern in _OUTPUT_SECRET_PATTERNS:
+        before = len(spans)
+        # Two secrets can overlap, so each pattern reads the text as it came. It also
+        # reads the text without the earlier secrets: it can match in what they leave.
+        spans += [match.span() for match in pattern.finditer(text)]
+        rest = pattern.sub(hide, rest)
+        if len(spans) > before:
+            found.append(name)
+    # The pattern of a private key is its header only; the key is below it.
+    keys = [span for key in private_keys(text) for span in key.spans]
+    if keys and "private_key" not in found:
+        found.append("private_key")
+    # One key can start inside another of the same kind.
+    spans += [match.span() for match in key_matches(text)]
+    return replaced(text, spans + keys, _REDACTED), found
+
+
 def run_post_tool_enforcement(
     session_id: str,
     tool: str,
@@ -127,13 +165,7 @@ def run_post_tool_enforcement(
         An :class:`EnforcementResult` with the redacted output, audit record,
         and a ``should_block`` flag.
     """
-    secrets_found: list[str] = []
-    redacted = raw_output
-
-    for name, pattern in _OUTPUT_SECRET_PATTERNS:
-        if pattern.search(redacted):
-            secrets_found.append(name)
-            redacted = pattern.sub(_REDACTED, redacted)
+    redacted, secrets_found = _redact(raw_output)
 
     dangerous = False
     for name, pattern in _DANGEROUS_OUTPUT_PATTERNS:
@@ -189,10 +221,7 @@ def redact_tool_output(output: str) -> str:
     Returns:
         Output with detected secret patterns replaced by ``[REDACTED]``.
     """
-    result = output
-    for _name, pattern in _OUTPUT_SECRET_PATTERNS:
-        result = pattern.sub(_REDACTED, result)
-    return result
+    return _redact(output)[0]
 
 
 # ---------------------------------------------------------------------------

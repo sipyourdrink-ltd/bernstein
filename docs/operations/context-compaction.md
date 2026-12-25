@@ -71,11 +71,28 @@ gate scans compaction input **before** the summary stage.
 
 - **Redact when the span is delimitable, refuse otherwise.** Content with
   a well-defined span (a complete PEM block, an AWS access key id, a
-  `ghp_` token) is replaced with a typed placeholder
+  `ghp_` token, an `sk-ant-` or `sk-proj-` key) is replaced with a typed
+  placeholder
   `[REDACTED:<rule-id>:<hash>]`. Path-shaped tokens (`.env`, `id_rsa`,
   `*.pem`, `.ssh/`) signal that credential *file contents* may surround the
   token in ways the gate cannot delimit, so any such hit refuses the whole
-  compaction. An unterminated PEM header also refuses.
+  compaction. An unterminated PEM header also refuses; the `BEGIN PRIVATE KEY`
+  header, which has no label, counts only when the start of a private
+  key follows it, so text that only names the header is allowed. Under that
+  header, a footer does not delimit less than
+  [enough of a key](../security/tool-output-redaction.md#what-it-looks-for),
+  such as a placeholder that shows the first characters of one, and the input is
+  refused. Two keys printed at the same time with one of them cut off can leave
+  lines of the cut key in the output. The gate refuses such input when the two
+  headers, each on its own line, stand on consecutive lines, and when the
+  header of the cut key stands on its own line after at least one line of the
+  other key and above its footer. That was checked with lines that have no
+  prefix or all the same one. A line of other text between the two headers can
+  defeat it. It also refuses a whole key in which a message only quotes a
+  header on a line of its own, laid out like the first header, below the first
+  line of the key. A header with
+  a label and without a footer refuses inside a block with another label, such
+  as the header of a PGP key inside a PEM block.
 - **Hash only, never content.** Findings and audit events carry the
   SHA-256 of the offending span; the span text itself is never stored.
 - **Reactive-path refusals fail fast** with a typed reason instead of
@@ -101,7 +118,23 @@ compaction:
 
 An allowlist entry is either a rule id (`content.aws-access-key`) or a rule
 id plus the first 8 hex chars of the span hash
-(`content.aws-access-key:1a2b3c4d`).
+(`content.aws-access-key:1a2b3c4d`). A private key is one finding from its header
+to its footer when [enough of it](../security/tool-output-redaction.md#what-it-looks-for)
+stands between the two, also when a message between its lines names a footer. When the first header has
+a key of its own, another private key below a header inside the block is a finding
+of its own, which goes to the end of the block, so the entry for the outer one
+does not let it pass. When more than 16 blocks in a row overlap each other, the
+rest of the row is one finding. An allowed finding passes together with
+what other rules would redact inside its span. A private key is the exception:
+a log can have put another secret between its lines, and that one is still
+redacted. So is an `sk-proj-` key inside an allowed `sk-ant-` one or directly behind
+it, and the other way round. The word that is hidden with an `sk-proj-` key because it
+can be the rest of the key is not covered either: another secret in it is still
+redacted. A finding that refuses the whole input still does so.
+
+A suppression in the audit log says that an entry matched the finding of that
+rule. When a finding of another rule reaches beyond the allowed span, the same
+characters are still redacted.
 
 ## `bernstein compaction log`
 
