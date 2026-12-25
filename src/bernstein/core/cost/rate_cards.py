@@ -21,6 +21,7 @@ from __future__ import annotations
 # not "do not import". The cost sub-package ``__init__`` re-exports the name
 # explicitly for callers like this one.
 from bernstein.core.cost import _MODEL_COST_USD_PER_1K  # pyright: ignore[reportPrivateUsage]
+from bernstein.core.cost.model_prices import blended_rate_per_1k
 
 __all__ = [
     "MissingRateCardError",
@@ -44,10 +45,9 @@ def rate_card() -> dict[str, float]:
     """Return a snapshot of the blended ``USD per 1k token`` rate card.
 
     Returns:
-        Mapping of ``model substring -> blended USD/1k tokens``. The keys are
-        matched by left-to-right substring against the requested model name
-        in :func:`lookup_rate_per_1k`, so longer/more specific keys come
-        first in the source table.
+        Mapping of ``model substring -> blended USD/1k tokens``.
+        :func:`lookup_rate_per_1k` uses the longest key contained in the
+        requested model name.
     """
     return dict(_MODEL_COST_USD_PER_1K)
 
@@ -67,10 +67,9 @@ def lookup_rate_per_1k(model: str, *, strict: bool = False) -> float:
     Raises:
         MissingRateCardError: When ``strict`` and no entry matches.
     """
-    model_lower = model.lower()
-    for key, cost in _MODEL_COST_USD_PER_1K.items():
-        if key in model_lower:
-            return cost
+    rate = blended_rate_per_1k(model, _MODEL_COST_USD_PER_1K)
+    if rate is not None:
+        return rate
     if strict:
         raise MissingRateCardError(model)
     return 0.005

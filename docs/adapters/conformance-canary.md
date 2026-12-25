@@ -107,6 +107,9 @@ other than `src/bernstein/adapters/last_green.json` and
 than being dropped with a warning - dropping it would let a genuine projection
 bug leave the tree unnoticed, which is the fault this check exists to surface.
 
+Each push also rewrites the pull request body, so its link names the run whose
+receipts attest the rows now on the branch.
+
 ## What `last_green.json` rows must look like
 
 `load_last_green` validates each row at the JSON boundary instead of

@@ -17,10 +17,17 @@ import subprocess
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from fnmatch import fnmatch
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
-from bernstein.core.defaults import GATE
+from bernstein.core.defaults import GATE, REVIEWER_MODEL_GEMINI
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT, binary_files_last
+from bernstein.core.quality.cross_model_verifier import (
+    REVIEW_CALL_FAILED,
+    REVIEW_OUTAGE_HOLDS_MERGE,
+    REVIEW_REPLY_UNREADABLE,
+)
+from bernstein.core.quality.gate_env import current_gate_env
 from bernstein.core.telemetry import start_span
 
 if TYPE_CHECKING:
@@ -44,7 +51,7 @@ logger = logging.getLogger(__name__)
 
 _INTENT_MAX_DIFF_CHARS = GATE.intent_max_diff_chars
 _INTENT_MAX_TOKENS = GATE.intent_max_tokens
-_INTENT_DEFAULT_MODEL = "google/gemini-flash-1.5"
+_INTENT_DEFAULT_MODEL = REVIEWER_MODEL_GEMINI
 _INTENT_PROVIDER = "openrouter"
 
 #: Maximum characters from the parent agent's context to prepend when forking.
@@ -197,6 +204,9 @@ class QualityGatesConfig:
         behavior_probe_max_callables: Cap on probed callables per run; the rest
             are recorded ``cap-exceeded`` in the receipt.
         behavior_probe_max_probes_per_callable: Cap on probes per callable.
+        env_passthrough: Names of environment variables gate commands receive
+            on top of the default list in ``gate_env``. Bernstein's own
+            credentials are withheld even when listed.
     """
 
     enabled: bool = True
@@ -292,6 +302,7 @@ class QualityGatesConfig:
     behavior_probe_gate_timeout_s: int = 300
     behavior_probe_max_callables: int = 12
     behavior_probe_max_probes_per_callable: int = 6
+    env_passthrough: list[str] = field(default_factory=list[str])
 
     def to_dict(self) -> dict[str, Any]:
         """Return this configuration as a plain JSON-able dict.
@@ -347,20 +358,24 @@ class IntentVerdict:
     """Result of an LLM-based intent verification check.
 
     Attributes:
-        verdict: "yes", "partially", or "no".
+        verdict: "yes", "partially", "no", or "inconclusive" when the check
+            could not be made.
         reason: One-sentence explanation from the LLM.
         model: Model that performed the check.
+        inconclusive_reason: Reason code from ``INCONCLUSIVE_REASONS`` for an
+            "inconclusive" verdict; empty otherwise.
     """
 
-    verdict: Literal["yes", "partially", "no"]
+    verdict: Literal["yes", "partially", "no", "inconclusive"]
     reason: str
     model: str = ""
+    inconclusive_reason: str = ""
 
 
 def _get_intent_diff(worktree_path: Path, owned_files: list[str]) -> str:
     """Return the git diff for intent verification (HEAD~1 or staged)."""
     try:
-        cmd = ["git", "diff", "HEAD~1", "--"]
+        cmd = ["git", "diff", *FULL_TEXT, "HEAD~1", "--"]
         if owned_files:
             cmd.extend(owned_files)
         git_args, git_env = agent_git(cmd[1:], worktree_path)
@@ -376,7 +391,7 @@ def _get_intent_diff(worktree_path: Path, owned_files: list[str]) -> str:
         )
         diff = result.stdout.strip()
         if not diff:
-            git_args, git_env = agent_git(["diff", "HEAD", "--"], worktree_path)
+            git_args, git_env = agent_git(["diff", *FULL_TEXT, "HEAD", "--"], worktree_path)
             result = subprocess.run(
                 ["git", *git_args],
                 cwd=worktree_path,
@@ -388,7 +403,7 @@ def _get_intent_diff(worktree_path: Path, owned_files: list[str]) -> str:
                 **git_env,
             )
             diff = result.stdout.strip()
-        return diff or "(no diff available)"
+        return binary_files_last(diff) or "(no diff available)"
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.warning("intent_verification: git diff failed: %s", exc)
         return "(failed to get git diff)"
@@ -397,39 +412,41 @@ def _get_intent_diff(worktree_path: Path, owned_files: list[str]) -> str:
 def _parse_intent_response(raw: str, model: str) -> IntentVerdict:
     """Parse the LLM response into an IntentVerdict.
 
-    Defaults to "yes" when the response cannot be parsed so a model outage
-    never permanently blocks the pipeline.
+    A reply that is not a JSON object, or that carries no known verdict, is
+    "inconclusive": nothing was verified.
     """
     text = raw.strip()
     if text.startswith("```"):
         text = "\n".join(line for line in text.splitlines() if not line.strip().startswith("```")).strip()
 
-    data: dict[str, object] = {}
+    parsed: object = None
     try:
-        data = json.loads(text)
+        parsed = json.loads(text)
     except json.JSONDecodeError:
         start = text.find("{")
         end = text.rfind("}") + 1
         if start >= 0 and end > start:
             with contextlib.suppress(json.JSONDecodeError):
-                data = json.loads(text[start:end])
+                parsed = json.loads(text[start:end])
 
-    if not data:
-        logger.warning("intent_verification: unparseable response - defaulting to yes: %.200s", text)
-        return IntentVerdict(
-            verdict="yes",
-            reason="Verifier returned unparseable response - defaulting to yes",
-            model=model,
-        )
-
-    raw_verdict = str(data.get("verdict", "yes")).lower().strip()
+    data = cast("dict[str, object]", parsed) if isinstance(parsed, dict) else {}
+    raw_verdict = str(data.get("verdict", "")).lower().strip()
     verdict: Literal["yes", "partially", "no"]
     if raw_verdict == "no":
         verdict = "no"
     elif raw_verdict == "partially":
         verdict = "partially"
-    else:
+    elif raw_verdict == "yes":
         verdict = "yes"
+    else:
+        problem = "unknown or missing verdict" if data else "unparseable response, possibly cut off"
+        logger.warning("intent_verification: %s - no verification took place: %.200s", problem, text)
+        return IntentVerdict(
+            verdict="inconclusive",
+            reason=f"Verifier reply could not be used ({problem}) - no verification took place",
+            model=model,
+            inconclusive_reason=REVIEW_REPLY_UNREADABLE,
+        )
 
     return IntentVerdict(
         verdict=verdict,
@@ -480,16 +497,19 @@ async def _verify_intent_async(task: Task, worktree_path: Path, config: IntentVe
             max_tokens=config.max_tokens,
             temperature=0.0,
         )
-    except RuntimeError as exc:
+    except (TimeoutError, RuntimeError, OSError, ValueError) as exc:
+        # ValueError is how the client reports a missing API key; a rejected
+        # key arrives as RuntimeError. Both mean the same here.
         logger.warning(
-            "intent_verification: LLM call failed for task %s: %s - defaulting to yes",
+            "intent_verification: LLM call failed for task %s: %s - no verification took place",
             task.id,
             exc,
         )
         return IntentVerdict(
-            verdict="yes",
-            reason=f"Verifier call failed: {exc} - defaulting to yes",
+            verdict="inconclusive",
+            reason=f"Verifier call failed: {exc} - no verification took place",
             model=config.model,
+            inconclusive_reason=REVIEW_CALL_FAILED,
         )
 
     result = _parse_intent_response(raw, config.model)
@@ -504,6 +524,9 @@ def _run_intent_gate(
 ) -> tuple[IntentVerdict, bool]:
     """Run intent verification synchronously; return (verdict, blocked).
 
+    An inconclusive check blocks like an unfavourable one, unless the
+    configuration lets every verdict through.
+
     Args:
         task: The completed task.
         worktree_path: Path to the agent worktree for git diff.
@@ -513,6 +536,8 @@ def _run_intent_gate(
         Tuple of (IntentVerdict, blocked_bool).
     """
     verdict = asyncio.run(_verify_intent_async(task, worktree_path, config))
+    if verdict.verdict == "inconclusive":
+        return verdict, REVIEW_OUTAGE_HOLDS_MERGE and (config.block_on_no or config.block_on_partial)
     blocked = (verdict.verdict == "no" and config.block_on_no) or (
         verdict.verdict == "partially" and config.block_on_partial
     )
@@ -535,6 +560,9 @@ def run_intent_gate_sync(
 
 def _run_command(command: str, cwd: Path, timeout_s: int) -> tuple[bool, str, int]:
     """Run a shell command and return (success, output, exit_code).
+
+    The command gets the filtered environment of the current gate run, see
+    :func:`~bernstein.core.quality.gate_env.current_gate_env`.
 
     Args:
         command: Shell command to run.
@@ -560,6 +588,7 @@ def _run_command(command: str, cwd: Path, timeout_s: int) -> tuple[bool, str, in
             encoding="utf-8",
             errors="replace",
             timeout=timeout_s,
+            env=current_gate_env(),
         )
         output = (proc.stdout + proc.stderr).strip()
         if len(output) > 2000:

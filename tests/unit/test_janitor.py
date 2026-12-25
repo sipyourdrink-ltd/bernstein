@@ -1359,8 +1359,8 @@ class TestJudgeTask:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff --git a/foo.py\n+pass\n",
-            stderr="",
+            stdout=b"diff --git a/foo.py\n+pass\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1387,8 +1387,8 @@ class TestJudgeTask:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1411,8 +1411,8 @@ class TestJudgeTask:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1436,8 +1436,8 @@ class TestJudgeTask:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         with (
@@ -1461,8 +1461,8 @@ class TestJudgeTask:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1498,8 +1498,8 @@ class TestRunJanitorWithJudge:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1535,8 +1535,8 @@ class TestRunJanitorWithJudge:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1623,8 +1623,8 @@ class TestRunJanitorWithJudge:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1660,8 +1660,8 @@ class TestRunJanitorWithJudge:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]

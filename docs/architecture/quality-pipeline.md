@@ -82,7 +82,7 @@ Two LLM-mediated paths exist for ambiguous verification:
 - **`llm_review`** - synchronous, runs once per signal, expects a
   `PASS` / `FAIL` first line against a rubric (`janitor.py:_check_llm_review`).
 - **`llm_judge`** - async with retry. `JUDGE_MODEL = "anthropic/
-  claude-sonnet-4-20250514"`, `JUDGE_MAX_TOKENS = 1024`,
+  claude-sonnet-4.5"`, `JUDGE_MAX_TOKENS = 1024`,
   `JUDGE_CONFIDENCE_THRESHOLD = 0.7`; below the threshold, results are
   flagged for human review (`janitor.py`). The judge prompt template
   lives in `prompts/judge.md`.
@@ -151,6 +151,13 @@ an explicit `quality_gates.pipeline` fails with
 A failing **required** gate hard-blocks merge. A failing **optional** gate
 is reported but does not block.
 
+`intent_verification` asks a model whether the change does what the task
+asked. When the model cannot be reached or its reply cannot be read, the gate
+is `inconclusive`, not passed. A required gate then blocks, as a failure
+would, unless both `block_on_no` and `block_on_partial` are off. An
+`inconclusive` result is not reused, so the next run asks again, and no
+gate-repair task is created when nothing else blocks.
+
 The optional `test_expansion` gate checks whether each changed Python source
 module has a static import path from a test file changed in the same task.
 It does not prove that the test calls or executes any changed symbol, and
@@ -198,6 +205,62 @@ Gate conditions (`VALID_GATE_CONDITIONS` in `gate_pipeline.py`) gate execution b
 `always`, `python_changed`, `tests_changed`, `any_changed`, `deps_changed`.
 The legacy condition string `changed_files.any('.py')` is normalised to
 `python_changed` (`normalize_gate_condition()`).
+
+### Environment of gate commands
+
+Gate commands run code the agent wrote, such as its tests and build scripts.
+They get a filtered environment, not a copy of the orchestrator's
+(`core/quality/gate_env.py`):
+
+| Group | Reaches the command? |
+| ----- | -------------------- |
+| The [agent base allowlist](../operations/env-isolation.md), except `SSH_AUTH_SOCK`, `BERNSTEIN_HOOK_SECRET` and `CF_ACCESS_*` | yes |
+| Cache and toolchain locations of uv, pip, pyenv, npm, pnpm, yarn, Cargo, Go and Java | yes |
+| Proxy variables, including a password inside a proxy URL | yes |
+| Certificate variables, `LD_LIBRARY_PATH`, Windows system variables, `CI`, `GITHUB_ACTIONS`, `NO_COLOR`, `FORCE_COLOR`, `TZ` | yes |
+| Switches that restrict a tool: offline and lock switches of uv, `UV_PYTHON_DOWNLOADS`, `PIP_NO_INDEX`, `npm_config_offline`, `CARGO_NET_OFFLINE`, `GOTOOLCHAIN`, `GIT_TERMINAL_PROMPT`, `GIT_ALLOW_PROTOCOL`; Bernstein's network posture | yes |
+| Names listed in `quality_gates.env_passthrough` | yes |
+| `BERNSTEIN_AUTH_TOKEN`, `BERNSTEIN_AGENT_TOKEN`, `BERNSTEIN_HOOK_SECRET`, `CF_ACCESS_*` | never, even when listed |
+| Package index, registry and mirror settings, for example `PIP_INDEX_URL`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX`, `npm_config_registry`, `NPM_CONFIG_USERCONFIG`, `GOPROXY` | no, with a warning |
+| Everything else, for example `DATABASE_URL`, provider keys and private index credentials | no |
+
+A suite that needs one of the withheld variables names it:
+
+```yaml
+quality_gates:
+  tests: true
+  env_passthrough: [DATABASE_URL, UV_INDEX_PRIVATE_PASSWORD]
+```
+
+List names only: a value or a wildcard is rejected when the seed is parsed.
+Agent-written code can read every variable you list, so prefer credentials made
+for testing.
+
+**Private index or mirror.** A token can sit in any part of an index URL, so
+these variables are withheld. Without them a tool uses its configuration files
+or the public registry. There an install can fail, or fetch a public package
+with the same name as a private one. If you set your index in the environment,
+list the variable:
+
+```yaml
+quality_gates:
+  env_passthrough: [UV_DEFAULT_INDEX]
+```
+
+Each gate run that starts a command logs once what it withheld, names only:
+index and mirror settings as a `WARNING`, the rest at `INFO`. The details of a
+failed gate end with a line that names up to six withheld variables, first those
+its output mentions. An agent that repairs the failure sees that line too.
+
+Changing `env_passthrough`, or setting or unsetting a listed variable, changes
+the gate cache key, so the gate runs again. Changing only the value of a listed
+variable does not: remove `.sdd/caching/gate_cache.json` to run the gate again.
+
+**This is not a sandbox.** A gate command still runs as the same user on the
+same host. It can read the files that user can read, including credential files,
+and it can use the network. Gate plugins run inside the Bernstein process and
+are not filtered at all. Commands from `.bernstein/rules.yaml` are not filtered
+yet either.
 
 ### Adding a custom gate
 
@@ -268,10 +331,10 @@ The default reviewer mapping (`_WRITER_TO_REVIEWER` in `cross_model_verifier.py`
 
 | Writer family contains | Reviewer model                        |
 | ---------------------- | ------------------------------------- |
-| `claude`               | `google/gemini-flash-1.5`             |
-| `gemini`               | `anthropic/claude-haiku-4-5-...`      |
-| `gpt` / `codex`        | `gemini-flash-1.5` / `claude-haiku`   |
-| `qwen`                 | `claude-haiku`                        |
+| `claude`               | `google/gemini-3.5-flash-lite`        |
+| `gemini`               | `anthropic/claude-haiku-4.5`          |
+| `gpt`                  | `google/gemini-3.5-flash-lite`        |
+| `codex` / `qwen`       | `anthropic/claude-haiku-4.5`          |
 
 `CrossModelVerifierConfig` is `enabled=True` *as a class
 default*, but the orchestrator treats it as off unless
@@ -284,6 +347,21 @@ The reviewer is asked for one of two verdicts (`_REVIEW_PROMPT_TEMPLATE`):
 - `request_changes` - diff has issues. When `block_on_issues=True`
   (default), this prevents merge and creates a fix task; otherwise
   findings are logged only.
+
+When the call fails, or the reply holds neither verdict, the result is
+`inconclusive`: no review took place. With `block_on_issues=True` this
+prevents merge, but creates no fix task, because there is no issue to fix.
+With `block_on_issues=False` the task continues and the log says that no
+review took place. A reply without a verdict is not cached, so the next
+attempt asks the reviewer again.
+
+A task that is held by either check goes through the usual handling of a
+failed verification, which repeats the agent's work and not only the review.
+With the default limits an outage that lasts can cost up to five full agent
+runs: the first one, two reopens, and two retries after the task has failed.
+The finished work is kept, on a `salvage/<session>` branch (uncommitted edits)
+or under `refs/graveyard/` (unmerged commits), but the next run does not
+continue from it.
 
 For higher-stakes deployments, `voting_config: VotingConfig` lets you
 elect multiple reviewer models and apply quorum logic
@@ -357,6 +435,7 @@ quality_gates:
                                  # repo, the branch checked out in the workdir is used
   cache_enabled: true            # DLP cache also keys on dlp_* policy settings
   allow_bypass: false            # whether the CLI can skip gates
+  env_passthrough: []            # extra environment variables for gate commands, by name
 
   pii_scan: true
   dlp_scan: true
@@ -385,7 +464,7 @@ quality_gates:
 
   intent_verification:
     enabled: false               # LLM-based "did this satisfy intent?"
-    model: "google/gemini-flash-1.5"
+    model: "google/gemini-3.5-flash-lite"
     block_on_no: true
 ```
 
@@ -444,6 +523,7 @@ how these signals integrate with Prometheus, Grafana, and SLOs.
 | Gate pipeline structure          | `src/bernstein/core/quality/gate_pipeline.py`              |
 | QualityGatesConfig (yaml schema) | `src/bernstein/core/quality/quality_gates.py`              |
 | Gate execution                   | `src/bernstein/core/quality/gate_runner.py`                |
+| Environment of gate commands     | `src/bernstein/core/quality/gate_env.py`                   |
 | Custom gate plugin discovery     | `src/bernstein/core/quality/gate_plugins.py`               |
 | Cross-model verifier             | `src/bernstein/core/quality/cross_model_verifier.py`       |
 | Quality score scoring            | `src/bernstein/core/quality/quality_score.py`              |

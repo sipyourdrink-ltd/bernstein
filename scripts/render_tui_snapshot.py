@@ -36,6 +36,7 @@ import hashlib
 import html
 import itertools
 import json
+import os
 import re
 import sys
 import time
@@ -236,7 +237,11 @@ def complete_line_clips(svg: str) -> str:
 def render() -> str:
     """Return the SVG the current code draws for the committed fixture."""
     payload, frozen_now = _load_fixture()
-    exported = _EXPORT_ID.sub(_STABLE_ID, asyncio.run(_export(payload, frozen_now)))
+    # Textual draws in monochrome under NO_COLOR, and the published render is in
+    # colour: the caller's shell must not decide what gets compared or written.
+    with patch.dict(os.environ):
+        os.environ.pop("NO_COLOR", None)
+        exported = _EXPORT_ID.sub(_STABLE_ID, asyncio.run(_export(payload, frozen_now)))
     return complete_line_clips(drop_remote_fonts(exported))
 
 

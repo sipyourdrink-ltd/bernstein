@@ -211,6 +211,7 @@ class TestGateHookMerge:
 
         policy = policy_from_task_fields("sess-gate", owned_files=["src/**"], evidence_producers=[])
         write_policy(tmp_path, "sess-gate", policy)
+        (tmp_path / "bernstein.yaml").write_text("approvals: {timeout_seconds: 3600}\n", encoding="utf-8")
 
         ClaudeCodeAdapter._inject_hooks_config(tmp_path, "sess-gate")
         data = json.loads((tmp_path / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
@@ -219,6 +220,8 @@ class TestGateHookMerge:
         pre_cmd = data["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         assert "hook-gate" in pre_cmd
         assert "sess-gate" in pre_cmd
+        # Longer than the wait for an operator configured in this directory.
+        assert data["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] > 3600
         # The Stop event now carries both the HTTP monitor hook and the gate.
         stop_cmds = [h["command"] for entry in data["hooks"]["Stop"] for h in entry["hooks"]]
         assert any("hook-gate" in c for c in stop_cmds)

@@ -30,7 +30,7 @@ def test_bundled_seed_parses_to_the_documented_values(tmp_path: Path) -> None:
         "test_expansion": True,
         "intent_verification": {
             "enabled": True,
-            "model": "google/gemini-flash-1.5",
+            "model": "google/gemini-3.5-flash-lite",
             "provider": "openrouter",
             "max_diff_chars": 4000,
             "max_tokens": 128,

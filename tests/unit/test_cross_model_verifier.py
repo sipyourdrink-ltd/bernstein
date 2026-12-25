@@ -21,6 +21,8 @@ from bernstein.core.cross_model_verifier import (
 )
 from bernstein.core.models import Task
 
+from bernstein.core.defaults import REVIEWER_MODEL_GEMINI
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -160,9 +162,9 @@ class TestParseResponse:
         verdict = _parse_response(raw, "g/m")
         assert verdict.verdict == "approve"
 
-    def test_defaults_to_approve_on_invalid_json(self) -> None:
+    def test_invalid_json_is_inconclusive(self) -> None:
         verdict = _parse_response("not json at all", "g/m")
-        assert verdict.verdict == "approve"
+        assert verdict.verdict == "inconclusive"
         assert "unparseable" in verdict.feedback.lower()
 
     def test_reviewer_model_propagated(self) -> None:
@@ -170,10 +172,10 @@ class TestParseResponse:
         verdict = _parse_response(raw, "my/model")
         assert verdict.reviewer_model == "my/model"
 
-    def test_unknown_verdict_defaults_to_approve(self) -> None:
+    def test_unknown_verdict_is_inconclusive(self) -> None:
         raw = json.dumps({"verdict": "UNKNOWN", "feedback": "Hmm", "issues": []})
         verdict = _parse_response(raw, "g/m")
-        assert verdict.verdict == "approve"
+        assert verdict.verdict == "inconclusive"
 
 
 # ---------------------------------------------------------------------------
@@ -226,7 +228,7 @@ class TestVerifyWithCrossModel:
         assert verdict.issues == ["Unvalidated input"]
 
     @pytest.mark.asyncio
-    async def test_llm_failure_defaults_to_approve(self, tmp_path: Path) -> None:
+    async def test_llm_failure_is_inconclusive(self, tmp_path: Path) -> None:
         task = _make_task()
         config = CrossModelVerifierConfig(enabled=True)
         diff_response = MagicMock(stdout="+x\n")
@@ -240,7 +242,8 @@ class TestVerifyWithCrossModel:
         ):
             verdict = await verify_with_cross_model(task, tmp_path, "claude-sonnet", config)
 
-        assert verdict.verdict == "approve"
+        assert verdict.verdict == "inconclusive"
+        assert verdict.inconclusive_reason == "runner-died-before-output"
         assert "failed" in verdict.feedback.lower()
 
     @pytest.mark.asyncio
@@ -283,6 +286,101 @@ class TestVerifyWithCrossModel:
             verdict = await verify_with_cross_model(task, tmp_path, "claude-sonnet", config)
 
         assert verdict.reviewer_model == "openai/gpt-5.4-mini"
+
+
+# ---------------------------------------------------------------------------
+# A review that did not take place
+# ---------------------------------------------------------------------------
+
+_APPROVE = json.dumps({"verdict": "approve", "feedback": "OK", "issues": []})
+
+
+class TestReviewThatDidNotHappen:
+    """A failed call or an unreadable reply is never an approval."""
+
+    @staticmethod
+    async def _verify(tmp_path: Path, llm: AsyncMock) -> CrossModelVerdict:
+        with (
+            patch("subprocess.run", return_value=MagicMock(stdout="+x\n")),
+            patch("bernstein.core.quality.cross_model_verifier.call_llm", new=llm),
+        ):
+            return await verify_with_cross_model(_make_task(), tmp_path, "claude-sonnet", CrossModelVerifierConfig())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            RuntimeError("401 rejected key"),
+            ValueError("OPENROUTER_API_KEY is not set"),
+            TimeoutError("too slow"),
+            OSError("connection reset"),
+        ],
+        ids=["rejected-key", "missing-key", "timeout", "os"],
+    )
+    async def test_failed_call(self, tmp_path: Path, exc: Exception) -> None:
+        verdict = await self._verify(tmp_path, AsyncMock(side_effect=exc))
+
+        assert verdict.verdict == "inconclusive"
+        assert verdict.inconclusive_reason == "runner-died-before-output"
+        assert verdict.issues == []
+        assert verdict.reviewer_model
+        assert verdict.writer_model == "claude-sonnet"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "raw",
+        ["", "not json", '[{"verdict": "approve"}]', '{"feedback": "no verdict"}', '{"verdict": "maybe"}'],
+        ids=["empty", "prose", "list", "missing", "unknown"],
+    )
+    async def test_unreadable_reply(self, tmp_path: Path, raw: str) -> None:
+        verdict = await self._verify(tmp_path, AsyncMock(return_value=raw))
+
+        assert verdict.verdict == "inconclusive"
+        assert verdict.inconclusive_reason == "evidence-unreadable"
+        assert "no review took place" in verdict.feedback
+
+    @pytest.mark.asyncio
+    async def test_cut_off_reply_says_so(self, tmp_path: Path) -> None:
+        raw = '{"verdict": "request_changes", "issues": ["the lock is never rel'
+
+        verdict = await self._verify(tmp_path, AsyncMock(return_value=raw))
+
+        assert verdict.verdict == "inconclusive"
+        assert "cut off" in verdict.feedback
+
+    @pytest.mark.asyncio
+    async def test_unreadable_reply_is_not_cached(self, tmp_path: Path) -> None:
+        llm = AsyncMock(side_effect=["not json", _APPROVE])
+
+        assert (await self._verify(tmp_path, llm)).verdict == "inconclusive"
+        assert (await self._verify(tmp_path, llm)).verdict == "approve"
+        assert llm.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_readable_reply_is_still_cached(self, tmp_path: Path) -> None:
+        llm = AsyncMock(return_value=_APPROVE)
+
+        assert (await self._verify(tmp_path, llm)).verdict == "approve"
+        assert (await self._verify(tmp_path, llm)).verdict == "approve"
+        assert llm.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("llm", "samples"),
+        [
+            ({"side_effect": RuntimeError("down")}, 0),
+            ({"return_value": "not json"}, 0),
+            ({"return_value": _APPROVE}, 1),
+        ],
+        ids=["failed-call", "unreadable", "approve"],
+    )
+    async def test_only_a_real_review_is_a_rework_sample(
+        self, tmp_path: Path, llm: dict[str, object], samples: int
+    ) -> None:
+        await self._verify(tmp_path, AsyncMock(**llm))
+
+        shards = list((tmp_path / ".sdd" / "runtime" / "rework").glob("*.jsonl"))
+        assert sum(len(s.read_text(encoding="utf-8").splitlines()) for s in shards) == samples
 
 
 # ---------------------------------------------------------------------------
@@ -414,7 +512,7 @@ class TestConventionWiring:
             task_id=task.id,
             issue_text="Unvalidated input",
             owned_files=task.owned_files,
-            decided_by="google/gemini-flash-1.5",
+            decided_by=REVIEWER_MODEL_GEMINI,
         )
         mock_file_review_finding.assert_any_call(
             sdd_dir=tmp_path / ".sdd",
@@ -422,7 +520,7 @@ class TestConventionWiring:
             task_id=task.id,
             issue_text="Hardcoded secret",
             owned_files=task.owned_files,
-            decided_by="google/gemini-flash-1.5",
+            decided_by=REVIEWER_MODEL_GEMINI,
         )
 
     @pytest.mark.asyncio

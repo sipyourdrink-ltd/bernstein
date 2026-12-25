@@ -73,6 +73,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: An environment variable name, including Windows names like ``ProgramFiles(x86)``
+#: and the registry of one npm scope, ``npm_config_@scope:registry``.
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_()]*|(?i:p?npm_config_@[a-z0-9._~-]+:registry)")
+
 # Type alias for the common cast target used when parsing untyped YAML dicts.
 type _StrObjDict = dict[str, object]
 
@@ -1898,6 +1902,17 @@ def _parse_quality_gates(raw: object) -> QualityGatesConfig | None:
             raise SeedError(f"quality_gates.{key} must contain only strings")
         return [str(item) for item in list_raw]
 
+    def _qg_env_names(key: str) -> list[str]:
+        names = _qg_str_list(key, [])
+        for position, name in enumerate(names, start=1):
+            # The entry stays out of the message: it may be a pasted value.
+            if not _ENV_NAME_RE.fullmatch(name):
+                raise SeedError(
+                    f"quality_gates.{key} entry {position} is not an environment variable name; "
+                    f"list plain names, without values or wildcards"
+                )
+        return names
+
     def _qg_float(key: str, default: float) -> float:
         val = qg_dict.get(key, default)
         if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -2002,6 +2017,7 @@ def _parse_quality_gates(raw: object) -> QualityGatesConfig | None:
         agent_test_mutation_threshold=_qg_float("agent_test_mutation_threshold", 0.70),
         agent_test_mutation_timeout_s=_qg_int("agent_test_mutation_timeout_s", 300),
         benchmark=benchmark_cfg,
+        env_passthrough=_qg_env_names("env_passthrough"),
     )
 
 
@@ -2623,6 +2639,18 @@ def validate_seed_syntax(path: Path) -> bool:
         return False
     _parse_seed(path, apply_tuning=False, mapping=data)
     return True
+
+
+def load_env_passthrough(path: Path) -> list[str]:
+    """Return ``quality_gates.env_passthrough`` from a seed file.
+
+    Other sections are not validated, so a seed without a ``goal`` is fine.
+
+    Raises:
+        SeedError: If the file cannot be read or ``quality_gates`` is invalid.
+    """
+    gates = _parse_quality_gates(_load_seed_mapping(path, validate_layers=False).get("quality_gates"))
+    return gates.env_passthrough if gates else []
 
 
 def _load_seed_mapping(path: Path, *, validate_layers: bool = True) -> dict[str, object]:

@@ -305,7 +305,7 @@ def test_a_tracked_file_in_a_contained_worktree_counts_as_delivered(tmp_path: Pa
 
     # Every git call takes the project's repository, not the one in the worktree.
     assert run.call_args_list
-    assert all("env" in call.kwargs for call in run.call_args_list)
+    assert all("GIT_DIR" in call.kwargs["env"] for call in run.call_args_list)
 
 
 def test_the_diff_command_reads_the_project_repository(tmp_path: Path) -> None:

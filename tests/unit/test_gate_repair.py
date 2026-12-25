@@ -511,3 +511,44 @@ def test_task_resuming_a_worktree_is_not_split_into_subtasks(tmp_path: Path, mon
 
     split.assert_not_called()
     resume.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# An unanswered intent check is nothing an agent can repair
+# ---------------------------------------------------------------------------
+
+
+def _intent_outage() -> QualityGateCheckResult:
+    return QualityGateCheckResult(
+        gate="intent_verification",
+        passed=False,
+        blocked=True,
+        detail="Intent verdict: inconclusive - Verifier call failed: down",
+        status="inconclusive",
+    )
+
+
+def test_intent_outage_alone_schedules_no_repair() -> None:
+    client = _FakeClient()
+    qg_result = QualityGatesResult(task_id="task123", passed=False, gate_results=[_intent_outage()])
+
+    assert _maybe_schedule_gate_repair(_make_orch(client), _make_task(), qg_result, Path("/tmp/wt")) is None
+    assert client.posts == []
+
+
+def test_intent_outage_does_not_hide_a_real_gate_failure() -> None:
+    client = _FakeClient()
+    qg_result = _failing_qg_result()
+    qg_result.gate_results.append(_intent_outage())
+
+    assert _maybe_schedule_gate_repair(_make_orch(client), _make_task(), qg_result, Path("/tmp/wt")) == "repair-1"
+
+
+def test_intent_mismatch_still_schedules_a_repair() -> None:
+    client = _FakeClient()
+    mismatch = QualityGateCheckResult(
+        gate="intent_verification", passed=False, blocked=True, detail="Intent verdict: no - Wrong file", status="fail"
+    )
+    qg_result = QualityGatesResult(task_id="task123", passed=False, gate_results=[mismatch])
+
+    assert _maybe_schedule_gate_repair(_make_orch(client), _make_task(), qg_result, Path("/tmp/wt")) == "repair-1"

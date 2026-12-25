@@ -30,6 +30,7 @@ from bernstein.core.completion_budget import CompletionBudget
 from bernstein.core.context import append_decision
 from bernstein.core.context_recommendations import RecommendationEngine
 from bernstein.core.cross_model_verifier import (
+    REVIEW_OUTAGE_HOLDS_MERGE,
     CrossModelVerifierConfig,
     run_cross_model_verification_sync,
 )
@@ -3192,7 +3193,9 @@ def claim_and_spawn_batches(
             # of two models using a 50/50 hash split so results can be compared later.
             # Only single-task batches are eligible (multi-task batches are excluded
             # because cost and quality attribution is ambiguous across tasks).
-            if getattr(orch._config, "ab_test", False) and len(batch) == 1:
+            # A resumed agent continues the work in its preserved worktree, which a
+            # second agent with another model would not have.
+            if getattr(orch._config, "ab_test", False) and len(batch) == 1 and resume_worktree is None:
                 from bernstein.core.ab_test_results import model_for_task
 
                 ab_task = batch[0]
@@ -3206,24 +3209,16 @@ def claim_and_spawn_batches(
                 # 50/50 deterministic split: some tasks go to primary, others to alt
                 routed_model = model_for_task(ab_task.id, primary_model, alt_model)
                 if routed_model != primary_model:
-                    # Re-spawn this task with the alt model (the primary session is
-                    # discarded - spawn a new one with the correct model override).
-                    try:
-                        logger.info(
-                            "A/B TEST: routing task %s to model %s (hash split)",
-                            ab_task.id,
-                            routed_model,
-                        )
-                        # Record the A/B assignment so reports can track the split
-                        _ab_split_tracker = getattr(orch, "_ab_split_tracker", None)
-                        if isinstance(_ab_split_tracker, dict):
-                            _ab_split_tracker[ab_task.id] = routed_model
-                        alt_session = orch._spawner.spawn_for_tasks(batch, model_override=routed_model)
-                        # Replace the primary session with the routed alt session
-                        del orch._agents[session.id]
-                        session = alt_session
-                    except Exception as ab_exc:
-                        logger.warning("A/B TEST: alt-model spawn failed, keeping primary: %s", ab_exc)
+                    logger.info(
+                        "A/B TEST: routing task %s to model %s (hash split)",
+                        ab_task.id,
+                        routed_model,
+                    )
+                    session = _replace_with_ab_session(orch, batch, session, routed_model, batch_timeout_s)
+                    # Record the model that runs, so reports can track the split
+                    _ab_split_tracker = getattr(orch, "_ab_split_tracker", None)
+                    if isinstance(_ab_split_tracker, dict):
+                        _ab_split_tracker[ab_task.id] = session.model_config.model
                 else:
                     # This task is assigned to the primary model - record it
                     _ab_split_tracker = getattr(orch, "_ab_split_tracker", None)
@@ -3595,11 +3590,17 @@ def _maybe_schedule_gate_repair(
     branch from main.
 
     Returns the new task's id, or ``None`` when no repair was scheduled
-    (switch off, already attempted, no worktree to resume, no server, or the
-    create call failed) -- callers treat ``None`` as "handle this exactly as
-    before".
+    (switch off, already attempted, no worktree to resume, no server, nothing
+    to repair because only an unanswered intent check blocked, or the create
+    call failed) -- callers treat ``None`` as "handle this exactly as before".
     """
     if qg_result is None or qg_result.passed:
+        return None
+    blocking = [r for r in qg_result.gate_results if r.blocked and not r.passed]
+    if blocking and all(
+        r.gate == "intent_verification" and getattr(r, "status", None) == "inconclusive" for r in blocking
+    ):
+        logger.info("gate_repair: task=%s action=skip reason=intent_check_unanswered", task.id)
         return None
     if not _gate_repair_enabled(orch):
         return None
@@ -3798,7 +3799,11 @@ def _run_cross_model_check(
     session: AgentSession,
     result: Any,
 ) -> bool:
-    """Run cross-model verification and queue fix task if blocked.
+    """Run cross-model verification and queue fix task if changes are requested.
+
+    A review that did not take place blocks like a requested change while
+    ``REVIEW_OUTAGE_HOLDS_MERGE`` is set, but queues no fix task: there is no
+    issue to fix.
 
     Returns False if blocked, True otherwise.
     """
@@ -3813,6 +3818,24 @@ def _run_cross_model_check(
     cmv_path = worktree if worktree is not None else orch._workdir
     verdict = run_cross_model_verification_sync(task, cmv_path, session.model_config.model, cmv_config)
 
+    if verdict.verdict == "inconclusive":
+        # Not a verdict on the agent's work, so the degradation detector does
+        # not see it: it is no reject and must not reset the reject streak.
+        blocks = cmv_config.block_on_issues and REVIEW_OUTAGE_HOLDS_MERGE
+        logger.warning(
+            "Cross-model review of task %s: no review took place (%s, reviewer=%s), %s: %s",
+            task.id,
+            verdict.inconclusive_reason,
+            verdict.reviewer_model,
+            "merge held" if blocks else "continuing without one",
+            verdict.feedback,
+        )
+        if not blocks:
+            return True
+        failure = f"cross_model_review:inconclusive ({verdict.inconclusive_reason}): no review took place"
+        _fail_verification(result, task.id, [failure])
+        return False
+
     # Feed the verdict into the context-degradation detector so consecutive
     # rejects can trigger a SHUTDOWN-and-restart in the next tick.
     detector = getattr(orch, "_context_degradation", None)
@@ -3822,11 +3845,20 @@ def _run_cross_model_check(
         except Exception as exc:
             logger.debug("context_degradation: record_verdict failed: %s", exc)
 
-    if verdict.verdict != "request_changes" or not cmv_config.block_on_issues:
+    if verdict.verdict != "request_changes":
         logger.info("Cross-model review approved task %s (reviewer=%s)", task.id, verdict.reviewer_model)
         return True
 
     issues_str = "; ".join(verdict.issues) if verdict.issues else verdict.feedback
+    if not cmv_config.block_on_issues:
+        logger.info(
+            "Cross-model review requested changes in task %s (non-blocking, reviewer=%s): %s",
+            task.id,
+            verdict.reviewer_model,
+            issues_str,
+        )
+        return True
+
     with contextlib.suppress(ValueError):
         result.verified.remove(task.id)
     result.verification_failures.append((task.id, [f"cross_model_review:{issues_str}"]))
@@ -4531,6 +4563,43 @@ def _session_files_changed(orch: Any, session: AgentSession) -> int:
         return 0
     heartbeat = signal_mgr.read_heartbeat(session.id)
     return int(heartbeat.files_changed) if heartbeat is not None else 0
+
+
+def _replace_with_ab_session(
+    orch: Any,
+    batch: list[Task],
+    primary: AgentSession,
+    model: str,
+    timeout_s: int,
+) -> AgentSession:
+    """Start the batch again on *model* and stop the agent that was started first.
+
+    Returns the session that now owns the batch: the new one, or *primary* when
+    the new one could not be started.  A *primary* that cannot be stopped stays
+    in ``orch._agents`` with no tasks, so the run keeps watching it while it has
+    no say over the batch and none of its work is merged.
+    """
+    try:
+        replacement = orch._spawner.spawn_for_tasks(batch, model_override=model)
+    except Exception as exc:
+        logger.warning("A/B TEST: alt-model spawn failed, keeping primary: %s", exc)
+        return primary
+
+    try:
+        orch._spawner.kill(primary)
+    except Exception:
+        logger.warning("A/B TEST: could not stop agent %s, leaving it tracked", primary.id, exc_info=True)
+        primary.task_ids = []
+        if primary.timeout_s is None:
+            primary.timeout_s = timeout_s
+        orch._agents[primary.id] = primary
+        return replacement
+
+    try:
+        orch._spawner.cleanup_worktree(primary.id)
+    except Exception:
+        logger.warning("A/B TEST: could not remove the worktree of agent %s", primary.id, exc_info=True)
+    return replacement
 
 
 def _record_ab_test_outcome(

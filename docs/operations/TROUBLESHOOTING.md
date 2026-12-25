@@ -353,6 +353,24 @@ python3 -c "import yaml; yaml.safe_load(open('bernstein.yaml'))"
 
 **Resolution:** Correct each line the message lists. The comment at the top of this repository's own [`.bernstein/rules.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/rules.yaml) lists every field.
 
+### 10b. `git could not produce the diff`
+
+**Symptom:** A `forbidden_pattern` rule is violated with `git could not produce the whole diff`, the janitor rejects a task with `guardrail:readable_diff`, or `bernstein policy check` fails with a message from git.
+
+**Cause:** Git failed, so the check has not seen the change. Examples are a git setting with an invalid value, a file above 1 GB, a repository that git refuses to open, and, for rules and policies, a directory that is no git repository.
+
+**Resolution:** Find the reason, correct it and run the task again.
+
+- Rule: the log has a warning `git diff ... failed in ...`, which ends with git's message.
+- `bernstein policy check`: its output contains git's message.
+- Janitor: the log has a warning `Failed to get git diff`, which names the git command but not the reason. Run that command in the repository to see git's message. If there is no such warning, run `git status` and `git log` there.
+
+### 10c. A rule or guardrail matches in a file the task did not write
+
+**Cause:** Checks read binary files as text, so a pattern can match in one. The janitor also charges a merge commit that names the task with everything it brings in that the run branch did not have, which can include changes of the main line or of other tasks.
+
+**Resolution:** For a binary file, limit the rule with `files` or `exclude`. If the agent merged a main line that was ahead of the run branch, bring the run branch up to date before the next merge. That does not help if several tasks share a branch, or if the work is judged without a merge preview or lands by fast-forward.
+
 ---
 
 ## 11. MCP Server Connection Failures

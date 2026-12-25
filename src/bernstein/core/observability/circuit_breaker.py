@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT
 from bernstein.core.lifecycle import transition_agent
 from bernstein.core.models import KillReason
 from bernstein.core.observability.guard_registry import default_registry
@@ -220,7 +221,9 @@ def _get_worktree_changed_files(worktree_path: Path) -> list[str] | None:
     Returns None if git is unavailable or the directory is not a repo.
     """
     try:
-        git_args, git_env = agent_git(["-C", str(worktree_path), "diff", "--name-only", "HEAD"], worktree_path)
+        git_args, git_env = agent_git(
+            ["-C", str(worktree_path), "diff", "--name-only", *FULL_TEXT, "HEAD"], worktree_path
+        )
         result = subprocess.run(
             ["git", *git_args],
             capture_output=True,
@@ -278,7 +281,7 @@ def _get_worktree_diff(worktree_path: Path) -> str | None:
     Returns None if git is unavailable or the directory is not a repo.
     """
     try:
-        git_args, git_env = agent_git(["-C", str(worktree_path), "diff", "HEAD"], worktree_path)
+        git_args, git_env = agent_git(["-C", str(worktree_path), "diff", *FULL_TEXT, "HEAD"], worktree_path)
         result = subprocess.run(
             ["git", *git_args],
             capture_output=True,
@@ -475,6 +478,13 @@ def check_budget_violations(orch: Any, result: Any) -> None:
             detail,
             branch=branch,
         )
+        # Stop the process here: a session marked dead is skipped by every
+        # reaper, and its claim is handed to another agent.
+        try:
+            orch._spawner.kill(session)
+        except Exception:
+            logger.exception("Could not stop agent %s over its token budget; retrying next tick", session.id)
+            continue
         if session.status != "dead":
             transition_agent(session, "dead", actor="circuit_breaker", reason="budget exceeded")
         result.reaped.append(session.id)
@@ -512,6 +522,8 @@ def check_guardrail_violations(orch: Any, result: Any) -> None:
             continue
 
         diff = _get_worktree_diff(Path(worktree_path))
+        if diff is None:
+            logger.warning("The work of agent %s was not scanned for secrets: git diff failed", session.id)
         if not diff:
             continue
 

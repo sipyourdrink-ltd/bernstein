@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import yaml
 
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT, base_revision, commit_exists, decode_diff, run_git_z
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -267,20 +268,26 @@ def load_policy_engine(workdir: Path) -> PolicyEngine | None:
 
 
 def build_policy_diff(run_dir: Path, *, base_ref: str = "main") -> PolicyDiff:
-    """Collect a repo diff and changed-file contents for policy evaluation."""
+    """Collect a repo diff and changed-file contents for policy evaluation.
 
-    diff_text = _run_git(run_dir, ["diff", f"{base_ref}...HEAD"])
-    file_paths = [
-        line.strip()
-        for line in _run_git(run_dir, ["diff", "--name-only", f"{base_ref}...HEAD"]).splitlines()
-        if line.strip()
-    ]
+    Raises:
+        OSError: Git could not produce the diff.
+    """
+
+    base = base_revision(base_ref, run_dir)
+    if not commit_exists(base, run_dir):
+        logger.warning("Policies see an empty diff: %r does not exist in %s", base_ref, run_dir)
+        return PolicyDiff(diff_text="", files=())
+    diff_text = _run_git(run_dir, ["diff", *FULL_TEXT, f"{base}...HEAD"])
+    file_paths, error = run_git_z(["diff", "--name-only", *FULL_TEXT, "-z", f"{base}...HEAD"], run_dir)
+    if file_paths is None:
+        raise OSError(error.strip().partition("\n")[0] or "git diff --name-only failed")
     files: list[PolicyFile] = []
     for relative_path in file_paths:
         file_path = run_dir / relative_path
         if file_path.exists() and file_path.is_file():
             try:
-                content = file_path.read_text(encoding="utf-8")
+                content = file_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 content = ""
         else:
@@ -556,7 +563,11 @@ def _run_opa_eval(policy_path: Path, payload: dict[str, Any]) -> object:
 
 
 def _run_git(run_dir: Path, args: list[str]) -> str:
-    """Run a git command and return stdout, or an empty string on failure."""
+    """Run a git command and return stdout.
+
+    Raises:
+        OSError: Git failed, possibly in the middle of its output.
+    """
 
     git_args, git_env = agent_git(args, run_dir)
     completed = subprocess.run(
@@ -564,15 +575,13 @@ def _run_git(run_dir: Path, args: list[str]) -> str:
         cwd=run_dir,
         check=False,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=30,
         **git_env,
     )
     if completed.returncode != 0:
-        return ""
-    return completed.stdout
+        detail = completed.stderr.decode("utf-8", errors="replace").strip().partition("\n")[0]
+        raise OSError(detail or f"git {args[0]} exited with {completed.returncode}")
+    return decode_diff(completed.stdout)
 
 
 def _record_policy_violation(workdir: Path, task_id: str, violation: PolicyViolation) -> None:

@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from bernstein.core.git.agent_worktree import agent_git
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -434,14 +436,17 @@ def check_compatibility(old_source: str, new_source: str, filename: str) -> Comp
 def _git_diff_files(workdir: Path, base_ref: str, diff_filter: str) -> list[str]:
     """Return list of changed ``.py`` files for the given ``--diff-filter``."""
     try:
+        command = ["diff", "--name-only", f"--diff-filter={diff_filter}", base_ref, "--", "*.py"]
+        git_args, git_env = agent_git(command, workdir)
         result = subprocess.run(
-            ["git", "diff", "--name-only", f"--diff-filter={diff_filter}", base_ref, "--", "*.py"],
+            ["git", *git_args],
             cwd=workdir,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=30,
+            **git_env,
         )
         return [f.strip() for f in result.stdout.splitlines() if f.strip().endswith(".py")]
     except (subprocess.TimeoutExpired, OSError) as exc:
@@ -523,14 +528,16 @@ def check_git_diff(workdir: Path, base_ref: str = "HEAD~1") -> CompatReport:
 def _git_show(workdir: Path, ref: str, rel_path: str) -> str:
     """Retrieve file contents at a given git ref. Returns empty string on failure."""
     with suppress(subprocess.TimeoutExpired, OSError):
+        git_args, git_env = agent_git(["show", f"{ref}:{rel_path}"], workdir)
         result = subprocess.run(
-            ["git", "show", f"{ref}:{rel_path}"],
+            ["git", *git_args],
             cwd=workdir,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=30,
+            **git_env,
         )
         if result.returncode == 0:
             return result.stdout

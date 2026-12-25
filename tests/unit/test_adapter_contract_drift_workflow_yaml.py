@@ -203,9 +203,18 @@ def test_npm_lifecycle_shell_only_runs_hooks_in_the_selected_tree(tmp_path: Path
         assert result.returncode == expected_rc, directory.name
 
 
+def _npm_can_query_the_lockfile() -> bool:
+    """``npm query --package-lock-only`` arrived in npm 9.9.0 and 10.2.0."""
+    # Older releases ignore the flag, query the empty node_modules and print [].
+    usage = subprocess.run(["npm", "query", "--help"], capture_output=True, text=True, check=False).stdout
+    return "package-lock-only" in usage
+
+
 @pytest.mark.skipif(
-    os.name != "posix" or not all(shutil.which(tool) for tool in ("bash", "npm", "jq")),
-    reason="The Linux npm workflow step needs bash, npm and jq",
+    os.name != "posix"
+    or not all(shutil.which(tool) for tool in ("bash", "npm", "jq"))
+    or not _npm_can_query_the_lockfile(),
+    reason="The Linux npm workflow step needs bash, jq and an npm with `query --package-lock-only`",
 )
 @pytest.mark.parametrize("mode", [0o755, 0o644, None], ids=["executable", "not-executable", "missing"])
 def test_npm_step_selects_hooks_and_exports_the_local_binary(tmp_path: Path, mode: int | None) -> None:
