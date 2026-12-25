@@ -191,12 +191,13 @@ def _incoming_change(worktree_root: Path, branch: str) -> tuple[list[str], str]:
             so a body that did not come out understates the change the same
             way a missing file list does.
     """
+    from bernstein.core.git.git_basic import FULL_TEXT
     from bernstein.core.git_ops import run_git
 
     files = _incoming_files(worktree_root, branch)
     spec = f"HEAD...{branch}"
     try:
-        body = run_git(["diff", spec], worktree_root, timeout=60)
+        body = run_git(["diff", *FULL_TEXT, spec], worktree_root, timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
         msg = f"could not be read: git diff {spec} did not complete ({exc})"
         raise IncomingChangeUnreadable(msg) from exc

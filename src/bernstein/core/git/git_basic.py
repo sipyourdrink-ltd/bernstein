@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 
 _CONVENTIONAL_COMMIT_RE = re.compile(r"^(feat|fix|chore|docs|test|refactor)(\([a-z0-9._/-]+\))?: .+")
 
+# For a diff whose lines decide something. Without these, ``.gitattributes`` can
+# mark a file as binary or select a converter for it, and git then leaves out the
+# changed lines. Files that really are binary come out as text too.
+FULL_TEXT: tuple[str, ...] = ("--text", "--no-textconv", "--no-ext-diff")
+
 # Paths that must NEVER be staged, even via explicit add.
 #
 # Extended (defect 28 - decoy commit / secret leak): the previous list
@@ -284,6 +289,17 @@ def diff_head(cwd: Path, files: list[str] | None = None, refs: str = "HEAD~1") -
         cmd.extend(files)
     r = run_git(cmd, cwd, timeout=30)
     return r.stdout.strip()
+
+
+def binary_files_last(diff: str) -> str:
+    """Return a :data:`FULL_TEXT` *diff* for a reader that only takes its beginning.
+
+    Files with NUL bytes go to the end, so that a length limit cuts them before
+    any text. The NUL bytes are replaced, because a prompt can be a command
+    argument, which cannot hold one.
+    """
+    files = re.split(r"^(?=diff --git )", diff, flags=re.MULTILINE)
+    return "".join(sorted(files, key=lambda file: "\0" in file)).replace("\0", "\N{REPLACEMENT CHARACTER}")
 
 
 def rev_parse_head(cwd: Path) -> str:

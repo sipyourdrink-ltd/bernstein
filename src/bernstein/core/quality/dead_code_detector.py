@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -118,7 +119,7 @@ class DeadCodeReport:
 def _get_diff(workdir: Path, changed_files: list[str]) -> str:
     """Return the git diff for *changed_files* relative to HEAD~1."""
     try:
-        cmd = ["git", "diff", "HEAD~1", "--"]
+        cmd = ["git", "diff", *FULL_TEXT, "HEAD~1", "--"]
         cmd.extend(changed_files)
         git_args, git_env = agent_git(cmd[1:], workdir)
         result = subprocess.run(
@@ -134,7 +135,7 @@ def _get_diff(workdir: Path, changed_files: list[str]) -> str:
         diff = result.stdout.strip()
         if not diff:
             # Fall back to staged diff
-            git_args, git_env = agent_git(["diff", "--cached", "--"], workdir)
+            git_args, git_env = agent_git(["diff", *FULL_TEXT, "--cached", "--"], workdir)
             result = subprocess.run(
                 ["git", *git_args],
                 cwd=workdir,

@@ -26,6 +26,7 @@ from pathlib import Path
 import click
 
 from bernstein.cli.helpers import console
+from bernstein.core.git.git_basic import FULL_TEXT
 
 
 def _read_diff_file(diff_file: str) -> str:
@@ -44,10 +45,12 @@ def _git_diff(workdir: Path, base: str) -> str:
     for args in ([f"{base}...HEAD"], []):
         try:
             out = subprocess.run(
-                ["git", "diff", *args],
+                ["git", "diff", *FULL_TEXT, *args],
                 cwd=workdir,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=30,
             )
@@ -65,7 +68,7 @@ def _resolve_diff_text(task_id: str | None, diff_file: str | None, workdir: Path
     if task_id:
         from bernstein.cli.commands.diff_cmd import _load_agents, resolve_diff
 
-        return resolve_diff(task_id, workdir, _load_agents(workdir), base).diff_text
+        return resolve_diff(task_id, workdir, _load_agents(workdir), base, FULL_TEXT).diff_text
     return _git_diff(workdir, base)
 
 

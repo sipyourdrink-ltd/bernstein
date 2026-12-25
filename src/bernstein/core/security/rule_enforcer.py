@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -273,17 +274,19 @@ def load_rules_config(workdir: Path) -> RulesConfig | None:
 # ---------------------------------------------------------------------------
 
 
-def _get_git_diff(run_dir: Path) -> str:
+def _get_git_diff(run_dir: Path) -> str | None:
     """Return committed changes relative to ``main``.
 
     Uses ``git diff main..HEAD`` so that already-committed agent changes
     are visible.  Falls back to ``git diff HEAD~1..HEAD`` when ``main``
     is not available (e.g. detached-HEAD CI builds), and finally to an
-    empty string on any error.
+    empty string on any error.  Returns ``None`` when git timed out or
+    stopped in the middle of a diff, for example at a file too large to
+    compare.
     """
     for diff_args in (
-        ["diff", "main..HEAD"],
-        ["diff", "HEAD~1..HEAD"],
+        ["diff", *FULL_TEXT, "main..HEAD"],
+        ["diff", *FULL_TEXT, "HEAD~1..HEAD"],
     ):
         try:
             git_args, git_env = agent_git(diff_args, run_dir)
@@ -297,9 +300,11 @@ def _get_git_diff(run_dir: Path) -> str:
                 timeout=30,
                 **git_env,
             )
-            if result.returncode == 0 and result.stdout:
-                return result.stdout
-        except (subprocess.TimeoutExpired, OSError, ValueError):
+            if result.stdout:
+                return result.stdout if result.returncode == 0 else None
+        except subprocess.TimeoutExpired:
+            return None
+        except (OSError, ValueError):
             continue
     return ""
 
@@ -372,15 +377,16 @@ def _process_diff_line(
 # ---------------------------------------------------------------------------
 
 
-def _check_forbidden_pattern(rule: RuleSpec, diff: str) -> RuleViolation | None:
+def _check_forbidden_pattern(rule: RuleSpec, diff: str | None) -> RuleViolation | None:
     """Check that no added lines match the forbidden regex pattern.
 
     Args:
         rule: The rule spec (must have ``pattern`` set).
-        diff: Git diff output to scan.
+        diff: Git diff output to scan, or ``None`` if it could not be read.
 
     Returns:
-        :class:`RuleViolation` if the pattern appears in any addition, else ``None``.
+        :class:`RuleViolation` if the pattern appears in any addition or the
+        diff could not be read, else ``None``.
     """
     if not rule.pattern:
         logger.warning("Rule %s: missing pattern field", rule.id)
@@ -393,6 +399,15 @@ def _check_forbidden_pattern(rule: RuleSpec, diff: str) -> RuleViolation | None:
     except re.error as exc:
         logger.warning("Rule %s: invalid regex %r: %s", rule.id, rule.pattern, exc)
         return None
+
+    if diff is None:
+        return RuleViolation(
+            rule_id=rule.id,
+            description=rule.description or f"Forbidden pattern: {rule.pattern}",
+            blocked=rule.severity == "error",
+            detail=f"[{rule.id}] git could not produce the whole diff, so the pattern was not checked",
+            fix_hint="Remove files that are too large for `git diff --text` from the change",
+        )
 
     additions = _parse_diff_additions(diff, rule.files)
     violations_by_file: dict[str, list[str]] = {}
@@ -555,7 +570,7 @@ def _rules_file_violation(problem: str) -> RuleViolation:
 
 def _evaluate_single_rule(
     rule: RuleSpec,
-    diff: str,
+    diff: str | None,
     workdir: Path,
     run_dir: Path,
 ) -> RuleViolation | None:

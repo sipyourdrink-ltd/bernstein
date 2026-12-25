@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT
 from bernstein.core.lifecycle import transition_agent
 from bernstein.core.models import KillReason
 from bernstein.core.observability.guard_registry import default_registry
@@ -278,7 +279,7 @@ def _get_worktree_diff(worktree_path: Path) -> str | None:
     Returns None if git is unavailable or the directory is not a repo.
     """
     try:
-        git_args, git_env = agent_git(["-C", str(worktree_path), "diff", "HEAD"], worktree_path)
+        git_args, git_env = agent_git(["-C", str(worktree_path), "diff", *FULL_TEXT, "HEAD"], worktree_path)
         result = subprocess.run(
             ["git", *git_args],
             capture_output=True,

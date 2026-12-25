@@ -1,0 +1,15 @@
+## Checks read every changed line, whatever `.gitattributes` says
+
+Rules, policies, the secret scan of running agents, the janitor's guardrails and
+judge, the model reviews, the dead-code check, the blast-radius ceiling and
+`bernstein security-review` read the text of a git diff. For a file that
+`.gitattributes` marks as binary, or gives a converter, git leaves the changed
+lines out, so these checks did not see them. They now read every file as text.
+
+Files that really are binary are therefore read too, and a pattern can match in
+one: limit a rule with `files` or `exclude` where that is not wanted. Reviews
+with a length limit read such files last.
+
+If git cannot produce the whole diff, for example because of a file above 1 GB, a
+`forbidden_pattern` rule now counts as violated and `bernstein policy check`
+fails with the reason.

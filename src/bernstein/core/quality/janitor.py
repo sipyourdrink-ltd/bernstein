@@ -24,6 +24,7 @@ import httpx
 from bernstein import _BUNDLED_TEMPLATES_DIR  # type: ignore[reportPrivateUsage]
 from bernstein.core.completion_budget import CompletionBudget
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT, binary_files_last
 from bernstein.core.guardrails import GuardrailsConfig, run_guardrails
 from bernstein.core.llm import call_llm
 from bernstein.core.models import (
@@ -1450,9 +1451,9 @@ def _get_git_diff(task: Task, workdir: Path, *, attributed_commits: list[str] | 
         if attributed_commits:
             # The commits themselves are already attributed to this task --
             # no owned_files path filter, their full content IS the work.
-            cmd = ["git", "show", "--format=", *attributed_commits]
+            cmd = ["git", "show", *FULL_TEXT, "--format=", *attributed_commits]
         else:
-            cmd = ["git", "diff", "HEAD~1", "--"]
+            cmd = ["git", "diff", *FULL_TEXT, "HEAD~1", "--"]
             if task.owned_files:
                 cmd.extend(task.owned_files)
         result = subprocess.run(
@@ -1464,7 +1465,7 @@ def _get_git_diff(task: Task, workdir: Path, *, attributed_commits: list[str] | 
             errors="replace",
             timeout=30,
         )
-        diff = result.stdout.strip()
+        diff = binary_files_last(result.stdout.strip())
         if len(diff) > JUDGE_MAX_DIFF_CHARS:
             diff = diff[:JUDGE_MAX_DIFF_CHARS] + "\n... (truncated for cost cap)"
         return diff or "(no diff available)"
