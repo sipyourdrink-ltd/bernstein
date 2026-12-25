@@ -94,7 +94,11 @@ _PACKAGE_SOURCES = (
     "npm_config_registry",
     "NPM_CONFIG_REGISTRY",
     "NPM_CONFIG_USERCONFIG",
+    "npm_config_@acme-corp:registry",
+    "PNPM_CONFIG_REGISTRY",
+    "COREPACK_NPM_REGISTRY",
     "YARN_NPM_REGISTRY_SERVER",
+    "CARGO_REGISTRIES_ACME_INDEX",
     "GOPROXY",
     "GOPRIVATE",
     "GOSUMDB",
@@ -525,10 +529,10 @@ def _parse(tmp_path: Path, value: str) -> QualityGatesConfig:
 
 
 def test_seed_parser_reads_env_passthrough(tmp_path: Path) -> None:
-    assert _parse(tmp_path, "[DATABASE_URL, 'ProgramFiles(Arm)']").env_passthrough == [
-        "DATABASE_URL",
-        "ProgramFiles(Arm)",
-    ]
+    # Each of these is a name the log can tell the operator to list.
+    names = ["DATABASE_URL", "ProgramFiles(Arm)", *_PACKAGE_SOURCES]
+
+    assert _parse(tmp_path, json.dumps(names)).env_passthrough == names
 
 
 @pytest.mark.parametrize(

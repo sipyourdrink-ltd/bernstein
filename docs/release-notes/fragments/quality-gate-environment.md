@@ -23,6 +23,9 @@ them tools may use the public registry, and could fetch a public package with th
 same name as a private one. Bernstein logs a warning that names each one it
 withheld. `GOFLAGS` is withheld as well.
 
+Withholding `GOPRIVATE` can send private module paths to Go's public proxy and
+checksum database; `env_passthrough: [GOPRIVATE]` passes it through.
+
 Each gate run logs the other names it withheld once at `INFO`, and a failed gate
 names a few of them in its details. Values are never shown. A password inside a
 proxy URL still reaches gate commands.

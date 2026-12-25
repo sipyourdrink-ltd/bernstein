@@ -73,8 +73,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-#: An environment variable name, including Windows names like ``ProgramFiles(x86)``.
-_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_()]*")
+#: An environment variable name, including Windows names like ``ProgramFiles(x86)``
+#: and the registry of one npm scope, ``npm_config_@scope:registry``.
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_()]*|(?i:p?npm_config_@[a-z0-9._~-]+:registry)")
 
 # Type alias for the common cast target used when parsing untyped YAML dicts.
 type _StrObjDict = dict[str, object]

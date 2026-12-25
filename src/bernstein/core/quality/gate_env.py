@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -156,6 +157,8 @@ _PACKAGE_SOURCES: frozenset[str] = frozenset(
         "UV_PYPY_INSTALL_MIRROR",
         "NPM_CONFIG_REGISTRY",
         "NPM_CONFIG_USERCONFIG",
+        "PNPM_CONFIG_REGISTRY",
+        "COREPACK_NPM_REGISTRY",
         "YARN_NPM_REGISTRY_SERVER",
         "GOPROXY",
         "GOPRIVATE",
@@ -165,6 +168,9 @@ _PACKAGE_SOURCES: frozenset[str] = frozenset(
         "RUSTUP_DIST_SERVER",
     }
 )
+
+#: The same for one npm scope or one Cargo registry.
+_NAMED_PACKAGE_SOURCE = re.compile(r"P?NPM_CONFIG_@.+:REGISTRY|CARGO_REGISTRIES_.+_INDEX")
 
 #: Start of the line a failed gate gets about withheld variables.
 WITHHELD_HINT_PREFIX = "Environment variables withheld from this gate: "
@@ -181,7 +187,8 @@ def _never_passed(name: str) -> bool:
 
 
 def _is_package_source(name: str) -> bool:
-    return name.upper() in _PACKAGE_SOURCES
+    upper = name.upper()
+    return upper in _PACKAGE_SOURCES or _NAMED_PACKAGE_SOURCE.fullmatch(upper) is not None
 
 
 def build_gate_env(passthrough: Iterable[str] = (), *, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
