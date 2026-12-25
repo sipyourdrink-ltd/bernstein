@@ -316,12 +316,10 @@ def test_resumed_tasks_keep_their_declared_context_files(tmp_path: Path) -> None
     """Crash resume records the declared context exactly like a fresh spawn.
 
     ``spawn_for_resume`` goes straight to the adapter; the resumed worker
-    reads its context from the preserved worktree (the task-specific
-    CLAUDE.md written by the original spawn survives the crash and is not
-    rewritten). The attachment set must still be re-resolved against that
-    worktree and stamped on the session, so ``_record_spawned_events``
-    emits ``context.files_attached`` for resumed sessions too. Harness
-    mirrors tests/unit/test_crash_recovery.py.
+    reads its context from the preserved worktree. The attachment set must
+    be re-resolved against that worktree and stamped on the session, so
+    ``_record_spawned_events`` emits ``context.files_attached`` for resumed
+    sessions too. Harness mirrors tests/unit/test_crash_recovery.py.
     """
     from unittest.mock import MagicMock
 

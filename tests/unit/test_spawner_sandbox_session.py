@@ -13,6 +13,7 @@ import logging
 import subprocess
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
@@ -22,6 +23,8 @@ from bernstein.core.models import AgentSession, IsolationMode, ModelConfig
 from bernstein.core.spawner import AgentSpawner
 
 from bernstein.adapters.base import CLIAdapter, SpawnResult
+from bernstein.core.agents import spawner_core, spawner_sandbox_session
+from bernstein.core.agents.agent_signals import AgentSignalManager, agent_signal_file
 from bernstein.core.sandbox import WorkspaceManifest
 from bernstein.core.sandbox.backend import ExecResult, SandboxSession
 from bernstein.core.sandbox.selector import SandboxSelectionError
@@ -790,3 +793,330 @@ def test_sync_back_fetches_bundle_refs_into_host_repo(tmp_path: Path) -> None:
         check=True,
     ).stdout
     assert "refs/remotes/sandbox/S-42/agent-work" in refs
+
+
+# ---------------------------------------------------------------------------
+# Signal files reach an agent whose sandbox does not mount the run's checkout
+# ---------------------------------------------------------------------------
+
+
+def _relay_running(session_id: str) -> bool:
+    return any(thread.name == f"signal-relay-{session_id}" for thread in threading.enumerate())
+
+
+@pytest.fixture
+def signal_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[AgentSpawner, _FakeAdapter, Path, Path]:
+    """A spawner whose agents keep running in a root apart from the run's checkout."""
+    monkeypatch.setattr(spawner_sandbox_session, "_SIGNAL_RELAY_INTERVAL_S", 0.02, raising=False)
+    checkout = tmp_path / "checkout"
+    sandbox = tmp_path / "sandbox"
+    checkout.mkdir()
+    sandbox.mkdir()
+    spawner, adapter = _build_spawner_with_backend(checkout, backend=_FakeBackend(sandbox, block_exec=True))
+    return spawner, adapter, checkout, sandbox
+
+
+def test_signals_reach_the_path_the_sandbox_agent_reads(
+    signal_sandbox: tuple[AgentSpawner, _FakeAdapter, Path, Path],
+) -> None:
+    """Both signals arrive where the instructions point; other agents' files do not."""
+    spawner, adapter, checkout, sandbox = signal_sandbox
+    agent_session = _spawn_one(spawner, adapter, "S-60")
+    signals = AgentSignalManager(checkout)
+    try:
+        signals.write_shutdown("S-other", reason="stalled", task_title="Task")
+        signals.write_wakeup("S-60", task_title="Task", elapsed_s=60, last_activity_ago_s=30)
+        signals.write_shutdown("S-60", reason="stalled", task_title="Task")
+
+        for name in ("WAKEUP", "SHUTDOWN"):
+            source = checkout / ".sdd" / "runtime" / "signals" / "S-60" / name
+            target = sandbox / agent_signal_file("S-60", name)
+            _wait_until(lambda t=target, s=source: t.is_file() and t.read_bytes() == s.read_bytes())
+        assert [path.name for path in (sandbox / ".sdd" / "runtime" / "signals").iterdir()] == ["S-60"]
+    finally:
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_withdrawn_signal_reads_as_empty_in_the_sandbox(
+    signal_sandbox: tuple[AgentSpawner, _FakeAdapter, Path, Path],
+) -> None:
+    """A cancelled drain removes SHUTDOWN; the agent must not act on the old copy."""
+    spawner, adapter, checkout, sandbox = signal_sandbox
+    agent_session = _spawn_one(spawner, adapter, "S-61")
+    target = sandbox / agent_signal_file("S-61", "SHUTDOWN")
+    try:
+        AgentSignalManager(checkout).write_shutdown("S-61", reason="drain", task_title="Task")
+        _wait_until(lambda: target.is_file() and target.read_bytes())
+
+        (checkout / ".sdd" / "runtime" / "signals" / "S-61" / "SHUTDOWN").unlink()
+        _wait_until(lambda: target.read_bytes() == b"")
+    finally:
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_failed_signal_write_is_retried(
+    signal_sandbox: tuple[AgentSpawner, _FakeAdapter, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One backend error does not lose the signal."""
+    spawner, adapter, checkout, sandbox = signal_sandbox
+    agent_session = _spawn_one(spawner, adapter, "S-62")
+    write = _FakeSession.write
+    attempts: list[str] = []
+
+    async def _fail_once(self: _FakeSession, path: str, data: bytes, *, mode: int = 0o644) -> None:
+        attempts.append(path)
+        if len(attempts) == 1:
+            raise OSError("daemon busy")
+        await write(self, path, data, mode=mode)
+
+    monkeypatch.setattr(_FakeSession, "write", _fail_once)
+    target = sandbox / agent_signal_file("S-62", "SHUTDOWN")
+    try:
+        AgentSignalManager(checkout).write_shutdown("S-62", reason="stalled", task_title="Task")
+        _wait_until(lambda: target.is_file() and target.read_bytes())
+        assert len(attempts) >= 2
+    finally:
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_signal_relay_ends_with_the_agent(
+    signal_sandbox: tuple[AgentSpawner, _FakeAdapter, Path, Path],
+) -> None:
+    """Nothing is written to a sandbox after its agent is gone."""
+    spawner, adapter, checkout, sandbox = signal_sandbox
+    agent_session = _spawn_one(spawner, adapter, "S-63")
+    try:
+        assert _relay_running("S-63")
+    finally:
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+    _wait_until(lambda: not _relay_running("S-63"))
+
+    AgentSignalManager(checkout).write_shutdown("S-63", reason="late", task_title="Task")
+    assert not (sandbox / agent_signal_file("S-63", "SHUTDOWN")).exists()
+
+
+def test_signal_relay_refuses_a_directory_outside_the_signal_root(
+    signal_sandbox: tuple[AgentSpawner, _FakeAdapter, Path, Path],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A symlinked signal directory must not carry other host files into a sandbox."""
+    spawner, adapter, checkout, sandbox = signal_sandbox
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "SHUTDOWN").write_text("host data", encoding="utf-8")
+    signals_root = checkout / ".sdd" / "runtime" / "signals"
+    signals_root.mkdir(parents=True)
+    (signals_root / "S-64").symlink_to(outside, target_is_directory=True)
+
+    with caplog.at_level(logging.WARNING):
+        agent_session = _spawn_one(spawner, adapter, "S-64")
+        try:
+            _wait_until(lambda: "Not relaying signals to sandbox agent S-64" in caplog.text)
+            _wait_until(lambda: not _relay_running("S-64"))
+            assert not (sandbox / ".sdd" / "runtime" / "signals").exists()
+        finally:
+            spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+
+
+# ---------------------------------------------------------------------------
+# A kill keeps what the agent had already committed
+# ---------------------------------------------------------------------------
+
+
+class _RunningAgentSession(_GitBundleSession):
+    """The agent command runs until told to exit; git commands run for real."""
+
+    def __init__(self, *, clone_root: Path, bundle_dir: Path) -> None:
+        super().__init__(clone_root=clone_root, bundle_dir=bundle_dir)
+        self.bundle_calls = 0
+        self.hang: threading.Event | None = None
+        self.agent_exits = threading.Event()
+
+    async def exec(
+        self,
+        cmd: list[str],
+        *,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        stdin: bytes | None = None,
+    ) -> ExecResult:
+        if cmd[0] != "git":
+            while not self.agent_exits.is_set():
+                await asyncio.sleep(0.005)
+            return ExecResult(exit_code=0, stdout=b"", stderr=b"", duration_seconds=0.0)
+        self.bundle_calls += 1
+        if self.hang is not None:
+            self.hang.wait(10.0)
+        return await super().exec(cmd, cwd=cwd, env=env, timeout=timeout, stdin=stdin)
+
+
+def _spawn_in_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_id: str
+) -> tuple[AgentSpawner, AgentSession, _FakeBackend, _RunningAgentSession, Path]:
+    """Start an agent in a clone of a host repository."""
+    host, clone, bundles = tmp_path / "host", tmp_path / "clone", tmp_path / "bundles"
+    host.mkdir()
+    bundles.mkdir()
+    _git(["init", "-q", "-b", "main"], host)
+    _git(["commit", "-q", "--allow-empty", "-m", "init"], host)
+    _git(["clone", "-q", str(host), str(clone)], tmp_path)
+    session_obj = _RunningAgentSession(clone_root=clone, bundle_dir=bundles)
+    backend = _FakeBackend(clone)
+
+    async def _create(manifest: object, options: dict[str, object] | None = None) -> _FakeSession:
+        del manifest, options
+        return session_obj
+
+    monkeypatch.setattr(backend, "create", _create)
+    spawner, adapter = _build_spawner_with_backend(host, backend=backend)
+    return spawner, _spawn_one(spawner, adapter, session_id), backend, session_obj, host
+
+
+def _synced_subjects(host: Path, session_id: str) -> str:
+    return subprocess.run(
+        ["git", "log", "--format=%s", f"--remotes=sandbox/{session_id}"],
+        cwd=host,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+def test_kill_retrieves_commits_before_destroying_the_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A commit made after SHUTDOWN survives an agent that did not exit in time."""
+    spawner, agent_session, backend, session_obj, host = _spawn_in_clone(tmp_path, monkeypatch, "S-70")
+    handle = spawner._sandbox_exec_handles["S-70"]  # pyright: ignore[reportPrivateUsage]
+    _git(["commit", "-q", "--allow-empty", "-m", "[WIP] saved work"], tmp_path / "clone")
+
+    spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+
+    assert _synced_subjects(host, "S-70").splitlines()[0] == "[WIP] saved work"
+    _wait_until(handle.future.done)
+    assert handle.future.cancelled()
+    assert session_obj.bundle_calls == 1
+    assert backend.destroyed == [session_obj.session_id]
+    assert agent_session.status == "dead"
+
+
+def test_kill_does_not_wait_for_a_sandbox_that_hangs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The kill goes ahead at the limit even if the backend ignores its timeout."""
+    monkeypatch.setattr(spawner_core, "_KILL_SYNC_BACK_LIMIT_S", 1, raising=False)
+    spawner, agent_session, backend, session_obj, _ = _spawn_in_clone(tmp_path, monkeypatch, "S-71")
+    session_obj.hang = threading.Event()
+    try:
+        with caplog.at_level(logging.WARNING):
+            started = time.monotonic()
+            spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+            elapsed = time.monotonic() - started
+        assert elapsed < 5.0
+        assert "did not finish within 1 s" in caplog.text
+        assert backend.destroyed == [session_obj.session_id]
+        assert agent_session.status == "dead"
+    finally:
+        session_obj.hang.set()
+
+
+def test_kill_without_new_commits_leaves_no_refs_and_no_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The usual kill has nothing to save and says nothing about it."""
+    spawner, agent_session, backend, session_obj, host = _spawn_in_clone(tmp_path, monkeypatch, "S-72")
+    with caplog.at_level(logging.WARNING):
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+    assert session_obj.bundle_calls == 1
+    assert _synced_subjects(host, "S-72") == ""
+    assert "sync-back" not in caplog.text
+    assert backend.destroyed == [session_obj.session_id]
+
+
+def test_kill_leaves_a_running_sync_back_its_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent that exited and is then killed keeps its container until its commits are out."""
+    spawner, agent_session, backend, session_obj, host = _spawn_in_clone(tmp_path, monkeypatch, "S-73")
+    _git(["commit", "-q", "--allow-empty", "-m", "finished work"], tmp_path / "clone")
+    session_obj.hang = threading.Event()
+    try:
+        session_obj.agent_exits.set()
+        _wait_until(lambda: session_obj.bundle_calls)
+
+        started = time.monotonic()
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+        assert time.monotonic() - started < 2.0
+        assert agent_session.status == "dead"
+        assert backend.destroyed == []
+    finally:
+        session_obj.hang.set()
+
+    _wait_until(lambda: backend.destroyed)
+    assert _synced_subjects(host, "S-73").splitlines()[0] == "finished work"
+    assert session_obj.bundle_calls == 1
+    assert backend.destroyed == [session_obj.session_id]
+
+
+def test_sandbox_is_destroyed_when_the_sync_back_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The exec-done callback cleans up after its own failure, killed or not."""
+    spawner, agent_session, backend, session_obj, _ = _spawn_in_clone(tmp_path, monkeypatch, "S-74")
+    syncing, release = threading.Event(), threading.Event()
+
+    def _broken_sync(*_args: object, **_kwargs: object) -> None:
+        syncing.set()
+        release.wait(10.0)
+        raise RuntimeError("sync-back broke")
+
+    monkeypatch.setattr(spawner, "_sync_back_sandbox_work", _broken_sync)
+    try:
+        session_obj.agent_exits.set()
+        assert syncing.wait(5.0)
+        spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+        assert backend.destroyed == []
+    finally:
+        release.set()
+    _wait_until(lambda: backend.destroyed)
+    assert backend.destroyed == [session_obj.session_id]
+
+
+def test_kill_after_the_exit_was_handled_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The usual reap of a finished agent neither syncs nor destroys again."""
+    spawner, agent_session, backend, session_obj, _ = _spawn_in_clone(tmp_path, monkeypatch, "S-75")
+    session_obj.agent_exits.set()
+    _wait_until(lambda: backend.destroyed)
+
+    spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+
+    assert session_obj.bundle_calls == 1
+    assert backend.destroyed == [session_obj.session_id]
+    assert agent_session.status == "dead"
+
+
+def test_kill_destroys_the_sandbox_when_the_cancel_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An error while cancelling must not leave the container behind."""
+    spawner, agent_session, backend, session_obj, _ = _spawn_in_clone(tmp_path, monkeypatch, "S-76")
+    handle = spawner._sandbox_exec_handles["S-76"]  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(spawner_core, "cancel_session_exec", MagicMock(side_effect=ValueError("cancel broke")))
+    try:
+        with pytest.raises(ValueError, match="cancel broke"):
+            spawner._kill_local(agent_session)  # pyright: ignore[reportPrivateUsage]
+        assert backend.destroyed == [session_obj.session_id]
+    finally:
+        session_obj.agent_exits.set()
+    _wait_until(handle.future.done)
+    assert backend.destroyed == [session_obj.session_id]
+
+
+def test_cancel_tolerates_an_exec_that_just_ended(tmp_path: Path) -> None:
+    """The exec's loop can close between the check and the cancel."""
+    loop = asyncio.new_event_loop()
+    loop.close()
+    handle = spawner_sandbox_session.SandboxExecHandle(
+        session_id="S-77",
+        backend_name="docker",
+        future=Future(),
+        log_path=tmp_path / "log",
+        loop=loop,
+        task=MagicMock(),
+    )
+    spawner_sandbox_session.cancel_session_exec(handle)
