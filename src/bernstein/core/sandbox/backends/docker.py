@@ -21,6 +21,7 @@ import logging
 import os
 import secrets
 import tarfile
+import threading
 import time
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -239,6 +240,10 @@ class DockerSandboxSession(SandboxSession):
         self._base_env = dict(base_env)
         self._default_timeout = default_timeout
         self._closed = False
+        # Set when an exec timeout killed the container. The lock makes a
+        # restart wait until that kill has returned.
+        self.stopped_by_timeout = False
+        self._stop_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Path normalisation
@@ -373,10 +378,12 @@ class DockerSandboxSession(SandboxSession):
             # Best-effort: kill a stuck exec by killing the container.
             # More surgical cleanup belongs in oai-002b where the
             # spawner owns the exec lifecycle.
-            try:
-                self._container.kill()
-            except Exception as exc:  # pragma: no cover - defensive
-                logger.warning("Failed to kill container after timeout: %s", exc)
+            with self._stop_lock:
+                self.stopped_by_timeout = True
+                try:
+                    self._container.kill()
+                except Exception as exc:  # pragma: no cover - defensive
+                    logger.warning("Failed to kill container after timeout: %s", exc)
             raise TimeoutError(f"Command {cmd!r} timed out after {effective_timeout}s") from None
         return ExecResult(
             exit_code=exit_code,
@@ -384,6 +391,26 @@ class DockerSandboxSession(SandboxSession):
             stderr=stderr_b,
             duration_seconds=time.monotonic() - start,
         )
+
+    async def restart_after_timeout(self) -> None:
+        """Start the container again after an exec timeout killed it.
+
+        The kill ends every process but keeps the file system, so what the
+        command left there can be read again. The timed-out exec is not
+        started again, but the container starts with whatever its file
+        system now holds, so the caller has to destroy the session.
+
+        Raises:
+            RuntimeError: The session is already shut down.
+        """
+
+        def _start() -> None:
+            with self._stop_lock:
+                if self._closed:
+                    raise RuntimeError(f"Session {self.session_id} is closed")
+                self._container.start()
+
+        await asyncio.to_thread(_start)
 
     # ------------------------------------------------------------------
     # Snapshots (unsupported in phase 1)

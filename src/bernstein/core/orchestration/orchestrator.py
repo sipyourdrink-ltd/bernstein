@@ -958,6 +958,9 @@ class Orchestrator:
             self._spawner.set_run_id(self._run_id)
         if hasattr(self._spawner, "set_max_agent_runtime_s"):
             self._spawner.set_max_agent_runtime_s(config.max_agent_runtime_s)
+        # The tick runs reap_dead_agents, which stops an agent past its budget.
+        if hasattr(self._spawner, "set_runtime_budget_enforced"):
+            self._spawner.set_runtime_budget_enforced()
 
         # Run-root identity (#5047): one parentless identity per run, the issuer
         # every top-level agent's delegation hop names. Parentless, so it records

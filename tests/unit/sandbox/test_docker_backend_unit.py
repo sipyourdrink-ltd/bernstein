@@ -235,3 +235,21 @@ def test_gitfile_pointing_at_missing_dir_fails(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="gitdir"):
         asyncio.run(backend.create(_repo_manifest(workdir)))
     client.containers.run.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Restart after an exec timeout
+# ---------------------------------------------------------------------------
+
+
+def test_restart_after_timeout_is_refused_once_shut_down() -> None:
+    """A destroyed session's container is never started again."""
+    client = _make_client()
+    backend = DockerSandboxBackend(client=client)
+    session = asyncio.run(backend.create(WorkspaceManifest(root="/workspace")))
+    assert session.stopped_by_timeout is False
+    asyncio.run(backend.destroy(session))
+
+    with pytest.raises(RuntimeError, match="is closed"):
+        asyncio.run(session.restart_after_timeout())
+    client.containers.run.return_value.start.assert_not_called()

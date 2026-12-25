@@ -15,7 +15,7 @@ from bernstein.core.orchestrator import TickResult
 
 from bernstein.cli.commands import diff_cmd
 from bernstein.cli.display import compare_screen
-from bernstein.core.agents import agent_lifecycle, container, spawner_core
+from bernstein.core.agents import agent_lifecycle, container, idle_detection, spawner_core
 from bernstein.core.agents.spawn_analyzer import SpawnAnalyzer
 from bernstein.core.agents.spawner_core import AgentSpawner
 from bernstein.core.git import agent_worktree, salvage
@@ -205,12 +205,16 @@ def _drain_status(at: Layout) -> None:
     drain._run_git(["status", "--porcelain"], at.worktree)
 
 
+def _idle(at: Layout) -> None:
+    idle_detection._git_state(at.worktree)
+
+
 def _judge(at: Layout) -> None:
     unchanged_work.fork_point(at.worktree)
     unchanged_work.note_worktree(AgentSession(id="s1", role="backend"), at.worktree)
 
 
-HOST_STEPS = [_verify, _commit, _salvage, _drain_status, _judge]
+HOST_STEPS = [_verify, _commit, _salvage, _drain_status, _idle, _judge]
 ATTACKS: dict[str, Callable[[Layout], None]] = {
     "replaced-pointer": Layout.replace_pointer,
     "fake-git-directory": Layout.fake_git_directory,
