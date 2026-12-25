@@ -6,5 +6,4 @@ tick, and the stopped agent's task can be given to a new agent.
 
 This does not switch on any automatic stop. The behavior monitor records and
 logs as before, and its stop is not carried out. The security incident
-responder is not wired in, and budget stop requests are not covered by this
-change. Multi-cell runs do not process these files yet.
+responder is not wired in. Multi-cell runs do not process these files yet.

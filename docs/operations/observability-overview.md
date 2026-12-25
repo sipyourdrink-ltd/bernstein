@@ -367,8 +367,8 @@ The orchestrator reads `.kill` files via `check_kill_signals()` in the
 `agent_recycling` module on the next tick. It acts on a file named after an
 agent session, as `POST /agents/{id}/kill` writes it. The monitor's file is
 named after the orchestrator's run, so it is dropped: the monitor records and
-logs, and its stop is not carried out. Budget stop files are dropped too,
-because the check marks the session dead as it writes them.
+logs, and its stop is not carried out. The token budget check stops the agent
+itself; its file is a record and is dropped on the next tick.
 
 **Service-level cascading-failure circuit breaker**
 (`core/observability/cascading_failure_circuit_breaker.py`):
