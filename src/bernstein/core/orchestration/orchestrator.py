@@ -155,7 +155,12 @@ from bernstein.core.quality_gate_coalescer import QualityGateCoalescer
 from bernstein.core.quarantine import QuarantineStore
 from bernstein.core.quota_poller import QuotaPoller
 from bernstein.core.rate_limit_tracker import RateLimitTracker
-from bernstein.core.replay.journal import EventJournal, seal_journal_into_spine
+from bernstein.core.replay.journal import (
+    EventJournal,
+    JournalIncompleteError,
+    journal_holds_work,
+    seal_journal_into_spine,
+)
 from bernstein.core.retrospective import generate_retrospective
 from bernstein.core.router import TierAwareRouter, load_model_policy_from_yaml, load_providers_from_yaml
 from bernstein.core.runbooks import RunbookEngine
@@ -2220,7 +2225,9 @@ class Orchestrator:
 
         # 4x. Periodic git hygiene
         # Gated behind _run_slow - git operations are IO-heavy.
-        if _run_slow and len(done_tasks) > 0:
+        # Held worktrees belong to no live agent, so hygiene and the GC below
+        # would remove them (#8476).
+        if _run_slow and len(done_tasks) > 0 and not journal_holds_work(self):
             with contextlib.suppress(Exception):
                 from bernstein.core.git_hygiene import run_hygiene
 
@@ -2228,7 +2235,7 @@ class Orchestrator:
 
         # 4x-ii. Periodic worktree garbage collection
         # Gated behind _run_slow - worktree GC is IO-heavy.
-        if _run_slow:
+        if _run_slow and not journal_holds_work(self):
             try:
                 cleaned = self._spawner.prune_orphan_worktrees(self._worktree_holders(tasks_by_status))
                 if cleaned:
@@ -3738,6 +3745,8 @@ class Orchestrator:
             from bernstein.core.security.audit_chain import AuditChainStore
             from bernstein.core.security.run_closure import close_run
 
+            if self._recorder.lost_events:
+                raise JournalIncompleteError(f"{self._recorder.lost_events} journal event(s) were lost")
             close_run(
                 chain=AuditChainStore(self._workdir / ".sdd" / "audit"),
                 run_id=self._run_id,

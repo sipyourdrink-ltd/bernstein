@@ -53,6 +53,7 @@ from bernstein.core.hook_events import HookEvent
 from bernstein.core.janitor import run_janitor
 from bernstein.core.metrics import get_collector
 from bernstein.core.persistence.task_resume import TaskResumeCheckpoint, save_checkpoint, scratchpad_sha256
+from bernstein.core.replay.journal import journal_holds_work
 from bernstein.core.replay.review_board import (
     record_task_diff_captured,
     record_task_merged,
@@ -2157,6 +2158,10 @@ def _pre_spawn_checks_pass(orch: Any, alive_count: int) -> bool:
         logger.debug("Skipping claim/spawn: orchestrator is shutting down")
         return False
 
+    if journal_holds_work(orch):
+        logger.error("Run journal cannot be written; starting no agent until writing works again")
+        return False
+
     if getattr(orch, "_stop_spawning", False):
         logger.warning("Cost anomaly detector halted spawning; skipping all spawns this tick")
         return False
@@ -2666,6 +2671,9 @@ def claim_and_spawn_batches(
         if getattr(orch, "is_shutting_down", bool)():
             logger.debug("Stopping claim/spawn loop: orchestrator is shutting down")
             break
+        if journal_holds_work(orch):
+            logger.error("Run journal stopped being writable; starting no further agent")
+            break
         if alive_count >= orch._config.max_agents:
             break
 
@@ -2888,7 +2896,7 @@ def claim_and_spawn_batches(
                         committed=False,
                     )
                 except OSError:
-                    logger.debug("WAL write failed for task_claimed %s", task.id)
+                    logger.warning("WAL write failed for task_claimed %s", task.id)
 
         # Claim tasks BEFORE spawning to prevent duplicate agents.
         # Pass expected_version for CAS (compare-and-swap) to prevent two
@@ -3299,7 +3307,7 @@ def claim_and_spawn_batches(
                             committed=False,
                         )
                     except OSError:
-                        logger.debug("WAL write failed for claim_confirmed %s", _t.id)
+                        logger.warning("WAL write failed for claim_confirmed %s", _t.id)
             # WAL: commit the claim - agent was successfully spawned.
             # This pairs with the committed=False entry written before spawn.
             if _wal is not None:
@@ -3313,7 +3321,7 @@ def claim_and_spawn_batches(
                             committed=True,
                         )
                     except OSError:
-                        logger.debug("WAL write failed for task_spawn_confirmed %s", _t.id)
+                        logger.warning("WAL write failed for task_spawn_confirmed %s", _t.id)
             try:
                 rec_engine = RecommendationEngine(orch._workdir)
                 rec_engine.build()
@@ -5668,6 +5676,12 @@ def process_completed_tasks(
             its live agent still holds another of its tasks. False at the end of
             a run, where there is no later call.
     """
+    # Nothing is marked processed while the journal is broken, so the tick after
+    # writing works again picks every one of these tasks up and merges it (#8476).
+    if done_tasks and journal_holds_work(orch):
+        logger.error("Run journal cannot be written; holding %d finished task(s) unmerged", len(done_tasks))
+        return
+
     # Filter to only new tasks and mark them all processed upfront.
     new_tasks: list[Task] = []
     done_ids = {task.id for task in done_tasks if task.status == TaskStatus.DONE}
@@ -5723,6 +5737,11 @@ def process_completed_tasks(
     checked: dict[str, _Checked] = {}
     reaped: dict[str, MergeResult | None] = {}
     for task in new_tasks:
+        # A checked branch may have landed with an earlier task of its agent, so
+        # the rest of its tasks are settled now and not merged again later.
+        if task.id not in checked and journal_holds_work(orch):
+            orch._processed_done_tasks.pop(task.id, None)
+            continue
         if task.id in branches:
             # Checked when its first task's turn comes, so that an error here
             # leaves the tasks before it settled.
@@ -5785,7 +5804,7 @@ def _record_verdict(orch: Any, task: Task, janitor_passed: bool) -> None:
                 actor="task_lifecycle",
             )
         except OSError:
-            logger.debug("WAL write failed for %s %s", wal_dtype, task.id)
+            logger.warning("WAL write failed for %s %s", wal_dtype, task.id)
 
 
 def _check_completed_task(
