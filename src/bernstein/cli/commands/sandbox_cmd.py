@@ -28,6 +28,7 @@ import click
 
 from bernstein.cli.commands.worktrees_cmd import sweep_cmd
 from bernstein.cli.helpers import console
+from bernstein.core.defaults import JUDGE_MODEL_CLAUDE
 from bernstein.core.sandbox.playwright_runner import (
     PlaywrightRunner,
     PlaywrightScenarioError,
@@ -90,7 +91,7 @@ def sandbox_group() -> None:
 )
 @click.option(
     "--judge-model",
-    default="anthropic/claude-sonnet-4",
+    default=JUDGE_MODEL_CLAUDE,
     show_default=True,
     help="LLM judge model identifier.",
 )
