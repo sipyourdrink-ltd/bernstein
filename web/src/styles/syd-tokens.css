@@ -36,15 +36,20 @@
   --syd-patefona-text-light: #784B20;
   --syd-patefona-text-dark: #D6A77A;
 
+  --syd-roplu-fill: #18796D;
+  --syd-roplu-tone: #115944;
+  --syd-roplu-text-light: #115944;
+  --syd-roplu-text-dark: #85D9BB;
+
   --syd-hireex-fill: #A85B1E;
   --syd-hireex-tone: #7F4212;
   --syd-hireex-text-light: #7F4212;
   --syd-hireex-text-dark: #D9A441;
 
-  --syd-andantino-fill: #2A64D6;
-  --syd-andantino-tone: #1E4FB0;
-  --syd-andantino-text-light: #2457BD;
-  --syd-andantino-text-dark: #7FA6FF;
+  --syd-andantino-fill: #4A657B;
+  --syd-andantino-tone: #2B4154;
+  --syd-andantino-text-light: #354F65;
+  --syd-andantino-text-dark: #B3D4E4;
 
   --syd-segue-fill: #1B7B5A;
   --syd-segue-tone: #006D4E;
@@ -116,7 +121,12 @@
   }
 }
 
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --syd-page: #0D1117;
   --syd-surface: #151A20;
   --syd-ink: #E4E8ED;
@@ -167,6 +177,16 @@
 }
 :root[data-product="patefona"][data-theme="dark"] { --syd-accent-text: #D6A77A; }
 
+:root[data-product="roplu"] {
+  --syd-accent: var(--syd-roplu-fill);
+  --syd-accent-tone: var(--syd-roplu-tone);
+  --syd-accent-text: var(--syd-roplu-text-light);
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-product="roplu"]:not([data-theme="light"]) { --syd-accent-text: var(--syd-roplu-text-dark); }
+}
+:root[data-product="roplu"][data-theme="dark"] { --syd-accent-text: var(--syd-roplu-text-dark); }
+
 :root[data-product="hireex"] {
   --syd-accent: var(--syd-hireex-fill);
   --syd-accent-tone: var(--syd-hireex-tone);
@@ -178,14 +198,14 @@
 :root[data-product="hireex"][data-theme="dark"] { --syd-accent-text: var(--syd-hireex-text-dark); }
 
 :root[data-product="andantino"] {
-  --syd-accent: #2A64D6;
-  --syd-accent-tone: #1E4FB0;
-  --syd-accent-text: #2457BD;
+  --syd-accent: #4A657B;
+  --syd-accent-tone: #2B4154;
+  --syd-accent-text: #354F65;
 }
 @media (prefers-color-scheme: dark) {
-  :root[data-product="andantino"]:not([data-theme="light"]) { --syd-accent-text: #7FA6FF; }
+  :root[data-product="andantino"]:not([data-theme="light"]) { --syd-accent-text: #B3D4E4; }
 }
-:root[data-product="andantino"][data-theme="dark"] { --syd-accent-text: #7FA6FF; }
+:root[data-product="andantino"][data-theme="dark"] { --syd-accent-text: #B3D4E4; }
 
 :root[data-product="segue"] {
   --syd-accent: #1B7B5A;

@@ -15,7 +15,9 @@ amber - is specified in [Brand and logo](brand.md).
 The operator UI takes both themes from the studio design system,
 `sipyourdrink-ltd/design`, vendored as `web/src/styles/syd-tokens.css` and
 pinned by commit in `design.lock.json` (`python3 tools/sync_design.py --sync`
-to refresh, `--check` to verify offline). `web/src/index.css` keeps the HSL
+to refresh, `--check` to verify offline). The current pin is
+`69bdaa4dbe09858979e8c0940f6d58ed65f64a68`; it includes the updated light/dark
+mode tokens and Bernstein's GUI still maps its own product accent. `web/src/index.css` keeps the HSL
 triples its components compose, each one an exact conversion of the `--syd-*`
 value named beside it; `tests/unit/test_webui_syd_tokens.py` fails if a triple
 and its studio token drift apart. The accent is the Bernstein product accent
