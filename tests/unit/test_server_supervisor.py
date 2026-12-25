@@ -60,7 +60,7 @@ def test_launch_server_writes_pid_and_uses_expected_command(tmp_path: Path) -> N
     assert (tmp_path / ".sdd" / "runtime" / "server.pid").read_text(encoding="utf-8") == "222"
     mock_rotate.assert_called_once_with(tmp_path / ".sdd" / "runtime" / "server.log")
     popen_args = mock_popen.call_args.args[0]
-    assert popen_args[:3] == [server_supervisor.sys.executable, "-m", "uvicorn"]
+    assert popen_args[:4] == [server_supervisor.sys.executable, "-P", "-m", "uvicorn"]
     assert "--host" in popen_args
     assert "--port" in popen_args
     mock_write.assert_called()

@@ -162,7 +162,9 @@ plugins:
 
 Bernstein imports the module, instantiates the class, and registers it at
 startup.  The package must be importable in the Python environment where
-`bernstein run` is executed.
+`bernstein run` is executed.  The project root is not added to the import
+path of the processes Bernstein starts: install the package, or name its
+directory in `PYTHONPATH`.
 
 ### Option B: entry points (distributable plugins)
 

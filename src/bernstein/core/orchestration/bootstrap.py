@@ -911,6 +911,7 @@ def _start_watchdog(
 
     argv = [
         sys.executable,
+        "-P",
         "-m",
         # Must be a module ``runpy`` can execute. ``bernstein.core.bootstrap`` is
         # only a compatibility redirect alias whose loader returns no code object,
