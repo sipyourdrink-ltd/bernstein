@@ -353,6 +353,20 @@ python3 -c "import yaml; yaml.safe_load(open('bernstein.yaml'))"
 
 **Resolution:** Correct each line the message lists. The comment at the top of this repository's own [`.bernstein/rules.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/rules.yaml) lists every field.
 
+### 10b. `git could not produce the diff`
+
+**Symptom:** A `forbidden_pattern` rule is violated with `git could not produce the whole diff`, the janitor rejects a task with `guardrail:readable_diff`, or `bernstein policy check` fails with a message from git.
+
+**Cause:** Git failed, so the check has not seen the change. Examples are a git setting with an invalid value, a file above 1 GB, a repository that git refuses to open, and, for rules and policies, a directory that is no git repository.
+
+**Resolution:** Run `git status` and `git diff --text main..HEAD` in the worktree of the task. Both print the reason. Correct it and run the task again.
+
+### 10c. A rule or guardrail matches in a file the task did not write
+
+**Cause:** Checks read binary files as text, so a pattern can match in one. The janitor also charges a merge commit that names the task with everything it brings in that the run branch did not have, which can include changes of the main line or of other tasks.
+
+**Resolution:** For a binary file, limit the rule with `files` or `exclude`. For a merge, bring the run branch up to date before the agent merges the main line.
+
 ---
 
 ## 11. MCP Server Connection Failures

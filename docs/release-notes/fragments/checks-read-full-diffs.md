@@ -1,4 +1,4 @@
-## Checks read every changed line, whatever `.gitattributes` says
+## `.gitattributes` no longer hides changed lines from checks
 
 Rules, policies, the secret scan of running agents, the janitor's guardrails and
 judge, the model reviews, the dead-code check, the blast-radius ceiling and
@@ -11,6 +11,11 @@ for example, left rules and guardrails without a single changed line, and
 `diff.srcPrefix` gave them wrong file names. The merge gate and the scope check
 now also see a submodule that `diff.ignoreSubmodules` hides.
 
+These checks and the merge ignore replacement refs (`git replace`) and the old
+`info/grafts` file. Both make git show other content or another history than the
+commits have, so a check could read something else than what was merged. If you
+use them to join an old history to a new one, the checks now see the real one.
+
 A carriage return, a form feed or a similar character inside a changed line no
 longer hides the rest of that line from rules, policies, guardrails and the
 dead-code check. Rules, the license check and the check for large deletions no
@@ -20,21 +25,32 @@ boundaries or the readme reminder look at the wrong file.
 
 Rules, policies and import boundaries read a file whatever its name is. Before,
 a rule with `files` missed `my file.py` and `café.py`, and a policy saw no
-content for the second. A rule checks a renamed file under both names.
+content for the second. A rule checks a renamed file under both names. Rules
+still read added lines only: moving an unchanged file to a place where a rule
+applies is not checked.
 
-A tag with the name of the base branch no longer changes what rules and policies
-compare with.
+If the base branch exists locally, a tag with the same name no longer changes what
+rules and policies compare with. Without a local `main`, rules read only the last
+commit, as before.
 
-The janitor's guardrails read the whole diff instead of its first 10,000
-characters, so they can find more in a long one. The limit remains for the judge's
-prompt.
+The janitor's guardrails read the whole diff of the commits that name the task, at
+most the newest 50, instead of its first 10,000 characters. So they can find more
+in a long one. The limit remains for the judge's prompt. If git cannot search the
+commits, the janitor rejects the task. Before, it went on as if none named it.
 
 The janitor also reads a merge commit that names the task; before, one without
-conflicts looked empty. It reads what the branch had at that point and the main
-line had not, so an agent that merges the main line into its branch is not judged
-by the work of others.
+conflicts looked empty. Such a commit is charged with everything it brings in that
+the run branch did not have. This can include changes of the main line or of other
+tasks:
 
-Files that really are binary are therefore read too, and a pattern can match in
+- the agent merges a main line that is ahead of the run branch;
+- several tasks share a branch, as in a batch;
+- the work is judged without a merge preview, or lands by fast-forward.
+
+If a task is rejected for such a change, bring the run branch up to date before the
+agent merges the main line.
+
+Files that really are binary are now read as text too, and a pattern can match in
 one: limit a rule with `files` or `exclude` where that is not wanted. Reviews
 with a length limit read such files last.
 
