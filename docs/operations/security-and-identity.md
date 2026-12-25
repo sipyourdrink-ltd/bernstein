@@ -373,10 +373,12 @@ A renamed file counts under both names, and letter case is ignored. The full
 list is in `core/security/protected_paths.py`. Bernstein can start other AI CLIs
 too; their settings are not on the list.
 
-Two cases to know:
+Three cases to know:
 
 - If your repository already has a link in place of a protected directory, for
   example `templates` pointing to `shared/`, changes in `shared/` do not wait.
+- `.cursor/mcp.json` is not on the list, because Bernstein writes it in the
+  worktree of a Cursor agent. Review changes to it yourself.
 - Bernstein writes `.claude/settings.local.json` in the worktree of a Claude
   agent. Keep that file out of Git, or the work of these agents may wait for
   you every time.

@@ -25,7 +25,7 @@ _PROMPT_DIRS: frozenset[str] = frozenset(
 
 #: Project files from which these AI CLIs take settings, hooks and plugins, and
 #: so commands to run. Not listed: instructions such as ``CLAUDE.md``, the
-#: skills, commands and agents of Claude Code, ``.cursor/mcp.json`` (the Cursor
+#: skills, commands and agents of most CLIs, ``.cursor/mcp.json`` (the Cursor
 #: adapter writes it in worktrees), and the files of other CLIs.
 _CLI_SETTINGS: frozenset[str] = frozenset(
     {

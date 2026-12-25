@@ -8,7 +8,7 @@ Qwen Code, Cursor, OpenCode, Kilo, Kiro, Amp, Auggie, Droid, Pi and Aider, such
 as `.claude/settings.json`, `.claude/hooks/` and `.codex/config.toml`. The rest
 of `templates/` is not affected. If your project keeps files of its own in one of
 these four directories, for example web pages in `templates/roles/`, changes to
-them wait as well.
+them wait as well. Changes to `.cursor/mcp.json` do not wait.
 
 A shell command in a project's own role template now runs only in a workspace
 where you ran `bernstein trust`. Elsewhere it stays in the prompt as text and
