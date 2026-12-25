@@ -348,7 +348,8 @@ Two distinct breakers, both producing structured signals.
 Runs once per tick and stops an agent on:
 
 - **Budget violation** - agent used more than twice its per-task token
-  budget.
+  budget. No run sets this budget yet: `max_tokens_per_task` does not reach
+  the agent spawner.
 
 The module also has live checks for edits outside the task's
 `owned_files` and for secrets in the worktree, but no run calls them.
