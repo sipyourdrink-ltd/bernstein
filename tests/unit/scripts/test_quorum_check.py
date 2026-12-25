@@ -7,6 +7,8 @@ failure names the rule that regressed rather than a broken subprocess chain.
 The exception is the net diff: which approvals, contributors and pushes it
 carries is worked out from API answers, so those cases run
 ``fetch_pull_request`` against a fake of the API and then ``evaluate()``.
+What the check does when GitHub does not answer is tested at the end, against
+a fake of the ``gh`` program and of the clock.
 
 The cases that matter most are the ones where a pass would be wrong: an
 approval given before the last push, an approval from someone who pushed to
@@ -17,12 +19,15 @@ itself, and the objection window on governance files.
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "quorum_check.py"
@@ -1408,3 +1413,115 @@ def test_the_window_falls_back_to_the_last_push_when_the_diff_cannot_be_compared
     assert not verdict.passed
     assert "71h from now" in verdict.requirements[0].who
     assert any("objection window runs from the last push" in note for note in verdict.notes)
+
+
+# --- when GitHub does not answer --------------------------------------------
+
+SERVER_ERROR = "gh: Service Unavailable (HTTP 503)"
+HANGS = "hangs"
+
+
+class FakeGh:
+    """Plays the ``gh`` program and the clock: every call meets the next outcome.
+
+    An outcome is what ``gh`` writes to stderr before it fails, HANGS, or None
+    for an answer. The last one repeats. A wait moves the clock and not the test.
+    """
+
+    def __init__(self, *outcomes: str | None, status: int = 1) -> None:
+        self.outcomes = outcomes
+        self.status = status
+        self.calls = 0
+        self.now = 0.0
+
+    def run(self, command: list[str], *, timeout: float | None = None, **_: object):
+        outcome = self.outcomes[min(self.calls, len(self.outcomes) - 1)]
+        self.calls += 1
+        if outcome == HANGS:
+            assert timeout is not None, "nothing would have ended this call"
+            self.now += timeout
+            raise subprocess.TimeoutExpired(command, timeout)
+        self.now += 1
+        if outcome is not None:
+            raise subprocess.CalledProcessError(self.status, command, stderr=outcome)
+        return subprocess.CompletedProcess(command, 0, stdout="{}", stderr="")
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def play(qc: ModuleType, monkeypatch: pytest.MonkeyPatch) -> Callable[..., FakeGh]:
+    """Put a ``FakeGh`` with the given outcomes in place of ``gh`` and the clock."""
+
+    def start(*outcomes: str | None, status: int = 1) -> FakeGh:
+        fake = FakeGh(*outcomes, status=status)
+        monkeypatch.setattr(subprocess, "run", fake.run)
+        monkeypatch.setattr(qc, "time", fake, raising=False)
+        monkeypatch.setattr(qc, "_STARTED", 0.0, raising=False)
+        return fake
+
+    return start
+
+
+def test_a_call_github_failed_to_answer_is_made_again(
+    qc: ModuleType, play: Callable[..., FakeGh], capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = play(SERVER_ERROR, "unexpected EOF\n::error::not a workflow command", HANGS, None)
+    assert qc.gh_json("api", "repos/o/r/pulls/1") == {}
+    assert gh.calls == 4
+    printed = capsys.readouterr().err
+    assert SERVER_ERROR in printed
+    assert "unexpected EOF" in printed
+    assert all(line.startswith("quorum: ") for line in printed.splitlines())
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        pytest.param((SERVER_ERROR,), id="every call fails"),
+        pytest.param((HANGS,), id="every call hangs"),
+        pytest.param((*[SERVER_ERROR] * 4, None) * 4, id="each read recovers only at its last retry"),
+    ],
+)
+def test_the_check_fails_when_github_stays_down_and_before_the_job_is_cut_off(
+    qc: ModuleType, play: Callable[..., FakeGh], capsys: pytest.CaptureFixture[str], outcomes: tuple[str | None, ...]
+) -> None:
+    gh = play(*outcomes)
+    with pytest.raises(subprocess.SubprocessError):
+        qc.main(["--repo", "o/r", "--pr", "1", "--root", str(REPO_ROOT)])
+    assert gh.calls > 1
+    assert "failed: " in capsys.readouterr().err
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/quorum.yml").read_text(encoding="utf-8"))
+    # The job spends about ten seconds before the check starts; leave it thirty.
+    assert gh.now + 30 < workflow["jobs"]["quorum"]["timeout-minutes"] * 60
+
+
+@pytest.mark.parametrize("read", ["fingerprint", "force_pushes"])
+def test_a_net_diff_read_that_hangs_ends_the_run(qc: ModuleType, play: Callable[..., FakeGh], read: str) -> None:
+    """Taken for "unknown", it would let every later read hang as well, past the job's limit."""
+    play(HANGS)
+    diffs = qc.NetDiff("o/r", 1, "main", qc.gh_json)
+    with pytest.raises(subprocess.TimeoutExpired):
+        diffs.fingerprint("a" * 40) if read == "fingerprint" else diffs.force_pushes()
+
+
+@pytest.mark.parametrize(
+    ("said", "status"),
+    [
+        ("gh: Not Found (HTTP 404)", 1),
+        ("gh: API rate limit exceeded (HTTP 403)", 1),
+        ("To get started with GitHub CLI, please run: gh auth login", 4),
+    ],
+)
+def test_a_refusal_is_an_answer_and_is_not_asked_for_again(
+    qc: ModuleType, play: Callable[..., FakeGh], capsys: pytest.CaptureFixture[str], said: str, status: int
+) -> None:
+    gh = play(said, None, status=status)
+    with pytest.raises(subprocess.CalledProcessError):
+        qc.gh_json("api", "repos/o/r/pulls/1")
+    assert gh.calls == 1
+    assert said in capsys.readouterr().err
