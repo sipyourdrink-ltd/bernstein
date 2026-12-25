@@ -86,6 +86,27 @@ class TestReadTokens:
         assert monitor.read_tokens("sess-fast", tmp_path) == 500
         assert len(monitor._history["sess-fast"].samples) == 1
 
+    def test_a_line_still_being_written_is_counted_once_complete(self, tmp_path: Path) -> None:
+        tokens_path = tmp_path / ".sdd" / "runtime" / "sess-half.tokens"
+        tokens_path.parent.mkdir(parents=True, exist_ok=True)
+        monitor = TokenGrowthMonitor()
+        tokens_path.write_text('{"ts": 1.0, "in": 90, "out": 10}\n{"ts": 2.0, "in": 1')
+        assert monitor.read_tokens("sess-half", tmp_path) == 100
+
+        with tokens_path.open("a") as fh:
+            fh.write('80, "out": 20}\n')
+        assert monitor.read_tokens("sess-half", tmp_path) == 300
+        assert monitor.read_tokens("sess-half", tmp_path) == 300
+
+    @pytest.mark.parametrize("bad", ['{"in": null}', "5", "[]", '{"in": Infinity}'])
+    def test_a_record_of_the_wrong_shape_does_not_drop_the_others(self, tmp_path: Path, bad: str) -> None:
+        tokens_path = tmp_path / ".sdd" / "runtime" / "sess-shape.tokens"
+        tokens_path.parent.mkdir(parents=True, exist_ok=True)
+        good = '{"ts": 1.0, "in": 90, "out": 10}'
+        tokens_path.write_text(f"{good}\n{bad}\n{good}\n")
+        monitor = TokenGrowthMonitor()
+        assert monitor.read_tokens("sess-shape", tmp_path) == 200
+
     def test_tolerates_malformed_lines(self, tmp_path: Path) -> None:
         tokens_path = tmp_path / ".sdd" / "runtime" / "sess-bad.tokens"
         tokens_path.parent.mkdir(parents=True, exist_ok=True)

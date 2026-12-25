@@ -343,14 +343,17 @@ class TokenGrowthMonitor:
             return self._current_total(session_id)
 
         current = self._current_total(session_id)
-        for raw_line in new_bytes.splitlines():
+        for raw_line in new_bytes.splitlines(keepends=True):
             line = raw_line.strip()
             if not line:
                 continue
             try:
                 rec: dict[str, Any] = json.loads(line)
                 current += int(rec.get("in", 0)) + int(rec.get("out", 0))
-            except ValueError:
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                if not raw_line.endswith((b"\n", b"\r")):
+                    # The agent is still writing this line: read it again next time.
+                    history.last_file_offset -= len(raw_line)
                 continue
         history.total_tokens = current
 
