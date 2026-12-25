@@ -118,7 +118,8 @@ add tool caches, proxy and certificate variables, and never receive
 `BERNSTEIN_AUTH_TOKEN`, `BERNSTEIN_AGENT_TOKEN`, `BERNSTEIN_HOOK_SECRET` or
 `CF_ACCESS_*`. Operators add names with `quality_gates.env_passthrough`; see
 [environment of gate commands](../architecture/quality-pipeline.md#environment-of-gate-commands).
-The tests `bernstein evolve run` starts for a proposal get the same environment.
+The tests `bernstein evolve run` starts for a proposal get the same environment,
+and so do the tests and the linter an orchestrator in evolve mode starts.
 
 Filtering the environment is not a sandbox. Agents and gate commands that run on
 the host run as your user and can read the files your user can read.

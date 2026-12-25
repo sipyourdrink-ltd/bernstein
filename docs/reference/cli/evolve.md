@@ -22,6 +22,8 @@ not apply or roll back an upgrade.
 
 A test command that ends with an error counts as a failed validation, even when it reports no failed test. The command is `uv run python scripts/run_tests.py -x`, so in a project without that script no proposal passes. The worktree is not a security sandbox: the tests run as your user and can read your files.
 
+An orchestrator in evolve mode starts the project's tests and linter with the same environment. If the tests before its automatic commit fail, it commits nothing, and the warning names up to six withheld variables. The cycle's changes stay staged. An uncommitted edit to a tracked `bernstein.yaml` is reverted at that point, so commit the edit when you add a name, then restart the run.
+
 ## Exporting a report
 
 `bernstein evolve export [OUTPUT]` reads evolution data from the project selected by `--dir` (the project root containing `.sdd/`). The optional `OUTPUT` argument selects the report's path; it is independent of `--dir`. `OUTPUT` defaults to `evolution_report` and `--format` defaults to HTML. With both omitted, the command writes `evolution_report.html` in the current working directory. Relative output paths are also resolved from the current working directory, not from the project directory selected with `--dir`.
