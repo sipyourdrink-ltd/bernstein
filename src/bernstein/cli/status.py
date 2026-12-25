@@ -90,6 +90,13 @@ def _select_urgent_tasks(tasks: list[dict[str, Any]], limit: int = 5) -> list[di
     return urgent[:limit] if urgent else ranked[:limit]
 
 
+def _failure_reason(task: dict[str, Any]) -> str:
+    """Return the first line of why *task* failed, or an empty string."""
+    if task.get("status") != "failed":
+        return ""
+    return str(task.get("blocked_reason") or "").partition("\n")[0]
+
+
 def _build_task_table(tasks: list[dict[str, Any]]) -> Table:
     """Build a Rich table of individual tasks with colour-coded statuses.
 
@@ -488,9 +495,14 @@ def _render_task_section(con: Console, tasks: list[dict[str, Any]], vc: ViewConf
     urgent_table = _build_task_table(urgent_tasks)
     urgent_table.title = "Urgent Tasks"
     con.print(urgent_table)
+    shown = urgent_tasks
     if vc.mode is ViewMode.EXPERT and len(tasks) > len(urgent_tasks):
         con.print()
         con.print(_build_task_table(tasks))
+        shown = tasks
+    for task in shown:
+        if reason := _failure_reason(task):
+            con.print(Text.assemble((f"{task.get('id', '—')} failed: ", "bold red"), reason))
 
 
 def _render_agent_section(con: Console, agents: list[dict[str, Any]]) -> None:
@@ -637,6 +649,8 @@ def render_status_plain(data: dict[str, Any], *, view_config: ViewConfig | None 
         parts.extend(("", "Tasks:" if expert else "Urgent Tasks:"))
         for task in selected:
             parts.append(f"  {task.get('id', '—')} [{task.get('status', 'open')}] {task.get('title', '—')}")
+            if reason := _failure_reason(task):
+                parts.append(f"    {reason}")
 
     parts.extend(("", AgentStatusTable().render_plain(agents)))
     lineage_obj = data.get("lineage", {})

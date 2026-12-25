@@ -149,7 +149,7 @@ def test_save_partial_work_commits_changes(tmp_path: Path) -> None:
     _init_repo(tmp_path)
     (tmp_path / "newfile.py").write_text("x = 1\n")
     spawner = MagicMock()
-    spawner.get_worktree_path.return_value = str(tmp_path)
+    spawner.get_worktree_path.return_value = tmp_path
 
     assert _save_partial_work(spawner, _session()) is True
     # A WIP commit now exists on the branch.
@@ -169,7 +169,7 @@ def test_save_partial_work_no_changes_returns_false(tmp_path: Path) -> None:
     """A clean worktree produces no commit (git commit exits non-zero)."""
     _init_repo(tmp_path)
     spawner = MagicMock()
-    spawner.get_worktree_path.return_value = str(tmp_path)
+    spawner.get_worktree_path.return_value = tmp_path
     assert _save_partial_work(spawner, _session()) is False
 
 
