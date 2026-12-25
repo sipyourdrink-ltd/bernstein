@@ -157,11 +157,12 @@ def _incoming_files(worktree_root: Path, branch: str) -> list[str]:
         IncomingChangeUnreadable: The file list could not be read. An empty
             list is a change that touches nothing; this is not that.
     """
+    from bernstein.core.git.git_basic import FULL_TEXT
     from bernstein.core.git_ops import run_git
 
     spec = f"HEAD...{branch}"
     try:
-        names = run_git(["diff", "--name-only", "--no-renames", spec], worktree_root, timeout=30)
+        names = run_git(["diff", "--name-only", *FULL_TEXT, "--no-renames", spec], worktree_root, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
         # ``run_git`` raises ``TimeoutExpired`` rather than returning non-zero,
         # so the case this gate exists for arrives as an exception.

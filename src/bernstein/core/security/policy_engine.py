@@ -278,7 +278,7 @@ def build_policy_diff(run_dir: Path, *, base_ref: str = "main") -> PolicyDiff:
         logger.warning("Policies see an empty diff: %r does not exist in %s", base_ref, run_dir)
         return PolicyDiff(diff_text="", files=())
     diff_text = _run_git(run_dir, ["diff", *FULL_TEXT, f"{base_ref}...HEAD"])
-    file_paths, error = run_git_z(["diff", "--name-only", "-z", f"{base_ref}...HEAD"], run_dir)
+    file_paths, error = run_git_z(["diff", "--name-only", *FULL_TEXT, "-z", f"{base_ref}...HEAD"], run_dir)
     if file_paths is None:
         raise OSError(error.strip().partition("\n")[0] or "git diff --name-only failed")
     files: list[PolicyFile] = []

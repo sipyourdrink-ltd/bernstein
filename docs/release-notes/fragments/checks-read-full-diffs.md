@@ -6,6 +6,11 @@ judge, the model reviews, the dead-code check, the blast-radius ceiling and
 `.gitattributes` marks as binary, or gives a converter, git leaves the changed
 lines out, so these checks did not see them. They now read every file as text.
 
+The settings of git no longer change what these checks read. `color.ui=always`,
+for example, left rules and guardrails without a single changed line, and
+`diff.srcPrefix` gave them wrong file names. The merge gate and the scope check
+now also see a submodule that `diff.ignoreSubmodules` hides.
+
 A carriage return, a form feed or a similar character inside a changed line no
 longer hides the rest of that line from rules, policies, guardrails and the
 dead-code check. Rules, the license check and the check for large deletions no

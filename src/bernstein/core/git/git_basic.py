@@ -21,10 +21,27 @@ logger = logging.getLogger(__name__)
 
 _CONVENTIONAL_COMMIT_RE = re.compile(r"^(feat|fix|chore|docs|test|refactor)(\([a-z0-9._/-]+\))?: .+")
 
-# For a diff whose lines decide something. Without these, ``.gitattributes`` can
-# mark a file as binary or select a converter for it, and git then leaves out the
-# changed lines. Files that really are binary come out as text too.
-FULL_TEXT: tuple[str, ...] = ("--text", "--no-textconv", "--no-ext-diff")
+# For a diff that decides something: the output depends on the commits alone.
+FULL_TEXT: tuple[str, ...] = (
+    # Otherwise ``.gitattributes`` can mark a file as binary or select a converter
+    # for it, and git then leaves out the changed lines. Files that really are
+    # binary come out as text too.
+    "--text",
+    "--no-textconv",
+    "--no-ext-diff",
+    # The defaults of git, which the settings of the user or of the repository can
+    # change. Such a diff can lack files, or lines that the checks look for.
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--no-relative",
+    "--find-renames",
+    "--submodule=short",
+    "--ignore-submodules=untracked",
+    "--unified=3",
+    "--inter-hunk-context=0",
+    "-O/dev/null",
+)
 
 # Paths that must NEVER be staged, even via explicit add.
 #

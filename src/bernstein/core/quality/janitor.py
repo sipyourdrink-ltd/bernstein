@@ -235,7 +235,7 @@ def _attribute_task_work(task: Task, workdir: Path) -> tuple[list[str], list[str
             for sha in commits:
                 try:
                     show = subprocess.run(
-                        ["git", "show", "--name-only", "--format=", sha],
+                        ["git", "show", *FULL_TEXT, "--root", "--name-only", "--format=", sha],
                         cwd=workdir,
                         capture_output=True,
                         text=True,
@@ -267,7 +267,7 @@ def _attribute_task_work(task: Task, workdir: Path) -> tuple[list[str], list[str
             "nothing attributable to this task (unscoped last-commit diff would "
             "misattribute another task's work)",
         )
-    cmd = ["git", "diff", "HEAD~1", "--name-only", "--", *task.owned_files]
+    cmd = ["git", "diff", *FULL_TEXT, "HEAD~1", "--name-only", "--", *task.owned_files]
     try:
         diff_result = subprocess.run(
             cmd,
@@ -1464,7 +1464,7 @@ def _read_git_diff(task: Task, workdir: Path, *, attributed_commits: list[str] |
         if attributed_commits:
             # The commits themselves are already attributed to this task --
             # no owned_files path filter, their full content IS the work.
-            cmd = ["git", "show", *FULL_TEXT, "--format=", *attributed_commits]
+            cmd = ["git", "show", *FULL_TEXT, "--root", "--format=", *attributed_commits]
         else:
             cmd = ["git", "diff", *FULL_TEXT, "HEAD~1", "--"]
             if task.owned_files:

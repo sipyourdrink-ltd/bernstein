@@ -19,7 +19,11 @@ from bernstein.core.models import CompletionSignal, JanitorResult, Task
 from bernstein.cli.commands.security_review_cmd import _resolve_diff_text
 from bernstein.core.agents.spawner_merge import _incoming_change
 from bernstein.core.diff_paths import extract_paths_from_unified_diff, git_diff_paths
-from bernstein.core.observability.circuit_breaker import _get_worktree_diff, check_guardrail_violations
+from bernstein.core.observability.circuit_breaker import (
+    _get_worktree_changed_files,
+    _get_worktree_diff,
+    check_guardrail_violations,
+)
 from bernstein.core.quality import cross_model_verifier, dead_code_detector, integration_test_gen, janitor
 from bernstein.core.quality.arch_conformance import _extract_added_imports_per_file
 from bernstein.core.quality.quality_gates import _extract_agent_test_files, _get_intent_diff
@@ -781,3 +785,102 @@ def test_an_added_line_cannot_move_a_new_command_to_another_file(tmp_path: Path,
     changes = detect_api_changes(rule_enforcer._get_git_diff(repo) or "")
 
     assert [change.file for change in changes] == ["src/bernstein/cli/app.py"]
+
+
+# Settings of the user or of the repository that change what ``git diff`` prints.
+_SETTINGS = [
+    ("color.ui", "always"),
+    ("color.diff", "always"),
+    ("diff.noprefix", "true"),
+    ("diff.srcPrefix", "old/"),
+    ("diff.dstPrefix", "new/"),
+    ("diff.submodule", "log"),
+    ("diff.ignoreSubmodules", "all"),
+    ("submodule.dep.ignore", "all"),
+    ("diff.renames", "false"),
+    # Without the lines of the copy.
+    ("diff.renames", "copies"),
+    # These move a change behind the length limit of a review.
+    ("diff.orderFile", "order"),
+    ("diff.context", "1000"),
+    ("diff.interHunkContext", "1000"),
+    ("diff.relative", "true"),
+    ("log.showRoot", "false"),
+]
+
+
+def _commit_all_kinds_of_change(repo: Path) -> None:
+    """Commit a change, a move, a copy, and a new version of a submodule."""
+    (repo / ".gitmodules").write_text('[submodule "dep"]\n\tpath = dep\n\turl = ./dep\n', "utf-8")
+    (repo / "order").write_text("src/app.py\n", "utf-8")
+    for name in ("src/app.py", "lib.py", "moved.py"):
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_text("".join(f"{name} = {number}\n" for number in range(60)), "utf-8")
+    first, second = _git(repo, "rev-parse", "HEAD"), "1" * 40
+    _git(repo, "add", ".")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{first},dep")
+    _git(repo, "commit", "-q", "-m", "before")
+    _git(repo, "branch", "-f", "main")
+    lines = (repo / "src/app.py").read_text("utf-8")
+    (repo / "src/app.py").write_text(f"{_ADDED}\n{lines}{_ADDED}\n", "utf-8")
+    (repo / "src/copy.py").write_text((repo / "lib.py").read_text("utf-8"), "utf-8")
+    (repo / "lib.py").write_text("x = 1\n" + (repo / "lib.py").read_text("utf-8"), "utf-8")
+    _git(repo, "mv", "moved.py", "src/new place.py")
+    _git(repo, "add", "src", "lib.py")
+    _git(repo, "update-index", "--cacheinfo", f"160000,{second},dep")
+    _git(repo, "commit", "-q", "-m", "work")
+
+
+def _what_the_gates_read(repo: Path) -> dict[str, object]:
+    everything = _git(repo, "rev-list", "HEAD").splitlines()
+    return {
+        "rules": rule_enforcer._get_git_diff(repo / "src"),
+        "policy": build_policy_diff(repo / "src"),
+        "janitor": janitor._read_git_diff(_TASK, repo / "src", attributed_commits=everything),
+        "scope": _get_worktree_changed_files(repo / "src"),
+    }
+
+
+@pytest.mark.parametrize(("name", "value"), _SETTINGS)
+def test_the_settings_of_git_do_not_change_what_the_gates_read(tmp_path: Path, name: str, value: str) -> None:
+    repo = _repository(tmp_path)
+    _commit_all_kinds_of_change(repo)
+    before = _what_the_gates_read(repo)
+    _git(repo, "config", name, str(repo / value) if value == "order" else value)
+
+    assert _what_the_gates_read(repo) == before
+
+
+def test_the_settings_of_git_do_not_change_the_names_of_an_uncommitted_change(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    (repo / "app.py").write_text(_ADDED + "\n", "utf-8")
+    before = _get_worktree_diff(repo)
+    _git(repo, "config", "diff.mnemonicPrefix", "true")
+
+    assert _get_worktree_diff(repo) == before
+
+
+@pytest.mark.parametrize("setting", ["color.ui=always", "diff.srcPrefix=old/"])
+def test_the_gates_block_a_change_whatever_the_settings_say(tmp_path: Path, setting: str) -> None:
+    repo = _repository(tmp_path)
+    (repo / ".github/workflows").mkdir(parents=True)
+    (repo / ".github/workflows/ci.yml").write_text("on: push\n", "utf-8")
+    _git(repo, "config", *setting.split("="))
+    (repo / "app.py").write_text(_ADDED + "\n", "utf-8")
+
+    result = _janitor_result(repo, attributed=True)
+
+    assert "guardrail:immune_path_enforcement" in [name for name, _, _ in result.signal_results]
+    assert _rule_hits(repo) == [["app.py"]]
+
+
+def test_the_merge_gate_and_the_scope_check_see_a_submodule_that_the_settings_ignore(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    _commit_all_kinds_of_change(repo)
+    _git(repo, "config", "diff.ignoreSubmodules", "all")
+    _git(repo, "branch", "-q", "work")
+    _git(repo, "switch", "-q", "main")
+    assert "dep" in _incoming_change(repo, "work")[0]
+
+    _git(repo, "update-index", "--cacheinfo", f"160000,{'2' * 40},dep")
+    assert "dep" in (_get_worktree_changed_files(repo) or [])

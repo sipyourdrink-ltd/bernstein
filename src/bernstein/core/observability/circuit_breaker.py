@@ -221,7 +221,9 @@ def _get_worktree_changed_files(worktree_path: Path) -> list[str] | None:
     Returns None if git is unavailable or the directory is not a repo.
     """
     try:
-        git_args, git_env = agent_git(["-C", str(worktree_path), "diff", "--name-only", "HEAD"], worktree_path)
+        git_args, git_env = agent_git(
+            ["-C", str(worktree_path), "diff", "--name-only", *FULL_TEXT, "HEAD"], worktree_path
+        )
         result = subprocess.run(
             ["git", *git_args],
             capture_output=True,
