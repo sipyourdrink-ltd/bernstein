@@ -132,7 +132,7 @@ def apply_aging(
 
     results: list[AgingResult] = []
     for task in tasks:
-        if task.status not in _AGING_ELIGIBLE_STATUSES:
+        if task.status not in _AGING_ELIGIBLE_STATUSES or task.created_at <= 0:
             continue
 
         age_seconds = now - task.created_at

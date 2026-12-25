@@ -73,7 +73,7 @@ def test_run_gc_reports_remover_outcome(
     assert audit["event_type"] == "worktree.reap"
     assert audit["details"]["reaped"] is True
     assert audit["details"]["dry_run"] is dry_run
-    gc_calls.remove.assert_called_once_with(tmp_path, row, dry_run=dry_run)
+    gc_calls.remove.assert_called_once_with(tmp_path, row, dry_run=dry_run, force_unsaved=False)
     gc_calls.progress.assert_called_once_with(row, remover_result)
     event, context = gc_calls.hooks.run.call_args.args
     assert event is context.event is LifecycleEvent.POST_ARCHIVE

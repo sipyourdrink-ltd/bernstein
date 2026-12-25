@@ -12,7 +12,7 @@ from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
-from bernstein.core.models import AgentBackend, ModelConfig
+from bernstein.core.models import AbortReason, AgentBackend, AgentSession, ModelConfig
 from bernstein.core.spawner import AgentSpawner
 from bernstein.core.traces import TraceStore, new_trace
 from click.testing import CliRunner
@@ -379,9 +379,453 @@ def _refresh_dead_session(tmp_path: Path, session: Any, spawner: AgentSpawner | 
         refresh_agent_states(orch, {})
 
 
-def test_refresh_clean_exit_preserves_successful_call(tmp_path: Path) -> None:
-    from bernstein.core.models import AgentSession
+def _offline_session(
+    spawner: AgentSpawner, tmp_path: Path, make_task, result: SpawnResult, *, resume: bool = False
+) -> AgentSession:
+    task = make_task(role="backend")
+    with patch.object(spawner._adapter, "spawn", return_value=result):
+        if resume:
+            preserved = tmp_path / "preserved"
+            preserved.mkdir()
+            return spawner.spawn_for_resume([task], worktree_path=preserved, changed_files=[])
+        return spawner.spawn_for_tasks([task])
 
+
+def _zero_exit(tmp_path: Path) -> SpawnResult:
+    proc = MagicMock(stdin=None)
+    proc.poll.return_value = proc.wait.return_value = 0
+    return SpawnResult(pid=0, log_path=tmp_path / "synthetic.log", proc=proc)
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
+@pytest.mark.parametrize("boundary", ["reap", "natural", "marker", "unread-marker", "stop-with-marker"])
+def test_late_adapter_abort_beats_zero_exit(tmp_path: Path, make_task, resume: bool, boundary: str) -> None:
+    adapter = _SpawnOnlyTestAdapter()
+    spawner = AgentSpawner(adapter, tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fake")
+    result = _zero_exit(tmp_path)
+    session = _offline_session(spawner, tmp_path, make_task, result, resume=resume)
+    assert session.abort_reason is None
+    result.abort_reason = AbortReason.PERMISSION_DENIED
+    result.abort_detail = "synthetic refusal"
+
+    if boundary == "natural":
+        _refresh_dead_session(tmp_path, session, spawner)
+    else:
+        marker = tmp_path / ".sdd" / "runtime" / "completed" / session.id
+        if boundary in ("marker", "unread-marker", "stop-with-marker"):
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(
+                "{" if boundary == "unread-marker" else json.dumps({"subtype": "success", "result": "provider output"})
+            )
+        if boundary == "stop-with-marker":
+            outcome = spawner.completion_marker_outcome(session, marker)
+            with patch.object(adapter, "kill"):
+                assert spawner.kill_with_model_call_outcome(session, outcome)
+        else:
+            spawner.reap_completed_agent(session, skip_merge=True, defer_cleanup=True)
+        if boundary == "unread-marker":
+            assert marker.read_text() == "{"
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None
+    assert (record.status, record.error) == ("failed", "synthetic refusal")
+    assert (session.abort_reason, session.abort_detail) == (AbortReason.PERMISSION_DENIED, "synthetic refusal")
+    if boundary in ("marker", "stop-with-marker"):
+        assert record.output_text == "provider output"
+
+
+@pytest.mark.parametrize("state", ["optional", "known-refusal", "prior-timeout", "provider-error"])
+def test_unconfirmed_callback_keeps_stronger_evidence(tmp_path: Path, make_task, state: str) -> None:
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(), tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fake"
+    )
+    result = _zero_exit(tmp_path)
+    thread = MagicMock()
+    thread.is_alive.return_value = state == "optional"
+    result.post_exit_thread = thread
+    result.post_exit_bookkeeping_only = state == "optional"
+    session = _offline_session(spawner, tmp_path, make_task, result)
+    if state == "known-refusal":
+        result.abort_reason, result.abort_detail = AbortReason.PERMISSION_DENIED, "known refusal"
+    elif state == "prior-timeout":
+        session.abort_reason, session.abort_detail = AbortReason.TIMEOUT, "earlier timeout"
+    elif state == "provider-error":
+        marker = tmp_path / ".sdd" / "runtime" / "completed" / session.id
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"subtype": "error_provider", "result": "partial"}))
+    spawner.reap_completed_agent(session, skip_merge=True)
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None
+    if state == "optional":
+        thread.join.assert_not_called()
+        assert record.status == "succeeded" and session.abort_reason is None
+    else:
+        assert record.status == "failed"
+        assert (session.abort_reason, record.error) == {
+            "known-refusal": (AbortReason.PERMISSION_DENIED, "known refusal"),
+            "prior-timeout": (AbortReason.TIMEOUT, "earlier timeout"),
+            "provider-error": (AbortReason.PROVIDER_ERROR, "error_provider"),
+        }[state]
+
+
+def test_late_adapter_abort_is_bound_to_its_session(tmp_path: Path, make_task) -> None:
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(), tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fake"
+    )
+    refused = _zero_exit(tmp_path)
+    thread = MagicMock()
+    refused.post_exit_thread = thread
+    first = _offline_session(spawner, tmp_path, make_task, refused)
+    second = _offline_session(spawner, tmp_path, make_task, _zero_exit(tmp_path))
+
+    def finish(*, timeout: float) -> None:
+        assert 0 < timeout <= 2
+        refused.abort_reason = AbortReason.PERMISSION_DENIED
+        refused.abort_detail = "first session only"
+
+    thread.join.side_effect = finish
+    thread.is_alive.return_value = False
+    spawner.reap_completed_agent(second, skip_merge=True)
+    thread.join.assert_not_called()
+    spawner.reap_completed_agent(first, skip_merge=True)
+    thread.join.assert_called_once()
+    ledger = ModelCallLedger(tmp_path / ".sdd")
+    assert first.model_call_id != second.model_call_id
+    assert first.abort_reason == AbortReason.PERMISSION_DENIED
+    assert second.abort_reason is None
+    rejected, clean = ledger.get_record(first.model_call_id), ledger.get_record(second.model_call_id)
+    assert rejected is not None and rejected.status == "failed"
+    assert clean is not None and clean.status == "succeeded"
+
+
+@pytest.mark.parametrize(
+    "state", ["pending", "unstarted", "already-refused", "prior-timeout", "provider-error", "clean"]
+)
+def test_post_exit_callback_is_bounded(tmp_path: Path, make_task, state: str) -> None:
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(), tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fake"
+    )
+    result = _zero_exit(tmp_path)
+    thread = MagicMock()
+    result.post_exit_thread = thread
+    thread.is_alive.return_value = state != "clean"
+    if state == "clean":
+        # A completed mandatory callback now publishes its affirmative result.
+        def confirm(*, timeout: float) -> None:
+            assert timeout > 0
+            result.post_exit_outcome_checked = True
+
+        thread.join.side_effect = confirm
+    if state == "unstarted":
+        thread.join.side_effect = RuntimeError("cannot join thread before it is started")
+    session = _offline_session(spawner, tmp_path, make_task, result)
+    if state == "already-refused":
+        result.abort_reason = AbortReason.PERMISSION_DENIED
+        result.abort_detail = "known refusal"
+    if state == "prior-timeout":
+        session.abort_reason = AbortReason.TIMEOUT
+        session.abort_detail = "original timeout"
+        result.abort_reason = AbortReason.PERMISSION_DENIED
+        result.abort_detail = "secondary cause"
+    if state == "provider-error":
+        marker = tmp_path / ".sdd" / "runtime" / "completed" / session.id
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"subtype": "error_provider", "result": "partial"}))
+
+    spawner.reap_completed_agent(session, skip_merge=True)
+    spawner.reap_completed_agent(session, skip_merge=True)
+    thread.join.assert_called_once()
+    assert 0 < thread.join.call_args.kwargs["timeout"] <= 2
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None
+    if state == "clean":
+        assert record.status == "succeeded"
+        assert session.abort_reason is None
+    else:
+        assert record.status == "failed"
+        if state == "prior-timeout":
+            assert (session.abort_reason, record.error) == (AbortReason.TIMEOUT, "original timeout")
+        elif state == "already-refused":
+            assert (session.abort_reason, record.error) == (AbortReason.PERMISSION_DENIED, "known refusal")
+        elif state == "provider-error":
+            assert (session.abort_reason, record.error) == (AbortReason.PROVIDER_ERROR, "error_provider")
+            assert record.output_text == "partial"
+        else:
+            assert session.abort_reason == AbortReason.UNKNOWN
+            assert "post-exit" in record.error
+
+
+@pytest.mark.parametrize("state", ["unreported", "missing-thread", "read-error", "wait-error", "detector-error"])
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
+def test_required_callback_without_confirmation_fails_on_success_marker(
+    tmp_path: Path, make_task, state: str, resume: bool
+) -> None:
+    from bernstein.adapters.codex import CodexAdapter
+
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(), tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fake"
+    )
+    result = _zero_exit(tmp_path)
+    finished = MagicMock()
+    finished.is_alive.return_value = False
+    if state == "missing-thread":
+        result.post_exit_outcome_checked = False
+    else:
+        result.post_exit_thread = finished
+    session = _offline_session(spawner, tmp_path, make_task, result, resume=resume)
+    if state.endswith("-error"):
+        proc = MagicMock()
+        log = MagicMock(spec=Path)
+        log.read_text.return_value = '{"type":"turn.completed"}'
+        if state == "read-error":
+            log.read_text.side_effect = OSError("unavailable")
+        if state == "wait-error":
+            proc.wait.side_effect = OSError("unavailable")
+        with patch("bernstein.adapters.codex.detect_sandbox_failure", side_effect=ValueError("no result")):
+            CodexAdapter()._flag_sandbox_failure(proc, log, result)
+    marker = tmp_path / ".sdd" / "runtime" / "completed" / session.id
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({"subtype": "success", "result": "synthetic"}))
+    spawner.reap_completed_agent(session, skip_merge=True)
+    ledger = ModelCallLedger(tmp_path / ".sdd")
+    frozen = ledger.get_record(session.model_call_id)
+    assert frozen is not None and frozen.status == "failed"
+    assert session.abort_reason == AbortReason.UNKNOWN
+    assert frozen.error == "adapter post-exit callback incomplete"
+    result.post_exit_outcome_checked = True
+    spawner.reap_completed_agent(session, skip_merge=True)
+    assert ledger.get_record(session.model_call_id) == frozen
+
+
+@pytest.mark.parametrize("state", ["clean", "refusal", "empty", "preamble", "truncated", "malformed", "failed"])
+def test_codex_required_check_publishes_only_known_results(tmp_path: Path, make_task, state: str) -> None:
+    from bernstein.adapters.codex import CodexAdapter
+
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(), tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fake"
+    )
+    result = _zero_exit(tmp_path)
+    thread = MagicMock()
+    thread.is_alive.return_value = False
+    result.post_exit_thread = thread
+    session = _offline_session(spawner, tmp_path, make_task, result)
+    log = MagicMock(spec=Path)
+    log.read_text.return_value = {
+        "empty": "",
+        "preamble": '{"type":"bernstein.codex.effort"}',
+        "truncated": '{"type":"turn.started"}',
+        "malformed": '{"type":"turn.completed"',
+        "failed": '{"type":"turn.completed"}\n{"type":"turn.failed"}',
+    }.get(state, '{"type":"turn.completed"}')
+    verdict = ("known refusal", 1, 1) if state == "refusal" else None
+    with patch("bernstein.adapters.codex.detect_sandbox_failure", return_value=verdict):
+        CodexAdapter()._flag_sandbox_failure(MagicMock(), log, result)
+    spawner.reap_completed_agent(session, skip_merge=True)
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None
+    if state == "clean":
+        assert result.post_exit_outcome_checked is True
+        assert record.status == "succeeded" and session.abort_reason is None
+    elif state == "refusal":
+        assert (record.status, record.error) == ("failed", "known refusal")
+        assert session.abort_reason == AbortReason.PERMISSION_DENIED
+    else:
+        assert record.status == "failed" and session.abort_reason == AbortReason.UNKNOWN
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_natural_exit_preserves_prior_abort(tmp_path: Path, make_task, early: bool) -> None:
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(), tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fake"
+    )
+    result = _zero_exit(tmp_path)
+    if early:
+        result.abort_reason = AbortReason.PERMISSION_DENIED
+        result.abort_detail = "prior refusal"
+    session = _offline_session(spawner, tmp_path, make_task, result)
+    if not early:
+        session.abort_reason = AbortReason.TIMEOUT
+        session.abort_detail = "prior timeout"
+        result.abort_reason = AbortReason.PROVIDER_ERROR
+        result.abort_detail = "secondary failure"
+    before = session.abort_reason, session.abort_detail
+    _refresh_dead_session(tmp_path, session, spawner)
+    assert (session.abort_reason, session.abort_detail) == before
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None and (record.status, record.error) == ("failed", before[1])
+
+
+def _offline_in_process_session(
+    tmp_path: Path, make_task, *, register: bool = True
+) -> tuple[AgentSpawner, AgentSession, MagicMock]:
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(),
+        tmp_path / "templates",
+        tmp_path,
+        use_worktrees=False,
+        default_model="fake",
+        backend=AgentBackend.IN_PROCESS,
+    )
+    owner = spawner._in_process
+    assert owner is not None
+    handle = MagicMock(exit_code=0, log_path=tmp_path / "adapter.log", spawn_result=None)
+    handle.thread.is_alive.return_value = False
+
+    def synthetic_run(*, session_id: str, **kwargs: Any) -> tuple[int, Path]:
+        if register:
+            owner._sessions[session_id] = handle
+        return 0, handle.log_path
+
+    with patch.object(owner, "run", side_effect=synthetic_run):
+        session = spawner.spawn_for_tasks([make_task(role="backend")])
+    return spawner, session, handle
+
+
+@pytest.mark.parametrize("boundary", ["natural", "reap"])
+def test_late_adapter_abort_in_process_handle(tmp_path: Path, make_task, boundary: str) -> None:
+    spawner, session, handle = _offline_in_process_session(tmp_path, make_task)
+    result = _zero_exit(tmp_path)
+    handle.spawn_result = result
+    result.abort_reason = AbortReason.PERMISSION_DENIED
+    result.abort_detail = "post-exit refusal"
+    if boundary == "natural":
+        _refresh_dead_session(tmp_path, session, spawner)
+    else:
+        spawner.reap_completed_agent(session, skip_merge=True)
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None and (record.status, record.error) == ("failed", "post-exit refusal")
+    assert session.abort_reason == AbortReason.PERMISSION_DENIED
+
+
+@pytest.mark.parametrize("exit_code", [0, 124])
+def test_late_adapter_abort_missing_natural_result(tmp_path: Path, make_task, exit_code: int) -> None:
+    spawner, session, handle = _offline_in_process_session(tmp_path, make_task)
+    handle.exit_code = exit_code
+    _refresh_dead_session(tmp_path, session, spawner)
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None
+    assert record.status == "failed"
+    if exit_code:
+        assert (session.abort_reason, record.error) == (AbortReason.TIMEOUT, "process exited with timeout status 124")
+    else:
+        assert (session.abort_reason, record.error) == (AbortReason.UNKNOWN, "in-process adapter outcome unavailable")
+
+
+@pytest.mark.parametrize("boundary", ["stop", "reap"])
+@pytest.mark.parametrize("state", ["pending", "missing-handle", "running", "provider-error", "refused", "clean"])
+def test_late_adapter_abort_in_process_marker(tmp_path: Path, make_task, boundary: str, state: str) -> None:
+    spawner, session, handle = _offline_in_process_session(tmp_path, make_task, register=state != "missing-handle")
+    owner = spawner._in_process
+    assert owner is not None
+    handle.thread.is_alive.return_value = state != "clean"
+    if state in ("running", "refused", "clean"):
+        handle.spawn_result = _zero_exit(tmp_path)
+    if state == "refused":
+        handle.spawn_result.abort_reason = AbortReason.PERMISSION_DENIED
+        handle.spawn_result.abort_detail = "known refusal"
+    marker = tmp_path / ".sdd" / "runtime" / "completed" / session.id
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    subtype = "error_provider" if state == "provider-error" else "success"
+    marker.write_text(json.dumps({"subtype": subtype, "result": "partial"}))
+    with patch.object(owner, "stop"):
+        if boundary == "stop":
+            outcome = spawner.completion_marker_outcome(session, marker)
+            assert spawner.kill_with_model_call_outcome(session, outcome)
+        else:
+            spawner.reap_completed_agent(session, skip_merge=True)
+    if state != "missing-handle":
+        handle.thread.join.assert_called_once_with(timeout=5.0)
+    assert session.id not in owner.active_sessions
+    ledger = ModelCallLedger(tmp_path / ".sdd")
+    record = ledger.get_record(session.model_call_id)
+    assert record is not None and record.output_text == "partial"
+    if state == "clean":
+        assert record.status == "succeeded"
+        spawner.reap_completed_agent(session, skip_merge=True)
+        assert session.abort_reason in (None, AbortReason.SHUTDOWN_SIGNAL)
+        assert ledger.get_record(session.model_call_id) == record
+        return
+    assert record.status == "failed"
+    if state == "provider-error":
+        assert record.error == session.abort_detail == "error_provider"
+    elif state == "refused":
+        assert record.error == session.abort_detail == "known refusal"
+    else:
+        assert session.abort_reason == AbortReason.UNKNOWN
+        assert record.error == session.abort_detail == "in-process adapter outcome unavailable"
+        # A refusal can arrive after cleanup has made its ledger decision.
+        handle.spawn_result = _zero_exit(tmp_path)
+        handle.spawn_result.abort_reason = AbortReason.PERMISSION_DENIED
+        handle.thread.is_alive.return_value = False
+        spawner.reap_completed_agent(session, skip_merge=True)
+        assert ledger.get_record(session.model_call_id) == record
+
+
+@pytest.mark.parametrize("state", ["pending", "export-failed", "refused"])
+def test_late_adapter_abort_letta_export_is_bookkeeping(tmp_path: Path, make_task, state: str) -> None:
+    from bernstein.adapters import letta_code
+
+    spawner = AgentSpawner(
+        _SpawnOnlyTestAdapter(), tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fake"
+    )
+    export = MagicMock()
+    export.is_alive.return_value = True
+    with (
+        patch.object(letta_code, "build_worker_cmd", return_value=["synthetic"]),
+        patch.object(letta_code, "build_filtered_env", return_value={}),
+        patch.object(letta_code, "subprocess") as process,
+        patch.object(letta_code, "threading") as threads,
+    ):
+        process.Popen.return_value = _zero_exit(tmp_path).proc
+        process.Popen.return_value.pid = 0
+        threads.Thread.return_value = export
+        result = letta_code.LettaCodeAdapter().spawn(
+            prompt="synthetic",
+            workdir=tmp_path,
+            model_config=ModelConfig("fake", "high"),
+            session_id="synthetic",
+            timeout_seconds=0,
+        )
+    assert result.post_exit_thread is export
+    session = _offline_session(spawner, tmp_path, make_task, result)
+    if state == "export-failed":
+        result.finish_reason = letta_code.MEMORY_EXPORT_FAILURE
+    if state == "refused":
+        result.abort_reason = AbortReason.PERMISSION_DENIED
+        result.abort_detail = "known refusal"
+    spawner.reap_completed_agent(session, skip_merge=True)
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None
+    if state == "refused":
+        assert (record.status, record.error) == ("failed", "known refusal")
+    else:
+        assert record.status == "succeeded"
+        assert session.abort_reason is None
+        if state == "export-failed":
+            assert session.finish_reason == letta_code.MEMORY_EXPORT_FAILURE
+
+
+def test_late_adapter_abort_precedes_cleanup_signal(tmp_path: Path, make_task) -> None:
+    adapter = _SpawnOnlyTestAdapter()
+    spawner = AgentSpawner(adapter, tmp_path / "templates", tmp_path, use_worktrees=False, default_model="fake")
+    result = _zero_exit(tmp_path)
+    session = _offline_session(spawner, tmp_path, make_task, result)
+    result.abort_reason = AbortReason.SHUTDOWN_SIGNAL
+    result.abort_detail = "adapter interrupted"
+    marker = tmp_path / ".sdd" / "runtime" / "completed" / session.id
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({"subtype": "success", "result": "partial"}))
+    with patch.object(adapter, "kill") as kill:
+        with patch.object(ModelCallLedger, "_append_row", side_effect=OSError("synthetic write failure")):
+            assert not spawner.kill_with_model_call_outcome(session, spawner.completion_marker_outcome(session, marker))
+        assert marker.exists()
+        spawner.kill(session)
+        kill.assert_called_once()
+        assert not marker.exists()
+    record = ModelCallLedger(tmp_path / ".sdd").get_record(session.model_call_id)
+    assert record is not None and (record.status, record.error) == ("failed", "adapter interrupted")
+
+
+def test_refresh_clean_exit_preserves_successful_call(tmp_path: Path) -> None:
     log = tmp_path / "agent.log"
     log.write_text("completed output\n")
     call = ModelCallLedger(tmp_path / ".sdd").begin_call(

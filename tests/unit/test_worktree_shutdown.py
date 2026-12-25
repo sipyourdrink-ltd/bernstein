@@ -43,7 +43,7 @@ def test_cleanup_all_stale_skips_live_pid_worktree(tmp_path: Path) -> None:
     manager = WorktreeManager(tmp_path)
     with (
         patch("bernstein.core.git.worktree.subprocess.run") as run,
-        patch.object(manager, "_cleanup_locked") as cleanup,
+        patch.object(manager, "_cleanup_locked", side_effect=lambda _sid: stale_dir.rmdir()) as cleanup,
     ):
         cleaned = manager.cleanup_all_stale()
 

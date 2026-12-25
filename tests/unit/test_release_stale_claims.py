@@ -98,6 +98,44 @@ def test_live_agent_keeps_its_claim_while_its_budget_lasts(
     orch._retry_or_fail_task.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("claimed", "created", "runtime", "expected"),
+    [
+        (None, 0.0, 3_000, 0),  # No claim clock, no creation clock.
+        (0.0, 0.0, 3_000, 0),
+        (9_950.0, 0.0, 3_000, 0),  # Recent claim on a long-lived agent.
+        (6_900.0, 0.0, 1_850, 0),  # The runtime grace period still applies.
+        (6_900.0, 0.0, 3_000, 1),
+        (None, 6_900.0, 3_000, 1),  # Legacy measured creation fallback.
+    ],
+)
+def test_live_claim_requires_a_measured_age_and_expired_budget(
+    make_task: Any, claimed: float | None, created: float, runtime: float, expected: int
+) -> None:
+    task = make_task(id="T-live", status=TaskStatus.CLAIMED)
+    task.claimed_at, task.created_at = claimed, created
+    orch = _orch_with_live_agent(runtime_s=runtime, timeout_s=1_800)
+    orch._agents["A-1"].spawn_ts = 10_000.0 - runtime
+    with (
+        patch("bernstein.core.orchestration.orchestrator.time.time", return_value=10_000.0),
+        patch("bernstein.core.orchestration.orchestrator.fail_task") as fail,
+    ):
+        assert Orchestrator._release_stale_claims(orch, [task]) == expected
+    assert fail.call_count == expected
+    orch._retry_or_fail_task.assert_not_called()
+
+
+def test_unknown_clock_does_not_keep_a_confirmed_dead_claim(make_task: Any) -> None:
+    task = make_task(id="T-live", status=TaskStatus.CLAIMED)
+    task.claimed_at, task.created_at = None, 0.0
+    orch = _orch_with_live_agent(runtime_s=1, timeout_s=1_800)
+    orch._agents["A-1"].status = "dead"
+    with patch("bernstein.core.orchestration.orchestrator.fail_task") as fail:
+        assert Orchestrator._release_stale_claims(orch, [task]) == 1
+    orch._retry_or_fail_task.assert_called_once()
+    fail.assert_not_called()
+
+
 def test_live_agent_long_past_its_budget_loses_its_claim(make_task: Any) -> None:
     """The reaper should have extended or killed it by now, so the claim is given up."""
     task = make_task(id="T-live", title="t", description="d", status=TaskStatus.CLAIMED)

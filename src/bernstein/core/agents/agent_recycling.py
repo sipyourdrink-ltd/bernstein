@@ -9,12 +9,14 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core import heartbeat as heartbeat_protocol  # type: ignore[attr-defined]  # meta-path redirect
 from bernstein.core.agents.agent_reaping import (
     _dispose_dead_worktree,
+    _post_progress,
     _propagate_abort_to_children,
     _save_partial_work,
 )
@@ -227,6 +229,7 @@ def _reap_completed_agent(orch: Any, session: AgentSession, completion_file: Pat
         session,
         recorder=getattr(orch, "_recorder", None),
         reason="completed",
+        report=partial(_post_progress, orch, session),
     )
     remove_marker = outcome is None
     with contextlib.suppress(Exception):

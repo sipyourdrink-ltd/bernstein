@@ -8,6 +8,8 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 from bernstein.core.worktree import WorktreeError, WorktreeManager, WorktreeSetupConfig, setup_worktree_env
 
+from bernstein.core.git.git_basic import TrackedFiles
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -270,7 +272,10 @@ class TestListActive:
 class TestRoundTrip:
     def test_create_then_cleanup_then_list_empty(self, mgr: WorktreeManager, repo_root: Path) -> None:
         """Verify create returns a path and cleanup succeeds without error."""
-        with patch("subprocess.run", return_value=_ok()) as mock_run:
+        with (
+            patch("subprocess.run", return_value=_ok()) as mock_run,
+            patch("bernstein.core.git.worktree.tracked_files", return_value=TrackedFiles(repo_root, [])),
+        ):
             path = mgr.create("trip1")
             assert path == repo_root / ".sdd/worktrees/trip1"
             mgr.cleanup("trip1")

@@ -127,6 +127,26 @@ export BERNSTEIN_INTERNAL_LLM_PROVIDER=qwen
 export BERNSTEIN_INTERNAL_LLM_MODEL=coder-model
 ```
 
+A CLI provider answers one prompt and is not an agent. It starts in an empty
+temporary directory, so it picks up no project settings, instruction files or
+`.env` from where it runs, and it gets a filtered environment. The common
+sign-in, endpoint, proxy and certificate variables of the CLI are passed, not
+every variable it knows; name any other one it needs, key or not, in
+`BERNSTEIN_ALLOWED_API_KEY_ENVS` (comma separated). It runs without
+auto-approval. `claude` gets no built-in tools and no MCP servers, `gemini` a
+policy that denies every tool, `qwen` no tool calls, and `aider` runs in ask
+mode; what stays for `codex` and `goose` is listed below.
+
+The prompt holds text from tasks and diffs. `claude` expands a file named there
+as `@path`; this is turned off from CLI 2.1.299. Older versions still expand
+it, before 2.1.257 also for files outside the working directories, which include
+any your own settings add. `codex` has its shell, web search, goals,
+`request_user_input` and the other feature flags Bernstein names switched off,
+but can still offer `apply_patch` (in a read-only sandbox) and `tool_search`, and
+starts the MCP servers of your own `config.toml`. `gemini` still starts your own hooks, extensions and
+MCP servers (every tool call is denied), `goose` is only set to chat mode, and a
+CLI not listed in the table gets the directory and the environment only.
+
 ### `role_model_policy` - Per-role agent configuration
 
 Each role can use a different CLI adapter and model:

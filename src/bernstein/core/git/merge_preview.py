@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from bernstein.core.git.git_basic import run_git
+from bernstein.core.git.salvage import prune_worktrees
 from bernstein.core.log_safe import for_log
 
 if TYPE_CHECKING:
@@ -137,7 +138,7 @@ def _discard_preview(repo_root: Path, preview: Path) -> None:
         logger.warning("merge_preview: worktree remove raised for %s: %s", preview, exc)
         shutil.rmtree(preview, ignore_errors=True)
     with suppress(Exception):
-        run_git(["worktree", "prune"], repo_root, timeout=30)
+        prune_worktrees(repo_root)
 
 
 def _provision(
@@ -212,7 +213,7 @@ def merge_preview(
     )
     if not created.ok:
         with suppress(Exception):
-            run_git(["worktree", "prune"], root, timeout=30)
+            prune_worktrees(root)
         shutil.rmtree(preview, ignore_errors=True)
         detail = (created.stderr or created.stdout).strip()
         raise MergePreviewError(f"could not create a merge preview for {branch}: {detail}")

@@ -31,7 +31,21 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from bernstein.core.git.salvage import preserve_runner_logs
+from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.salvage import (
+    files_hidden_by_us,
+    held_only_here,
+    hidden_edits,
+    is_our_checkout,
+    is_registered,
+    made_by_us,
+    prune_worktrees,
+    registered_worktrees,
+    remove_worktree,
+    same_directory,
+    worktree_directories,
+)
+from bernstein.core.git.worktree import session_in_use
 
 logger = logging.getLogger(__name__)
 
@@ -200,7 +214,7 @@ def worktrees_root(repo_root: Path) -> Path:
     location when it exists, otherwise fall back to the legacy path.
     """
     runtime = repo_root / ".sdd" / "runtime" / "worktrees"
-    if runtime.is_dir():
+    if os.path.isdir(runtime):  # Not Path.is_dir, which raises when it may not look.
         return runtime
     return repo_root / ".sdd" / "worktrees"
 
@@ -211,17 +225,11 @@ def iter_worktree_dirs(repo_root: Path) -> list[Path]:
     Skips the ``.locks`` bookkeeping directory used by
     :mod:`bernstein.core.git.worktree`.
     """
-    root = worktrees_root(repo_root)
-    if not root.is_dir():
-        return []
-    entries: list[Path] = []
-    for entry in sorted(root.iterdir()):
-        if not entry.is_dir():
-            continue
-        if entry.name.startswith(".") or entry.name == "locks":
-            continue
-        entries.append(entry)
-    return entries
+    return [
+        entry
+        for entry in worktree_directories(worktrees_root(repo_root))
+        if not entry.name.startswith(".") and entry.name != "locks"
+    ]
 
 
 def format_size(size_bytes: int | None) -> str:
@@ -288,13 +296,30 @@ def _classify_one(
     size_bytes = _dir_size(path) if measure_size else None
     age_seconds = _dir_age(path, now=now)
 
+    # 0. In use - a live process holds the lock. An orchestrator takes it
+    # before there is a task record, and even before there is a ``.git``.
+    if session_in_use(repo_root, session_id):
+        record = _read_pid_record(repo_root, session_id)
+        task_id = record.get("task_id") if record else None
+        return ClassifiedWorktree(
+            path=path,
+            session_id=session_id,
+            task_id=task_id if isinstance(task_id, str) else None,
+            state=WorktreeState.ACTIVE,
+            age_seconds=age_seconds,
+            size_bytes=size_bytes,
+            pid=_coerce_pid(record),
+            pid_alive=True,
+            last_trace_mtime=_last_trace_mtime(repo_root, session_id),
+        )
+
     # 1. Corrupt - directory exists but git can't see a .git anchor.
     # Without a ``.git`` anchor we cannot run any git probe, so we fall back
     # to a filesystem check: an empty directory is safe to reap, while one
     # holding files may carry the only copy of an agent's output and is
     # surfaced for manual handling instead of being deleted blindly.
     git_anchor = path / ".git"
-    if not git_anchor.exists():
+    if not os.path.exists(git_anchor):
         return ClassifiedWorktree(
             path=path,
             session_id=session_id,
@@ -423,7 +448,6 @@ def _is_own_worktree_root(path: Path) -> bool:
             ["git", "rev-parse", "--show-toplevel"],
             cwd=path,
             capture_output=True,
-            text=True,
             check=False,
             timeout=_FINGERPRINT_GIT_TIMEOUT_S,
         )
@@ -432,12 +456,11 @@ def _is_own_worktree_root(path: Path) -> bool:
         return False
     if proc.returncode != 0:
         return False
-    toplevel = proc.stdout.strip()
-    if not toplevel:
-        return False
     try:
-        return Path(toplevel).resolve() == path.resolve()
-    except OSError:
+        # A path to compare with ``path``, so it is decoded as Python decodes paths.
+        toplevel = os.fsdecode(proc.stdout).rstrip("\r\n")
+        return bool(toplevel) and same_directory(Path(toplevel), path)
+    except (OSError, ValueError):
         return False
 
 
@@ -453,6 +476,8 @@ def _git_head_sha(path: Path) -> str | None:
             cwd=path,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=_FINGERPRINT_GIT_TIMEOUT_S,
         )
@@ -473,13 +498,17 @@ def _git_is_dirty(path: Path) -> bool | None:
     the state cannot be determined (git failure on a corrupt worktree).
     """
     try:
+        git_args, git_env = agent_git(["status", "--porcelain"], path)
         proc = subprocess.run(
-            ["git", "status", "--porcelain"],
+            ["git", *git_args],
             cwd=path,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=_FINGERPRINT_GIT_TIMEOUT_S,
+            **git_env,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
         logger.debug("fingerprint: git status failed for %s: %s", path, exc)
@@ -541,13 +570,17 @@ def _run_probe_git(path: Path, args: list[str]) -> subprocess.CompletedProcess[s
     ``gc``.
     """
     try:
+        git_args, git_env = agent_git(args, path)
         return subprocess.run(
-            ["git", *args],
+            ["git", *git_args],
             cwd=path,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=_FINGERPRINT_GIT_TIMEOUT_S,
+            **git_env,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
         logger.debug("probe: git %s failed for %s: %s", " ".join(args), path, exc)
@@ -583,10 +616,13 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
 
     The probe runs git *inside the worktree itself* so the guarantee is
     evaluated per-task git worktree, independently of every other worktree.
-    Two cheap, local, read-only git calls are made:
+    It only reads, and asks nothing over the network:
 
-    1. ``git status --porcelain`` - any tracked or untracked change.
-    2. ``git merge-base --is-ancestor HEAD <integration_branch>`` (with an
+    1. ``git status --porcelain`` - any tracked or untracked change, and the
+       changes that ``git status`` does not show.
+    2. Work inside the directory that is not part of this repository, such as a
+       separate repository with commits of its own.
+    3. ``git merge-base --is-ancestor HEAD <integration_branch>`` (with an
        upstream-ahead fallback) - commits that exist only on this branch.
 
     A worktree whose directory is not its own git top level (git's upward
@@ -597,19 +633,17 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
 
     Args:
         path: Absolute path to the candidate worktree directory.
-        repo_root: Repository root (unused by the probe today; kept so the
-            signature can grow a per-repo integration-branch lookup without
-            churning every call site).
+        repo_root: Repository root. A directory it does not list as a worktree
+            is a separate repository, and its commits exist nowhere else.
         integration_branch: Branch HEAD must be contained in to count as
             merged. Defaults to :data:`DEFAULT_INTEGRATION_BRANCH`.
 
     Returns:
-        ``True`` when the worktree holds uncommitted changes or unmerged
-        commits (or could not be probed safely); ``False`` only when both
-        probes proved the worktree clean and fully integrated.
+        ``True`` when the worktree holds uncommitted changes, unmerged commits
+        or work of another repository (or could not be probed safely);
+        ``False`` only when it is proved clean and fully integrated.
     """
-    del repo_root  # reserved for a future per-repo integration-branch lookup
-    if not _is_own_worktree_root(path):
+    if not _is_own_worktree_root(path) or not is_registered(path, registered_worktrees(repo_root) or ()):
         # Cannot trust git output here without leaking the enclosing repo's
         # state; preserve rather than risk a wrong reap.
         return True
@@ -617,6 +651,17 @@ def _probe_unsaved_work(path: Path, repo_root: Path, *, integration_branch: str 
     dirty = _git_is_dirty(path)
     if dirty is None or dirty:
         # ``None`` (undecidable) is treated as dirty: preserve on doubt.
+        return True
+    try:
+        # Same rule for changes that ``git status`` does not show. The removal asks about other
+        # repositories too. Then nobody is promised a removal that is refused.
+        if hidden_edits(path) != [] or files_hidden_by_us(path) != [] or held_only_here(path) is not None:
+            return True
+        if not made_by_us(path, path.name):
+            return True
+    except Exception as exc:
+        # One worktree that cannot be probed must not end the look at all the others.
+        logger.warning("Keeping %s: could not look for unsaved work in it: %s", path, exc)
         return True
 
     unmerged = _git_has_unmerged_commits(path, integration_branch)
@@ -629,6 +674,7 @@ def reap_worktree(
     worktree: ClassifiedWorktree,
     *,
     dry_run: bool = False,
+    force_unsaved: bool = False,
 ) -> bool:
     """Delete the worktree directory and prune git state.
 
@@ -643,10 +689,14 @@ def reap_worktree(
         worktree: Classifier output for the directory to delete.
         dry_run: When ``True``, no filesystem mutation happens; the
             function returns ``True`` to mirror a real successful reap.
+        force_unsaved: Delete the directory even when its work cannot be
+            saved, because the operator asked for that. It stays all the
+            same unless git confirms that Bernstein made it.
 
     Returns:
         ``True`` when the directory was removed (or would have been in
-        dry-run mode); ``False`` if the directory was already gone.
+        dry-run mode); ``False`` if the directory was already gone, is in use
+        or holds work that could not be saved.
     """
     target = worktree.path
     if not target.exists():
@@ -657,27 +707,28 @@ def reap_worktree(
         logger.info("reap (dry-run): would remove %s", target)
         return True
 
-    preserve_runner_logs(repo_root, target, worktree.session_id)
-    try:
-        shutil.rmtree(target)
-    except FileNotFoundError:
+    # The directory may have changed since it was classified, or found a user.
+    if session_in_use(repo_root, worktree.session_id):
+        logger.warning("reap: keeping %s, a live process uses it", target)
         return False
-    except OSError as exc:
-        logger.warning("reap: failed to remove %s: %s", target, exc)
+
+    def _delete() -> bool:
+        try:
+            shutil.rmtree(target)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            logger.warning("reap: failed to remove %s: %s", target, exc)
+            return False
+        return True
+
+    force = force_unsaved and is_our_checkout(target, worktree.session_id)
+    removed = remove_worktree(repo_root, target, worktree.session_id, _delete).removed
+    if not removed and not (force and _delete()):
         return False
 
     # Best-effort: tell git the worktree is gone.
-    try:
-        subprocess.run(
-            ["git", "worktree", "prune"],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
-        logger.debug("reap: git worktree prune failed: %s", exc)
+    prune_worktrees(repo_root)
 
     return True
 
@@ -689,7 +740,7 @@ def reap_worktree(
 
 def _read_pid_record(repo_root: Path, session_id: str) -> dict[str, object] | None:
     pid_file = repo_root / ".sdd" / "runtime" / "pids" / f"{session_id}.json"
-    if not pid_file.exists():
+    if not pid_file.is_file():
         return None
     try:
         data = json.loads(pid_file.read_text(encoding="utf-8"))
@@ -708,7 +759,7 @@ def _coerce_pid(record: dict[str, object] | None) -> int | None:
         return None
     try:
         value = int(candidate)  # type: ignore[call-overload]  # dynamic parse
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return None
     return value if value > 0 else None
 
@@ -723,7 +774,7 @@ def _process_alive(pid: int) -> bool:
         return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (OverflowError, ProcessLookupError):
         return False
     except PermissionError:
         return True

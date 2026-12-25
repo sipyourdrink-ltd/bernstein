@@ -24,7 +24,10 @@ independent).
 from __future__ import annotations
 
 import contextlib
+import json
+import os
 import shlex
+import sys
 from typing import TYPE_CHECKING, Any
 
 from bernstein.adapters._contract import (
@@ -39,6 +42,8 @@ __all__ = [
     "GATE_MATCHER_TOOLS",
     "gate_capable",
     "render_gate_hooks",
+    "render_rules_settings",
+    "rules_hook_timeout",
 ]
 
 #: Write tools the PreToolUse permission matcher targets, as a Claude Code
@@ -85,6 +90,18 @@ def _permission_timeout(workdir: Path | None) -> int:
     return max(_CLAUDE_HOOK_DEFAULT_SECONDS, wait + SETTLE_LIMIT_SECONDS + _HOOK_MARGIN_SECONDS)
 
 
+def rules_hook_timeout() -> int:
+    """Return a timeout, in seconds, for the hook that applies ``permission_rules:``.
+
+    Claude Code lets the call continue when a command hook times out. This hook
+    can wait in the approval queue too, so it has to outlast the longest wait
+    that ``bernstein.yaml`` can set, and the recording of the decision.
+    """
+    from bernstein.core.approval.config import MAX_TTL_SECONDS, SETTLE_LIMIT_SECONDS
+
+    return MAX_TTL_SECONDS + SETTLE_LIMIT_SECONDS + _HOOK_MARGIN_SECONDS
+
+
 def render_gate_hooks(adapter_name: str, *, session_id: str, workdir: Path | None = None) -> dict[str, Any] | None:
     """Render the in-process gate hook block for ``adapter_name``.
 
@@ -108,3 +125,51 @@ def render_gate_hooks(adapter_name: str, *, session_id: str, workdir: Path | Non
         "PreToolUse": [{"matcher": GATE_MATCHER_TOOLS, "hooks": [pre_hook]}],
         "Stop": [{"matcher": "", "hooks": [stop_hook]}],
     }
+
+
+def render_rules_settings(
+    *, session_id: str, rules_token: str, worktree: str, operator_root: str, timeout_seconds: int
+) -> str:
+    """Render the ``--settings`` value that applies ``permission_rules:``.
+
+    The hook and the rules travel on the agent's command line, so editing the
+    project or worktree settings files does not replace them.
+    ``disableAllHooks`` is pinned off because command-line settings outrank
+    those files. Managed settings outrank the command line.
+
+    The worktree is named on the command line because the hook runs in whatever
+    directory the agent has changed to. ``PYTHONPATH`` is set to the value this
+    process has, and ``-P`` keeps the current directory off the import path, so
+    neither can be used to swap the gate from inside the session. Other
+    variables that redirect Python are not covered. Any failure to run the gate
+    is turned into exit 2, which refuses the call.
+    """
+    pythonpath = os.pathsep.join(
+        os.path.abspath(entry) for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry
+    )
+    command = shlex.join(
+        [
+            sys.executable,
+            "-P",
+            "-m",
+            "bernstein",
+            "hook-gate",
+            "check",
+            "--session",
+            session_id,
+            "--event",
+            "PreToolUse",
+            "--rules",
+            rules_token,
+            "--workdir",
+            worktree,
+            "--operator-root",
+            operator_root,
+        ]
+    )
+    hook = {
+        "type": "command",
+        "command": f"PYTHONPATH={shlex.quote(pythonpath)} {command} || exit 2",
+        "timeout": timeout_seconds,
+    }
+    return json.dumps({"disableAllHooks": False, "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [hook]}]}})

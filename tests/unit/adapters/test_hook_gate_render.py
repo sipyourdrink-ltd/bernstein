@@ -19,7 +19,7 @@ from bernstein.adapters._contract import (
     InProcessGateCapability,
     in_process_gate_capability,
 )
-from bernstein.adapters.hook_gate_render import gate_capable, render_gate_hooks
+from bernstein.adapters.hook_gate_render import gate_capable, render_gate_hooks, rules_hook_timeout
 from bernstein.core.approval.config import DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS, SETTLE_LIMIT_SECONDS
 
 # ---------------------------------------------------------------------------
@@ -110,3 +110,8 @@ def test_render_gate_hooks_none_for_incapable_adapter() -> None:
 def test_gate_capable_predicate() -> None:
     assert gate_capable("claude") is True
     assert gate_capable("gemini") is False
+
+
+def test_the_rules_hook_outlasts_the_longest_wait_for_an_operator() -> None:
+    # Claude Code lets a call continue when its hook times out.
+    assert rules_hook_timeout() > MAX_TTL_SECONDS + SETTLE_LIMIT_SECONDS

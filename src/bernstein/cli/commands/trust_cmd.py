@@ -1,7 +1,8 @@
 """``bernstein trust``: grant, show or revoke workspace trust.
 
 Repository-authored commands run only in a trusted workspace: plugin and
-lifecycle script hooks, workflow command nodes and predicates. Trust is a
+lifecycle script hooks, workflow command nodes and predicates, and shell
+commands in the project's role templates. Trust is a
 record under ``.sdd/runtime/workspace_trust.json`` that nothing grants on
 its own; being inside a directory is not consent to run code committed
 into it. This command is the one sanctioned way to write that record.
@@ -38,9 +39,9 @@ def trust_cmd(workdir: Path, revoke: bool, status: bool, granted_by: str) -> Non
     """Grant, show or revoke trust for the workspace at WORKDIR.
 
     \b
-      bernstein trust              # allow script hooks and workflow commands here
+      bernstein trust              # allow script hooks, workflow and template commands here
       bernstein trust --status     # exit 0 when trusted, 1 when not
-      bernstein trust --revoke     # remove the record; hooks and workflow commands are gated again
+      bernstein trust --revoke     # remove the record; all of these are gated again
     """
     workdir = workdir.resolve()
     if status:
