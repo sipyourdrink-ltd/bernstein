@@ -28,6 +28,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.git_basic import run_git, run_git_z, tracked_files
 from bernstein.core.git.git_ops import branch_delete, worktree_add, worktree_list, worktree_remove
 from bernstein.core.git.git_pr import _MERGE_DENY_EXACT, _MERGE_DENY_PREFIXES
@@ -760,14 +761,16 @@ def _count_unmerged_commits(repo_root: Path, branch: str, base: str = "main") ->
         risk; ``-1`` when the check was inconclusive but the branch exists.
     """
     try:
+        git_args, git_env = agent_git(["rev-list", branch, f"^{base}", "--count"], repo_root)
         result = subprocess.run(
-            ["git", "rev-list", branch, f"^{base}", "--count"],
+            ["git", *git_args],
             cwd=repo_root,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=_GRAVEYARD_GIT_TIMEOUT_S,
+            **git_env,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
         logger.debug("rev-list for %s failed: %s", branch, exc)
@@ -815,14 +818,18 @@ def _count_orphan_commits(repo_root: Path, branch: str) -> int:
         the check was inconclusive but the branch exists.
     """
     try:
+        git_args, git_env = agent_git(
+            ["rev-list", branch, "--not", f"--exclude={branch}", "--branches", "--count"], repo_root
+        )
         result = subprocess.run(
-            ["git", "rev-list", branch, "--not", f"--exclude={branch}", "--branches", "--count"],
+            ["git", *git_args],
             cwd=repo_root,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=_GRAVEYARD_GIT_TIMEOUT_S,
+            **git_env,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
         logger.debug("orphan rev-list for %s failed: %s", branch, exc)

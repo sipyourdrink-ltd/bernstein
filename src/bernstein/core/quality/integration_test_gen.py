@@ -9,6 +9,7 @@ generated test does not pass.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import re
 import subprocess
@@ -17,14 +18,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from bernstein.core.defaults import REVIEWER_MODEL_GEMINI
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT, binary_files_last
+from bernstein.core.quality.gate_env import current_gate_env
 
 if TYPE_CHECKING:
     from bernstein.core.models import Task
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_MODEL = "google/gemini-flash-1.5"
+_DEFAULT_MODEL = REVIEWER_MODEL_GEMINI
 _DEFAULT_PROVIDER = "openrouter"
 _MAX_DIFF_CHARS = 12_000
 _MAX_TOKENS = 2_048
@@ -124,7 +128,7 @@ def _extract_python_code(raw: str) -> str:
 def _get_diff(run_dir: Path, base_ref: str = "HEAD~1") -> str:
     """Return a git diff of changed Python files."""
     try:
-        git_args, git_env = agent_git(["diff", base_ref, "--", "*.py"], run_dir)
+        git_args, git_env = agent_git(["diff", *FULL_TEXT, base_ref, "--", "*.py"], run_dir)
         result = subprocess.run(
             ["git", *git_args],
             capture_output=True,
@@ -137,7 +141,7 @@ def _get_diff(run_dir: Path, base_ref: str = "HEAD~1") -> str:
         )
         if result.returncode != 0:
             # Fall back to staged diff
-            git_args, git_env = agent_git(["diff", "--cached", "--", "*.py"], run_dir)
+            git_args, git_env = agent_git(["diff", *FULL_TEXT, "--cached", "--", "*.py"], run_dir)
             result = subprocess.run(
                 ["git", *git_args],
                 capture_output=True,
@@ -148,7 +152,7 @@ def _get_diff(run_dir: Path, base_ref: str = "HEAD~1") -> str:
                 timeout=30,
                 **git_env,
             )
-        return result.stdout or ""
+        return binary_files_last(result.stdout or "")
     except Exception as exc:
         logger.warning("Failed to get diff for integration test gen: %s", exc)
         return ""
@@ -269,6 +273,7 @@ async def generate_and_run(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=run_dir,
+            env=current_gate_env(),
         )
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=config.test_timeout_s)
@@ -322,7 +327,10 @@ def run_integration_test_gen_sync(
             import concurrent.futures
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(asyncio.run, generate_and_run(task, run_dir, config))
+                # A pool thread starts with an empty context; hand over the one
+                # that holds this run's gate environment.
+                context = contextvars.copy_context()
+                future = pool.submit(context.run, asyncio.run, generate_and_run(task, run_dir, config))
                 return future.result(timeout=config.test_timeout_s + 30)
         else:
             return loop.run_until_complete(generate_and_run(task, run_dir, config))

@@ -456,8 +456,11 @@ class TestRunCommandShellString:
             subprocess.run(["pkill", "-f", marker], check=False)
 
     @SHELL_FORM_POSIX_ONLY
-    def test_normal_foreground_output_capture_unaffected(self, tmp_path: Path) -> None:
+    def test_normal_foreground_output_capture_unaffected(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """File-backed capture must preserve exact stdout/stderr for normal calls."""
+        # The login shell sources the caller's profile, whose own output would
+        # land in the captured stderr. An empty HOME has no profile.
+        monkeypatch.setenv("HOME", str(tmp_path))
         _events, emit = _sink()
         out = run_command_in_workdir(
             tmp_path,

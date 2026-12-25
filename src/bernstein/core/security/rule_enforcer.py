@@ -20,7 +20,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
+from bernstein.core.diff_paths import classify_diff_lines, extract_paths_from_unified_diff
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT, base_revision, commit_exists, decode_diff
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -273,42 +275,49 @@ def load_rules_config(workdir: Path) -> RulesConfig | None:
 # ---------------------------------------------------------------------------
 
 
-def _get_git_diff(run_dir: Path) -> str:
+def _get_git_diff(run_dir: Path) -> str | None:
     """Return committed changes relative to ``main``.
 
     Uses ``git diff main..HEAD`` so that already-committed agent changes
-    are visible.  Falls back to ``git diff HEAD~1..HEAD`` when ``main``
-    is not available (e.g. detached-HEAD CI builds), and finally to an
-    empty string on any error.
+    are visible.  Falls back to ``git diff HEAD~1..HEAD`` when there is no
+    ``main`` (e.g. detached-HEAD CI builds) or no difference to it, and
+    finally to an empty string.  Returns ``None`` when git could not produce
+    a diff between commits that exist, for example because of a file too
+    large to compare.
     """
-    for diff_args in (
-        ["diff", "main..HEAD"],
-        ["diff", "HEAD~1..HEAD"],
-    ):
+    for base in ("main", "HEAD~1"):
         try:
-            git_args, git_env = agent_git(diff_args, run_dir)
+            revision = base_revision(base, run_dir) if base == "main" else base
+            git_args, git_env = agent_git(["diff", *FULL_TEXT, f"{revision}..HEAD"], run_dir)
             result = subprocess.run(
                 ["git", *git_args],
                 cwd=run_dir,
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=30,
                 **git_env,
             )
-            if result.returncode == 0 and result.stdout:
-                return result.stdout
-        except (subprocess.TimeoutExpired, OSError, ValueError):
-            continue
+            if result.returncode != 0 and commit_exists(base, run_dir):
+                logger.warning(
+                    "git diff %s..HEAD failed in %s: %s",
+                    base,
+                    run_dir,
+                    result.stderr.decode("utf-8", errors="replace").strip().partition("\n")[0],
+                )
+                return None
+        except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+            logger.warning("git diff %s..HEAD failed in %s: %s", base, run_dir, exc)
+            return None
+        if result.returncode == 0 and result.stdout:
+            return decode_diff(result.stdout)
     return ""
 
 
 def _parse_diff_additions(diff: str, file_glob: str | None) -> dict[str, list[str]]:
     """Extract lines added in *diff*, grouped by file.
 
-    Only lines beginning with ``+`` (but not ``+++``) are collected.
-    If *file_glob* is given, only files matching that glob are included.
+    If *file_glob* is given, only files matching that glob are included. A
+    renamed file counts under both names, and so does one whose header can be
+    read in more than one way.
 
     Args:
         diff: Raw ``git diff`` output.
@@ -320,51 +329,25 @@ def _parse_diff_additions(diff: str, file_glob: str | None) -> dict[str, list[st
     from fnmatch import fnmatch
 
     additions: dict[str, list[str]] = {}
-    current_file: str | None = None
+    header: list[str] = []
+    names: list[str] = []
 
-    for line in diff.splitlines():
-        current_file = _process_diff_line(line, current_file, additions, file_glob, fnmatch)
+    for kind, line in classify_diff_lines(diff):
+        if kind == "file":
+            header = [line]
+        elif kind == "other" and header:
+            header.append(line)
+        elif kind == "added":
+            if header:
+                # Only the ``diff --git`` line can be ambiguous; the lines after it name one file each.
+                paths = extract_paths_from_unified_diff("\n".join(header[1:]))
+                paths = paths or extract_paths_from_unified_diff(header[0])
+                names = [path for path in paths if file_glob is None or fnmatch(path, file_glob)]
+                header = []
+            for name in names:
+                additions.setdefault(name, []).append(line[1:])  # strip leading +
 
     return additions
-
-
-def _extract_file_from_diff_header(header: str) -> str | None:
-    """Extract the file path from a ``diff --git`` header line.
-
-    Returns:
-        The cleaned file path, or ``None`` if the header is malformed.
-    """
-    parts = header.split(" ", 3)
-    if len(parts) < 3:
-        return None
-    return parts[2].removeprefix("a/")
-
-
-def _process_diff_line(
-    line: str,
-    current_file: str | None,
-    additions: dict[str, list[str]],
-    file_glob: str | None,
-    fnmatch: Any,
-) -> str | None:
-    """Process a single diff line, updating *additions* in place.
-
-    Returns:
-        The updated ``current_file`` tracker.
-    """
-    if line.startswith("diff --git "):
-        fpath = _extract_file_from_diff_header(line)
-        if fpath is None:
-            return current_file
-        if file_glob is None or fnmatch(fpath, file_glob):
-            additions.setdefault(fpath, [])
-            return fpath
-        return None
-
-    if current_file is not None and line.startswith("+") and not line.startswith("+++"):
-        additions[current_file].append(line[1:])  # strip leading +
-
-    return current_file
 
 
 # ---------------------------------------------------------------------------
@@ -372,15 +355,16 @@ def _process_diff_line(
 # ---------------------------------------------------------------------------
 
 
-def _check_forbidden_pattern(rule: RuleSpec, diff: str) -> RuleViolation | None:
+def _check_forbidden_pattern(rule: RuleSpec, diff: str | None) -> RuleViolation | None:
     """Check that no added lines match the forbidden regex pattern.
 
     Args:
         rule: The rule spec (must have ``pattern`` set).
-        diff: Git diff output to scan.
+        diff: Git diff output to scan, or ``None`` if it could not be read.
 
     Returns:
-        :class:`RuleViolation` if the pattern appears in any addition, else ``None``.
+        :class:`RuleViolation` if the pattern appears in any addition or the
+        diff could not be read, else ``None``.
     """
     if not rule.pattern:
         logger.warning("Rule %s: missing pattern field", rule.id)
@@ -393,6 +377,16 @@ def _check_forbidden_pattern(rule: RuleSpec, diff: str) -> RuleViolation | None:
     except re.error as exc:
         logger.warning("Rule %s: invalid regex %r: %s", rule.id, rule.pattern, exc)
         return None
+
+    if diff is None:
+        return RuleViolation(
+            rule_id=rule.id,
+            description=rule.description or f"Forbidden pattern: {rule.pattern}",
+            blocked=rule.severity == "error",
+            detail=f"[{rule.id}] git could not produce the whole diff, so the pattern was not checked",
+            fix_hint="Run `git diff --text main..HEAD` in the worktree to see what stops it, "
+            "for example a file that is too large",
+        )
 
     additions = _parse_diff_additions(diff, rule.files)
     violations_by_file: dict[str, list[str]] = {}
@@ -555,7 +549,7 @@ def _rules_file_violation(problem: str) -> RuleViolation:
 
 def _evaluate_single_rule(
     rule: RuleSpec,
-    diff: str,
+    diff: str | None,
     workdir: Path,
     run_dir: Path,
 ) -> RuleViolation | None:

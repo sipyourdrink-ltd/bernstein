@@ -309,8 +309,11 @@ def _hermetic_config() -> Any:
 
 
 def _scrub(detail: str, scratch: Path) -> str:
-    """Make gate output reproducible: no scratch path, no timings."""
+    """Make gate output reproducible: no scratch path, no timings, no host variable names."""
+    from bernstein.core.quality.gate_env import WITHHELD_HINT_PREFIX
+
     text = detail.replace(str(scratch), "<case>").replace(scratch.as_posix(), "<case>")
+    text = re.sub(rf"\n{re.escape(WITHHELD_HINT_PREFIX)}[^\n]*", "", text)
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
     text = re.sub(r"\b\d+(?:\.\d+)?s\b", "<t>", text)
     # pytest prints mock reprs with a per-process id and objects with an

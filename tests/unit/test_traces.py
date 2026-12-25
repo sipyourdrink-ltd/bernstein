@@ -219,6 +219,29 @@ class TestTraceStore:
         recovered = reopened.read_by_trace_id(trace.trace_id)
         assert recovered is not None and recovered.trace_id == trace.trace_id
 
+    def test_generated_numeric_model_call_id_survives_redaction(self, tmp_path: Path) -> None:
+        traces_dir = tmp_path / "traces"
+        trace = new_trace("sess-1", ["task-abc"], "backend", "sonnet", "high")
+        # Sixteen digits that pass the card checksum, as a generated id can.
+        trace.model_call_id = "9565791842294318"
+        trace.task_snapshots = [{"model_call_id": trace.model_call_id}]
+
+        TraceStore(traces_dir).write(trace)
+
+        loaded = TraceStore(traces_dir).read_by_trace_id(trace.trace_id)
+        assert loaded is not None and loaded.model_call_id == trace.model_call_id
+        assert loaded.task_snapshots == [{"model_call_id": "[REDACTED]"}]
+
+    def test_noncanonical_model_call_id_still_receives_pii_redaction(self, tmp_path: Path) -> None:
+        traces_dir = tmp_path / "traces"
+        trace = new_trace("sess-1", ["task-abc"], "backend", "sonnet", "high")
+        trace.model_call_id = "call-user@example.invalid"
+
+        TraceStore(traces_dir).write(trace)
+
+        loaded = TraceStore(traces_dir).read_by_trace_id(trace.trace_id)
+        assert loaded is not None and loaded.model_call_id == "[REDACTED]"
+
     @pytest.mark.parametrize("trace_id", ["8395594212934705", "abcde1234f567890"])
     def test_nested_values_stay_readable_after_redaction(self, tmp_path: Path, trace_id: str) -> None:
         traces_dir = tmp_path / "traces"

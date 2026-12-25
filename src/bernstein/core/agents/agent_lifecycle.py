@@ -46,6 +46,7 @@ from bernstein.core.task_lifecycle import (
     retry_or_fail_task,
 )
 from bernstein.core.tasks.artifact_completion import is_artifact_mode, verify_task_completion
+from bernstein.core.tasks.unchanged_work import changed_nothing, no_change_reason, note_worktree_change
 from bernstein.core.tick_pipeline import (
     block_task,
     complete_task,
@@ -369,6 +370,8 @@ def _save_partial_work(
     try:
         project = project_of(Path(wt))
         saved = save_before_commit(project, Path(wt), session.id) if project is not None else None
+        # After the copy, which takes a while: what the agent writes meanwhile is its work.
+        reading = note_worktree_change(spawner, session)
         if saved is not None and saved.salvaged:
             git_args, git_env = agent_git(["add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS, *saved.leave_out], wt)
             added = subprocess.run(
@@ -405,6 +408,9 @@ def _save_partial_work(
             )
             if rev_r.returncode == 0:
                 salvaged_commit = rev_r.stdout.strip()
+                if reading is False:
+                    # Later readings must not count this commit as the agent's.
+                    session.wip_commit = salvaged_commit
         left = left_out_of_the_branch(Path(wt), session.id)
     except Exception:
         logger.exception(
@@ -586,6 +592,56 @@ def _record_salvage(orch: Any, session: AgentSession, repo_root: Path, *, reason
     _post_progress(orch, session, f"unmerged work kept on {ref} at {sha}")
 
 
+def has_held_tasks(orch: Any, session: AgentSession) -> bool:
+    """True while a done task of *session* still waits to be processed.
+
+    Such a session keeps its task mapping and worktree, and nothing is merged
+    here: ``process_completed_tasks`` handles the dead session in its usual
+    place, where the gates and approval decide the merge. A task the agent left
+    unfinished is retried or failed by ``_release_stale_claims``.
+    """
+    held = getattr(orch, "_held_done_tasks", None)
+    return isinstance(held, set) and not held.isdisjoint(session.task_ids)
+
+
+def _may_still_be_done(orch: Any, task_id: str) -> bool:
+    """False only when the task server says *task_id* is no longer ``done``."""
+    try:
+        resp = orch._client.get(f"{orch._config.server_url}/tasks/{task_id}")
+        if resp.status_code == 404:
+            return False
+        resp.raise_for_status()
+        return Task.from_dict(resp.json()).status == TaskStatus.DONE
+    except Exception as exc:
+        logger.warning("Could not read held task %s (%s); it stays held", task_id, exc)
+        return True
+
+
+def release_moved_holds(orch: Any, done_tasks: list[Task]) -> None:
+    """Stop holding a task that was closed, reopened or failed while it waited.
+
+    A dead session kept only for such a task is disposed of here: the reapers
+    act once, at death. Each missing task is read again, because a list read
+    page by page can skip one. A session with a ``done`` task is left alone:
+    ``process_completed_tasks`` decides that merge.
+    """
+    held: set[str] = orch._held_done_tasks
+    missing = held - {task.id for task in done_tasks}
+    moved = {task_id for task_id in missing if not _may_still_be_done(orch, task_id)}
+    if not moved:
+        return
+    held -= moved
+    for session in list(orch._agents.values()):
+        if session.status != "dead" or moved.isdisjoint(session.task_ids) or has_held_tasks(orch, session):
+            continue
+        if _has_accepted_task(orch, session):
+            continue
+        _dispose_dead_worktree(orch, session, reason="held_task_released")
+        # A task claimed again since then keeps its new agent's mapping, and an
+        # unfinished one keeps this session's: it shows that its agent died.
+        _release_task_to_session(orch, [tid for tid in moved if orch._task_to_session.get(tid) == session.id])
+
+
 def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> None:
     """Reap a dead, timed-out or recycled agent; merge its work only when accepted (#6539).
 
@@ -601,6 +657,8 @@ def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> 
         session: The agent session being disposed of.
         reason: Why the agent is reaped, written on the merge or salvage row.
     """
+    if has_held_tasks(orch, session):
+        return
     spawner = orch._spawner
     try:
         worktree_path = spawner.get_worktree_path(session.id)
@@ -690,7 +748,9 @@ def _handle_dead_agent(orch: Any, session: AgentSession, tasks_snapshot: dict[st
         orch._agent_failure_timestamps[adapter_name] = time.time()
 
     _release_file_ownership(orch, session.id)
-    _release_task_to_session(orch, session.task_ids)
+    held = has_held_tasks(orch, session)
+    if not held:
+        _release_task_to_session(orch, session.task_ids)
     _rl_tracker = getattr(orch, "_rate_limit_tracker", None)
     if _rl_tracker is not None and session.provider:
         _rl_tracker.decrement_active(session.provider)
@@ -706,8 +766,11 @@ def _handle_dead_agent(orch: Any, session: AgentSession, tasks_snapshot: dict[st
     _write_retry_checkpoint(orch, session, detector="crash")
     for task_id in session.task_ids:
         orch._crash_counts[task_id] = orch._crash_counts.get(task_id, 0) + 1
-        _maybe_preserve_worktree(orch, session, task_id)
-        _handle_orphaned_task_guarded(orch, task_id, session, tasks_snapshot)
+        # Orphan handling would take the held task's commits for this one's
+        # work and complete it.
+        if not held:
+            _maybe_preserve_worktree(orch, session, task_id)
+            _handle_orphaned_task_guarded(orch, task_id, session, tasks_snapshot)
     _dispose_dead_worktree(orch, session, reason="dead_agent")
     with contextlib.suppress(OSError):
         orch._signal_mgr.clear_signals(session.id)
@@ -784,7 +847,7 @@ def purge_dead_agents(orch: Any) -> None:
     Args:
         orch: Orchestrator instance.
     """
-    dead = [(sid, s) for sid, s in orch._agents.items() if s.status == "dead"]
+    dead = [(sid, s) for sid, s in orch._agents.items() if s.status == "dead" and not has_held_tasks(orch, s)]
     if len(dead) <= orch._MAX_DEAD_AGENTS_KEPT:
         return
     # Sort by heartbeat_ts (oldest first), remove excess
@@ -2416,15 +2479,18 @@ def _handle_orphan_no_signals(
     if worktree_path is not None:
         has_commits = _has_git_commits_on_branch(worktree_path, start_ts)
     clean_exit = session.exit_code == 0
+    # Outweighs both counts above: the files are read from the agent's own log,
+    # and commits can cancel each other out (#8472).
+    no_change = changed_nothing(orch, task, session)
 
-    if files_changed > 0:
+    if files_changed > 0 and not no_change:
         summary = f"Auto-completed: agent {session.id} modified {files_changed} files (no signals to verify)"
         log_msg = (
             f"Orphaned task {task_id} auto-completed "
             f"({files_changed} files modified, no signals) after agent {session.id} died"
         )
         return _try_auto_complete(orch, task_id, base, summary, log_msg, session=session, start_ts=start_ts)
-    if has_commits:
+    if has_commits and not no_change:
         summary = f"Auto-completed: agent {session.id} made git commits on branch (no signals to verify)"
         log_msg = (
             f"Orphaned task {task_id} auto-completed (git commits detected, no signals) after agent {session.id} died"
@@ -2480,6 +2546,26 @@ def _handle_orphan_no_signals(
         # suspicious fast clean exit instead of auto-completing it, so the run
         # surfaces UNHEALTHY and the lineage can retry or reach the DLQ.
         _probe_result = _probe_fast_exit(orch, session, task_id)
+        if not _probe_result.get("suspicious") and no_change:
+            # Time to do the work is not the work: this task had to change
+            # files, and git is sure that none changed (#8472).
+            logger.warning(
+                "NOT auto-completing task %s: agent %s exited cleanly and changed nothing", task_id, session.id
+            )
+            try:
+                retry_or_fail_task(
+                    task_id,
+                    no_change_reason(orch, task, session),
+                    client=orch._client,
+                    server_url=base,
+                    max_task_retries=orch._config.max_task_retries,
+                    retried_task_ids=orch._retried_task_ids,
+                    workdir=getattr(orch, "_workdir", None),
+                    **_retry_escalation_context(orch),
+                )
+            except httpx.HTTPError as exc:
+                logger.error("Failed to retry/fail unchanged clean-exit task %s: %s", task_id, exc)
+            return False, "clean_exit_no_changes"
         if not _probe_result.get("suspicious"):
             # Long-lived clean exit: the agent had time to do real work and
             # decided nothing needed changing. Record that as a completion.
@@ -3542,7 +3628,9 @@ def _reap_wall_clock_timeout(
     _propagate_abort_to_children(orch, session.id)
     result.reaped.append(session.id)
     _release_file_ownership(orch, session.id)
-    _release_task_to_session(orch, session.task_ids)
+    held = has_held_tasks(orch, session)
+    if not held:
+        _release_task_to_session(orch, session.task_ids)
     collector.end_agent(session.id)
     if orch._evolution is not None:
         try:
@@ -3568,7 +3656,7 @@ def _reap_wall_clock_timeout(
     # issue #5844: same ordering guarantee as the crash path in _handle_dead_agent,
     # before any retry decision and before _dispose_dead_worktree touches the worktree.
     _write_retry_checkpoint(orch, session, detector="wall_clock_timeout")
-    for task_id in session.task_ids:
+    for task_id in [] if held else session.task_ids:
         _handle_orphaned_task_guarded(orch, task_id, session, tasks_snapshot)
     _dispose_dead_worktree(orch, session, reason="orphan_no_signals")
 
@@ -3588,7 +3676,9 @@ def _reap_heartbeat_timeout(
     _propagate_abort_to_children(orch, session.id)
     result.reaped.append(session.id)
     _release_file_ownership(orch, session.id)
-    _release_task_to_session(orch, session.task_ids)
+    held = has_held_tasks(orch, session)
+    if not held:
+        _release_task_to_session(orch, session.task_ids)
     collector.end_agent(session.id)
     if orch._evolution is not None:
         try:
@@ -3615,7 +3705,7 @@ def _reap_heartbeat_timeout(
     # issue #5844: same ordering guarantee as the other two reap paths, before
     # the retry_or_fail_task call below reaches its checkpoint-retry decision.
     _write_retry_checkpoint(orch, session, detector="heartbeat_timeout")
-    for task_id in session.task_ids:
+    for task_id in [] if held else session.task_ids:
         _wal_r = getattr(orch, "_wal_writer", None)
         if _wal_r is not None:
             try:
@@ -3735,33 +3825,6 @@ def reap_dead_agents(
 # ---------------------------------------------------------------------------
 
 
-def check_kill_signals(orch: Any, result: Any) -> None:
-    """Process ``.kill`` signal files from the runtime directory.
-
-    For each ``<session_id>.kill`` file found, terminates the matching
-    agent (if alive) and removes the signal file.
-
-    Args:
-        orch: Orchestrator instance.
-        result: Current tick result to record reaped agents.
-    """
-    runtime_dir = orch._workdir / ".sdd" / "runtime"
-    if not runtime_dir.is_dir():
-        return
-    for kill_file in runtime_dir.glob("*.kill"):
-        session_id = kill_file.stem
-        # Remove the signal file first (idempotent)
-        with contextlib.suppress(OSError):
-            kill_file.unlink()
-        session = orch._agents.get(session_id)
-        if session is None or session.status == "dead":
-            continue
-        logger.info("Kill signal received for %s, terminating", session_id)
-        orch._spawner.kill(session)
-        _propagate_abort_to_children(orch, session_id)
-        result.reaped.append(session_id)
-
-
 def send_shutdown_signals(orch: Any, reason: str, stagger_delay_s: float = 0.0) -> None:
     """Write SHUTDOWN signal files to all currently active agents.
 
@@ -3853,5 +3916,6 @@ from bernstein.core.agents.agent_recycling import (  # noqa: E402, F401 - re-exp
     _detect_idle_reason,
     _reap_completed_agent,
     _recycle_or_kill,
+    check_kill_signals,
     recycle_idle_agents,
 )

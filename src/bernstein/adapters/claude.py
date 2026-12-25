@@ -276,10 +276,6 @@ _RATE_LIMIT_CACHE_TTL: float = COST.rate_limit_cache_ttl_s
 # Cooldown applied when rate-limiting is detected (seconds).
 _RATE_LIMIT_COOLDOWN: float = COST.rate_limit_cooldown_s
 
-# A hook that the agent runtime times out does not refuse the call, so this has
-# to outlast any wait in the approval queue; the gate applies the queue's own TTL.
-_RULES_HOOK_TIMEOUT_SECONDS = 7 * 24 * 3600
-
 
 class ClaudeCodeAdapter(CLIAdapter):
     """Spawn and monitor Claude Code CLI sessions."""
@@ -815,12 +811,14 @@ class ClaudeCodeAdapter(CLIAdapter):
         hook_url = f"{server_url}/hooks/{session_id}"
         # Sign the body with HMAC-SHA256 before posting.  ``openssl`` is in the
         # base image on every supported OS; we read the secret from the env
-        # var the adapter also exports when spawning the agent.
+        # var the adapter also exports when spawning the agent.  OpenSSL prints
+        # "SHA2-256(stdin)= <hex>" and the LibreSSL that ships with macOS prints
+        # only the hex, so the signature is the last field, not the second.
         curl_cmd = (
             "sh -c '"
             'SECRET="$BERNSTEIN_HOOK_SECRET"; '
             "BODY=$(cat); "
-            'SIG=$(printf "%s" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | awk "{print \\$2}"); '
+            'SIG=$(printf "%s" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | awk "{print \\$NF}"); '
             'curl -sS -X POST -H "Content-Type: application/json" '
             f'-H "X-Bernstein-Hook-Signature-256: sha256=$SIG" -d "$BODY" {hook_url}'
             "'"
@@ -845,7 +843,7 @@ class ClaudeCodeAdapter(CLIAdapter):
         if gate_policy_path.is_file():
             from bernstein.adapters.hook_gate_render import render_gate_hooks
 
-            gate_hooks = render_gate_hooks("claude", session_id=session_id)
+            gate_hooks = render_gate_hooks("claude", session_id=session_id, workdir=workdir)
             if gate_hooks:
                 # With permission rules the PreToolUse gate travels on the
                 # command line and covers the path policy too.
@@ -969,7 +967,7 @@ class ClaudeCodeAdapter(CLIAdapter):
             explicit_max_turns=explicit_max_turns,
         )
         if blocking_rule_ids(rules):
-            from bernstein.adapters.hook_gate_render import render_rules_settings
+            from bernstein.adapters.hook_gate_render import render_rules_settings, rules_hook_timeout
 
             cmd.extend(
                 [
@@ -979,7 +977,7 @@ class ClaudeCodeAdapter(CLIAdapter):
                         rules_token=encode_rules(rules),
                         worktree=str(workdir.resolve()),
                         operator_root=str(operator_root.resolve()),
-                        timeout_seconds=_RULES_HOOK_TIMEOUT_SECONDS,
+                        timeout_seconds=rules_hook_timeout(),
                     ),
                 ]
             )

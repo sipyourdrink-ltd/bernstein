@@ -22,11 +22,18 @@ import io
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from rich.console import Console
 
 from bernstein.cli.run_bootstrap import _await_first_spawn_outcome
 
 _STATUS_TEXT = "Waiting for the first agent to register"
+
+
+@pytest.fixture(autouse=True)
+def _capable_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rich draws no live status on a dumb terminal, whatever the console is told."""
+    monkeypatch.setenv("TERM", "xterm-256color")
 
 
 def _captured_console() -> tuple[Console, io.StringIO]:

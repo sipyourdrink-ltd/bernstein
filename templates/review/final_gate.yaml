@@ -6,7 +6,7 @@ aggregator:
   strategy: all
 agents:
   - role: gatekeeper
-    model: anthropic/claude-sonnet-4-20250514
+    model: anthropic/claude-sonnet-4.5
     adapter: claude
     prompt_template: final_gate.md
     effort: medium

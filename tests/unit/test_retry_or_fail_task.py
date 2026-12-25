@@ -9,6 +9,8 @@ from bernstein.core.models import DispatchTier, TaskStatus
 from bernstein.core.task_lifecycle import retry_or_fail_task as retry_lifecycle
 from bernstein.core.task_retry import retry_or_fail_task as retry_completion
 
+from bernstein.core.tasks.artifacts import ArtifactSpec
+
 
 # Mock Task class just enough to pass the function
 class MockScope:
@@ -47,6 +49,7 @@ class MockTask:
         # audit-017: typed retry fields are the source of truth.
         self.retry_count = 0
         self.max_retries = 3
+        self.artifact_spec = ArtifactSpec()
         self.retry_delay_s = 0.0
         self.terminal_reason = None
 

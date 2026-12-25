@@ -15,6 +15,7 @@ import pytest
 from bernstein.core.agents.agent_lifecycle import _save_partial_work
 from bernstein.core.replay.journal import EventJournal, load_events
 from bernstein.core.replay.review_board import project_run, read_task_diff
+from bernstein.core.tasks.models import AgentSession
 from bernstein.core.tasks.task_lifecycle import _get_git_diff_text_in_worktree, _worktree_fork_point
 
 if TYPE_CHECKING:
@@ -144,7 +145,7 @@ def test_salvage_merge_journals_the_task_diff_before_merging(tmp_path: Path) -> 
         return SimpleNamespace(success=True, merge_commit=_git(main, "rev-parse", "HEAD"))
 
     spawner = SimpleNamespace(get_worktree_path=lambda _sid: worktree, reap_completed_agent=_merge)
-    session = SimpleNamespace(id="sess-1", role="qa", task_ids=["t-1"])
+    session = AgentSession(id="sess-1", role="qa", task_ids=["t-1"])
 
     _save_partial_work(spawner, session, recorder=recorder, reason="orphan_no_signals")
 

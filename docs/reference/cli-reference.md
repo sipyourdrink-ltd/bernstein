@@ -265,7 +265,7 @@ The graph view shows the critical path in bold yellow with a star (`★`) and li
 |---|---|---|
 | `DESCRIPTION` | required | Goal description (positional). |
 | `--output FILE` / `-o` | `plans/<slug>.yaml` | Output path for the YAML plan. |
-| `--model NAME` | `anthropic/claude-haiku-4-5` | Model used to draft the plan. |
+| `--model NAME` | `anthropic/claude-haiku-4.5` | Model used to draft the plan. |
 | `--provider NAME` | `openrouter` | LLM provider (`openrouter`, `openai`, ...). |
 | `--workdir PATH` | `.` | Project root directory to analyse. |
 | `--dry-run` | off | Print the generated plan without saving to disk. |
@@ -439,6 +439,10 @@ The interactive task table renders `Adapter` and `Model` columns. When
 stdout is not a terminal the table is replaced by the plain summary; use
 `--json` to inspect per-task adapter and model fields in CI. Unrecorded
 routing is shown as `unknown`.
+
+A failed task is followed by the first line of its failure reason: below the
+table, or below the task in the plain summary. `--json` has the whole reason in
+`blocked_reason`.
 
 | Flag | Default | Meaning |
 |---|---|---|

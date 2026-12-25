@@ -16,6 +16,24 @@ not apply or roll back an upgrade.
 
 `bernstein evolve run` needs an initialised workspace. In a directory with no `.sdd/`, it exits before starting rather than creating state behind your back.
 
+## Environment of sandbox tests
+
+`bernstein evolve run` tests each proposal it may apply in a temporary git worktree. The tests run code the proposal changed, so they get the same filtered environment as quality-gate commands: provider keys, `DATABASE_URL` and `SSH_AUTH_SOCK` are withheld, and Bernstein's own credentials always are. To hand over a variable the tests need, list its name under `quality_gates.env_passthrough` in `bernstein.yaml`; see [environment of gate commands](../../architecture/quality-pipeline.md#environment-of-gate-commands). If `quality_gates` cannot be read, the command warns and passes nothing extra.
+
+A test command that ends with an error counts as a failed validation, even when it reports no failed test. The command is `uv run python scripts/run_tests.py -x`, so in a project without that script no proposal passes. The worktree is not a security sandbox: the tests run as your user and can read your files.
+
+An orchestrator in evolve mode starts the project's tests and linter with the same environment. If the tests before its automatic commit fail, it commits nothing, and the warning names up to six withheld variables. The cycle's changes stay staged. An uncommitted edit to a tracked `bernstein.yaml` is reverted at that point.
+
+To add a name while evolve mode is in use, edit `bernstein.yaml`, commit that file alone and push it, then restart the run:
+
+```sh
+git commit bernstein.yaml
+git log origin/main..   # what the push will send
+git push
+```
+
+A plain `git commit` would include the staged work of the failed cycle. Without the push, evolve mode refuses to push its own later commits, because `bernstein.yaml` needs a person's approval. Your push also sends any commit that evolve mode held back for approval, so read the list first.
+
 ## Exporting a report
 
 `bernstein evolve export [OUTPUT]` reads evolution data from the project selected by `--dir` (the project root containing `.sdd/`). The optional `OUTPUT` argument selects the report's path; it is independent of `--dir`. `OUTPUT` defaults to `evolution_report` and `--format` defaults to HTML. With both omitted, the command writes `evolution_report.html` in the current working directory. Relative output paths are also resolved from the current working directory, not from the project directory selected with `--dir`.
