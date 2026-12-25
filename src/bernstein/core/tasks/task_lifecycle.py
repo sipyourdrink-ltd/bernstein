@@ -4133,6 +4133,7 @@ def _create_approval_pr(
         cost_usd=cost_usd,
         test_summary=test_summary,
         commit=commit,
+        also=also,
     )
     for waiting in tasks:
         if pr_url:

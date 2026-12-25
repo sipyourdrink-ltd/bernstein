@@ -17,4 +17,6 @@ end of a run a waiting task is processed even if its agent is still working, so
 what that agent has committed by then is merged with it. One case is unchanged:
 if an agent ends before the orchestrator has seen its first task reported done,
 nothing waits for that task, and files the agent had not committed can still be
-merged unverified.
+merged unverified. Also unchanged: if an agent marks one of its tasks failed
+while another is done, the commits of the failed task still land with the done
+one, because they share a branch.

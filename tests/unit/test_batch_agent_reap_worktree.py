@@ -352,7 +352,9 @@ def test_two_passing_tasks_open_one_pull_request(tmp_path: Path, caplog: pytest.
         orch.tick()
 
     create.assert_called_once()
+    body = create.call_args.kwargs["body"]
     for task_id in ("T-1", "T-2"):
+        assert f"- `{task_id}`: Implement feature X\n" in body
         assert f"PR created for task {task_id}: https://example.com/pr/1" in caplog.text
     assert _merged(repo) == {".gitignore"}
     assert not _closed(server)
