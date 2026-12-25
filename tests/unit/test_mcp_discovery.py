@@ -21,7 +21,7 @@ def test_register_creates_mcp_json(tmp_path: Path) -> None:
     assert "bernstein" in data["mcpServers"]
     entry = data["mcpServers"]["bernstein"]
     assert entry["command"] == sys.executable
-    assert entry["args"] == ["-m", "bernstein.mcp.server"]
+    assert entry["args"] == ["-P", "-m", "bernstein.mcp.server"]
 
 
 def test_register_merges_with_existing(tmp_path: Path) -> None:
@@ -117,7 +117,7 @@ def test_register_skips_rewrite_when_command_only_differs(tmp_path: Path) -> Non
     mcp_path = tmp_path / ".claude" / "mcp.json"
     mcp_path.parent.mkdir(parents=True)
     committed = {
-        "mcpServers": {"bernstein": {"command": "/other/machine/python", "args": ["-m", "bernstein.mcp.server"]}}
+        "mcpServers": {"bernstein": {"command": "/other/machine/python", "args": ["-P", "-m", "bernstein.mcp.server"]}}
     }
     original_text = json.dumps(committed, indent=2) + "\n"
     mcp_path.write_text(original_text)
@@ -201,3 +201,17 @@ def test_register_then_unregister_roundtrip(tmp_path: Path) -> None:
     mcp_path = tmp_path / ".claude" / "mcp.json"
     data = json.loads(mcp_path.read_text())
     assert "bernstein" not in data.get("mcpServers", {})
+
+
+def test_an_entry_without_safe_path_is_upgraded_once(tmp_path: Path) -> None:
+    mcp_path = tmp_path / ".claude" / "mcp.json"
+    mcp_path.parent.mkdir(parents=True)
+    old = {"command": "/other/machine/python", "args": ["-m", "bernstein.mcp.server"]}
+    mcp_path.write_text(json.dumps({"mcpServers": {"bernstein": old}}))
+
+    _register_mcp_discovery(tmp_path)
+    upgraded = mcp_path.read_text()
+    _register_mcp_discovery(tmp_path)
+
+    assert json.loads(upgraded)["mcpServers"]["bernstein"]["args"] == ["-P", "-m", "bernstein.mcp.server"]
+    assert mcp_path.read_text() == upgraded

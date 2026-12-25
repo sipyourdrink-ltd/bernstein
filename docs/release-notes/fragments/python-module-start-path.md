@@ -1,11 +1,15 @@
 ### Processes Bernstein starts no longer import from the project root
 
-The task server, the spawner, the watchdog, the detached run supervisor and the
-other Python processes that Bernstein starts for itself no longer put the
-project root on the Python import path, so a file in the project cannot stand
-in for an installed module.
+The Python processes that Bernstein starts for itself on your machine (task
+server, spawner, watchdog, run supervisor, agent wrappers and the others) and
+the MCP server entries it writes now use `-P`, so a file in the project cannot
+stand in for an installed module. An older entry in `.claude/mcp.json` is
+rewritten once on the next run; for an entry added with
+`bernstein desktop-register`, run that command again.
 
-If you relied on this, for example a `plugins:` entry in `bernstein.yaml` that
-names a module kept in the project root (including `examples.plugins.*` in a
-Bernstein source checkout), install the module or set `PYTHONPATH` to its
-directory.
+If you kept a `plugins:` module in the project root, it no longer imports.
+Install it, or put it in a folder that holds only the plugin and name that
+folder in `PYTHONPATH`; do not name the project root. A plugin that has already
+failed to load stays quarantined until you run
+`bernstein quarantine re-enable DECLARATION_ID` (`bernstein doctor --json`
+shows the ID). `examples.*` is not part of the installed package.

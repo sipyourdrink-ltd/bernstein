@@ -228,7 +228,7 @@ def _register_mcp_discovery(workdir: Path) -> None:
     # dict() also accepts a list of pairs, which would smuggle entries in from
     # a shape that is not a server map. Require a real object.
     servers: dict[str, object] = dict(raw_servers) if isinstance(raw_servers, dict) else {}
-    desired_args = ["-m", "bernstein.mcp.server"]
+    desired_args = ["-P", "-m", "bernstein.mcp.server"]
 
     # Self-heal only when the entry is missing or stale. The bernstein entry is
     # identified by its ``args``; ``command`` is ``sys.executable``, which is
