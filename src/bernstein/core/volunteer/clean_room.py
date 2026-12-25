@@ -106,6 +106,7 @@ from bernstein.core.security.result_receipt_bundle import (
     verify_result_bundle,
 )
 from bernstein.core.volunteer.manifest import VolunteerManifestError, load_manifest_from_repo
+from bernstein.core.volunteer.sandbox_profile import sandbox_env
 from bernstein.core.volunteer.wall_clock import run_under_wall_clock
 
 if TYPE_CHECKING:
@@ -347,14 +348,11 @@ def verify_in_clean_room(
             base commit. :func:`~bernstein.core.sandbox.snapshot.resume_worktree_snapshot`
             does not fetch.
         public_key: The key the bundle's signature is checked against.
-        env: Complete environment for every gate. ``None`` is passed straight
-            through to :func:`run_under_wall_clock`, which inherits the
-            current process's environment in that case -- the same default
-            that function already documents. A caller wanting hardened
-            containment for the re-run passes an explicit environment (for
-            example, :func:`~bernstein.core.volunteer.sandbox_profile.sandbox_env`
-            for a real sandbox profile); this function does not select or
-            build one itself.
+        env: Complete environment for every gate. ``None`` takes
+            :func:`~bernstein.core.volunteer.sandbox_profile.sandbox_env`,
+            which carries nothing over from this process: the gates run the
+            code of the attested patch. This is not isolation; that code still
+            runs on this machine as the current user.
         gate_budget_seconds: Wall clock for the whole gate phase, shared
             across gates. ``None`` takes the clean-room manifest's own
             ``max_wall_clock_minutes``.
@@ -364,6 +362,7 @@ def verify_in_clean_room(
         an ordinary verification failure -- those come back as ``refusal_*``
         fields or ``GateDivergence`` entries, not exceptions.
     """
+    gate_env = sandbox_env() if env is None else env
     verification = verify_result_bundle(bundle_envelope, public_key)
     bundle_digest = verification.digest
     if not verification.ok:
@@ -437,7 +436,7 @@ def verify_in_clean_room(
                 gate.argv,
                 limit_seconds=remaining,
                 cwd=dest,
-                env=env,
+                env=gate_env,
             )
             spent += outcome.elapsed_seconds
             actual_exit_code = outcome.exit_code if outcome.exit_code is not None else -1
