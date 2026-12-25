@@ -29,6 +29,7 @@ import httpx
 from bernstein.core import defaults as _defaults
 from bernstein.core import heartbeat as heartbeat_protocol  # type: ignore[attr-defined]  # meta-path redirect
 from bernstein.core.cost import price_model_usage
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.salvage import (
     SALVAGE_EXCLUDE_PATHSPECS,
     left_out_of_the_branch,
@@ -369,29 +370,38 @@ def _save_partial_work(
         project = project_of(Path(wt))
         saved = save_before_commit(project, Path(wt), session.id) if project is not None else None
         if saved is not None and saved.salvaged:
-            subprocess.run(
-                ["git", "add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS, *saved.leave_out],
+            git_args, git_env = agent_git(["add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS, *saved.leave_out], wt)
+            added = subprocess.run(
+                ["git", *git_args],
                 cwd=wt,
                 capture_output=True,
                 timeout=10,
+                **git_env,
             )
-            result = subprocess.run(
-                ["git", "commit", "-m", f"[WIP] {session.id} partial work"],
-                cwd=wt,
-                capture_output=True,
-                timeout=10,
-            )
-            committed = result.returncode == 0
+            if added.returncode != 0:
+                logger.warning("git add failed in %s: %s", wt, added.stderr.decode(errors="replace").strip())
+            else:
+                git_args, git_env = agent_git(["commit", "-m", f"[WIP] {session.id} partial work"], wt)
+                result = subprocess.run(
+                    ["git", *git_args],
+                    cwd=wt,
+                    capture_output=True,
+                    timeout=10,
+                    **git_env,
+                )
+                committed = result.returncode == 0
         elif saved is None or saved.had_changes:
             problem = "; ".join(saved.errors) if saved is not None else "git could not list the worktrees"
             logger.warning("Not committing the uncommitted work in %s: %s", wt, problem)
         if committed:
+            git_args, git_env = agent_git(["rev-parse", "HEAD"], wt)
             rev_r = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
+                ["git", *git_args],
                 cwd=wt,
                 capture_output=True,
                 text=True,
                 timeout=10,
+                **git_env,
             )
             if rev_r.returncode == 0:
                 salvaged_commit = rev_r.stdout.strip()
@@ -485,12 +495,14 @@ def _session_repo_root(spawner: Any, session: AgentSession) -> Path | None:
         worktree_path = spawner.get_worktree_path(session.id)
         if worktree_path is None:
             return None
+        git_args, git_env = agent_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], str(worktree_path))
         result = subprocess.run(
-            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             timeout=10,
+            **git_env,
         )
         common_dir = result.stdout.strip()
         return Path(common_dir).parent if result.returncode == 0 and common_dir else None
@@ -3217,6 +3229,21 @@ _ADAPTER_GITIGNORE_PREFIX = ".aider"
 _ORCHESTRATOR_WORKTREE_DIRS: tuple[str, ...] = (".sdd/",)
 
 
+def _literal_git(worktree_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run git in an agent's worktree, taking every path as it is written."""
+    git_args, git_env = agent_git(["--literal-pathspecs", *args], worktree_path)
+    return subprocess.run(
+        ["git", *git_args],
+        cwd=str(worktree_path),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=5,
+        **git_env,
+    )
+
+
 def _satisfied_on_base_is_safe(worktree_path: Path, task: Task) -> bool:
     """Require path-bearing gates to be satisfiable by committed content.
 
@@ -3256,13 +3283,12 @@ def _satisfied_on_base_is_safe(worktree_path: Path, task: Task) -> bool:
                 target = parts[0].strip()
                 if (worktree_path / target).is_symlink():
                     return False
-            git_command = ["git", "--literal-pathspecs"]
             if completion_signal.type == "glob_exists":
                 # The janitor always expands glob_exists as a pattern (never
                 # literal-first), so a tracked file that matches satisfies it
                 # even when an ignored literal of the same name exists only in
                 # the worktree. Require a tracked match.
-                if not _has_tracked_glob_candidate(worktree_path, target, git_command):
+                if not _has_tracked_glob_candidate(worktree_path, target):
                     return False
                 continue
             # path_exists / file_contains are literal-first, exactly like the
@@ -3284,43 +3310,19 @@ def _satisfied_on_base_is_safe(worktree_path: Path, task: Task) -> bool:
                         relative_target = str(resolved.relative_to(worktree_path.resolve()))
                     except (OSError, RuntimeError, ValueError):
                         return False
-                    result = subprocess.run(
-                        [*git_command, "ls-files", "-z", "--", relative_target],
-                        cwd=str(worktree_path),
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=5,
-                    )
+                    result = _literal_git(worktree_path, "ls-files", "-z", "--", relative_target)
                     if result.returncode != 0 or not result.stdout:
                         return False
-                result = subprocess.run(
-                    [*git_command, "ls-files", "-z", "--", target],
-                    cwd=str(worktree_path),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=5,
-                )
+                result = _literal_git(worktree_path, "ls-files", "-z", "--", target)
                 if result.returncode != 0 or not result.stdout:
                     return False
                 if completion_signal.type == "file_contains":
-                    result = subprocess.run(
-                        [*git_command, "diff", "--quiet", "HEAD", "--", target],
-                        cwd=str(worktree_path),
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=5,
-                    )
+                    result = _literal_git(worktree_path, "diff", "--quiet", "HEAD", "--", target)
                     if result.returncode != 0:
                         return False
             elif completion_signal.type == "path_exists" and any(c in "*?[" for c in target):
                 # Literal miss + glob syntax: the janitor expands the pattern.
-                if not _has_tracked_glob_candidate(worktree_path, target, git_command):
+                if not _has_tracked_glob_candidate(worktree_path, target):
                     return False
             else:
                 # Literal miss with no path_exists glob pattern (or a missing
@@ -3331,7 +3333,7 @@ def _satisfied_on_base_is_safe(worktree_path: Path, task: Task) -> bool:
     return True
 
 
-def _has_tracked_glob_candidate(worktree_path: Path, pattern: str, git_command: list[str]) -> bool:
+def _has_tracked_glob_candidate(worktree_path: Path, pattern: str) -> bool:
     """Whether a glob pattern matches at least one tracked path in the worktree.
 
     Mirrors the janitor's Python glob semantics (``*`` does not span ``/``,
@@ -3341,15 +3343,7 @@ def _has_tracked_glob_candidate(worktree_path: Path, pattern: str, git_command: 
     """
     for candidate in glob.glob(str(worktree_path / pattern), recursive=True):
         relative_path = str(Path(candidate).relative_to(worktree_path))
-        result = subprocess.run(
-            [*git_command, "ls-files", "-z", "--", relative_path],
-            cwd=str(worktree_path),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-        )
+        result = _literal_git(worktree_path, "ls-files", "-z", "--", relative_path)
         if result.returncode != 0:
             return False
         if result.stdout:
@@ -3389,14 +3383,16 @@ def _uncommitted_work_paths(worktree_path: Path | None) -> list[str]:
 def _filtered_worktree_status(worktree_path: Path) -> tuple[bool, list[str]]:
     """Read status and drop incidental artifacts, preserving Git failure state."""
     try:
+        git_args, git_env = agent_git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], str(worktree_path))
         result = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
     except Exception:
         return False, []
@@ -3434,14 +3430,16 @@ def _gitignore_change_is_adapter_noise(worktree_path: Path) -> bool:
     Unreadable diffs are not noise: the caller then counts the path.
     """
     try:
+        git_args, git_env = agent_git(["diff", "HEAD", "--unified=0", "--", ".gitignore"], str(worktree_path))
         result = subprocess.run(
-            ["git", "diff", "HEAD", "--unified=0", "--", ".gitignore"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
     except Exception:
         return False
@@ -3474,14 +3472,16 @@ def _has_git_commits_on_branch(worktree_path: Path, since_ts: float) -> bool:
     i.e. its ``spawn_ts``) count as evidence this agent did something.
     """
     try:
+        git_args, git_env = agent_git(["log", "--format=%ct", "main..HEAD"], str(worktree_path))
         result = subprocess.run(
-            ["git", "log", "--format=%ct", "main..HEAD"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
         for line in result.stdout.splitlines():
             line = line.strip()

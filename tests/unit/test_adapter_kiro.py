@@ -44,7 +44,7 @@ def test_spawn_builds_non_interactive_chat_command(tmp_path: Path) -> None:
 
     cmd = popen.call_args.args[0]
     assert cmd[0] == sys.executable
-    assert cmd[1:3] == ["-m", "bernstein.core.orchestration.worker"]
+    assert cmd[1:4] == ["-P", "-m", "bernstein.core.orchestration.worker"]
     inner = _inner_cmd(cmd)
     assert inner[:4] == ["kiro-cli", "chat", "--no-interactive", "--trust-all-tools"]
     assert inner[-1] == "fix the bug"

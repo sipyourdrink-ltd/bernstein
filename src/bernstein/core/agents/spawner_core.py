@@ -55,7 +55,13 @@ from bernstein.core.agents.attachment_dispatch import (
     rebuild_context_for_resume,
     stamp_dispatch,
 )
-from bernstein.core.agents.container import ContainerConfig, ContainerError, ContainerManager, MountSpec
+from bernstein.core.agents.container import (
+    ContainerConfig,
+    ContainerError,
+    ContainerManager,
+    MountSpec,
+    WorkspaceProtectionError,
+)
 from bernstein.core.agents.context_attachments import (
     collect_declared_context_files,
     resolve_context_attachments,
@@ -156,6 +162,11 @@ from bernstein.core.security.executor_admission import (
 )
 from bernstein.core.security.external_policy_hook import HookRequest, HookVerdict, PolicyHookRegistry
 from bernstein.core.security.path_containment import PathContainmentError, contained_path
+from bernstein.core.security.permission_rules import (
+    PermissionRulesError,
+    blocking_rule_ids,
+    require_permission_rules,
+)
 from bernstein.core.security.role_adapter_policy import RoleAdapterDenied, enforce_for_workdir
 from bernstein.core.tasks.artifact_completion import needs_git_worktree
 from bernstein.core.team_state import TeamStateStore
@@ -2549,6 +2560,17 @@ class AgentSpawner:
             warm_pool_entries=self._warm_pool_entries,
             warm_pool=self._warm_pool,
         )
+
+    def _finalize_failed_spawn_call(self, record: Any, session: Any, exc: Exception) -> None:
+        """Close the model-call record of a spawn that started nothing."""
+        from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
+
+        if record is not None and isinstance(getattr(self, "_workdir", None), Path):
+            finalize_session_model_call_on_cleanup(
+                self._workdir / ".sdd",
+                session,
+                error=f"{type(exc).__name__}: {exc}",
+            )
 
     # -- Merge and reap (delegated to spawner_merge) ---------------------------
 
@@ -5970,6 +5992,11 @@ class AgentSpawner:
 
             remote_spawned = False
             if self._runtime_bridge is not None:
+                try:
+                    self._bind_permission_rules(self._adapter)
+                except SpawnError:
+                    self._release_warm_pool_slot(session_id)
+                    raise
                 # Same capability gate as the local adapter loop below: the
                 # bridge spawn request has no way to carry sampling/endpoint
                 # overrides, so requesting them alongside a configured bridge
@@ -6214,8 +6241,6 @@ class AgentSpawner:
 
                         # Policy refusal is outside every adapter retry handler:
                         # failure to authorize or audit B cannot select C instead.
-                        from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
-
                         spawned_in_process = self._in_process is not None and self._backend == AgentBackend.IN_PROCESS
                         direct_spawn = not (
                             spawned_in_process
@@ -6245,6 +6270,12 @@ class AgentSpawner:
                             cap = _task_turn_override(target_adapter, tasks)
                             if cap is not None:
                                 _resolved_spawn_params["explicit_max_turns"] = cap
+                        # Before the ledger record: a refusal launches nothing.
+                        try:
+                            self._bind_permission_rules(recording_adapter)
+                        except SpawnError:
+                            self._release_warm_pool_slot(session_id)
+                            raise
                         _spawn_call_record = (
                             self._begin_spawn_model_call(
                                 session,
@@ -6416,12 +6447,7 @@ class AgentSpawner:
                                 session.endpoint_base_url = openclaw_endpoint
                             break
                         except RateLimitError as exc:
-                            if _spawn_call_record is not None and isinstance(getattr(self, "_workdir", None), Path):
-                                finalize_session_model_call_on_cleanup(
-                                    self._workdir / ".sdd",
-                                    session,
-                                    error=f"{type(exc).__name__}: {exc}",
-                                )
+                            self._finalize_failed_spawn_call(_spawn_call_record, session, exc)
                             attempt_errors.append(f"{adapter_name}: {exc}")
                             self._adapter_health.record_failure(adapter_name)
                             logger.warning(
@@ -6443,16 +6469,15 @@ class AgentSpawner:
                                 model_config = decision.model_config
                             except RouterError:
                                 provider_name = None
-                        except RoleAdapterDenied:
+                        except (RoleAdapterDenied, WorkspaceProtectionError) as exc:
+                            # Nothing was started, so this is no failure of the
+                            # adapter or provider, and another one would not help.
+                            if isinstance(exc, WorkspaceProtectionError):
+                                self._finalize_failed_spawn_call(_spawn_call_record, session, exc)
                             self._release_warm_pool_slot(session_id)
                             raise
                         except Exception as exc:
-                            if _spawn_call_record is not None and isinstance(getattr(self, "_workdir", None), Path):
-                                finalize_session_model_call_on_cleanup(
-                                    self._workdir / ".sdd",
-                                    session,
-                                    error=f"{type(exc).__name__}: {exc}",
-                                )
+                            self._finalize_failed_spawn_call(_spawn_call_record, session, exc)
                             categorized = classify_spawn_error(exc, provider=provider_name)
                             # Re-derive the failure reason from the runner's own
                             # per-session log instead of trusting str(exc), which
@@ -6659,6 +6684,51 @@ class AgentSpawner:
             return "a container"
         return None
 
+    def _bind_permission_rules(self, adapter: CLIAdapter, *, direct: bool = False) -> None:
+        """Give *adapter* the project's ``permission_rules:``, or refuse the spawn.
+
+        A deny or ask rule the spawn path cannot apply to a tool call stops the
+        spawn: running would let the operator believe in a rule that is not
+        there.
+
+        Args:
+            adapter: The adapter that will launch the agent.
+            direct: The caller launches through ``adapter.spawn`` itself, so a
+                configured container, sandbox or bridge does not apply.
+
+        Raises:
+            SpawnError: When a rule is malformed or cannot be applied.
+        """
+        workdir = getattr(self, "_workdir", None)
+        if not isinstance(workdir, Path):
+            return
+        try:
+            rules = require_permission_rules(workdir)
+        except PermissionRulesError as exc:
+            raise SpawnError(str(exc)) from exc
+        capable = getattr(adapter, "enforces_permission_rules", False) is True
+        blocking = blocking_rule_ids(rules)
+        if blocking:
+            route: str | None = None
+            if not direct:
+                if self._runtime_bridge is not None:
+                    route = f"the {self._runtime_bridge.name()} runtime bridge"
+                elif self._sandbox_session_routing_active():
+                    route = "a sandbox session"
+                elif self._sandbox is not None:
+                    route = "a Docker/Podman sandbox"
+                elif self._container_mgr is not None:
+                    route = "a container"
+            if route is not None or not capable:
+                raise SpawnError(
+                    f"Cannot apply {workdir / '.bernstein' / 'rules.yaml'}: permission rule "
+                    f"'{blocking[0]}' needs a tool call to be stopped, and "
+                    f"{route or f'adapter {adapter.name()!r}'} cannot do that. Use the claude "
+                    "adapter without container or sandbox isolation, or remove the deny and ask rules."
+                )
+        if capable:
+            adapter.set_permission_rules(rules, workdir)
+
     def _resolve_and_stamp_attachments(
         self,
         session: AgentSession,
@@ -6842,6 +6912,8 @@ class AgentSpawner:
                 adapter_name=resume_adapter_name,
                 adapter=resume_adapter,
             )
+
+        self._bind_permission_rules(resume_adapter, direct=True)
 
         # Build resume context prefix
         files_list = "\n".join(f"  - {f}" for f in changed_files) if changed_files else "  (none)"
@@ -7186,7 +7258,8 @@ class AgentSpawner:
 
         Builds the adapter command, then runs it inside a container
         managed by the ContainerManager.  Falls back to direct subprocess
-        spawn if container creation fails.
+        spawn if container creation fails, but not when the workspace must not
+        be given to a container: :class:`WorkspaceProtectionError` passes on.
 
         Args:
             session_id: Agent session ID.

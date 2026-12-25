@@ -104,6 +104,14 @@ once per spawn. It tries three things in order:
    existing Jinja-style engine and inject that.
 3. **Fallback stub** - neither path found → ``"You are a <role> specialist."``
 
+A role template can hold the output of a command: ``!`git log -5` `` is
+replaced by what the command prints when the prompt is rendered. The command
+runs on the host, without a shell, for at most 10 seconds. In a project's own
+templates it runs only after ``bernstein trust``; until then the text stays as
+it is and the log says so. Trust covers the project, not the content of a
+template, so agent changes to ``templates/roles/`` wait for a person (see
+[protected files](../operations/security-and-identity.md#protected-files)).
+
 The resolver is cached per ``(templates_dir, skills/ mtime)`` so dev
 reloads pick up edits but production spawns do not re-parse 17 manifests
 on every tick.

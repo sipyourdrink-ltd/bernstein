@@ -302,7 +302,7 @@ def _double_fork_daemon(
 
     # Re-exec the CLI in foreground mode to avoid carrying parent
     # state into the long-running process.
-    args = [sys.executable, "-m", "bernstein", "autofix", "start", "--foreground"]
+    args = [sys.executable, "-P", "-m", "bernstein", "autofix", "start", "--foreground"]
     if config_path is not None:
         args.extend(["--config", str(config_path)])
     if repos:

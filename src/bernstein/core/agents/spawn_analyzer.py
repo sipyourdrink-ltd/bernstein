@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from bernstein.adapters.base import RateLimitError, SpawnError, StandingCapError
-from bernstein.core.agents.container import ContainerError
+from bernstein.core.agents.container import ContainerError, WorkspaceProtectionError
 from bernstein.core.security.role_adapter_policy import RoleAdapterDenied
 from bernstein.core.worktree import WorktreeError
 
@@ -42,6 +42,8 @@ class SpawnAnalyzer:
             return SpawnFailureAnalysis("adapter_missing", False, 0.0, "skip", str(error))
         if isinstance(error, WorktreeError):
             return SpawnFailureAnalysis("worktree_error", True, 10.0, "wait", str(error))
+        if isinstance(error, WorkspaceProtectionError):
+            return SpawnFailureAnalysis("workspace_protection", False, 0.0, "reconfigure", str(error))
         if isinstance(error, ContainerError):
             return SpawnFailureAnalysis("container_error", False, 0.0, "reconfigure", str(error))
         if "network" in lowered or "dns" in lowered or "connection" in lowered:
