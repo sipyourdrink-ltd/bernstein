@@ -11,6 +11,7 @@ too, as before. `env` and other keys stay. An entry that names a server by
 `bernstein desktop-register`, run that command again; it replaces a `url`
 entry with a command and keeps `env`. If a team shares `.claude/mcp.json` and
 runs different versions, each version rewrites the entry in its own form.
+`bernstein stop` still removes the whole `bernstein` entry, as before.
 
 If you kept a `plugins:` module in the project root, it no longer imports.
 Install it, or put it in a folder that holds only the plugin and name that
