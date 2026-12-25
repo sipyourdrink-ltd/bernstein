@@ -37,6 +37,7 @@ import httpx
 from bernstein.core.agent_lifecycle import (
     reap_dead_agents,
     refresh_agent_states,
+    release_moved_holds,
 )
 from bernstein.core.agent_recycling import (
     check_kill_signals,
@@ -495,6 +496,8 @@ class Orchestrator:
         self.session_id: str = _uuid.uuid4().hex[:16]  # Unique ID for this orchestrator session
         self._task_to_session: dict[str, str] = {}  # task_id -> agent_id (reverse index)
         self._batch_sessions: dict[str, AgentSession] = {}
+        # Done tasks waiting for their agent to finish its other tasks.
+        self._held_done_tasks: set[str] = set()
         self._processed_done_tasks: collections.OrderedDict[str, None] = collections.OrderedDict()  # FIFO eviction
         self._retried_task_ids: set[str] = set()  # tasks that already have a retry queued
         self._decomposed_task_ids: set[str] = set()  # large tasks queued for decomposition
@@ -1895,7 +1898,10 @@ class Orchestrator:
         # 1b-i.5. Release claimed tasks stuck without a live agent (every normal tick)
         if _run_normal:
             try:
-                self._release_stale_claims(tasks_by_status.get("claimed", []))
+                self._release_stale_claims(
+                    tasks_by_status.get("claimed", [])
+                    + [t for t in tasks_by_status.get("in_progress", []) if self._holder_died(t.id)]
+                )
             except Exception as exc:
                 logger.warning("Stale claim release failed: %s", exc)
 
@@ -2203,6 +2209,7 @@ class Orchestrator:
 
         # 4. Check done tasks, run janitor, record evolution metrics
         process_completed_tasks(self, done_tasks, result)
+        release_moved_holds(self, done_tasks)
 
         # 4x. Periodic git hygiene
         # Gated behind _run_slow - git operations are IO-heavy.
@@ -4453,6 +4460,7 @@ class Orchestrator:
         failed and retried under a new id.
         """
         live = {s.id for s in self._agents.values() if s.status != "dead"}
+        live |= {self._task_to_session[tid] for tid in self._held_done_tasks if tid in self._task_to_session}
         finished = {t.id for status in LANE_FINISHED_STATUSES for t in tasks_by_status.get(status.value, [])}
         return live | {
             worktree.name for task_id, worktree in self._preserved_worktrees.items() if task_id not in finished
@@ -4798,10 +4806,12 @@ class Orchestrator:
 
         transition_agent(session, "dead", actor="orchestrator", reason="max_cost_per_agent exceeded")
         self._release_file_ownership(session.id)
-        self._release_task_to_session(session.task_ids)
+        held = not self._held_done_tasks.isdisjoint(session.task_ids)
+        if not held:
+            self._release_task_to_session(session.task_ids)
         self._record_provider_health(session, success=False)
 
-        for task_id in list(session.task_ids):
+        for task_id in [] if held else list(session.task_ids):
             with contextlib.suppress(Exception):
                 retry_or_fail_task(
                     task_id,
@@ -5120,6 +5130,14 @@ class Orchestrator:
             )
         return unclaimed
 
+    def _holder_died(self, task_id: str) -> bool:
+        """True when the agent this orchestrator tracks for *task_id* is dead.
+
+        An untracked holder is not dead here: it may be a remote worker.
+        """
+        agent = self._agents.get(self._task_to_session.get(task_id, ""))
+        return agent is not None and agent.status == "dead"
+
     def _release_stale_claims(self, claimed_tasks: list[Task]) -> int:
         """Release claimed tasks whose agent is dead or whose claim is stale.
 
@@ -5132,7 +5150,8 @@ class Orchestrator:
           ``stale_claim_timeout_s`` has passed after that budget ran out.
 
         Args:
-            claimed_tasks: Tasks with status "claimed" from the current tick.
+            claimed_tasks: Tasks with status "claimed" from the current tick, and
+                those "in_progress" whose agent is known to be dead.
 
         Returns:
             Number of tasks released.
