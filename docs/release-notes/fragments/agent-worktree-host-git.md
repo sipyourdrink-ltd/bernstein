@@ -6,8 +6,8 @@ the main checkout and runs no hooks of any kind and no filesystem monitor there.
 Git does not work in a nested repository whose git directory is outside the main
 checkout's, so a few commands fail where one is present. Cleanup keeps a
 worktree that holds a nested repository and does not salvage it: there is no
-salvage branch or patch, and the work stays in the worktree. Agents without a
-container work as before.
+salvage branch or patch, and the work stays in the worktree. None of this
+applies to agents without a container.
 
 Container isolation now needs a git that passes a check of this protection,
 which Bernstein runs when it first gives a worktree to a container (git older

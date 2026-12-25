@@ -12,7 +12,8 @@ This relies on how the installed git behaves, so a container gets a worktree
 only after a check, once per process, that git does behave that way.
 
 Which worktrees those are is noted in their git directory, which no container
-gets. Every other directory is left exactly as it was.
+gets. In every other directory the only change is that git ignores replacement
+refs and the old grafts file.
 
 ``.gitattributes`` in the worktree can select the filter, diff and merge
 programs that the host's git settings define, so a container also gets no
