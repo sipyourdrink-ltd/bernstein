@@ -70,7 +70,7 @@ from bernstein.core.security.approval_decision import (
 from bernstein.core.security.sanitize import sanitize_log
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 if sys.platform == "win32":
     import msvcrt
@@ -185,7 +185,7 @@ def _unlock_fd(fd: int) -> None:
 
 
 @contextlib.contextmanager
-def _exclusive(lock_path: Path) -> Iterator[None]:
+def _exclusive(lock_path: Path) -> Generator[None]:
     """Hold *lock_path* against every other process and queue instance.
 
     Raises:
