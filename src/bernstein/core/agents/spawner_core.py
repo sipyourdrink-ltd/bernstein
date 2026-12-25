@@ -76,6 +76,7 @@ from bernstein.core.agents.response_style import (
     render_style_addendum,
     resolve_response_style,
 )
+from bernstein.core.agents.sandbox_landing import DETACHED_BRANCH, SandboxWork, land_sandbox_work
 from bernstein.core.agents.spawn_errors import (
     AdapterNotConfiguredError,
     ModelNotConfiguredError,
@@ -228,6 +229,9 @@ _KILL_SYNC_BACK_LIMIT_S = 3
 # How long a sandboxed agent whose task is complete gets to exit by itself
 # before its exec is stopped. The same wind-down an idle agent is given.
 _COMPLETION_EXIT_GRACE_S = 30.0
+
+#: How long settling waits for a sync-back under way: a bundle and a fetch.
+_SANDBOX_RETRIEVAL_LIMIT_S = 300.0
 _STOP_FINISH_REASONS = ("kill_requested", "kill_requested_after_abort")
 
 
@@ -2137,6 +2141,8 @@ class AgentSpawner:
         # so the orchestrator's lifecycle paths keep working without a
         # local subprocess PID.
         self._sandbox_exec_handles: dict[str, SandboxExecHandle] = {}
+        # session_id -> what its own sandbox holds, until it is settled (#8550).
+        self._sandbox_work: dict[str, SandboxWork] = {}
         # Container isolation
         self._container_mgr: ContainerManager | None = None
         if container_config is not None:
@@ -2919,6 +2925,8 @@ class AgentSpawner:
         defer_cleanup: bool = False,
     ) -> MergeResult | None:
         """Terminate and wait on the subprocess for a completed agent."""
+        # Before anything reads the branch: a sandbox's commits arrive on it here.
+        sandbox_left = self.settle_sandbox_work(session)
         self._stop_completed_sandbox_exec(session.id)
         # Recycled and dead agents are merged from here without an approval step.
         refused = not skip_merge and self.review_protected_change(session) is False
@@ -2929,7 +2937,7 @@ class AgentSpawner:
         outcome = self.completion_marker_outcome(session, marker) if marker is not None and marker_present else None
         result = _reap_completed_agent(
             session,
-            skip_merge=skip_merge or refused,
+            skip_merge=skip_merge or refused or bool(sandbox_left),
             defer_cleanup=defer_cleanup or retain_output,
             runtime_bridge=self._runtime_bridge,
             run_bridge_call_fn=self._run_bridge_call,
@@ -2993,6 +3001,10 @@ class AgentSpawner:
             return MergeResult(
                 success=False, conflicting_files=[], error="a change to protected files was not approved"
             )
+        if sandbox_left and not skip_merge:
+            return MergeResult(success=False, conflicting_files=[], error=sandbox_left)
+        if result is not None and not result.success:
+            self._note_sandbox_merge_failure(session.id, result)
         return result
 
     def set_protected_change_reviewer(self, ask: Callable[[ProtectedChange], bool]) -> None:
@@ -7617,6 +7629,7 @@ class AgentSpawner:
                 )
             owned = True
             self._sandbox_owned_sessions[session_id] = sbx_session
+            self._sandbox_work[session_id] = SandboxWork()
 
         log_dir = spawn_cwd / ".sdd" / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -7730,6 +7743,8 @@ class AgentSpawner:
                 timed_out = _owned and getattr(sbx_session, "stopped_by_timeout", False) is True
                 if timed_out or code not in ("cancelled", "error"):
                     self._sync_back_sandbox_work(sbx_session, session_id)
+                elif (work := self._sandbox_work.get(session_id)) is not None:
+                    work.failure = "the sandbox command did not end normally"
             finally:
                 if _owned:
                     self._destroy_sandbox_session(session_id)
@@ -7894,6 +7909,9 @@ class AgentSpawner:
         sbx_session = self._sandbox_owned_sessions.pop(session_id, None)
         if sbx_session is None:
             return
+        # Every path retrieves before it destroys, so this is all there will be.
+        if (work := self._sandbox_work.get(session_id)) is not None:
+            work.retrieval_over.set()
         try:
             if self._sandbox_backend is not None:
                 asyncio.run(self._sandbox_backend.destroy(sbx_session))
@@ -7915,6 +7933,47 @@ class AgentSpawner:
             resource_id=sbx_session.session_id,
             details={"session_id": sbx_session.session_id, "agent_session_id": session_id},
         )
+
+    def settle_sandbox_work(self, session: AgentSession) -> str:
+        """Put the commits of *session*'s own sandbox on its host branch.
+
+        Call it once the agent's work is over and before anything judges it. A
+        sandbox command that is still running is stopped, as for any completed
+        agent. Repeated calls give the first answer.
+
+        Args:
+            session: The agent session.
+
+        Returns:
+            Why the commits cannot be merged, or ``""``: also for an agent that
+            ran in no sandbox of its own.
+        """
+        work = self._sandbox_work.get(session.id)
+        if work is None:
+            return ""
+        if work.problem is None:
+            self._stop_completed_sandbox_exec(session.id)
+            if work.retrieval_over.wait(_SANDBOX_RETRIEVAL_LIMIT_S):
+                work.problem = land_sandbox_work(
+                    session, work, workdir=self._workdir, worktree=self.get_worktree_path(session.id)
+                )
+            else:
+                work.problem = "the commits of its sandbox are still being retrieved"
+            if work.problem:
+                logger.error("Work of agent %s is not merged: %s", session.id, work.problem)
+        return work.problem
+
+    def _note_sandbox_merge_failure(self, session_id: str, result: MergeResult) -> None:
+        """Keep the task of a sandboxed agent from counting while its commits are not merged.
+
+        An agent whose command has ended is merged before its task is judged,
+        and the judgement only sees the worktree, which the cleanup removes.
+        """
+        work = self._sandbox_work.get(session_id)
+        if work is None:
+            return
+        why = result.error or f"conflicts in {', '.join(result.conflicting_files)}"
+        work.problem = f"merging them failed ({why}); they wait in refs/remotes/sandbox/{session_id}/"
 
     def _stop_completed_sandbox_exec(self, session_id: str) -> None:
         """Stop the per-spawn sandbox of a completed agent that has not exited.
@@ -7988,7 +8047,7 @@ class AgentSpawner:
         the session. Bundle every ref inside the sandbox, copy the
         bundle to ``.sdd/runtime/sandbox/<session_id>.bundle`` on the
         host, then fetch it into ``refs/remotes/sandbox/<session_id>/*``
-        so the work stays inspectable after the run (issue #2162).
+        (issue #2162). :meth:`settle_sandbox_work` takes it from there.
 
         Failures log a warning and never crash the run.
 
@@ -8002,6 +8061,7 @@ class AgentSpawner:
         """
         import subprocess as _subprocess
 
+        work = self._sandbox_work.get(session_id)
         bundle_in_sandbox = f"/tmp/{session_id}.bundle"
         revisions = ["--branches", "--not", "--remotes"] if new_commits_only else ["--all"]
         try:
@@ -8010,11 +8070,15 @@ class AgentSpawner:
                 # Only sessions that can be restarted set this flag. A shared
                 # one is not destroyed here, so it is not started either.
                 asyncio.run(sbx_session.restart_after_timeout())  # pyright: ignore[reportAttributeAccessIssue,reportUnknownArgumentType,reportUnknownMemberType]
+            if work is not None:
+                work.head_branch = self._sandbox_head_branch(sbx_session, timeout_s)
             bundle_result = asyncio.run(
                 sbx_session.exec(["git", "bundle", "create", bundle_in_sandbox, *revisions], timeout=timeout_s)
             )
             if new_commits_only and b"empty bundle" in bundle_result.stderr:
                 logger.debug("Sandbox sync-back for %s: no new commits", session_id)
+                if work is not None:
+                    work.retrieved = True
                 return
             if bundle_result.exit_code != 0:
                 logger.warning(
@@ -8023,6 +8087,8 @@ class AgentSpawner:
                     bundle_result.exit_code,
                     bundle_result.stderr[:500].decode("utf-8", errors="replace"),
                 )
+                if work is not None:
+                    work.failure = "git bundle create failed in the sandbox"
                 return
             bundle_bytes = asyncio.run(sbx_session.read(bundle_in_sandbox))
             bundle_dir = self._workdir / ".sdd" / "runtime" / "sandbox"
@@ -8045,7 +8111,11 @@ class AgentSpawner:
                     session_id,
                     fetch.stderr.strip()[:500],
                 )
+                if work is not None:
+                    work.failure = f"git fetch from {bundle_path} failed"
                 return
+            if work is not None:
+                work.retrieved = True
             refs_result = _subprocess.run(
                 ["git", "for-each-ref", "--format=%(refname)", f"refs/remotes/sandbox/{session_id}/"],
                 cwd=self._workdir,
@@ -8063,6 +8133,16 @@ class AgentSpawner:
             )
         except Exception as exc:
             logger.warning("Sandbox sync-back for %s failed: %s", session_id, exc)
+            if work is not None and not work.retrieved:
+                work.failure = str(exc)
+
+    def _sandbox_head_branch(self, sbx_session: SandboxSession, timeout_s: int) -> str:
+        """Name the branch the sandbox is on, making one for a detached HEAD."""
+        head = asyncio.run(sbx_session.exec(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], timeout=timeout_s))
+        if head.exit_code == 0:
+            return head.stdout.decode("utf-8", errors="replace").strip()
+        made = asyncio.run(sbx_session.exec(["git", "branch", "-f", DETACHED_BRANCH, "HEAD"], timeout=timeout_s))
+        return DETACHED_BRANCH if made.exit_code == 0 else ""
 
     def _check_task_server_reachability(self, sbx_session: SandboxSession) -> None:
         """Warn once when the sandbox cannot reach the host task server.

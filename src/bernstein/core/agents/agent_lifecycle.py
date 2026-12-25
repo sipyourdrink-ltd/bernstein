@@ -28,6 +28,7 @@ import httpx
 
 from bernstein.core import defaults as _defaults
 from bernstein.core import heartbeat as heartbeat_protocol  # type: ignore[attr-defined]  # meta-path redirect
+from bernstein.core.agents.sandbox_landing import sandbox_problem
 from bernstein.core.cost import price_model_usage
 from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.salvage import (
@@ -361,6 +362,8 @@ def _save_partial_work(
     worktree_path = spawner.get_worktree_path(session.id)
     if worktree_path is None or not Path(worktree_path).is_dir():
         return False
+    # Before the salvage commit, which would keep a sandbox's commits off the branch.
+    sandbox_problem(spawner, session)
 
     wt = str(worktree_path)
     committed = False
@@ -2874,6 +2877,22 @@ def handle_orphaned_task(
         except httpx.HTTPError as exc:
             logger.error("Failed to block escalated task %s: %s", task_id, exc)
         emit_orphan_metrics(orch._workdir, task_id, session, start_ts, success=False, error_type="escalated")
+        return
+
+    # Neither signals nor the log can stand for commits that cannot be merged.
+    if left := sandbox_problem(orch._spawner, session):
+        retry_or_fail_task(
+            task_id,
+            f"Agent {session.id} died and its work is not merged: {left}",
+            client=orch._client,
+            server_url=base,
+            max_task_retries=orch._config.max_task_retries,
+            retried_task_ids=orch._retried_task_ids,
+            tasks_snapshot=tasks_snapshot,
+            workdir=getattr(orch, "_workdir", None),
+            **_retry_escalation_context(orch),
+        )
+        emit_orphan_metrics(orch._workdir, task_id, session, start_ts, success=False, error_type="sandbox_work")
         return
 
     # Artifact-mode tasks run the pass even with no declared signals: the

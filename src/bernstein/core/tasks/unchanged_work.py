@@ -213,10 +213,12 @@ def changed_nothing(orch: Any, task: Task, session: AgentSession | None) -> bool
 
 def no_change_reason(orch: Any, task: Task, session: AgentSession) -> str:
     """Return the failure reason for a task whose agent changed nothing."""
-    return (
-        f"Agent {session.id} finished without changing anything: "
-        "git sees no commits and no edited or new files in its worktree"
-    ) + _merged_with_sibling(orch, task)
+    seen = (
+        "no commits and no edited or new files in its worktree"
+        if session.runtime_backend == "local"
+        else "no commits from its sandbox"
+    )
+    return f"Agent {session.id} finished without changing anything: git sees {seen}" + _merged_with_sibling(orch, task)
 
 
 def _merged_with_sibling(orch: Any, task: Task) -> str:

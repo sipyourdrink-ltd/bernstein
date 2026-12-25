@@ -25,6 +25,7 @@ from bernstein.adapters.base import AdapterCooldownError
 from bernstein.core import defaults as _defaults
 from bernstein.core.agent_log_aggregator import AgentLogAggregator
 from bernstein.core.agents.container import WorkspaceProtectionError
+from bernstein.core.agents.sandbox_landing import sandbox_problem
 from bernstein.core.agents.spawn_errors import ModelNotConfiguredError
 from bernstein.core.completion_budget import CompletionBudget
 from bernstein.core.context import append_decision
@@ -5697,6 +5698,8 @@ def process_completed_tasks(
     # processing one of them removes it.
     for task in new_tasks:
         if (agent := agent_of(orch, task.id)) is not None:
+            # A sandbox's commits reach the worktree here, before anything reads it.
+            sandbox_problem(orch._spawner, agent)
             note_worktree_change(orch._spawner, agent)
 
     # Fan-out: submit verification calls in parallel. llm_judge signals need
@@ -5831,6 +5834,9 @@ def _check_completed_task(
 
     # A task without signals passed on its agent's word alone (#8472).
     idle_agent = agent_of(orch, task.id) if janitor_passed else None
+    if idle_agent is not None and (left := sandbox_problem(orch._spawner, idle_agent)):
+        janitor_passed, idle_agent = False, None
+        _fail_verification(result, task.id, [f"sandbox_work_not_merged: {left}"])
     if not changed_nothing(orch, task, idle_agent):
         idle_agent = None
     if idle_agent is not None:

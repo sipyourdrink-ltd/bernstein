@@ -955,9 +955,10 @@ class _RunningAgentSession(_GitBundleSession):
             while not self.agent_exits.is_set():
                 await asyncio.sleep(0.005)
             return ExecResult(exit_code=0, stdout=b"", stderr=b"", duration_seconds=0.0)
-        self.bundle_calls += 1
-        if self.hang is not None:
-            self.hang.wait(10.0)
+        if cmd[:2] == ["git", "bundle"]:
+            self.bundle_calls += 1
+            if self.hang is not None:
+                self.hang.wait(10.0)
         return await super().exec(cmd, cwd=cwd, env=env, timeout=timeout, stdin=stdin)
 
 
