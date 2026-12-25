@@ -21,6 +21,8 @@ from bernstein.core.cross_model_verifier import (
 )
 from bernstein.core.models import Task
 
+from bernstein.core.defaults import REVIEWER_MODEL_GEMINI
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -510,7 +512,7 @@ class TestConventionWiring:
             task_id=task.id,
             issue_text="Unvalidated input",
             owned_files=task.owned_files,
-            decided_by="google/gemini-flash-1.5",
+            decided_by=REVIEWER_MODEL_GEMINI,
         )
         mock_file_review_finding.assert_any_call(
             sdd_dir=tmp_path / ".sdd",
@@ -518,7 +520,7 @@ class TestConventionWiring:
             task_id=task.id,
             issue_text="Hardcoded secret",
             owned_files=task.owned_files,
-            decided_by="google/gemini-flash-1.5",
+            decided_by=REVIEWER_MODEL_GEMINI,
         )
 
     @pytest.mark.asyncio

@@ -65,7 +65,7 @@ bernstein sandbox web-test <task-id> \
   --scenarios scenarios.yaml \
   [--output-dir .sdd/sandbox/<task-id>/] \
   [--judge] \
-  [--judge-model anthropic/claude-sonnet-4] \
+  [--judge-model anthropic/claude-sonnet-4.5] \
   [--judge-provider openrouter_free] \
   [--headed] \
   [--json]

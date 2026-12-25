@@ -17,6 +17,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.quality.gate_commands import (
     GateRunnerCommandsMixin,
     _module_name_from_path,
@@ -1875,16 +1876,18 @@ class GateRunner:
 
     def _git_diff_changed_files(self, run_dir: Path) -> list[str] | None:
         try:
+            git_args, git_env = agent_git(["diff", "--name-only", f"{self._base_ref}..HEAD"], run_dir)
             proc = subprocess.run(
-                ["git", "diff", "--name-only", f"{self._base_ref}..HEAD"],
+                ["git", *git_args],
                 cwd=run_dir,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=30,
+                **git_env,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired, ValueError):
             return None
         if proc.returncode not in (0, 1):
             return None

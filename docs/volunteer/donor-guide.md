@@ -10,6 +10,11 @@ its digest. After a task completes, use `verify-bundle` to rerun the bundle's
 declared checks against its attested base in a fresh worktree; see the
 [runner reference](reference/volunteer-runner.md). The CLI also provides `hub`.
 
+`verify-bundle` runs the patch's code on your machine, as your user. The checks
+get the volunteer sandbox's minimal environment (fixed `PATH` of
+`/usr/local/bin:/usr/bin:/bin`, no variables from your shell), which is not a
+sandbox for files or the network.
+
 The `autopilot` command loads a donor profile. Running the loop requires
 a Python `TaskSource` implementation. The CLI cannot run an individual
 task from an issue URL.

@@ -16,6 +16,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from bernstein.core.defaults import REVIEWER_MODEL_CLAUDE, REVIEWER_MODEL_GEMINI
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.knowledge.conventions import (
     file_review_finding,
     get_active_conventions,
@@ -101,8 +103,8 @@ REVIEW_REPLY_UNREADABLE = "evidence-unreadable"
 _MAX_DIFF_CHARS = 12_000
 _MAX_TOKENS = 512
 _PROVIDER = "openrouter"
-_REVIEWER_GEMINI_FLASH = "google/gemini-flash-1.5"
-_REVIEWER_CLAUDE_HAIKU = "anthropic/claude-haiku-4-5-20251001"
+_REVIEWER_GEMINI_FLASH = REVIEWER_MODEL_GEMINI
+_REVIEWER_CLAUDE_HAIKU = REVIEWER_MODEL_CLAUDE
 _DEFAULT_REVIEWER = _REVIEWER_GEMINI_FLASH
 
 # Model family -> cheap reviewer from a different provider
@@ -233,20 +235,30 @@ def _get_diff(worktree_path: Path, owned_files: list[str]) -> str:
         cmd = ["git", "diff", "HEAD~1", "--"]
         if owned_files:
             cmd.extend(owned_files)
+        git_args, git_env = agent_git(cmd[1:], worktree_path)
         result = subprocess.run(
-            cmd, cwd=worktree_path, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
+            ["git", *git_args],
+            cwd=worktree_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            **git_env,
         )
         diff = result.stdout.strip()
         if not diff:
             # Fallback: uncommitted staged changes
+            git_args, git_env = agent_git(["diff", "HEAD", "--"], worktree_path)
             result = subprocess.run(
-                ["git", "diff", "HEAD", "--"],
+                ["git", *git_args],
                 cwd=worktree_path,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=30,
+                **git_env,
             )
             diff = result.stdout.strip()
         return diff or "(no diff available)"

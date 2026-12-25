@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.git_basic import run_git_z
 from bernstein.core.orchestration.process_utils import is_process_alive
 from bernstein.core.persistence.tickets import move_ticket
@@ -167,14 +168,16 @@ _SIGTERM_GRACE_S = 5
 
 def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     """Run a git command, returning the CompletedProcess."""
+    git_args, git_env = agent_git(args, cwd)
     return subprocess.run(
-        ["git", *args],
+        ["git", *git_args],
         cwd=cwd,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         check=False,
+        **git_env,
     )
 
 

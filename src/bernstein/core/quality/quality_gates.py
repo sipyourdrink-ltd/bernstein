@@ -19,7 +19,8 @@ from datetime import UTC, datetime
 from fnmatch import fnmatch
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from bernstein.core.defaults import GATE
+from bernstein.core.defaults import GATE, REVIEWER_MODEL_GEMINI
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.quality.cross_model_verifier import (
     REVIEW_CALL_FAILED,
     REVIEW_OUTAGE_HOLDS_MERGE,
@@ -48,7 +49,7 @@ logger = logging.getLogger(__name__)
 
 _INTENT_MAX_DIFF_CHARS = GATE.intent_max_diff_chars
 _INTENT_MAX_TOKENS = GATE.intent_max_tokens
-_INTENT_DEFAULT_MODEL = "google/gemini-flash-1.5"
+_INTENT_DEFAULT_MODEL = REVIEWER_MODEL_GEMINI
 _INTENT_PROVIDER = "openrouter"
 
 #: Maximum characters from the parent agent's context to prepend when forking.
@@ -371,19 +372,29 @@ def _get_intent_diff(worktree_path: Path, owned_files: list[str]) -> str:
         cmd = ["git", "diff", "HEAD~1", "--"]
         if owned_files:
             cmd.extend(owned_files)
+        git_args, git_env = agent_git(cmd[1:], worktree_path)
         result = subprocess.run(
-            cmd, cwd=worktree_path, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
+            ["git", *git_args],
+            cwd=worktree_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            **git_env,
         )
         diff = result.stdout.strip()
         if not diff:
+            git_args, git_env = agent_git(["diff", "HEAD", "--"], worktree_path)
             result = subprocess.run(
-                ["git", "diff", "HEAD", "--"],
+                ["git", *git_args],
                 cwd=worktree_path,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=30,
+                **git_env,
             )
             diff = result.stdout.strip()
         return diff or "(no diff available)"

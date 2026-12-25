@@ -33,7 +33,7 @@ bernstein templates compress backend --model <model> --provider openrouter --yes
 | `ROLE` | - | Compress one role's templates. Mutually exclusive with `--all`. |
 | `--all` | off | Compress every role template. |
 | `--workdir DIR` | `.` | Project root the role templates are resolved from. |
-| `--model NAME` | `anthropic/claude-haiku-4-5` | Model used for the rewrite. |
+| `--model NAME` | `anthropic/claude-haiku-4.5` | Model used for the rewrite. |
 | `--provider NAME` | `openrouter` | Adapter/provider for the rewrite (`openrouter`, `openai`, ...). |
 | `--yes` | off | Skip the confirmation prompt. |
 

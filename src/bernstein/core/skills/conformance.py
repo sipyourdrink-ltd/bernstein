@@ -121,7 +121,7 @@ class SubprocessTransport:
     """
 
     def __init__(self, bernstein_bin: str | None = None, *, timeout: float = 120.0) -> None:
-        self._argv0 = [bernstein_bin] if bernstein_bin else [sys.executable, "-m", "bernstein"]
+        self._argv0 = [bernstein_bin] if bernstein_bin else [sys.executable, "-P", "-m", "bernstein"]
         self._timeout = timeout
 
     def invoke(self, host: str, argv: Sequence[str], *, cwd: Path) -> CommandResult:
