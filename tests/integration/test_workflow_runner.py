@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,40 @@ def captured_audit() -> tuple[list[tuple[str, str, dict[str, Any]]], Callable[..
         log.append((event_type, resource_id, details.copy()))
 
     return log, _emit
+
+
+def _wait_for_pid(pid_file: Path, *, timeout: float = 30.0) -> int:
+    """Wait until a child script has written its PID as one newline-terminated line."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            text = pid_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = None
+        if text is not None and text.endswith("\n"):
+            return int(text)
+        if time.monotonic() >= deadline:
+            state = "is missing" if text is None else f"holds an incomplete line {text!r}"
+            raise AssertionError(f"child did not write its PID within {timeout}s: {pid_file.name} {state}")
+        time.sleep(0.01)
+
+
+def _hold_timeout_until_pid(monkeypatch: pytest.MonkeyPatch, pid_file: Path) -> list[float]:
+    """Keep a command node from timing out before its child has written its PID.
+
+    The runner's deadline is not changed. Returns a list that receives the time
+    at which the PID was available.
+    """
+    real_wait = WorkflowRunner._wait_for_command_completion
+    ready_at: list[float] = []
+
+    def _wait(self: WorkflowRunner, proc: Any, out_t: Any, err_t: Any, **kw: Any) -> None:
+        _wait_for_pid(pid_file)
+        ready_at.append(time.monotonic())
+        real_wait(self, proc, out_t, err_t, **kw)
+
+    monkeypatch.setattr(WorkflowRunner, "_wait_for_command_completion", _wait)
+    return ready_at
 
 
 def _build_runner(
@@ -1192,7 +1227,10 @@ nodes:
 # ---------------------------------------------------------------------------
 
 
-def test_command_timeout_reaps_descendant_before_late_workspace_write(runner_workdir: Path) -> None:
+def test_command_timeout_reaps_descendant_before_late_workspace_write(
+    runner_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A timed-out command node reaps child processes so they cannot mutate the workspace later."""
     import time
 
@@ -1204,7 +1242,7 @@ def test_command_timeout_reaps_descendant_before_late_workspace_write(runner_wor
     script = runner_workdir / "slow_writer.py"
     script.write_text(
         "import os, pathlib, sys, time\n"
-        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n', encoding='utf-8')\n"
         "time.sleep(2.0)\n"
         "pathlib.Path(sys.argv[2]).write_text('escaped', encoding='utf-8')\n",
         encoding="utf-8",
@@ -1221,6 +1259,7 @@ nodes:
     timeout_seconds: 1
 """
     )
+    _hold_timeout_until_pid(monkeypatch, pid_file)
     runner = _build_runner(workdir=runner_workdir)
     execution = runner.run(spec)
     step = execution.nodes[0]
@@ -1241,7 +1280,10 @@ nodes:
     assert step.reap_receipt["confirmed_dead"] is True
 
 
-def test_command_timeout_does_not_hang_on_grandchild_holding_inherited_pipes(runner_workdir: Path) -> None:
+def test_command_timeout_does_not_hang_on_grandchild_holding_inherited_pipes(
+    runner_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A grandchild inheriting stdout/stderr after shell exit cannot stall timeout cleanup."""
     import time
 
@@ -1252,9 +1294,9 @@ def test_command_timeout_does_not_hang_on_grandchild_holding_inherited_pipes(run
     grandchild_script = runner_workdir / "grandchild.py"
     grandchild_script.write_text(
         "import os, pathlib, sys, time\n"
-        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
         "sys.stdout.write('before-timeout\\n')\n"
         "sys.stdout.flush()\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n', encoding='utf-8')\n"
         "time.sleep(12.0)\n",
         encoding="utf-8",
     )
@@ -1275,10 +1317,10 @@ nodes:
     timeout_seconds: 1
 """
     )
+    ready_at = _hold_timeout_until_pid(monkeypatch, pid_file)
     runner = _build_runner(workdir=runner_workdir)
-    started = time.monotonic()
     execution = runner.run(spec)
-    elapsed = time.monotonic() - started
+    elapsed = time.monotonic() - ready_at[0]
     step = execution.nodes[0]
 
     assert elapsed < 4.5, f"runner stalled for {elapsed:.2f}s waiting on inherited pipe"
@@ -1291,7 +1333,10 @@ nodes:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM/SIGKILL escalation")
-def test_command_timeout_escalates_to_sigkill_when_descendant_ignores_sigterm(runner_workdir: Path) -> None:
+def test_command_timeout_escalates_to_sigkill_when_descendant_ignores_sigterm(
+    runner_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A descendant ignoring SIGTERM is escalated to SIGKILL before writing post-timeout state."""
     import time
 
@@ -1304,7 +1349,7 @@ def test_command_timeout_escalates_to_sigkill_when_descendant_ignores_sigterm(ru
     script.write_text(
         "import os, pathlib, signal, sys, time\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n', encoding='utf-8')\n"
         "time.sleep(2.5)\n"
         "pathlib.Path(sys.argv[2]).write_text('survived', encoding='utf-8')\n",
         encoding="utf-8",
@@ -1321,6 +1366,7 @@ nodes:
     timeout_seconds: 1
 """
     )
+    _hold_timeout_until_pid(monkeypatch, pid_file)
     runner = _build_runner(workdir=runner_workdir)
     execution = runner.run(spec)
     node = execution.nodes[0]
@@ -1469,9 +1515,10 @@ def test_command_timeout_keeps_leader_unreaped_until_pipe_deadline_expires(
         "    [sys.executable, '-c', 'import time; time.sleep(15)'],\n"
         "    start_new_session=True,\n"
         ")\n"
-        "pathlib.Path(sys.argv[1]).write_text(str(p.pid), encoding='utf-8')\n",
+        "pathlib.Path(sys.argv[1]).write_text(f'{p.pid}\\n', encoding='utf-8')\n",
         encoding="utf-8",
     )
+    pid_ready = _hold_timeout_until_pid(monkeypatch, gc_pid_file)
     cmd = shell_join([sys.executable, str(launcher), str(gc_pid_file)])
     spec = _spec_from(
         f"""
@@ -1491,7 +1538,7 @@ nodes:
             f"leader was prematurely reaped before _reap_command_tree: {observed_returncodes}"
         )
     finally:
-        if gc_pid_file.exists():
+        if pid_ready:
             import contextlib
 
             gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
@@ -1502,6 +1549,7 @@ nodes:
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX setsid detached pipe holder")
 def test_command_timeout_detached_pipe_holder_marks_cleanup_unconfirmed_and_leaks_no_threads(
     runner_workdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """B2: detached setsid grandchild holding pipes open marks cleanup_confirmed=False and leaks no reader threads."""
     import os
@@ -1514,19 +1562,19 @@ def test_command_timeout_detached_pipe_holder_marks_cleanup_unconfirmed_and_leak
     cleanup_marker = runner_workdir / "detached_cleanup.txt"
     gc_script = runner_workdir / "detached_writer_b2.py"
     gc_script.write_text(
-        "import sys, time\nsys.stdout.write('detached\\n')\nsys.stdout.flush()\ntime.sleep(15)\n",
+        "import os, pathlib, sys, time\n"
+        "sys.stdout.write('detached\\n')\n"
+        "sys.stdout.flush()\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n', encoding='utf-8')\n"
+        "time.sleep(15)\n",
         encoding="utf-8",
     )
     launcher = runner_workdir / "spawn_detached_b2.py"
     launcher.write_text(
-        "import pathlib, subprocess, sys\n"
-        "p = subprocess.Popen(\n"
-        "    [sys.executable, sys.argv[1]],\n"
-        "    start_new_session=True,\n"
-        ")\n"
-        "pathlib.Path(sys.argv[2]).write_text(str(p.pid), encoding='utf-8')\n",
+        "import subprocess, sys\nsubprocess.Popen([sys.executable, *sys.argv[1:]], start_new_session=True)\n",
         encoding="utf-8",
     )
+    pid_ready = _hold_timeout_until_pid(monkeypatch, gc_pid_file)
     cmd = shell_join([sys.executable, str(launcher), str(gc_script), str(gc_pid_file)])
     spec = _spec_from(
         f"""
@@ -1558,7 +1606,7 @@ nodes:
         leaked = [t.name for t in threading.enumerate() if t.name.startswith(("wf-stdout-", "wf-stderr-"))]
         assert leaked == [], f"leaked workflow pipe reader threads: {leaked}"
     finally:
-        if gc_pid_file.exists():
+        if pid_ready:
             import contextlib
 
             gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
@@ -1730,7 +1778,6 @@ def test_popen_post_spawn_failure_reaps_child_and_closes_pipes(
     """S1: an exception right after Popen (e.g. Thread.start failure) still reaps the spawned child tree."""
     import json
     import threading
-    import time
 
     from bernstein.core.config.platform_compat import process_alive
     from bernstein.core.workflows.workflow_runner import shell_join
@@ -1739,7 +1786,7 @@ def test_popen_post_spawn_failure_reaps_child_and_closes_pipes(
     script = runner_workdir / "s1_sleeper.py"
     script.write_text(
         "import os, pathlib, sys, time\n"
-        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n', encoding='utf-8')\n"
         "time.sleep(30)\n",
         encoding="utf-8",
     )
@@ -1759,8 +1806,8 @@ nodes:
 
     def _boom_start(self: threading.Thread) -> None:
         if self.name.startswith("wf-stderr-"):
-            # Give the child 100ms to write its PID before blowing up on the second reader start.
-            time.sleep(0.15)
+            # Blow up on the second reader start only once the child has written its PID.
+            _wait_for_pid(pid_file)
             raise RuntimeError("simulated thread exhaustion")
         real_start(self)
 
@@ -1879,7 +1926,7 @@ nodes:
     slow_b_script = runner_workdir / "parallel_b.py"
     slow_b_script.write_text(
         "import os, pathlib, sys, time\n"
-        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n', encoding='utf-8')\n"
         "time.sleep(20)\n",
         encoding="utf-8",
     )
@@ -1899,22 +1946,21 @@ nodes:
 """
     )
     real_wait = WorkflowRunner._wait_for_command_completion
+    ready_at: list[float] = []
 
     def _interrupt_on_trigger(self: WorkflowRunner, proc: Any, out_t: Any, err_t: Any, **kw: Any) -> None:
         if kw.get("command") == "true":
             # Wait until sibling spawned and wrote its PID, then raise KeyboardInterrupt.
-            deadline_wait = time.monotonic() + 3.0
-            while not pid_b.exists() and time.monotonic() < deadline_wait:
-                time.sleep(0.02)
+            _wait_for_pid(pid_b)
+            ready_at.append(time.monotonic())
             raise KeyboardInterrupt
         real_wait(self, proc, out_t, err_t, **kw)
 
-    t0 = time.monotonic()
     with monkeypatch.context() as mp:
         mp.setattr(WorkflowRunner, "_wait_for_command_completion", _interrupt_on_trigger)
         with pytest.raises(KeyboardInterrupt):
             runner.run(parallel_spec, run_id="parallel-kbint")
-    elapsed = time.monotonic() - t0
+    elapsed = time.monotonic() - ready_at[0]
 
     assert elapsed < 4.5, f"parallel layer KeyboardInterrupt stalled for {elapsed:.2f}s"
     assert pid_b.exists()
@@ -2002,7 +2048,7 @@ def test_parallel_layer_unrecoverable_error_cancels_sibling_and_pre_cancelled_sk
     slow_script = runner_workdir / "err_sibling.py"
     slow_script.write_text(
         "import os, pathlib, sys, time\n"
-        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n', encoding='utf-8')\n"
         "time.sleep(20)\n",
         encoding="utf-8",
     )
@@ -2022,23 +2068,22 @@ nodes:
 """
     )
     real_wait = WorkflowRunner._wait_for_command_completion
+    ready_at: list[float] = []
 
     def _boom_on_trigger(self: WorkflowRunner, proc: Any, out_t: Any, err_t: Any, **kw: Any) -> None:
         if kw.get("command") == "true":
-            deadline_wait = time.monotonic() + 3.0
-            while not pid_file.exists() and time.monotonic() < deadline_wait:
-                time.sleep(0.02)
+            _wait_for_pid(pid_file)
+            ready_at.append(time.monotonic())
             raise RuntimeError("unrecoverable sibling boom")
         real_wait(self, proc, out_t, err_t, **kw)
 
     log, emitter = captured_audit
     runner = _build_runner(workdir=runner_workdir, audit=emitter)
-    t0 = time.monotonic()
     with monkeypatch.context() as mp:
         mp.setattr(WorkflowRunner, "_wait_for_command_completion", _boom_on_trigger)
         with pytest.raises(RuntimeError, match="unrecoverable sibling boom"):
             runner.run(par_err_spec, run_id="parallel-runtime-boom")
-    elapsed = time.monotonic() - t0
+    elapsed = time.monotonic() - ready_at[0]
 
     assert elapsed < 4.5, f"parallel unrecoverable error hung for {elapsed:.2f}s"
     assert pid_file.exists()

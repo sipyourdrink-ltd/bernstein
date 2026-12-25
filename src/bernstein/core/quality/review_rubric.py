@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core.defaults import GATE, REVIEWER_MODEL_GEMINI
+from bernstein.core.git.agent_worktree import agent_git
 
 if TYPE_CHECKING:
     from bernstein.core.models import Task
@@ -234,28 +235,26 @@ def _parse_rubric_response(raw: str) -> tuple[dict[str, int], dict[str, str], st
 async def _fetch_diff(run_dir: Path) -> tuple[str, list[str]]:
     """Fetch the Python diff from git. Returns (diff_text, errors)."""
     try:
+        git_args, git_env = agent_git(["diff", "HEAD~1", "--", "*.py"], run_dir)
         proc = await asyncio.create_subprocess_exec(
             "git",
-            "diff",
-            "HEAD~1",
-            "--",
-            "*.py",
+            *git_args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=run_dir,
+            **git_env,
         )
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
         diff = stdout.decode() if stdout else ""
         if not diff.strip():
+            git_args, git_env = agent_git(["diff", "--cached", "--", "*.py"], run_dir)
             proc = await asyncio.create_subprocess_exec(
                 "git",
-                "diff",
-                "--cached",
-                "--",
-                "*.py",
+                *git_args,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=run_dir,
+                **git_env,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
             diff = stdout.decode() if stdout else ""

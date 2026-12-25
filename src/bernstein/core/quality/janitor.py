@@ -24,6 +24,7 @@ import httpx
 from bernstein import _BUNDLED_TEMPLATES_DIR  # type: ignore[reportPrivateUsage]
 from bernstein.core.completion_budget import CompletionBudget
 from bernstein.core.defaults import JUDGE_MODEL_CLAUDE
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.guardrails import GuardrailsConfig, run_guardrails
 from bernstein.core.llm import call_llm
 from bernstein.core.models import (
@@ -1806,12 +1807,14 @@ def _gitignore_exclusion(path_str: str, workdir: Path) -> str | None:
         except ValueError:
             return None
     try:
+        git_args, git_env = agent_git(["check-ignore", "--verbose", "--", str(candidate)], workdir)
         result = subprocess.run(
-            ["git", "check-ignore", "--verbose", "--", str(candidate)],
+            ["git", *git_args],
             cwd=workdir,
             capture_output=True,
             text=True,
             timeout=10,
+            **git_env,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.debug("janitor: git check-ignore failed for %r in %s: %s", path_str, workdir, exc)
@@ -2362,12 +2365,53 @@ def _check_file_contains(spec: str, workdir: Path) -> bool:
         return False
 
 
+# The review runs on the host, in a tree that holds an agent's work. Only the
+# operator's own settings apply there: no project settings, hooks, CLAUDE.md,
+# AGENTS.md or MCP servers from the tree. The reviewer can read files and nothing
+# else. A CLI that lacks one of these flags exits with an error, which fails the
+# review.
+#
+# The settings cover what the sources leave open: a user hook with a relative
+# command would run the tree's file, and auto memory is shared with the worker's
+# sessions. The block on outside reads needs CLI 2.1.257; an older one ignores that
+# key without an error.
+#
+# The CLI replaces "@path" in a prompt with the content of that file before the
+# model runs. The tool list does not cover that, and the block on outside reads covers
+# only paths it refuses. The criterion comes from the task, so mentions are off. This
+# needs CLI 2.1.299; an older one ignores the variable without an error.
+#
+# The variables go into the settings and into the environment of the process: under the
+# Claude desktop app or a self-hosted runner an inherited value wins over --settings.
+_LLM_REVIEW_ENV: dict[str, str] = {
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1",
+}
+_LLM_REVIEW_SETTINGS: dict[str, Any] = {
+    "disableAllHooks": True,
+    "autoMemoryEnabled": False,
+    "env": _LLM_REVIEW_ENV,
+    "permissions": {"blockReadsOutsideWorkingDirectories": True},
+}
+_LLM_REVIEW_FLAGS: tuple[str, ...] = (
+    "--setting-sources",
+    "user",
+    "--settings",
+    json.dumps(_LLM_REVIEW_SETTINGS),
+    "--strict-mcp-config",
+    "--tools",
+    "Read,Grep,Glob",
+    "--permission-mode",
+    "dontAsk",
+)
+
+
 def _check_llm_review(spec: str, workdir: Path) -> tuple[bool, str]:
     """Spawn a claude CLI call to review files against a spec.
 
     Args:
         spec: The review instruction (e.g. "Check that the API has proper error handling").
-        workdir: Project root -- claude runs from here.
+        workdir: Tree under review -- claude runs from here, without loading its configuration.
 
     Returns:
         Tuple of (passed, detail) where detail is the one-line reason from the LLM.
@@ -2379,8 +2423,9 @@ def _check_llm_review(spec: str, workdir: Path) -> tuple[bool, str]:
     )
     try:
         result = subprocess.run(
-            ["claude", "-p", prompt, "--model", "sonnet"],
+            ["claude", "-p", prompt, "--model", "sonnet", *_LLM_REVIEW_FLAGS],
             cwd=workdir,
+            env={**os.environ, **_LLM_REVIEW_ENV},
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -2388,6 +2433,10 @@ def _check_llm_review(spec: str, workdir: Path) -> tuple[bool, str]:
             timeout=60,
         )
         stdout = result.stdout.strip()
+        if result.returncode != 0:
+            # A failed login is printed on stdout, often with a warning on stderr.
+            reasons = [text[:200] for text in (stdout, result.stderr.strip()) if text]
+            return False, f"claude exited {result.returncode}: {' | '.join(reasons)}"
         if not stdout:
             return False, "llm returned empty output"
         first_line = stdout.splitlines()[0].strip()

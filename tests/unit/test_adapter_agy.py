@@ -117,7 +117,7 @@ class TestAgyAdapterSpawn:
     def test_wrapped_with_worker(self, tmp_path: Path) -> None:
         cmd = self._spawn(tmp_path)
         assert cmd[0] == sys.executable
-        assert cmd[1:3] == ["-m", "bernstein.core.orchestration.worker"]
+        assert cmd[1:4] == ["-P", "-m", "bernstein.core.orchestration.worker"]
         assert _inner_cmd(cmd)[0] == AGY_BINARY
 
     def test_print_mode_flags(self, tmp_path: Path) -> None:

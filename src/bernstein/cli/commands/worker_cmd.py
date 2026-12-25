@@ -36,6 +36,7 @@ import httpx
 
 from bernstein.cli.helpers import access_proxy_headers, adapter_cli_choice, console
 from bernstein.core.capacity_wake import CapacityWake, WakeReason
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.poll_config import PollConfig, validate_poll_config
 
 if TYPE_CHECKING:
@@ -656,24 +657,24 @@ class WorkerLoop:
         try:
             # Auto-commit uncommitted work in the worktree before pushing.
             if worktree_path.is_dir():
+                git_args, git_env = agent_git(["add", "-A"], worktree_path)
                 subprocess.run(
-                    ["git", "add", "-A"],
+                    ["git", *git_args],
                     cwd=worktree_path,
                     capture_output=True,
                     timeout=30,
+                    **git_env,
+                )
+                git_args, git_env = agent_git(
+                    ["commit", "--allow-empty-message", "-m", f"worker auto-commit for {task_id}", "--no-verify"],
+                    worktree_path,
                 )
                 subprocess.run(
-                    [
-                        "git",
-                        "commit",
-                        "--allow-empty-message",
-                        "-m",
-                        f"worker auto-commit for {task_id}",
-                        "--no-verify",
-                    ],
+                    ["git", *git_args],
                     cwd=worktree_path,
                     capture_output=True,
                     timeout=30,
+                    **git_env,
                 )
 
             # Get the HEAD SHA of the agent branch.
