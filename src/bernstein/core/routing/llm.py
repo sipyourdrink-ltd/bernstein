@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio as _asyncio
+import json
 import logging
+import os
+import tempfile
 import time
 import urllib.request as _urllib_request
 from contextlib import suppress
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from openai import AsyncOpenAI
@@ -104,23 +108,230 @@ def get_client(provider: str) -> AsyncOpenAI:
     return AsyncOpenAI(base_url=base_url, api_key=api_key)
 
 
-# Known CLI binaries and their prompt/model flag conventions.
+# Known CLI binaries: the arguments before the prompt, the model flag, and the
+# arguments that keep the call to a single answer. The prompts hold text from the
+# project and from agents, so each CLI gets no tools and no auto-approval as far
+# as it has an option for that:
+#
+# * claude: no built-in tools, no MCP servers, only the operator's own settings,
+#   no hooks and no auto memory.
+# * codex: no shell tool, read-only sandbox, no execpolicy rules. It has no option
+#   that turns off the MCP servers of the operator's config.toml alone.
+# * gemini: a policy that denies every tool (added per call, see _GEMINI_DENY).
+# * qwen: no customizations, and the first tool call ends the run.
+# * aider: ask mode, which edits nothing.
+# * goose: GOOSE_MODE=chat. No documented option removes its tools for one run.
+#
+# A CLI too old to know one of these options exits with an error.
+_CLAUDE_SETTINGS = json.dumps(
+    {"disableAllHooks": True, "autoMemoryEnabled": False, "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}}
+)
+
 _CLI_FLAGS: dict[str, tuple[str, str, list[str]]] = {
-    "gemini": ("-p", "-m", []),
-    "qwen": ("-y", "--model", []),
-    "codex": ("--prompt", "--model", []),
+    "gemini": ("-p", "-m", ["--approval-mode", "default", "--skip-trust"]),
+    # qwen takes the prompt as a positional argument.
+    "qwen": ("", "--model", ["--approval-mode", "default", "--safe-mode", "--max-tool-calls", "0"]),
+    "codex": (
+        "exec",
+        "--model",
+        ["--sandbox", "read-only", "--disable", "shell_tool", "--skip-git-repo-check", "--ignore-rules", "--ephemeral"],
+    ),
     # goose takes the prompt under its ``run`` subcommand; ``--prompt`` is not
     # a flag it defines, and without ``run`` there is no subcommand to parse.
-    "goose": ("run --text", "--model", []),
-    "aider": ("--message", "--model", []),
-    "claude": ("--print -p", "--model", ["--output-format", "text", "--max-turns", "1"]),
+    "goose": ("run --text", "--model", ["--no-session"]),
+    "aider": (
+        "--message",
+        "--model",
+        [
+            "--chat-mode",
+            "ask",
+            "--no-git",
+            "--no-auto-commits",
+            "--no-auto-lint",
+            "--no-suggest-shell-commands",
+            "--no-detect-urls",
+        ],
+    ),
+    "claude": (
+        "--print -p",
+        "--model",
+        [
+            "--output-format",
+            "text",
+            "--max-turns",
+            "1",
+            "--setting-sources",
+            "user",
+            "--settings",
+            _CLAUDE_SETTINGS,
+            "--strict-mcp-config",
+            "--tools",
+            "",
+            "--permission-mode",
+            "dontAsk",
+            "--no-session-persistence",
+        ],
+    ),
 }
+
+_GEMINI_DENY = '[[rule]]\ntoolName = "*"\ndecision = "deny"\npriority = 999\n'
+
+# What a CLI needs to reach its model provider, on top of the base allowlist of
+# build_filtered_env().
+_NETWORK_KEYS: tuple[str, ...] = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+)
+_AWS_KEYS: tuple[str, ...] = (
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_PROFILE",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_BEARER_TOKEN_BEDROCK",
+)
+_GOOGLE_KEYS: tuple[str, ...] = (
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_PROJECT_ID",
+    "GOOGLE_CLOUD_LOCATION",
+)
+_COMMON_MODEL_KEYS: tuple[str, ...] = (
+    *_GOOGLE_KEYS,
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_API_KEY",
+    "OPENAI_API_BASE",
+    "OPENAI_BASE_URL",
+    "OPENAI_ORG_ID",
+    "AZURE_API_KEY",
+    "AZURE_API_BASE",
+    "AZURE_API_VERSION",
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_ENDPOINT",
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "XAI_API_KEY",
+    "OLLAMA_API_BASE",
+    "OLLAMA_HOST",
+)
+_CLI_ENV_KEYS: dict[str, tuple[str, ...]] = {
+    "claude": (
+        *_AWS_KEYS,
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_BETA",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_PROFILE",
+        "ANTHROPIC_CONFIG_DIR",
+        "ANTHROPIC_FEDERATION_RULE_ID",
+        "ANTHROPIC_ORGANIZATION_ID",
+        "ANTHROPIC_WORKSPACE_ID",
+        "ANTHROPIC_BEDROCK_BASE_URL",
+        "ANTHROPIC_VERTEX_BASE_URL",
+        "ANTHROPIC_VERTEX_PROJECT_ID",
+        "ANTHROPIC_FOUNDRY_API_KEY",
+        "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+        "ANTHROPIC_FOUNDRY_BASE_URL",
+        "ANTHROPIC_FOUNDRY_RESOURCE",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_CLIENT_CERT",
+        "CLAUDE_CODE_CLIENT_KEY",
+        "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+        "CLOUD_ML_REGION",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    ),
+    "codex": (
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_ORG_ID",
+        "AZURE_OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "CODEX_HOME",
+    ),
+    "gemini": (*_GOOGLE_KEYS, "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA", "GEMINI_CLI_HOME"),
+    "qwen": (
+        *_GOOGLE_KEYS,
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_MODEL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "DASHSCOPE_API_KEY",
+        "BAILIAN_CODING_PLAN_API_KEY",
+        "QWEN_HOME",
+    ),
+    "aider": (*_COMMON_MODEL_KEYS, *_AWS_KEYS),
+    "goose": (
+        *_COMMON_MODEL_KEYS,
+        *_AWS_KEYS,
+        "GOOSE_PROVIDER",
+        "GOOSE_DISABLE_KEYRING",
+        "OPENAI_HOST",
+        "DATABRICKS_HOST",
+        "DATABRICKS_TOKEN",
+    ),
+}
+
+# Part of the base allowlist for coding agents, of no use for one answer.
+_NOT_FOR_ONE_ANSWER: tuple[str, ...] = (
+    "BERNSTEIN_HOOK_SECRET",
+    "BERNSTEIN_AGENT_TOKEN",
+    "CF_ACCESS_CLIENT_ID",
+    "CF_ACCESS_CLIENT_SECRET",
+    "SSH_AUTH_SOCK",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "PYTHONPATH",
+)
+
+
+def _cli_env(provider: str) -> dict[str, str]:
+    """Return the environment for one call of the CLI *provider*.
+
+    Variables the operator names in ``BERNSTEIN_ALLOWED_API_KEY_ENVS`` (comma
+    separated) are passed too, for providers configured under other names.
+    """
+    from bernstein.adapters.env_isolation import build_filtered_env
+
+    declared = [n.strip() for n in os.environ.get("BERNSTEIN_ALLOWED_API_KEY_ENVS", "").split(",") if n.strip()]
+    env = build_filtered_env([*_NETWORK_KEYS, *_CLI_ENV_KEYS.get(provider, _COMMON_MODEL_KEYS), *declared])
+    for name in _NOT_FOR_ONE_ANSWER:
+        env.pop(name, None)
+    if provider == "goose":
+        env["GOOSE_MODE"] = "chat"
+    return env
 
 
 async def _call_cli_provider(prompt: str, model: str, provider: str) -> str:
     """Run the LLM call via a CLI subprocess.
 
-    Handles the Claude-specific path as well as generic CLI adapters.
+    The CLI runs in an empty temporary directory, so it reads no settings or
+    instructions from the project, with a filtered environment and the options
+    listed at :data:`_CLI_FLAGS`. A CLI that is not listed there gets the
+    directory and the environment only.
 
     Args:
         prompt: Full prompt string.
@@ -154,13 +365,27 @@ async def _call_cli_provider(prompt: str, model: str, provider: str) -> str:
         cmd.extend(shlex.split(model_flag))
         cmd.append(model)
         cmd.extend(extra)
-        proc = await _asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=_asyncio.subprocess.PIPE,
-            stderr=_asyncio.subprocess.PIPE,
-        )
-        async with _asyncio.timeout(120):
-            stdout_bytes, stderr_bytes = await proc.communicate()
+        with tempfile.TemporaryDirectory(prefix="bernstein-llm-", ignore_cleanup_errors=True) as scratch:
+            if provider == "gemini":
+                policy = Path(scratch) / "deny-tools.toml"
+                policy.write_text(_GEMINI_DENY, encoding="utf-8")
+                cmd.extend(["--policy", str(policy)])
+            proc = await _asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=scratch,
+                env=_cli_env(provider),
+                stdin=_asyncio.subprocess.DEVNULL,
+                stdout=_asyncio.subprocess.PIPE,
+                stderr=_asyncio.subprocess.PIPE,
+            )
+            try:
+                async with _asyncio.timeout(120):
+                    stdout_bytes, stderr_bytes = await proc.communicate()
+            finally:
+                if proc.returncode is None:
+                    with suppress(ProcessLookupError):
+                        proc.kill()
+                    await proc.wait()
         _stdout = stdout_bytes.decode() if stdout_bytes else ""
         _stderr = stderr_bytes.decode() if stderr_bytes else ""
         if proc.returncode != 0:
