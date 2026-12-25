@@ -34,7 +34,7 @@ Bernstein ships a large surface of CLI commands registered in `cli/main.py`. Thi
 | `--plan-only` | off | Show the execution plan without running agents. |
 | `--from-plan FILE` | none | Execute a saved plan file (skips interactive planning). |
 | `--auto-approve` | off | Skip confirmation prompt before execution. |
-| `--approval {auto\|review\|pr}` | auto | Approval gate: merge immediately / pause for review / open GitHub PR. |
+| `--approval {auto\|review\|pr}` | auto | Approval gate: merge immediately / pause for review / open GitHub PR. A change to [protected files](../operations/security-and-identity.md#protected-files) waits for you in every mode. |
 | `--merge {pr\|direct}` | pr | Merge strategy: open a PR, or push directly to main. |
 | `--cli NAME` | none | Force a specific agent: any adapter from `bernstein adapters list`, or `auto` (overrides auto-detection). |
 | `--model NAME` | none | Force a specific model (e.g. `opus`, `sonnet`, `o3`). |
@@ -112,6 +112,7 @@ The full flag list is large (see `bernstein run --help` and `cli/run_bootstrap.p
 | `PLAN_FILE` | none | A YAML plan to execute. Optional. |
 | `--budget USD` | 0.0 | Cost cap. 0 = unlimited. |
 | `--max-cost-usd N` | unset | Hard cap on cumulative routed model spend; aborts the run when crossed. Sets `BERNSTEIN_MAX_COST_USD`. |
+| `--hard-budget USD` | unset | Kill switch: at this spend no new agent starts and live agents are shut down. Works without `--budget`. Sets `BERNSTEIN_HARD_BUDGET_USD`. |
 | `--cli` | auto | Force agent: any registered adapter name (see `bernstein adapters list`) or `auto`. |
 | `--model` | none | Force a specific model. |
 | `--auto-approve` | off | Skip the interactive plan-approval gate. |
@@ -183,6 +184,8 @@ Graceful or force stop.
 See [`cli/task-lifecycle.md#bernstein-cancel`](cli/task-lifecycle.md#bernstein-cancel).
 
 #### `bernstein cleanup`
+
+Git stashes are preserved, including when `--force` is supplied.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -332,9 +335,10 @@ own, below.
 ##### `bernstein task complete`
 
 Resolves the task-server URL and the session token itself, from
-`BERNSTEIN_SERVER_URL` / `.sdd/runtime/server.port` and `BERNSTEIN_AUTH_TOKEN`
-/ the persisted run-token file, so a completion does not have to be
-hand-assembled as a request with a bearer header.
+`BERNSTEIN_SERVER_URL` / `.sdd/runtime/server.port` and `BERNSTEIN_AGENT_TOKEN`
+(set for a spawned agent) / `BERNSTEIN_AUTH_TOKEN` / the persisted run-token
+file, so a completion does not have to be hand-assembled as a request with a
+bearer header.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -498,7 +502,7 @@ it still answers what happened after the run and its server have exited.
 | `--since HOURS` | all | Hours back to include. |
 | `--output FILE` / `-o` | `.sdd/runtime/retrospective.md` | Output path. |
 | `--print` | off | Also print to stdout. |
-| `--archive PATH` | `.sdd/archive/tasks.jsonl` | Source archive. |
+| `--archive PATH` | `.sdd/archive/tasks.jsonl` | Source JSONL file or readable stream. A missing path or directory given explicitly produces a usage error that names it. An empty file, or no archive at the default path, gives the empty result ("No tasks found", exit 0). |
 
 #### `bernstein runs`
 
@@ -867,6 +871,7 @@ Exit codes: `0` detected (or named with `--agent`), `2` usage error, `3` run wit
 |---|---|---|
 | `--server URL` | required | Central Bernstein task server URL (e.g. `http://central:8052`). |
 | `--token TOKEN` | none | Bearer token for cluster auth. |
+| `--withhold-agent-token` | off | Keep the worker's bearer token out of the environment of spawned agents, and fail a task whose agent exits 0 without work on its branch. Agents still get a task-scoped token (and `BERNSTEIN_HOOK_SECRET`, Cloudflare Access headers), so this is not isolation. See [cluster mode](../operations/cluster-mode.md). |
 | `--name NAME` | hostname | Worker node name. |
 | `--slots N` | 6 | Max concurrent agents on this worker. |
 | `--roles LIST` | `backend,qa,security,frontend` | Comma-separated roles this worker accepts. |
@@ -970,7 +975,7 @@ digest. (`cli/commands/skill_cmd.py`.)
 | Subcommand | Purpose |
 |---|---|
 | `list` | List available templates. |
-| `show TEMPLATE_NAME` | Display the template on stdout. |
+| `show TEMPLATE_NAME` | Print the stored template to stdout without wrapping lines or interpreting bracketed values such as `[models]`. Redirected output matches the file `templates use` writes byte for byte. |
 | `use TEMPLATE_NAME [OUTPUT]` | Copy the template to the given file path (default `plans/<name>.yaml`). An existing directory is rejected before the overwrite prompt. |
 | `compress ROLE\|--all` | Operator-gated LLM compression of role prompt templates (`cli/commands/templates_cmd.py`). Rewrite via the configured adapter (`--model`, `--provider`), then mechanical validators (fenced blocks, headings, URLs, inline code, placeholders, completion-contract block; at most two targeted fix retries), then apply. Originals are stored under `~/.local/share/bernstein/template-backups/` keyed by content hash with readback verification; the receipt `{role, pre_sha256, post_sha256, pre_tokens, post_tokens, validators, adapter, model}` is chained to the audit log and a `templates.lock` row lets `bernstein team drift` classify the change as intentional. Prints only the template token delta; per-spawn savings come from `bernstein cost` grouped by role. `--workdir DIR`, `--yes` skips the confirmation. |
 | `restore ROLE` | Reverse the most recent receipted compression byte-identically (backup hash, on-disk hash, and directory digest all verified). `--workdir DIR`. |
@@ -1072,7 +1077,7 @@ The group also accepts `--web [host:]port` to run the web view instead of the TU
 | `bernstein mandate` | Verifiable spending mandates as journal-anchored consent receipts (group): `emit` / `verify` / `revoke`. | `cli/commands/mandate_cmd.py` |
 | `bernstein compaction` | Compaction receipt-chain ops (group). | `cli/commands/compaction_cmd.py:32` |
 | `bernstein quarantine` | Quarantined-task ops (group). | `cli/commands/advanced_cmd.py:1120` |
-| `bernstein trust` | Grant, show (`--status`) or revoke (`--revoke`) workspace trust: script hooks, plugin hooks and workflow command nodes run only in a trusted workspace. | `cli/commands/trust_cmd.py:trust_cmd` |
+| `bernstein trust` | Grant, show (`--status`) or revoke (`--revoke`) workspace trust: script hooks, plugin hooks, workflow command nodes and shell commands in role templates run only in a trusted workspace. | `cli/commands/trust_cmd.py:trust_cmd` |
 | `bernstein approve-tool` | Approve a tool-call request (alias; flag form `approve --tool <id>`). | `cli/commands/approval_cmd.py:approve_tool_cmd` |
 | `bernstein reject-tool` | Reject a tool-call request (alias; flag form `reject --tool <id>`). | `cli/commands/approval_cmd.py:reject_tool_cmd` |
 | `bernstein review-receipt` | Attested PR review receipts binding issue / plan / tool calls / diff (group): `emit` / `verify`. | `cli/commands/review_receipt_cmd.py` |

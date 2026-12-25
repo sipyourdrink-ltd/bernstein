@@ -7,7 +7,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
-from bernstein.adapters.base import DEFAULT_TIMEOUT_SECONDS, CLIAdapter, SpawnResult
+from bernstein.adapters.base import DEFAULT_TIMEOUT_SECONDS, CLIAdapter, SpawnResult, accepts_keyword
 from bernstein.core.prompt_caching import (
     CacheBreakCorrelator,
     CacheBreakEvent,
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from bernstein.adapters.plugin_sdk import AdapterPluginInfo
     from bernstein.core.config.platform_compat import ProcessReapReceipt
     from bernstein.core.models import ModelConfig
+    from bernstein.core.security.permission_rules import PermissionRule
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,15 @@ class CachingAdapter(CLIAdapter):
         else:
             super().__setattr__(name, value)
 
+    @property
+    def enforces_permission_rules(self) -> bool:  # pyright: ignore[reportIncompatibleVariableOverride]
+        """Whether the wrapped adapter applies ``permission_rules:``."""
+        return self._inner.enforces_permission_rules
+
+    def set_permission_rules(self, rules: list[PermissionRule], operator_root: Path) -> None:
+        """Hand the rules to the adapter that does the spawning."""
+        self._inner.set_permission_rules(rules, operator_root)
+
     def _record_cache_break(self, event: CacheBreakEvent) -> None:
         """Append a cache break event to the JSONL file and correlate across agents.
 
@@ -147,6 +157,7 @@ class CachingAdapter(CLIAdapter):
         task_title: str = "",
         task_titles: list[str] | None = None,
         explicit_max_turns: int | None = None,
+        owned_files: list[str] | None = None,
     ) -> SpawnResult:
         """Spawn agent with caching: process prompt, check response cache, then delegate.
 
@@ -204,7 +215,13 @@ class CachingAdapter(CLIAdapter):
             title=prompt[:100].strip(),
             description=prompt,
         )
-        cached_entry, similarity = self._response_cache.lookup_entry(key)
+        # The key does not cover declared files, so a call that hands some to
+        # the inner adapter is never answered from the cache. It is not looked
+        # up either: a lookup that finds an entry counts as a saved call.
+        declares_files = bool(owned_files) and accepts_keyword(
+            inspect.signature(self._inner.spawn).parameters, "owned_files"
+        )
+        cached_entry, similarity = (None, 0.0) if declares_files else self._response_cache.lookup_entry(key)
 
         if multimodal_context is None and cached_entry and cached_entry.verified:
             logger.info(
@@ -255,6 +272,8 @@ class CachingAdapter(CLIAdapter):
                     self._inner.name(),
                     explicit_max_turns,
                 )
+        if declares_files:
+            _identity_kwargs["owned_files"] = owned_files
         return self._inner.spawn(
             prompt=prompt,
             workdir=workdir,

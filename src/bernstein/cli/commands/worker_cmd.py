@@ -25,21 +25,75 @@ import os
 import re
 import signal
 import socket
+import subprocess
 import time
 from contextlib import suppress
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 import httpx
 
 from bernstein.cli.helpers import access_proxy_headers, adapter_cli_choice, console
 from bernstein.core.capacity_wake import CapacityWake, WakeReason
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.poll_config import PollConfig, validate_poll_config
+
+if TYPE_CHECKING:
+    from bernstein.core.spawner import AgentSpawner
 
 logger = logging.getLogger(__name__)
 
 #: Shape of a commit id a claim may pin as ``base_sha`` (SHA-1 or SHA-256).
 _CLAIM_SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
+
+#: How long to wait for the thread that reaped an agent to store its exit code.
+_EXIT_STATUS_GRACE_S = 5.0
+
+#: Agent control files that are never work, whatever they hold.
+_NEVER_WORK_FILES = frozenset({".claude/settings.local.json", ".claude/scheduled_tasks.json"})
+
+#: Files written into a worktree before the agent runs (the injected skills come
+#: on top). Projects track some of them, so they are not work only while their
+#: content is still what the spawn left.
+_AGENT_SETUP_FILES = _NEVER_WORK_FILES | {"CLAUDE.md", ".cursor/mcp.json"}
+
+#: What aider writes while it runs. Its other ``.aider*`` files are configuration.
+_AIDER_OUTPUT_RE = re.compile(r"\.aider\.(?:(?:chat\.history\.md|input\.history|llm\.history)$|tags\.cache\.v[^/]*/)")
+
+
+def _is_runtime_file(path: str) -> bool:
+    """Whether a changed *path* is runtime state rather than agent work."""
+    from bernstein.core.git.git_pr import _is_forbidden_for_merge  # pyright: ignore[reportPrivateUsage]
+
+    return path in _NEVER_WORK_FILES or bool(_AIDER_OUTPUT_RE.match(path)) or _is_forbidden_for_merge(path)
+
+
+def _blob_ids(worktree: Path, paths: frozenset[str]) -> dict[str, str]:
+    """Git blob id of the file each of *paths* names in *worktree*.
+
+    A path that is, or lies under, a symlink is keyed by what it resolves to
+    inside the worktree, which is the path Git reports when it changes.
+    """
+    from bernstein.core.git.git_basic import run_git
+
+    root = worktree.resolve()
+    files: list[str] = []
+    for path in paths:
+        target = (root / path).resolve()
+        if target.is_file() and target.is_relative_to(root):
+            files.append(target.relative_to(root).as_posix())
+    if not files:
+        return {}
+    hashed = run_git(["hash-object", "--", *files], root, check=True)
+    return dict(zip(files, hashed.stdout.split(), strict=True))
+
+
+def _only_aider_ignores(old: str, new: str) -> bool:
+    """Whether ``.gitignore`` *new* is *old* plus the lines aider adds on startup."""
+    before, after = old.splitlines(), new.splitlines()
+    added = {line.strip() for line in after[len(before) :]} - {""}
+    return after[: len(before)] == before and ".aider*" in added and added <= {".aider*", ".env"}
 
 
 def _detect_worker_adapter() -> str:
@@ -108,6 +162,7 @@ class WorkerLoop:
         pool: str | None = None,
         pool_hash: str | None = None,
         model: str | None = None,
+        withhold_agent_token: bool = False,
     ) -> None:
         self._server_url = server_url.rstrip("/")
         self._name = name or socket.gethostname()
@@ -115,6 +170,7 @@ class WorkerLoop:
         self._roles = roles or ["backend", "qa", "security", "frontend"]
         self._labels = labels or {}
         self._auth_token = auth_token
+        self._withhold_agent_token = withhold_agent_token
         self._pool = pool
         self._pool_hash = pool_hash
         self._enrolment_keyid: str | None = None
@@ -148,6 +204,14 @@ class WorkerLoop:
         self._running = False
         self._active_tasks: dict[str, int] = {}  # task_id -> pid
         self._task_sessions: dict[str, str] = {}  # task_id -> session_id
+        self._task_spawners: dict[str, AgentSpawner] = {}  # each knows its agent's token
+        # task_id -> agent Popen. Holds the exit code when another thread reaps.
+        self._task_procs: dict[str, subprocess.Popen[bytes]] = {}
+        self._status_missing_since: dict[str, float] = {}
+        # task_id -> (start commit, setup file blob ids); only filled when the
+        # agent token is withheld.
+        self._spawn_records: dict[str, tuple[str, dict[str, str]]] = {}
+        self._empty_branches: set[str] = set()
         # Terminal outcomes reaped from finished agents, drained to the server
         # by _report_finished. (task_id, ok, detail, delivery). Worker-side
         # reporting is authoritative and does not depend on the in-agent
@@ -520,36 +584,60 @@ class WorkerLoop:
 
         finished: list[tuple[str, bool, str]] = []
         for task_id, pid in list(self._active_tasks.items()):
-            exited = False
-            ok = True
-            detail = "worker reaped agent process (exit status unavailable)"
+            exit_code: int | None = None
             try:
                 reaped_pid, status = os.waitpid(pid, os.WNOHANG)
             except ChildProcessError:
-                exited = True
+                pass  # reaped elsewhere in this process
             else:
                 if reaped_pid == pid:
-                    exited = True
                     exit_code = os.waitstatus_to_exitcode(status)
-                    ok = exit_code == 0
-                    detail = f"agent exited with code {exit_code}"
-                elif not process_alive(pid):
-                    exited = True
-            if exited:
-                finished.append((task_id, ok, detail))
+                elif process_alive(pid):
+                    continue
+            if exit_code is None:
+                # Read the stored code only: Popen.poll() answers 0 for a child
+                # it can no longer wait for.
+                proc = self._task_procs.get(task_id)
+                exit_code = None if proc is None else proc.returncode
+                if exit_code is None and proc is not None:
+                    since = self._status_missing_since.setdefault(task_id, time.monotonic())
+                    if time.monotonic() - since < _EXIT_STATUS_GRACE_S:
+                        continue  # the reaping thread may not have stored it yet
+            if exit_code is None:
+                finished.append((task_id, False, "agent exit status unavailable"))
+            else:
+                finished.append((task_id, exit_code == 0, f"agent exited with code {exit_code}"))
         for task_id, ok, detail in finished:
             del self._active_tasks[task_id]
+            self._task_procs.pop(task_id, None)
+            self._status_missing_since.pop(task_id, None)
             delivery: tuple[str, str] | None = None
             if ok:
                 delivery = self._push_agent_work(task_id)
                 if delivery is None:
                     ok = False
-                    detail = f"{detail}; delivery failed: agent branch not pushed"
-            self._task_sessions.pop(task_id, None)
+                    cause = "agent branch not pushed"
+                    if task_id in self._empty_branches:
+                        cause = "agent branch holds no work since spawn"
+                    detail = f"{detail}; delivery failed: {cause}"
+            session_id = self._task_sessions.pop(task_id, "")
+            if spawner := self._task_spawners.pop(task_id, None):
+                spawner.revoke_agent_token(session_id)
+            self._spawn_records.pop(task_id, None)
+            self._empty_branches.discard(task_id)
             self._pending_reports.append((task_id, ok, detail, delivery))
         if finished:
             self._wake.signal_capacity()
         return bool(finished)
+
+    def _reap_before_exit(self) -> None:
+        """Reap once more, waiting only for exit statuses another thread is storing."""
+        self._reap_finished()
+        step = 0.05
+        deadline = time.monotonic() + _EXIT_STATUS_GRACE_S + step
+        while self._status_missing_since and time.monotonic() < deadline:
+            time.sleep(step)
+            self._reap_finished()
 
     def _push_agent_work(self, task_id: str) -> tuple[str, str] | None:
         """Push the agent's branch to the shared remote after a clean exit.
@@ -558,8 +646,6 @@ class WorkerLoop:
         The central fetches this branch on ``/complete`` and merges it through
         the standard gate pipeline (#6538).
         """
-        import subprocess
-
         session_id = self._task_sessions.get(task_id)
         if not session_id:
             logger.warning("No session_id for task %s; cannot push agent work", task_id)
@@ -571,24 +657,24 @@ class WorkerLoop:
         try:
             # Auto-commit uncommitted work in the worktree before pushing.
             if worktree_path.is_dir():
+                git_args, git_env = agent_git(["add", "-A"], worktree_path)
                 subprocess.run(
-                    ["git", "add", "-A"],
+                    ["git", *git_args],
                     cwd=worktree_path,
                     capture_output=True,
                     timeout=30,
+                    **git_env,
+                )
+                git_args, git_env = agent_git(
+                    ["commit", "--allow-empty-message", "-m", f"worker auto-commit for {task_id}", "--no-verify"],
+                    worktree_path,
                 )
                 subprocess.run(
-                    [
-                        "git",
-                        "commit",
-                        "--allow-empty-message",
-                        "-m",
-                        f"worker auto-commit for {task_id}",
-                        "--no-verify",
-                    ],
+                    ["git", *git_args],
                     cwd=worktree_path,
                     capture_output=True,
                     timeout=30,
+                    **git_env,
                 )
 
             # Get the HEAD SHA of the agent branch.
@@ -603,6 +689,13 @@ class WorkerLoop:
                 logger.warning("Cannot resolve %s: %s", branch, sha_result.stderr.strip())
                 return None
             sha = sha_result.stdout.strip()
+
+            # Without the token the worker is the one reporter, so a clean exit
+            # alone must not complete the task.
+            if self._withhold_agent_token and not self._holds_agent_work(task_id, sha):
+                logger.warning("No work on %s for task %s; not delivering", branch, task_id)
+                self._empty_branches.add(task_id)
+                return None
 
             # Push the agent branch to origin.
             push_result = subprocess.run(
@@ -622,6 +715,67 @@ class WorkerLoop:
         except (subprocess.TimeoutExpired, OSError) as exc:
             logger.warning("Failed to push agent work for task %s: %s", task_id, exc)
             return None
+
+    def _holds_agent_work(self, task_id: str, sha: str) -> bool:
+        """Whether *sha* holds work of the agent's own.
+
+        It is compared with the commit its branch started from, the workspace
+        HEAD and the remote default branch, and must differ from each: commits
+        merged from one of them, or a start commit that moved, are not its work.
+        """
+        from bernstein.core.git.git_basic import run_git
+
+        start, setup = self._spawn_records.get(task_id, ("", dict[str, str]()))
+        if not start:
+            return False
+        bases = [start, "HEAD"]
+        if run_git(["rev-parse", "--verify", "--quiet", "origin/HEAD^{commit}"], self._workdir).ok:
+            bases.append("origin/HEAD")
+        return all(self._differs_from(base, sha, setup) for base in bases)
+
+    def _differs_from(self, base: str, sha: str, setup: dict[str, str]) -> bool:
+        """Whether *sha* changed something besides bookkeeping since it left *base*."""
+        from bernstein.core.git.git_basic import run_git
+
+        workdir = self._workdir
+        fork = run_git(["merge-base", base, sha], workdir)
+        if not fork.ok:
+            return False
+        old_sha = fork.stdout.strip()
+        diff = run_git(["diff", "--name-only", "--no-renames", "-z", old_sha, sha], workdir)
+        if not diff.ok:
+            return False
+        for path in filter(None, diff.stdout.split("\0")):
+            if _is_runtime_file(path):
+                continue
+            if path in setup and run_git(["rev-parse", f"{sha}:{path}"], workdir).stdout.strip() == setup[path]:
+                continue
+            if path == ".gitignore" and self._adapter_name == "aider":
+                old = run_git(["show", f"{old_sha}:{path}"], workdir).stdout
+                if _only_aider_ignores(old, run_git(["show", f"{sha}:{path}"], workdir).stdout):
+                    continue
+            return True
+        return False
+
+    def _record_spawn(self, task_id: str, session_id: str, skills: list[dict[str, str]], head: str) -> None:
+        """Remember what the agent started from, to judge its work at exit.
+
+        The start commit is the first entry of the new branch's reflog: the
+        checkout may move between reading *head* and ``git worktree add``, and
+        the agent may already have committed. Never raises, because the agent
+        is running; with no record the task is not delivered.
+        """
+        from bernstein.core.git.git_basic import run_git
+
+        try:
+            reflog = run_git(["reflog", "show", "--format=%H", f"refs/heads/agent/{session_id}"], self._workdir)
+            entries = reflog.stdout.split() if reflog.ok else []
+            injected = {f".claude/skills/{s['template_name']}" for s in skills if s.get("status") == "injected"}
+            worktree = self._workdir / ".sdd" / "worktrees" / session_id
+            setup = _blob_ids(worktree, _AGENT_SETUP_FILES | injected)
+            self._spawn_records[task_id] = (entries[-1] if entries else head, setup)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            logger.warning("Cannot record the start state of task %s: %s", task_id, exc)
 
     def _capacity_payload(self) -> dict:
         from dataclasses import asdict
@@ -825,22 +979,37 @@ class WorkerLoop:
                 # model coerces to a model the adapter can run instead of a
                 # Claude tier name it would refuse (#2804).
                 default_model=self._spawn_default_model,
+                server_token="" if self._withhold_agent_token else self._auth_token or "",
             )
-            # Spawned agents reach the central server through the standard
-            # env vars. Adapters launch agents with an allowlist-filtered
-            # environment (build_filtered_env), so only allowlisted vars
-            # propagate; both vars below are in the base allowlist in
-            # adapters/env_isolation.py.
+            # Adapters launch agents with an allowlist-filtered environment
+            # (build_filtered_env): the agent gets the server URL, a hook secret
+            # and, as BERNSTEIN_AGENT_TOKEN, the token chosen above.
             os.environ["BERNSTEIN_SERVER_URL"] = self._server_url
-            if self._auth_token:
+            if self._withhold_agent_token:
+                # An agent holding this credential can call /complete itself,
+                # skipping the worker's push. The worker keeps self._auth_token.
+                os.environ.pop("BERNSTEIN_AUTH_TOKEN", None)
+                os.environ.pop("BERNSTEIN_CLUSTER_AUTH_SECRET", None)
+            elif self._auth_token:
                 os.environ["BERNSTEIN_AUTH_TOKEN"] = self._auth_token
             # Reconstruct the full Task from the claimed dict so per-step
             # model / cli / effort / scope / metadata are honoured rather than
             # discarded (#2804). from_dict coerces enum fields and tolerates
             # missing optionals.
+            head = ""
+            if self._withhold_agent_token:
+                from bernstein.core.git.git_basic import run_git
+
+                head = run_git(["rev-parse", "HEAD"], self._workdir).stdout.strip()
             session = spawner.spawn_for_tasks([Task.from_dict(task)])
             if session and session.pid:
                 self._task_sessions[task_id] = session.id
+                self._task_spawners[task_id] = spawner
+                proc = getattr(spawner, "_procs", {}).get(session.id)
+                if isinstance(proc, subprocess.Popen):
+                    self._task_procs[task_id] = proc
+                if self._withhold_agent_token:
+                    self._record_spawn(task_id, session.id, session.injected_skills, head)
                 return session.pid
         except Exception as exc:
             logger.warning("Failed to spawn agent for task %s: %s", task_id, exc)
@@ -1009,7 +1178,7 @@ class WorkerLoop:
                     break
 
             # Flush any outcomes reaped in the final cycle before leaving.
-            self._reap_finished()
+            self._reap_before_exit()
             self._report_finished(client)
             self._unregister(client, node_id)
 
@@ -1051,6 +1220,16 @@ class WorkerLoop:
     default=None,
     envvar="BERNSTEIN_AUTH_TOKEN",
     help="Bearer token for cluster auth.",
+)
+@click.option(
+    "--withhold-agent-token",
+    is_flag=True,
+    default=False,
+    envvar="BERNSTEIN_WORKER_WITHHOLD_AGENT_TOKEN",
+    help=(
+        "Keep the worker's bearer token out of the agent environment, and fail a task whose agent "
+        "exits 0 without work on its branch. Agents still get a task-scoped token."
+    ),
 )
 @click.option(
     "--adapter",
@@ -1101,6 +1280,7 @@ def worker(
     roles: str,
     labels: tuple[str, ...],
     token: str | None,
+    withhold_agent_token: bool,
     adapter: str | None,
     model: str | None,
     poll_interval: int,
@@ -1162,6 +1342,7 @@ def worker(
         roles=role_list,
         labels=label_dict,
         auth_token=token,
+        withhold_agent_token=withhold_agent_token,
         adapter=adapter if adapter != "auto" else None,
         model=model,
         poll_interval=poll_interval,

@@ -32,14 +32,14 @@
 Bernstein は AI エージェントのためのオープンソース・ガバナンスレイヤーです。policy as code の上で動きます。誰が何をしてよいか・何に承認が要るか・何を記録すべきかをポリシーとして書けば、Bernstein がそれを適用し、検証可能な記録を作ります。決定論的スケジューラ - 調整ループにモデルは入らない - がエージェントを並列に走らせ、成果物をゲートで検査し、全ステップを記録します。だから実行は事後に、オフラインで、アーティファクトだけから検証できます。CLI コーディングエージェントはそのまま動き(Claude Code, Codex, Gemini CLI)、同じレイヤーがあらゆるエージェントワークロードをガバナンスします: 成果物は diff でも、調査レポートでも、データセットでも、監査エビデンスパックでも構いません。エアギャップ用インストールプロファイル同梱。Apache-2.0。
 
 ### 概要
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 スケジューラーの実行も記録の保存もローカルで行えます。
 
 - **協調ループに LLM がいない。** Python のスケジューラーが計画と現在のタスク状態から、開始できるタスクを判断します。
 - **ハードウェア鍵の証拠.** オフラインの PIV 保管証明と FIDO2 承認検証は、信頼先の固定と明示的な時刻を用い、共通のレシートプロトコルに従います。トークンの保管は TRACE の信頼レベルを引き上げません。 [ハードウェア鍵の証拠](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **事後に検証できる。** リプレイの検証では、ジャーナル内で最初に見つかった不一致を報告します。`BERNSTEIN_AUDIT=1` を設定すると HMAC で連結した監査ログも記録されます。
-- **セッションの作業領域** 既定では、コード作業を含むバッチに Git ワークツリーを、成果物だけのバッチに `.sdd/workspaces/` 以下のディレクトリを割り当てます。ワークツリーを無効にするとチェックアウトを共有します。[サンドボックスの選択肢](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)を参照してください。
+- **セッションの作業領域** 既定では、コード作業を含むバッチに Git ワークツリーを、成果物だけのバッチに `.sdd/workspaces/` 以下のディレクトリを割り当てます。ワークツリーを無効にするとチェックアウトを共有します。[サンドボックスの選択肢](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)を参照してください。 チェックアウトは分離されていますが、コマンドは引き続きホストの権限で実行されます。
 - **アダプターの選択** `bernstein adapters list` は `--prompt` ラッパーを含む 55 個の選択可能な名前を表示します。
 
 全一覧は[ケーパビリティのページ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md)に、網羅的な索引は[機能マトリクス](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md)にある。
@@ -132,7 +132,7 @@ flowchart LR
 再試行では `dispatch_tier` が維持され、タスクを再オープンする際には階層を明示的に選択できます。[ディスパッチ階層の仕様](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen)を参照してください。
 
 ### インストールと実行
-<!-- l10n: en="install and run" hash="sha256:d301ca4317a6" -->
+<!-- l10n: en="install and run" hash="sha256:2606d7923489" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -145,7 +145,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json --public-key demo.p
 
 作業用ブランチから実行してください。Bernstein は検証済みの変更を現在のブランチにマージします。デフォルトブランチでは、変更をマージする実行は開始できません。プルリクエストを開く前に、作業用ブランチで変更を確認してください。
 
-pipx、pip、brew、dnf、npm、Docker については[インストールガイド](https://docs.bernstein.run/en/latest/getting-started/install/)を参照。エアギャップ環境向けの wheelhouse には専用の[エアギャップガイド](https://docs.bernstein.run/en/latest/installation/air-gap/)がある。
+pipx、pip、brew、dnf、npm、Docker については[インストールガイド](https://docs.bernstein.run/en/latest/getting-started/install/)を参照。エアギャップ環境向けの wheelhouse には専用の[エアギャップガイド](https://docs.bernstein.run/en/latest/installation/air-gap/)がある。 運用チェック: `doctor --json`, `worktrees list --no-size`, `worktrees sweep`, [doctor](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/doctor.md), [worktrees](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/worktrees.md#task-terminal-lane-sweep), [quarantine](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/declaration-quarantine.md).
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` は、署名付きの対照データとオフライン再生を使い、ベンチマーク結果の形式に対する5種類の改ざん検査を測定します。[ガイド](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md)を参照してください。
 
 ### 仕組み
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:826a5064ea8c" -->
 
 ゴールは 4 つの段階を通る:
 
@@ -213,18 +213,22 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 3. **検証する**。 設定した条件に従い、テストが通ったか、必須ファイルがあるかなどを確認します。
 4. **マージする**。 マージの検査を通った変更は対象ブランチに取り込めます。失敗時の処理は再試行ポリシーに従います。
 
+REST でサブタスクを作成する際は [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split) を指定し、応答が届かず再試行する場合は同じ値を使ってください。
+
 スケジューラーが素の Python である理由と、それが何を諦めているかは[なぜ決定論的か](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)にある。
 
 訂正後の累計支出が予算に設定した停止しきい値に達するか、それを上回ると、新しいトークンの報告がなくても、コスト追跡モジュールの `can_spawn()` は `False` を返します。再起動後、保存されたトークン数だけでは、特定のエージェント、タスク、モデルの組み合わせについて以前報告された正確な累計費用を復元できません。
 
+リアルタイムの予算管理と `.tokens` の読み取りには、どちらも `gpt-5.4-mini` 専用の料金を使います。
+
 同一プロセス内のワーカーが自ら終了すると、モデル呼び出し台帳には処理の成否が記録され、取得できたログの末尾が保存されます。[モデル呼び出しの記録を確認する](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring)。
 
 ### 日常のコマンド
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:2186c7874f96" -->
 
 ```bash
 cd your-project
-bernstein init                    # creates .sdd/ workspace, bernstein.yaml + templates/
+bernstein init                    # set goal in bernstein.yaml unless using --from-plan
 bernstein -g "Add rate limiting"  # agents spawn, work in parallel, verify, exit
 bernstein live                    # watch progress in the TUI dashboard
 bernstein run plan.yaml           # multi-stage plan: skip LLM planning, execute directly
@@ -233,7 +237,7 @@ bernstein stop                    # graceful shutdown with drain
 
 端末から切り離した SSH 実行でタスクが 0 以外の終了コードを返すと、そのタスクと実行全体が失敗します。終了コードはタスクのレシートに記録され、後続のタスクは保留のままです。
 
-オペレーター向けの全機能（PR 自動化、スケジュール、チャットブリッジ、autofix デーモン）は[オペレーターコマンド](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md)にある。
+オペレーター向けの全機能（PR 自動化、スケジュール、チャットブリッジ、autofix デーモン）は[オペレーターコマンド](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md)にある。 [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) 別の管理対象 ID の起動設定とバージョンが同じ場合に警告します.
 
 `bernstein workflow` はエージェント / コマンド / ループのノードから成る宣言的 YAML DAG を実行し、中断した実行の再開にも対応する:
 
@@ -251,7 +255,7 @@ bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non
 リポジトリ衛生のゲート: `bernstein readme-l10n verify` は、翻訳版 README が英語の原文からずれた PR を（古くなったセクション名を挙げて）失敗させる。`bernstein readme-l10n sync` は英語を編集したあとに束ね直す。[readme-l10n](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/playbooks/readme-l10n.md) を参照。
 
 ### 対応エージェント
-<!-- l10n: en="supported agents" hash="sha256:a485539ca836" -->
+<!-- l10n: en="supported agents" hash="sha256:a8145514c9c1" -->
 
 Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goose、Muse Code、OpenAI Agents SDK、Amp、Cody、Continue、Devin Terminal、Junie、Kilo、Kiro、AWS Q Developer、Ollama、OpenCode、OpenHands、Open Interpreter、gptme、Plandex、AIChat、Letta Code、Qwen ほか。[アダプタ索引](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/adapters/index.md)はそのうち 30 個のインストールコマンドを載せている。`bernstein integrations list` は `src/bernstein/adapters/registry.py` から、配線済みの統合 57 件すべてを列挙する。このファイルが「何が解決されるか」の唯一の情報源である。うち 55 件は選択可能なエージェントアダプタで、残り 2 行は `mock` テストスタブと `self-hosted-endpoints` エンドポイントプロファイルである。`--prompt` フラグを持つそれ以外のものは、汎用ラッパー経由で動く。 `bernstein adapters list` → `Selectable CLI agent adapter names: 55` (`generic`; `agy` = `antigravity`).
 
@@ -259,8 +263,10 @@ Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、Cursor、Aider、Goo
 
 Codex では、`--model` でお使いのアカウントで利用できるモデルを選択してください。Codex のタスクが完了すると、Bernstein はセッションログからトークン数を取得できます。
 
+Aider では、タスクが `owned_files` で宣言した既存のファイルが、確認なしで編集用に開かれます。
+
 ### 表紙の先へ
-<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 踏み込んだ内容はすべて[ドキュメントサイト](https://docs.bernstein.run/)にある:
 
@@ -273,10 +279,12 @@ Codex では、`--model` でお使いのアカウントで利用できるモデ�
 | [ワークフロー](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | エージェント / コマンド / ループのノードから成る宣言的 YAML DAG |
 | [Web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | TUI と同じ API 上で動くブラウザダッシュボード (タスクの作成と確認) |
 | [クラスターワーカーの状態](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | ディスクの空き容量、メモリ使用率、ネットワーク遅延が設定範囲外にある間、ワーカーは新しいタスクを取得しません。 |
+| [Prometheus と Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | `/metrics` からメトリクスを収集し、1 分あたりのタスク処理件数、稼働中のエージェント、キューの長さ、コストを表示するダッシュボードをインポートします。 |
 | [データソース](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | 読み取り専用のクエリレシート、および各結果を導出元のスキーマスナップショットに結び付けるクエリドライバ |
 | [エージェントカタログ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | 組み込みテンプレート以外のエージェント定義をロールから参照する。汎用の YAML/SKILL.md ディレクトリ、または Claude Code のプラグインレイアウトのツリー |
 | [セキュリティ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | スコアカード、ファジング、ハードニング |
 | [アーキテクチャ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | 内部の仕組み |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | タスクサーバーが新しい説明を確認した後にのみ、先行コンパクションによる削減量を記録します |
 | [紹介記事と引用](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | ディレクトリ、ニュースレター、引用 |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | 明示的に有効化する A2A 1.0 タスクインターフェース。0.3 との互換性を維持 |
 
@@ -286,6 +294,13 @@ Codex では、`--model` でお使いのアカウントで利用できるモデ�
 Bernstein の名は、アメリカの指揮者・作曲家レナード・バーンスタインに由来する。このプロジェクトのオーケストレーターが AI エージェントの一団を統制するさまは、バーンスタインがニューヨーク・フィルハーモニックを振ったのと同じである。奏者はそれぞれの合図で入り、スコアは決定論的で、指揮者は結果に責任を負う。指揮者の比喩は、コード、調査報告書、データセットを生成するエージェントのタスクをオーケストレーションする Bernstein の能力を表している。
 
 Bernstein は、並列コーディングエージェントによる非決定的なマージと未検証の状態を防ぐための決定論的ハーネスとして生まれました。Apache-2.0。リリースとドキュメント：[bernstein.run](https://bernstein.run)。
+
+### おすすめ
+<!-- l10n: en="we recommend" hash="sha256:d69a390ecaf2" -->
+
+<a href="https://trace.agentrust-io.com/#gh-light-mode-only"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-light.svg?v=editorial-2#gh-light-mode-only" width="173" height="20" alt="Bernstein recommends TRACE"></a><a href="https://trace.agentrust-io.com/#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-dark.svg?v=editorial-2#gh-dark-mode-only" width="173" height="20" alt="Bernstein recommends TRACE"></a>
+<a href="https://agentrust-io.com/#gh-light-mode-only"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-light.svg?v=editorial-2#gh-light-mode-only" width="191" height="20" alt="Bernstein recommends AgenTrust"></a><a href="https://agentrust-io.com/#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-dark.svg?v=editorial-2#gh-dark-mode-only" width="191" height="20" alt="Bernstein recommends AgenTrust"></a>
+<a href="https://claude.com/#gh-light-mode-only"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-light.svg?v=editorial-2#gh-light-mode-only" width="173" height="20" alt="Bernstein recommends Claude"></a><a href="https://claude.com/#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-dark.svg?v=editorial-2#gh-dark-mode-only" width="173" height="20" alt="Bernstein recommends Claude"></a>
 
 ### コントリビュート、サポート、ライセンス
 <!-- l10n: en="contributing, support, license" hash="sha256:cb937af4a6cc" -->

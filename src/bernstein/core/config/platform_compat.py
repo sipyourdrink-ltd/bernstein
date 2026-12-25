@@ -1043,7 +1043,9 @@ def process_alive(pid: int | None) -> bool:
         try:
             os.kill(pid, 0)
             return True
-        except OSError:
+        except PermissionError:  # It exists, and we may not signal it.
+            return True
+        except (OSError, OverflowError):  # Overflow: no process can have a number like that.
             return False
 
     # Windows: use ctypes kernel32 calls

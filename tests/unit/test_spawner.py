@@ -1781,7 +1781,9 @@ class TestPruneOrphanWorktrees:
             d.mkdir(parents=True)
 
         with (
-            patch.object(spawner._worktree_mgr, "cleanup") as mock_cleanup,
+            patch.object(
+                spawner._worktree_mgr, "cleanup", side_effect=lambda sid: (orphan1.parent / sid).rmdir()
+            ) as mock_cleanup,
             patch("subprocess.run"),
         ):
             cleaned = spawner.prune_orphan_worktrees({"alive-1"})

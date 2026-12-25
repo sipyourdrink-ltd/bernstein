@@ -29,6 +29,48 @@ resume. Bernstein records the requested ID in the session and model-call
 ledger and passes it to `codex exec -m`. The provider decides which models
 and efforts it accepts.
 
+## Post-exit adapter results
+
+Before finalizing a model call, Bernstein checks the result of the same
+adapter invocation, including after resume. A reported abort overrides a
+zero exit code or a success marker. An earlier session abort keeps its
+original reason.
+
+Bernstein waits up to one second for a callback that can report an
+abort. A mandatory callback sets `post_exit_outcome_checked=False` before
+it starts and publishes `True` only after checking the outcome and recording
+any refusal. A callback that times out or exits without confirmation fails
+the call with `adapter post-exit callback incomplete` unless a more specific
+failure is known. Codex requires a completed turn in the JSON event stream
+for a clean check. A local effort header alone is insufficient. An adapter may set
+`post_exit_bookkeeping_only=True` only for work that cannot change the
+outcome. Letta's memory export and metadata writes can finish separately.
+
+If an in-process invocation is still running or its result is missing
+when cleanup finishes waiting, the call fails with
+`in-process adapter outcome unavailable`. In both cases a known provider
+error takes precedence over the generic error. Inspect the session log
+before deciding whether to retry.
+
+## Claude terminal results and the model-call ledger
+
+Claude can emit a terminal `result` whose `subtype` is `success` even when an
+API call failed or the turn was interrupted. The wrapper preserves `is_error`,
+`api_error_status` and `terminal_reason` in the completion marker. The ledger
+records a failed call for an explicit error flag, a numeric HTTP error status
+(400–599), or `aborted_streaming` / `aborted_tools`. Error labels are fixed
+application strings with the numeric status when present; provider error text
+is not used as a label.
+
+The reader keeps the original subtype and retains existing abort and process
+exit precedence. A SIGTERM sent only to clean up a completed process does not
+turn a valid success into a failure. Older markers without these optional
+fields keep their previous interpretation. An explicit error subtype,
+interrupted turn or valid HTTP error survives malformed optional fields.
+Otherwise invalid status types leave the marker inconclusive even on exit
+zero. A ledger write failure also leaves it available for retry. Model-call
+results remain separate from task acceptance and quality gates.
+
 ## Checking adapter conformance
 
 `bernstein adapters check` answers one question:

@@ -2,6 +2,8 @@
 #
 # Define standards all agents must follow before their work can be merged.
 # If this file is absent, rule enforcement is silently skipped.
+# A mistake in it (unknown type or severity, missing field, invalid regex)
+# stops the run and blocks merges instead of turning the rule off.
 #
 # Rule types:
 #   forbidden_pattern  - regex matched against diff additions; violation = match found

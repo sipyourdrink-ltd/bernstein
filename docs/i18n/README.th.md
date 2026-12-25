@@ -32,14 +32,14 @@
 Bernstein คือเลเยอร์ governance โอเพนซอร์สสำหรับ AI agent ทำงานแบบ policy as code คุณเขียนนโยบายเอง - ใครทำอะไรได้บ้าง อะไรต้องขออนุมัติ อะไรต้องถูกบันทึก - แล้ว Bernstein จะบังคับใช้และสร้างบันทึกที่ตรวจสอบย้อนกลับได้ ตัวจัดตารางแบบดีเทอร์มินิสติก - ไม่มีโมเดลในลูปประสานงาน - รัน agent แบบขนาน คัดกรองผลงานผ่านเกต และบันทึกทุกขั้นตอน ทำให้ตรวจสอบการรันย้อนหลังได้แบบออฟไลน์จากอาร์ติแฟกต์ล้วน ๆ CLI coding agent ใช้ได้ทันที (Claude Code, Codex, Gemini CLI) และเลเยอร์เดียวกันนี้กำกับเวิร์กโหลด agent ทุกแบบ: ผลส่งมอบจะเป็น diff รายงานวิจัย ชุดข้อมูล หรือแพ็กหลักฐานการตรวจสอบก็ได้ มาพร้อมโปรไฟล์ติดตั้งแบบ air-gap Apache-2.0
 
 ### สรุปภาพรวม
-<!-- l10n: en="at a glance" hash="sha256:75276071914b" -->
+<!-- l10n: en="at a glance" hash="sha256:72692977a163" -->
 
 คุณเรียกใช้ตัวจัดตารางและเก็บบันทึกการทำงานไว้ในเครื่องได้
 
 - **ไม่มี LLM ในลูปการประสานงาน** ตัวจัดตารางที่เขียนด้วย Python ใช้แผนและสถานะปัจจุบันเพื่อตัดสินว่างานใดพร้อม
 - **หลักฐานกุญแจฮาร์ดแวร์.** ตัวตรวจสอบการครอบครอง PIV และการอนุมัติ FIDO2 แบบออฟไลน์ใช้โปรโตคอลใบรับร่วมกัน โดยตรึงแหล่งความเชื่อถือและระบุเวลาอย่างชัดเจน การครอบครองโทเค็นไม่เพิ่มระดับความเชื่อถือ TRACE [หลักฐานกุญแจฮาร์ดแวร์](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/hardware-key-evidence.md).
 - **ตรวจสอบย้อนหลังได้จริง** การตรวจสอบการเล่นซ้ำจะแจ้งจุดแรกที่พบความแตกต่างในบันทึก ตั้งค่า `BERNSTEIN_AUDIT=1` เพื่อเก็บบันทึกการตรวจสอบที่เชื่อมโยงด้วย HMAC เพิ่มเติม
-- **พื้นที่ทำงานของเซสชัน** ตามค่าเริ่มต้น ชุดงานที่มีการเขียนโค้ดจะได้ Git worktree ส่วนชุดที่มีเฉพาะชิ้นงานจะได้ไดเรกทอรีใต้ `.sdd/workspaces/` เมื่อปิด worktree ทุกเซสชันจะใช้สำเนางานร่วมกัน ดู[ตัวเลือกการแยกสภาพแวดล้อม](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md)
+- **พื้นที่ทำงานของเซสชัน** ตามค่าเริ่มต้น ชุดงานที่มีการเขียนโค้ดจะได้ Git worktree ส่วนชุดที่มีเฉพาะชิ้นงานจะได้ไดเรกทอรีใต้ `.sdd/workspaces/` เมื่อปิด worktree ทุกเซสชันจะใช้สำเนางานร่วมกัน ดู[ตัวเลือกการแยกสภาพแวดล้อม](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/sandbox.md) สำเนาการทำงานแยกจากกัน แต่คำสั่งยังคงทำงานด้วยสิทธิ์ของโฮสต์
 - **การเลือกอะแดปเตอร์** `bernstein adapters list` แสดงชื่อที่เลือกได้ 55 ชื่อ รวมถึงตัวห่อ `--prompt`
 
 ดูรายการทั้งหมดได้ที่ [หน้ารวมความสามารถ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/capabilities.md) และ [ตารางเปรียบเทียบฟีเจอร์](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/FEATURE_MATRIX.md) ซึ่งเป็นดัชนีอย่างละเอียด
@@ -132,7 +132,7 @@ flowchart LR
 การลองใหม่จะคงค่า `dispatch_tier` ไว้ และสามารถเลือกระดับอย่างชัดเจนเมื่อเปิดงานอีกครั้ง ดู[ข้อกำหนดระดับการส่งงาน](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/task-tier-classification.md#retry-and-reopen)
 
 ### ติดตั้งและเรียกใช้
-<!-- l10n: en="install and run" hash="sha256:d301ca4317a6" -->
+<!-- l10n: en="install and run" hash="sha256:2606d7923489" -->
 
 ```bash
 uv tool install bernstein    # or: pipx install bernstein
@@ -145,7 +145,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json --public-key demo.p
 
 เริ่มงานจากบรานช์สำหรับทำงาน Bernstein จะรวมการเปลี่ยนแปลงที่ผ่านการตรวจสอบเข้ากับบรานช์ปัจจุบัน หากอยู่บนบรานช์เริ่มต้น ระบบจะหยุดงานที่อาจรวมการเปลี่ยนแปลง ตรวจสอบการเปลี่ยนแปลงบนบรานช์ทำงานก่อนเปิด pull request
 
-pipx, pip, brew, dnf, npm และ Docker มีเนื้อหาอยู่ใน [คู่มือการติดตั้ง](https://docs.bernstein.run/en/latest/getting-started/install/) ส่วนแพ็กเกจสำหรับระบบแยกเครือข่ายมี [คู่มือ air-gap](https://docs.bernstein.run/en/latest/installation/air-gap/) โดยเฉพาะ
+pipx, pip, brew, dnf, npm และ Docker มีเนื้อหาอยู่ใน [คู่มือการติดตั้ง](https://docs.bernstein.run/en/latest/getting-started/install/) ส่วนแพ็กเกจสำหรับระบบแยกเครือข่ายมี [คู่มือ air-gap](https://docs.bernstein.run/en/latest/installation/air-gap/) โดยเฉพาะ การตรวจสอบการทำงาน: `doctor --json`, `worktrees list --no-size`, `worktrees sweep`, [doctor](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/doctor.md), [worktrees](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/worktrees.md#task-terminal-lane-sweep), [quarantine](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/declaration-quarantine.md).
 
 [GHCR](https://ghcr.io/sipyourdrink-ltd/bernstein) &middot; [GitHub Codespaces](https://codespaces.new/sipyourdrink-ltd/bernstein?quickstart=1)
 
@@ -204,7 +204,7 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 `self-conformance-bench-v1` วัดการทดสอบการดัดแปลงชุดผลเบนช์มาร์กห้ารูปแบบ โดยใช้ตัวอย่างควบคุมที่ลงนามและการเล่นซ้ำแบบออฟไลน์ ดู[คู่มือ](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bench-envelope-conformance.md)
 
 ### การทำงานของระบบ
-<!-- l10n: en="how it works" hash="sha256:d46e6f61be81" -->
+<!-- l10n: en="how it works" hash="sha256:826a5064ea8c" -->
 
 แต่ละเป้าหมายจะดำเนินผ่านสี่ขั้นตอน:
 
@@ -213,18 +213,22 @@ bernstein verify receipt .sdd/runs/<run_id>/run-receipt.json  # verify it offlin
 3. **ตรวจสอบความถูกต้อง (Verify)** ตัวตรวจสอบจะตรวจเงื่อนไขที่ตั้งไว้ เช่น การทดสอบผ่านหรือมีไฟล์ที่จำเป็น
 4. **รวมโค้ด (Merge)** เมื่อผ่านการตรวจสอบการผสานแล้ว การเปลี่ยนแปลงจึงเข้าสู่สาขาเป้าหมายได้ นโยบายการลองใหม่กำหนดวิธีจัดการงานที่ล้มเหลว
 
+เมื่อสร้างงานย่อยผ่าน REST ให้ส่ง [`idempotency_key`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/bare-tasks.md#retry-a-subtask-split) ไปด้วย หากไม่ได้รับการตอบกลับ ให้ใช้ค่าเดิมเมื่อลองอีกครั้ง
+
 เหตุใดตัวจัดตารางงานจึงเป็น Python ล้วน และสิ่งที่ต้องแลกเปลี่ยน: [ทำไมต้องกำหนดผลลัพธ์แน่นอน](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/WHY_DETERMINISTIC.md)
 
 ฟังก์ชันตรวจสอบ `can_spawn()` ของตัวติดตามค่าใช้จ่ายจะคืนค่า `False` เมื่อค่าใช้จ่ายสะสมหลังปรับยอดถึงหรือเกินเกณฑ์หยุดที่กำหนดไว้สำหรับงบประมาณ แม้จะไม่มีรายงานการใช้โทเคนเพิ่ม หลังจากเริ่มระบบใหม่ จำนวนโทเคนที่บันทึกไว้เพียงอย่างเดียวไม่เพียงพอที่จะคำนวณย้อนหาค่าใช้จ่ายสะสมที่แน่นอนซึ่งเคยรายงานไว้สำหรับชุดเอเจนต์ งาน และโมเดลนั้น
 
+ทั้งตัวติดตามงบประมาณแบบเรียลไทม์และตัวอ่านไฟล์ `.tokens` ใช้อัตราเฉพาะของ `gpt-5.4-mini`
+
 เมื่อเวิร์กเกอร์ที่ทำงานภายในโพรเซสเดียวกันสิ้นสุดการทำงานเอง บัญชีบันทึกการเรียกโมเดลจะบันทึกว่าเวิร์กเกอร์ทำงานสำเร็จหรือล้มเหลว และเก็บส่วนท้ายของล็อกเท่าที่มีอยู่ [ตรวจดูรายการบันทึกการเรียกโมเดล](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cost-optimization.md#cost-monitoring)
 
 ### คำสั่งที่ใช้ประจำวัน
-<!-- l10n: en="everyday commands" hash="sha256:db4d25bbffc1" -->
+<!-- l10n: en="everyday commands" hash="sha256:2186c7874f96" -->
 
 ```bash
 cd your-project
-bernstein init                    # creates .sdd/ workspace, bernstein.yaml + templates/
+bernstein init                    # set goal in bernstein.yaml unless using --from-plan
 bernstein -g "Add rate limiting"  # agents spawn, work in parallel, verify, exit
 bernstein live                    # watch progress in the TUI dashboard
 bernstein run plan.yaml           # multi-stage plan: skip LLM planning, execute directly
@@ -233,7 +237,7 @@ bernstein stop                    # graceful shutdown with drain
 
 หากงานในการรัน SSH แบบแยกจากเทอร์มินัลสิ้นสุดด้วยรหัสออกที่ไม่ใช่ศูนย์ ทั้งงานนั้นและการรันจะล้มเหลว ใบรับรองผลของงานจะบันทึกรหัสออก และงานถัดไปจะยังคงอยู่ในสถานะรอ
 
-ชุดคำสั่งผู้ปฏิบัติงานทั้งหมด (การจัดการ PR อัตโนมัติ, ตารางเวลา, ตัวเชื่อมต่อแชท, เดมอน autofix) อยู่ใน [คำสั่งผู้ปฏิบัติงาน](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md)
+ชุดคำสั่งผู้ปฏิบัติงานทั้งหมด (การจัดการ PR อัตโนมัติ, ตารางเวลา, ตัวเชื่อมต่อแชท, เดมอน autofix) อยู่ใน [คำสั่งผู้ปฏิบัติงาน](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/commands.md) [`bernstein mcp catalog install`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/reference/mcp-catalog.md) เตือนเมื่อ ID ที่จัดการอีกรายการมีการตั้งค่าเริ่มทำงานและเวอร์ชันเดียวกัน.
 
 `bernstein workflow` รัน YAML DAG แบบประกาศโครงสร้างของโหนด agent, command และ loop — พร้อมรองรับการดำเนินการต่อสำหรับการรันที่ถูกขัดจังหวะ:
 
@@ -251,7 +255,7 @@ bernstein workflow resume <run_id> -g "Add JWT auth" # picks up at the first non
 เกตสุขอนามัยของที่เก็บโค้ด: `bernstein readme-l10n verify` จะทำให้ PR ที่ไฟล์ README ฉบับแปลคลาดเคลื่อนจากต้นฉบับภาษาอังกฤษล้มเหลว (พร้อมระบุส่วนที่ล้าสมัย) ส่วน `bernstein readme-l10n sync` จะผูกการเชื่อมโยงใหม่หลังจากการแก้ไขภาษาอังกฤษ ดูที่ [readme-l10n](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/playbooks/readme-l10n.md)
 
 ### เอเจนต์ที่รองรับ
-<!-- l10n: en="supported agents" hash="sha256:a485539ca836" -->
+<!-- l10n: en="supported agents" hash="sha256:a8145514c9c1" -->
 
 Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Muse Code, OpenAI Agents SDK, Amp, Cody, Continue, Devin Terminal, Junie, Kilo, Kiro, AWS Q Developer, Ollama, OpenCode, OpenHands, Open Interpreter, gptme, Plandex, AIChat, Letta Code, Qwen และอื่นๆ [ดัชนีอะแดปเตอร์](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/adapters/index.md) มีคำสั่งติดตั้งสำหรับ 30 รายการในจำนวนนี้ คำสั่ง `bernstein integrations list` แสดงรายการการเชื่อมต่อทั้งหมด 57 รายการจาก `src/bernstein/adapters/registry.py` ซึ่งเป็นแหล่งความจริงเพียงแห่งเดียว โดย 55 รายการเป็นอะแดปเตอร์เอเจนต์ที่เลือกใช้งานได้ ส่วนอีกสองแถวคือตัวทดสอบ `mock` และโปรไฟล์ปลายทาง `self-hosted-endpoints` เครื่องมืออื่นๆ ที่มีแฟล็ก `--prompt` สามารถทำงานผ่านตัวครอบทั่วไปได้ `bernstein adapters list` → `Selectable CLI agent adapter names: 55` (`generic`; `agy` = `antigravity`).
 
@@ -259,8 +263,10 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 
 เมื่อใช้ Codex ให้ใช้ `--model` เพื่อเลือกโมเดลที่บัญชีของคุณใช้งานได้ เมื่องาน Codex เสร็จสิ้น Bernstein สามารถอ่านจำนวนโทเคนจากบันทึกเซสชันได้
 
+เมื่อใช้ Aider ไฟล์ที่มีอยู่แล้วซึ่งงานระบุไว้ใน `owned_files` จะถูกเปิดให้แก้ไขโดยไม่ต้องยืนยัน
+
 ### เนื้อหาเชิงลึกนอกเหนือจากหน้าแรก
-<!-- l10n: en="beyond the front page" hash="sha256:d6ce2e5751e1" -->
+<!-- l10n: en="beyond the front page" hash="sha256:4af86692fe41" -->
 
 เนื้อหาเชิงลึกทั้งหมดอยู่ใน [เว็บไซต์เอกสารคู่มือ](https://docs.bernstein.run/):
 
@@ -273,10 +279,12 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 | [workflows](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/workflow-manifests.md) | YAML DAG แบบประกาศโครงสร้างของโหนด agent / command / loop |
 | [web UI](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/gui/index.md) | แดชบอร์ดบนเบราว์เซอร์ที่ทำงานบน API เดียวกับที่ TUI ใช้งาน (สร้างและตรวจสอบงาน) |
 | [สถานะของโหนดประมวลผล](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/cluster-mode.md#worker-health-telemetry) (`bernstein worker`) | โหนดจะหยุดรับงานใหม่เมื่อพื้นที่ดิสก์ว่าง การใช้หน่วยความจำ หรือความหน่วงของเครือข่ายอยู่นอกเกณฑ์ที่กำหนด |
+| [Prometheus และ Grafana](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/observability-overview.md#prometheus--grafana-wiring) | รวบรวมเมตริกจาก `/metrics` แล้วนำเข้าแดชบอร์ดที่แสดงจำนวนงานที่ประมวลผลต่อนาที เอเจนต์ที่ทำงานอยู่ จำนวนงานในคิว และค่าใช้จ่าย |
 | [datasources](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/datasources.md) | ใบเสร็จการสืบค้นแบบอ่านอย่างเดียว พร้อมไดรเวอร์การสืบค้นที่ผูกแต่ละผลลัพธ์กับสแนปช็อตสกีมาที่ใช้สร้างผลลัพธ์ |
 | [agent catalogs](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/agent-catalogs.md) | กำหนดบทบาทไปยังคำจำกัดความเอเจนต์ภายนอกเทมเพลตในตัว — ไดเรกทอรี YAML/SKILL.md ทั่วไป หรือโครงสร้างปลั๊กอิน Claude Code |
 | [security](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/security.md) | ตารางคะแนนความปลอดภัย, การทดสอบฟัซซิ่ง (fuzzing), การเสริมความปลอดภัย |
 | [architecture](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/architecture/ARCHITECTURE.md) | การทำงานเชิงลึกภายในระบบ |
+| [`bernstein compaction log`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/context-compaction.md) | บันทึกการประหยัดจากการย่อเชิงรุกเฉพาะหลังจากเซิร์ฟเวอร์งานยืนยันคำอธิบายใหม่ |
 | [การกล่าวถึงที่รวบรวมไว้](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/mentions.md) | สารบบ จดหมายข่าว และการอ้างอิง |
 | [A2A JSON-RPC](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docs/operations/a2a-server.md) | อินเทอร์เฟซงาน A2A 1.0 ที่เลือกเปิดใช้งานได้ โดยยังเข้ากันได้กับ 0.3 |
 
@@ -286,6 +294,13 @@ Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, Cursor, Aider, Goose, Mu
 Bernstein ตั้งชื่อตาม Leonard Bernstein วาทยกรและคีตกวีชาวอเมริกัน ตัวประสานงานของโครงการนี้กำกับดูแลทีมเอเจนต์ AI เหมือนที่ Bernstein อำนวยเพลงวง New York Philharmonic: ผู้เล่นทุกคนเข้าตรงจังหวะ โน้ตเพลงกำหนดผลลัพธ์แน่นอน และวาทยกรรับผิดชอบต่อผลงานในภาพรวม อุปมาวาทยกรอธิบายความสามารถในการประสานงานของ Bernstein สำหรับงานเอเจนต์ที่สร้างโค้ด รายงานการวิจัย หรือชุดข้อมูล
 
 Bernstein เริ่มต้นในฐานะชั้นควบคุมแบบกำหนดได้ เพื่อป้องกันการผสานโค้ดที่ไม่แน่นอนและสถานะที่ตรวจสอบไม่ได้ระหว่างเอเจนต์เขียนโค้ดแบบขนาน Apache-2.0 รีลีสและเอกสาร: [bernstein.run](https://bernstein.run)
+
+### เราแนะนำ
+<!-- l10n: en="we recommend" hash="sha256:d69a390ecaf2" -->
+
+<a href="https://trace.agentrust-io.com/#gh-light-mode-only"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-light.svg?v=editorial-2#gh-light-mode-only" width="173" height="20" alt="Bernstein recommends TRACE"></a><a href="https://trace.agentrust-io.com/#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-trace-dark.svg?v=editorial-2#gh-dark-mode-only" width="173" height="20" alt="Bernstein recommends TRACE"></a>
+<a href="https://agentrust-io.com/#gh-light-mode-only"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-light.svg?v=editorial-2#gh-light-mode-only" width="191" height="20" alt="Bernstein recommends AgenTrust"></a><a href="https://agentrust-io.com/#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-agentrust-dark.svg?v=editorial-2#gh-dark-mode-only" width="191" height="20" alt="Bernstein recommends AgenTrust"></a>
+<a href="https://claude.com/#gh-light-mode-only"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-light.svg?v=editorial-2#gh-light-mode-only" width="173" height="20" alt="Bernstein recommends Claude"></a><a href="https://claude.com/#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/assets/brand/recommendations/bernstein-recommends-claude-dark.svg?v=editorial-2#gh-dark-mode-only" width="173" height="20" alt="Bernstein recommends Claude"></a>
 
 ### การมีส่วนร่วม, การสนับสนุน, ลิขสิทธิ์
 <!-- l10n: en="contributing, support, license" hash="sha256:cb937af4a6cc" -->

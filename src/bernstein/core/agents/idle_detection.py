@@ -14,6 +14,8 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from bernstein.core.git.agent_worktree import agent_git
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -135,9 +137,8 @@ def _agent_checkout(orch: Any, session_id: str) -> Path | None:
 def _git_state(checkout: Path) -> str | None:
     """Fingerprint HEAD and the uncommitted files, or None if git fails."""
     try:
-        result = subprocess.run(
+        git_args, git_env = agent_git(
             [
-                "git",
                 # Refreshing the index would lock it against the agent's own git.
                 "--no-optional-locks",
                 "status",
@@ -151,6 +152,10 @@ def _git_state(checkout: Path) -> str | None:
                 # Bernstein's own logs and state, not the agent's work.
                 ":(exclude).sdd",
             ],
+            checkout,
+        )
+        result = subprocess.run(
+            ["git", *git_args],
             cwd=checkout,
             capture_output=True,
             text=True,
@@ -158,6 +163,7 @@ def _git_state(checkout: Path) -> str | None:
             errors="replace",
             timeout=10,
             check=False,
+            **git_env,
         )
     except (subprocess.TimeoutExpired, OSError):
         return None

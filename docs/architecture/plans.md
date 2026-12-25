@@ -180,6 +180,9 @@ Plus warnings:
 check reports an error - both spellings. A CI gate should branch on that rather
 than grep the output. The schema check runs first and, when it finds anything,
 the command reports those errors and stops without building the task graph.
+Before any check, the command reads the file as UTF-8. A file with an invalid
+UTF-8 byte, or one that raises an I/O error on read, exits `1` with
+`Plan file could not be read: <path>: <reason>` and no traceback (#7870).
 
 Common errors:
 
@@ -248,10 +251,27 @@ capable available planning model (Opus / o3) and produces
 
 ## Plan loading and execution
 
-When you run `bernstein run --from-plan path.yaml` (the same as
-`bernstein run path.yaml`), the loader does the following. A YAML file
-that is not a staged plan (for example a seed with a top-level `goal:`
-and no `stages:`) is refused with a message naming `--seed`:
+Use `bernstein run --seed policy.yaml --from-plan path.yaml` to run the
+plan with a specific policy. An explicit `--seed` wins over
+`BERNSTEIN_SEED_PATH`. Otherwise Bernstein looks in `.bernstein/` and then
+the project root, checking `bernstein.yaml` before `bernstein.yml` in each.
+An inline goal or plan can run without a seed if none is selected or found.
+
+Only `--from-plan` may supply work for a seed that omits `goal`. If a
+seed exists, an inline goal or positional `bernstein run path.yaml` still
+requires a nonempty string `goal` in it. An invalid or unreadable selection
+stops startup before cleanup or agent launch. Recovery reads and validates
+the same path again.
+
+The run retains the seed's policies, including evolution, gates, role
+settings and concurrency. An inline goal or plan supplies the run goal.
+Omitted options keep the configured values. Explicit `--model`, `--cli`
+and `--cells` override them, including `--cells 1`. A plan's top-level
+`cli` applies when the flag is absent. Step-specific routing and
+dependencies stay attached to each task.
+
+The loader rejects YAML without a staged plan and suggests `--seed` when
+it recognizes a seed file. For a staged plan it follows these steps.
 
 1. **Parse YAML** (`plan_loader.load_plan()`).
 2. **Build a `PlanConfig`** - top-level metadata (name, description,

@@ -5,7 +5,9 @@ severity violations; soft-flags ``warning`` severity violations.
 Records results to .sdd/metrics/rule_violations.jsonl for trend analysis.
 
 Rules file location: <workdir>/.bernstein/rules.yaml
-If the file does not exist, rule enforcement is silently skipped.
+If the file does not exist, rule enforcement is silently skipped. A mistake in
+the file blocks every merge until it is corrected: a rule that cannot be
+enforced as written is never treated as a rule that passed.
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
+
+from bernstein.core.git.agent_worktree import agent_git
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -33,6 +37,14 @@ logger = logging.getLogger(__name__)
 
 # Shared cast-type constants to avoid string duplication (Sonar S1192).
 type _CAST_STR_NONE = str | None
+
+#: Every rule type, with the field it cannot work without.
+_REQUIRED_FIELD = {"forbidden_pattern": "pattern", "required_file": "path", "command": "command"}
+_SEVERITIES = ("error", "warning")
+_TEXT_FIELDS = ("pattern", "files", "path", "command", "message")
+#: Top-level keys of rules.yaml. The last two belong to the permission-rule and
+#: always-allow loaders, which may share the file.
+_TOP_LEVEL_KEYS = ("version", "enabled", "rules", "permission_rules", "always_allow")
 
 
 @dataclass(frozen=True)
@@ -72,11 +84,14 @@ class RulesConfig:
         version: Config format version (currently 1).
         rules: Ordered list of rule specs to enforce.
         enabled: Master switch - when False, no rules run.
+        problems: What in the file cannot be enforced as written, one line per
+            mistake. Each one blocks the merge.
     """
 
     version: int = 1
     rules: list[RuleSpec] = field(default_factory=list[RuleSpec])
     enabled: bool = True
+    problems: list[str] = field(default_factory=list[str])
 
 
 # ---------------------------------------------------------------------------
@@ -125,17 +140,49 @@ class RuleEnforcerResult:
 # ---------------------------------------------------------------------------
 
 
+def _entry_problem(entry: dict[str, Any]) -> str | None:
+    """Say why a rule entry cannot be enforced as written, or ``None`` when it can."""
+    rule_type = entry.get("type", "forbidden_pattern")
+    if rule_type not in tuple(_REQUIRED_FIELD):
+        return f"unknown type {rule_type!r}, use one of: {', '.join(_REQUIRED_FIELD)}"
+    severity = entry.get("severity", "error")
+    if severity not in _SEVERITIES:
+        return f"unknown severity {severity!r}, use one of: {', '.join(_SEVERITIES)}"
+    for name in _TEXT_FIELDS:
+        if not isinstance(entry.get(name), str | None):
+            return f"{name!r} must be text, got {entry[name]!r}"
+    if not entry.get(_REQUIRED_FIELD[rule_type]):
+        return f"type {rule_type!r} needs {_REQUIRED_FIELD[rule_type]!r}"
+    exclude: object = entry.get("exclude") or []
+    if not isinstance(exclude, list) or not all(isinstance(glob, str) for glob in cast("list[object]", exclude)):
+        return f"'exclude' must be a list of globs, got {exclude!r}"
+    if rule_type == "forbidden_pattern":
+        try:
+            re.compile(entry["pattern"])
+        except (re.error, OverflowError) as exc:
+            return f"'pattern' is not a valid regex ({exc}): {entry['pattern']}"
+    return None
+
+
+def _is_always_allow_list(raw: object) -> bool:
+    """Tell whether the file is a bare list of always-allow entries, which their loader accepts."""
+    return isinstance(raw, list) and all(
+        isinstance(entry, dict) and "tool" in entry for entry in cast("list[object]", raw)
+    )
+
+
 def load_rules_config(workdir: Path) -> RulesConfig | None:
     """Load ``.bernstein/rules.yaml`` from *workdir*.
 
-    Returns ``None`` if the file does not exist (feature disabled).
-    Logs a warning and returns ``None`` if the file is malformed.
+    Returns ``None`` if there is nothing to enforce because the file does not
+    exist or is empty. Whatever in the file cannot be enforced as written is
+    listed in :attr:`RulesConfig.problems` instead of being skipped.
 
     Args:
         workdir: Project root directory.
 
     Returns:
-        Parsed :class:`RulesConfig`, or ``None`` if absent/unreadable.
+        Parsed :class:`RulesConfig`, or ``None`` if absent/empty.
     """
     rules_path = workdir / ".bernstein" / "rules.yaml"
     if not rules_path.exists():
@@ -146,30 +193,55 @@ def load_rules_config(workdir: Path) -> RulesConfig | None:
 
         raw = yaml.safe_load(rules_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        logger.warning("Failed to load rules config from %s: %s", rules_path, exc)
-        return None
+        return RulesConfig(problems=[f"the file cannot be read: {' '.join(str(exc).split())}"])
 
-    if not isinstance(raw, dict):
-        logger.warning("rules.yaml must be a YAML mapping, got %s", type(raw).__name__)
+    if raw is None or _is_always_allow_list(raw):
         return None
+    if not isinstance(raw, dict):
+        return RulesConfig(problems=[f"the file must be a mapping, got {type(raw).__name__}"])
 
     config_data = cast("dict[str, Any]", raw)
-    version = int(config_data.get("version", 1))
-    enabled = bool(config_data.get("enabled", True))
+    problems: list[str] = []
+    version = 1
+    try:
+        version = int(config_data.get("version", 1))
+    except (TypeError, ValueError, OverflowError):
+        problems.append(f"'version' must be a number, got {config_data['version']!r}")
+    enabled: object = config_data.get("enabled", True)
+    if not isinstance(enabled, bool):
+        problems.append(f"'enabled' must be true or false, got {enabled!r}")
+        enabled = True
+    if "rules" not in config_data:
+        # Next to another loader's section, only a list can be a misspelled 'rules'.
+        shared = "permission_rules" in config_data or "always_allow" in config_data
+        unknown_keys = [
+            repr(key)
+            for key, value in config_data.items()
+            if key not in _TOP_LEVEL_KEYS and (not shared or isinstance(value, list))
+        ]
+        if unknown_keys:
+            problems.append(f"no 'rules' list, found {', '.join(unknown_keys)}")
 
     rules: list[RuleSpec] = []
-    raw_rules_val: object = config_data.get("rules", [])
-    if not isinstance(raw_rules_val, list):
+    raw_rules_val: object = config_data.get("rules")
+    if raw_rules_val is None:
+        raw_rules_val = []
+    elif not isinstance(raw_rules_val, list):
+        problems.append(f"'rules' must be a list, got {type(raw_rules_val).__name__}")
         raw_rules_val = []
     raw_rules = cast("list[object]", raw_rules_val)
-    for rule_entry in raw_rules:
+    for position, rule_entry in enumerate(raw_rules, start=1):
         if not isinstance(rule_entry, dict):
-            logger.warning("Skipping non-mapping rule entry: %r", rule_entry)
+            problems.append(f"rule {position} is not a mapping: {rule_entry!r}")
             continue
         rule_raw = cast("dict[str, Any]", rule_entry)
-        rule_id = str(rule_raw.get("id", "")).strip()
+        rule_id = str(rule_raw.get("id") or "").strip()
         if not rule_id:
-            logger.warning("Skipping rule with missing/empty id: %r", rule_raw)
+            problems.append(f"rule {position} has no id")
+            continue
+        problem = _entry_problem(rule_raw)
+        if problem is not None:
+            problems.append(f"rule {rule_id!r}: {problem}")
             continue
         exclude_raw: object = rule_raw.get("exclude", [])
         exclude: list[str] = cast("list[str]", exclude_raw).copy() if isinstance(exclude_raw, list) else []
@@ -193,7 +265,7 @@ def load_rules_config(workdir: Path) -> RulesConfig | None:
             )
         )
 
-    return RulesConfig(version=version, rules=rules, enabled=enabled)
+    return RulesConfig(version=version, rules=rules, enabled=enabled, problems=problems if enabled else [])
 
 
 # ---------------------------------------------------------------------------
@@ -209,23 +281,25 @@ def _get_git_diff(run_dir: Path) -> str:
     is not available (e.g. detached-HEAD CI builds), and finally to an
     empty string on any error.
     """
-    for diff_cmd in (
-        ["git", "diff", "main..HEAD"],
-        ["git", "diff", "HEAD~1..HEAD"],
+    for diff_args in (
+        ["diff", "main..HEAD"],
+        ["diff", "HEAD~1..HEAD"],
     ):
         try:
+            git_args, git_env = agent_git(diff_args, run_dir)
             result = subprocess.run(
-                diff_cmd,
+                ["git", *git_args],
                 cwd=run_dir,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=30,
+                **git_env,
             )
             if result.returncode == 0 and result.stdout:
                 return result.stdout
-        except (subprocess.TimeoutExpired, OSError):
+        except (subprocess.TimeoutExpired, OSError, ValueError):
             continue
     return ""
 
@@ -435,7 +509,8 @@ def run_rule_enforcement(
     """Run all organizational rules on a completed task's changes.
 
     Checks run in declaration order. All rules execute even if earlier ones
-    fail, so the caller always gets a complete picture of violations.
+    fail, so the caller always gets a complete picture of violations. Each
+    entry in ``config.problems`` comes first, as a blocking violation.
     A rule with ``severity="error"`` that fails sets ``passed=False`` on the
     overall result and causes the merge to be blocked.
 
@@ -448,21 +523,34 @@ def run_rule_enforcement(
     Returns:
         :class:`RuleEnforcerResult` with per-rule violations and overall flag.
     """
-    if not config.enabled or not config.rules:
+    if not config.enabled or not (config.rules or config.problems):
         return RuleEnforcerResult(task_id=task.id, passed=True)
 
+    violations = [_rules_file_violation(problem) for problem in config.problems]
     diff = _get_git_diff(run_dir)
-    violations: list[RuleViolation] = []
-
     for rule in config.rules:
         violation = _evaluate_single_rule(rule, diff, workdir, run_dir)
         if violation is not None:
             violations.append(violation)
-            _record_violation_event(task.id, violation, workdir)
-            _log_violation(task.id, violation)
+
+    for violation in violations:
+        _record_violation_event(task.id, violation, workdir)
+        _log_violation(task.id, violation)
 
     passed = all(not v.blocked for v in violations)
     return RuleEnforcerResult(task_id=task.id, passed=passed, violations=violations)
+
+
+def _rules_file_violation(problem: str) -> RuleViolation:
+    """Turn a mistake in the rules file into a violation that blocks the merge."""
+    return RuleViolation(
+        rule_id="rules.yaml",
+        description="The rules file can be enforced as written",
+        blocked=True,
+        detail=f"[rules.yaml] {problem}",
+        files=[".bernstein/rules.yaml"],
+        fix_hint=f"Correct .bernstein/rules.yaml: {problem}",
+    )
 
 
 def _evaluate_single_rule(

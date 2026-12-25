@@ -554,7 +554,7 @@ def render_status(
     lineage = cast(_CAST_DICT_STR_ANY, lineage_obj) if isinstance(lineage_obj, dict) else {}
 
     if not con.is_terminal:
-        con.print(create_summary_plain(stats))
+        con.print(render_status_plain(data, view_config=vc), markup=False, highlight=False, soft_wrap=True)
         return
 
     _render_status_header(con, stats, elapsed)
@@ -610,7 +610,7 @@ def render_status(
     con.print(create_summary_table(stats))
 
 
-def render_status_plain(data: dict[str, Any]) -> str:
+def render_status_plain(data: dict[str, Any], *, view_config: ViewConfig | None = None) -> str:
     """Return a plain-text status string for non-interactive use.
 
     Useful for piping output or machine-readable contexts where Rich
@@ -618,46 +618,30 @@ def render_status_plain(data: dict[str, Any]) -> str:
 
     Args:
         data: Dict returned by the ``/status`` endpoint.
+        view_config: Task detail level, matching the interactive status view.
 
     Returns:
         A multi-line plain string.
     """
-    tasks = _dict_items_list(data.get("tasks", []))
-    summary_obj = data.get("summary", {})
-    summary_raw = cast(_CAST_DICT_STR_ANY, summary_obj) if isinstance(summary_obj, dict) else {}
-    agents_raw = _dict_items_list(data.get("agents", []))
+    vc = view_config or get_view_config(ViewMode.STANDARD)
+    tasks, agents, stats, _per_role, _provider_status, dependency_scan = _extract_run_stats(data)
+    parts = [create_summary_plain(stats)]
+    alerts = _dict_items_list(data.get("alerts", []), key="unused")
+    alert_lines = _build_alert_lines(alerts)
+    if alert_lines is not None:
+        parts.extend(("", alert_lines.plain.rstrip()))
 
-    summary = TaskSummary.from_dict(
-        {
-            "total": summary_raw.get("total", len(tasks)),
-            "done": summary_raw.get("done", 0),
-            "in_progress": summary_raw.get("in_progress", 0),
-            "failed": summary_raw.get("failed", 0),
-            "refused": summary_raw.get("refused", 0),
-        }
-    )
-    agents = [AgentInfo.from_dict(a) for a in agents_raw]
-    elapsed = float(data.get("elapsed_seconds", 0))
-    total_cost = _extract_spent_cost(data)
-    dependency_scan_obj = data.get("dependency_scan", {})
-    dependency_scan = cast(_CAST_DICT_STR_ANY, dependency_scan_obj) if isinstance(dependency_scan_obj, dict) else {}
+    if tasks:
+        expert = vc.mode is ViewMode.EXPERT
+        selected = sorted(tasks, key=_task_sort_key) if expert else _select_urgent_tasks(tasks)
+        parts.extend(("", "Tasks:" if expert else "Urgent Tasks:"))
+        for task in selected:
+            parts.append(f"  {task.get('id', '—')} [{task.get('status', 'open')}] {task.get('title', '—')}")
 
-    run_id, run_name = _derive_run_name(data)
-    stats = RunStats(
-        summary=summary,
-        agents=agents,
-        elapsed_seconds=elapsed,
-        total_cost_usd=total_cost,
-        run_id=run_id,
-        run_name=run_name,
-    )
+    parts.extend(("", AgentStatusTable().render_plain(agents)))
     lineage_obj = data.get("lineage", {})
     lineage = cast(_CAST_DICT_STR_ANY, lineage_obj) if isinstance(lineage_obj, dict) else {}
-
-    plain = create_summary_plain(stats)
     dependency_scan_line = _format_dependency_scan_line(dependency_scan)
     lineage_line = _format_lineage_line(lineage)
-    tail = "\n".join(line for line in (dependency_scan_line, lineage_line) if line is not None)
-    if not tail:
-        return plain
-    return f"{plain}\n{tail}"
+    parts.extend(line for line in (dependency_scan_line, lineage_line) if line is not None)
+    return "\n".join(parts)

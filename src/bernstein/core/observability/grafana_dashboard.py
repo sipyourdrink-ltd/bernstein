@@ -32,60 +32,45 @@ def generate_grafana_dashboard(datasource: str = "Prometheus") -> dict[str, Any]
                 _create_task_completion_panel(datasource),
                 _create_agent_status_panel(datasource),
                 _create_cost_tracking_panel(datasource),
-                _create_quality_gates_panel(datasource),
-                _create_token_usage_panel(datasource),
-                _create_error_rate_panel(datasource),
+                _create_queue_depth_panel(datasource),
             ],
             "time": {"from": "now-6h", "to": "now"},
-            "templating": {
-                "list": [
-                    {
-                        "name": "role",
-                        "type": "query",
-                        "datasource": datasource,
-                        "query": "label_values(task_duration_seconds, role)",
-                        "refresh": 2,
-                        "multi": True,
-                        "includeAll": True,
-                    }
-                ]
-            },
+            "templating": {"list": []},
         }
     }
 
 
-def _create_task_completion_panel(_datasource: str) -> dict[str, Any]:
+def _create_task_completion_panel(datasource: str) -> dict[str, Any]:
     """Create task completion rate panel."""
     return {
         "id": 1,
-        "type": "graph",
+        "type": "timeseries",
         "title": "Task Completion Rate",
+        "datasource": datasource,
         "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
         "targets": [
             {
-                "expr": "rate(bernstein_tasks_completed_total[5m])",
+                "expr": 'rate(bernstein_tasks_total{status="done",role="all"}[5m]) * 60',
                 "legendFormat": "Completed",
                 "refId": "A",
             },
             {
-                "expr": "rate(bernstein_tasks_failed_total[5m])",
+                "expr": 'rate(bernstein_tasks_total{status="failed",role="all"}[5m]) * 60',
                 "legendFormat": "Failed",
                 "refId": "B",
             },
         ],
-        "yaxes": [
-            {"label": "Tasks/min", "show": True},
-            {"show": False},
-        ],
+        "fieldConfig": {"defaults": {"custom": {"axisLabel": "Tasks/min"}}},
     }
 
 
-def _create_agent_status_panel(_datasource: str) -> dict[str, Any]:
+def _create_agent_status_panel(datasource: str) -> dict[str, Any]:
     """Create agent status panel."""
     return {
         "id": 2,
         "type": "stat",
         "title": "Active Agents",
+        "datasource": datasource,
         "gridPos": {"h": 4, "w": 6, "x": 12, "y": 0},
         "targets": [
             {
@@ -108,130 +93,47 @@ def _create_agent_status_panel(_datasource: str) -> dict[str, Any]:
     }
 
 
-def _create_cost_tracking_panel(_datasource: str) -> dict[str, Any]:
+def _create_cost_tracking_panel(datasource: str) -> dict[str, Any]:
     """Create cost tracking panel."""
     return {
         "id": 3,
-        "type": "graph",
+        "type": "timeseries",
         "title": "Cost Tracking (USD)",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+        "datasource": datasource,
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 4},
         "targets": [
             {
-                "expr": "bernstein_cost_usd_total",
+                "expr": 'bernstein_cost_usd_total{adapter="total"}',
                 "legendFormat": "Total Cost",
                 "refId": "A",
             },
             {
-                "expr": "rate(bernstein_cost_usd_total[1h])",
-                "legendFormat": "Cost/Hour",
+                "expr": 'increase(bernstein_cost_usd_total{adapter="total"}[1h])',
+                "legendFormat": "Cost (past hour)",
                 "refId": "B",
             },
         ],
-        "yaxes": [
-            {"label": "USD", "show": True},
-            {"show": False},
-        ],
+        "fieldConfig": {"defaults": {"unit": "currencyUSD"}},
     }
 
 
-def _create_quality_gates_panel(_datasource: str) -> dict[str, Any]:
-    """Create quality gates pass rate panel."""
+def _create_queue_depth_panel(datasource: str) -> dict[str, Any]:
+    """Create the current count of tasks waiting to be claimed."""
     return {
         "id": 4,
-        "type": "gauge",
-        "title": "Quality Gate Pass Rate",
-        "gridPos": {"h": 6, "w": 6, "x": 12, "y": 4},
+        "type": "stat",
+        "title": "Task Queue Depth",
+        "datasource": datasource,
+        "gridPos": {"h": 4, "w": 6, "x": 18, "y": 0},
         "targets": [
             {
-                "expr": "bernstein_quality_gate_pass_rate * 100",
-                "legendFormat": "Pass Rate %",
+                "expr": "bernstein_task_queue_depth",
+                "legendFormat": "Waiting",
+                "instant": True,
+                "range": False,
                 "refId": "A",
             }
         ],
-        "fieldConfig": {
-            "defaults": {
-                "min": 0,
-                "max": 100,
-                "unit": "percent",
-                "thresholds": {
-                    "mode": "absolute",
-                    "steps": [
-                        {"color": "red", "value": None},
-                        {"color": "yellow", "value": 70},
-                        {"color": "green", "value": 90},
-                    ],
-                },
-            }
-        },
-    }
-
-
-def _create_token_usage_panel(_datasource: str) -> dict[str, Any]:
-    """Create token usage panel."""
-    return {
-        "id": 5,
-        "type": "graph",
-        "title": "Token Usage",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
-        "targets": [
-            {
-                "expr": "rate(bernstein_tokens_total[5m])",
-                "legendFormat": "Tokens/min",
-                "refId": "A",
-            },
-            {
-                "expr": "rate(bernstein_tokens_prompt[5m])",
-                "legendFormat": "Prompt",
-                "refId": "B",
-            },
-            {
-                "expr": "rate(bernstein_tokens_completion[5m])",
-                "legendFormat": "Completion",
-                "refId": "C",
-            },
-        ],
-        "yaxes": [
-            {"label": "Tokens/min", "show": True},
-            {"show": False},
-        ],
-    }
-
-
-def _create_error_rate_panel(_datasource: str) -> dict[str, Any]:
-    """Create error rate panel."""
-    return {
-        "id": 6,
-        "type": "graph",
-        "title": "Error Rate",
-        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 10},
-        "targets": [
-            {
-                "expr": "rate(bernstein_errors_total[5m])",
-                "legendFormat": "Errors/min",
-                "refId": "A",
-            }
-        ],
-        "yaxes": [
-            {"label": "Errors/min", "show": True},
-            {"show": False},
-        ],
-        "alert": {
-            "name": "High Error Rate",
-            "conditions": [
-                {
-                    "evaluator": {"params": [0.1], "type": "gt"},
-                    "operator": {"type": "and"},
-                    "query": {"params": ["A", "5m", "now"]},
-                    "reducer": {"type": "avg"},
-                }
-            ],
-            "executionErrorState": "alerting",
-            "frequency": "1m",
-            "handler": 1,
-            "message": "Error rate is above threshold",
-            "noDataState": "no_data",
-            "notifications": [],
-        },
     }
 
 

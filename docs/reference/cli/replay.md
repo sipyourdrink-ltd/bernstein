@@ -82,7 +82,7 @@ The fingerprint shown after a replay is the Merkle head over the journal's event
 **Resolution rules:**
 
 - `bernstein replay list` - print every recorded run with timing, branch, SHA, event count, log size.
-- `bernstein replay latest` - replay the most recent run.
+- `bernstein replay latest` - select the highest orchestration run ID in directory-name order. The default timestamp IDs sort chronologically. If only `task-*` journals exist, replay the highest task ID in the same order.
 - `bernstein replay <run_id>` - replay a specific run by directory name.
 - `bernstein replay <task_id>` (no run with that ID exists) - falls through to **task-trace replay**: re-submit the task and diff result summaries.
 
@@ -107,9 +107,9 @@ The flag is `--as-json`, and every subcommand emits a payload on success:
 
 | Surface | Emits on success |
 |---|---|
-| `bernstein replay <RUN_ID> --as-json` | `{run_id, events[], metadata?}` for a non-empty recorded run; `--limit` bounds the events array. |
+| `bernstein replay <RUN_ID> --as-json` | `{run_id, events[], metadata?}` for a recorded run. An empty journal returns `events: []`. The `--limit` option bounds the events array. |
 | `bernstein replay <AGENT_ID>` | `{agent_id, head_hash, steps, entries[]}` |
-| `bernstein replay <RUN_ID> --verify` | chain verdict, head hash, and the divergent step when one exists |
+| `bernstein replay <RUN_ID> --verify` | resolved `run_id`, chain verdict, coverage, identity, event count and unauthenticated fields on an intact journal |
 | `bernstein replay diff-journal A B` | `{diverged, seq, fields_changed[], left_values, right_values, reason}` |
 | `bernstein replay debug ...` | head hash, step count, receipt path, whether it was signed |
 | `bernstein replay export` | `{agent_id, output, head_hash, steps, signed}` |

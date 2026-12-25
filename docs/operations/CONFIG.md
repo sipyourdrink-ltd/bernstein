@@ -127,6 +127,26 @@ export BERNSTEIN_INTERNAL_LLM_PROVIDER=qwen
 export BERNSTEIN_INTERNAL_LLM_MODEL=coder-model
 ```
 
+A CLI provider answers one prompt and is not an agent. It starts in an empty
+temporary directory, so it picks up no project settings, instruction files or
+`.env` from where it runs, and it gets a filtered environment. The common
+sign-in, endpoint, proxy and certificate variables of the CLI are passed, not
+every variable it knows; name any other one it needs, key or not, in
+`BERNSTEIN_ALLOWED_API_KEY_ENVS` (comma separated). It runs without
+auto-approval. `claude` gets no built-in tools and no MCP servers, `gemini` a
+policy that denies every tool, `qwen` no tool calls, and `aider` runs in ask
+mode; what stays for `codex` and `goose` is listed below.
+
+The prompt holds text from tasks and diffs. `claude` expands a file named there
+as `@path`; this is turned off from CLI 2.1.299. Older versions still expand
+it, before 2.1.257 also for files outside the working directories, which include
+any your own settings add. `codex` has its shell, web search, goals,
+`request_user_input` and the other feature flags Bernstein names switched off,
+but can still offer `apply_patch` (in a read-only sandbox) and `tool_search`, and
+starts the MCP servers of your own `config.toml`. `gemini` still starts your own hooks, extensions and
+MCP servers (every tool call is denied), `goose` is only set to chat mode, and a
+CLI not listed in the table gets the directory and the environment only.
+
 ### `role_model_policy` - Per-role agent configuration
 
 Each role can use a different CLI adapter and model:
@@ -150,6 +170,21 @@ role_model_policy:
 When `cli: auto` is set at the top level, the orchestrator picks the best available adapter per role based on the `role_model_policy`. When a specific `cli:` is set per role, that adapter is used exclusively for that role.
 
 A per-role `cli:` accepts any adapter registry name that `bernstein adapters list` reports - `ollama`, `aider`, `opencode` and the rest, not only the handful that also answer to a provider alias. The value is resolved by name; a `cli:` that names no registered adapter refuses the spawn and lists the adapters that would have worked, instead of quietly running the role on the run-level adapter.
+
+The checks before `bernstein run` and the refused spawn both ask about the adapter
+with the closest name when there is one, so `cli: clade` is answered with
+`Did you mean 'claude'?`.
+
+Starting a run logs a warning when a role name in `team`, `role_model_policy` or the
+team manifest looks like a misspelling of a known one, and names the likely intended
+role. Known are the built-in roles, the roles of the downloaded Agency catalog, and
+every role with a `system_prompt.md` or `SKILL.md` in the project's templates,
+whatever that file holds. The warning changes nothing: a custom role name is kept, and a name
+that resembles no known one is not reported. It is logged once, and only for a seed
+that loads. Role names are not checked when reading the templates, the Agency catalog
+or the installed packages fails, or when roles can also come from `agent_catalog`, a
+`generic` entry in `catalogs` or an installed skill plugin. Model names are not
+checked.
 
 Within a role, file-affinity batching respects conflicting per-task `cli`,
 `model`, and preferred-agent hints. A task with no routing hint that touches
@@ -423,6 +458,11 @@ tuning:
   slo:
     error_budget_min_failures: 10
 ```
+
+`stale_claim_timeout_s` counts from the end of the agent's runtime budget, so a
+live agent keeps its claim for as long as it may run: 15, 30 or 60 minutes by task
+scope, 120 for XL work, or `max_agent_runtime_s` when that is raised. A claim held
+by a dead agent is released on the next check, without this wait.
 
 Key default groups:
 
@@ -749,9 +789,13 @@ Clearing the flag publishes the backlog. The first merge-back after it is
 unset runs `git push <remote> <branch>`, and that push sends every merge made
 on the branch while the flag was set, not just the new one.
 
-It does not cover the salvage push of a `salvage/<id>` branch when a dirty
-worktree is captured, or evolve mode's push to `main`; both still reach the
-remote.
+`BERNSTEIN_LOCAL_ONLY` leaves evolve mode's push to `main` and worktree
+salvage unchanged. By default, cleanup tries to push a dirty worktree's
+`salvage/<id>` branch to `origin`, unless the branch changes
+[protected files](security-and-identity.md#protected-files). Python callers can pass
+`salvage_push=False` to `WorktreeManager` or `push=False` to `salvage_worktree`
+to skip that push while retaining the local recovery branch and filesystem
+patch.
 
 ---
 

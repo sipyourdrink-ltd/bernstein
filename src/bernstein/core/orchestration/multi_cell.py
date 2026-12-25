@@ -27,6 +27,7 @@ from bernstein.core.models import (
     TaskStatus,
 )
 from bernstein.core.orchestration.orchestrator import TickResult, group_by_role
+from bernstein.core.orchestration.tick_pipeline import known_task_epoch
 from bernstein.core.replay.journal import EventJournal
 from bernstein.core.security.audit_chain import AuditChainStore
 from bernstein.core.security.run_closure import RunClosureOutcome, close_run
@@ -116,6 +117,7 @@ def _fetch_tasks_for_cell(
             owned_files=raw.get("owned_files", []),
             assigned_agent=raw.get("assigned_agent"),
             result_summary=raw.get("result_summary"),
+            created_at=known_task_epoch(raw.get("created_at")),
             cell_id=raw.get("cell_id"),
         )
         for raw in resp.json()
@@ -327,7 +329,7 @@ class MultiCellOrchestrator:
         result.open_tasks = len(open_tasks)
 
         # Group into batches with fair scheduling
-        task_created_at = {task.id: task.created_at for task in open_tasks}
+        task_created_at = {task.id: task.created_at for task in open_tasks if task.created_at > 0}
         batches = group_by_role(open_tasks, self._config.max_tasks_per_agent, task_created_at=task_created_at)
 
         # Count alive agents in this cell
@@ -381,6 +383,7 @@ class MultiCellOrchestrator:
                 continue
             if not self._spawner.check_alive(worker):
                 transition_agent(worker, "dead", actor="multi_cell", reason="process not alive")
+                self._spawner.revoke_agent_token(worker.id)
                 result.reaped.append(worker.id)
                 logger.info("Reaped dead worker %s from cell %s", worker.id, cell.id)
                 continue

@@ -100,14 +100,17 @@ coordinates GC runs, not arbitrary editors writing during removal.
 ## CLI
 
 ```text
-bernstein worktrees list   [--workdir DIR] [--json]
+bernstein worktrees list   [--workdir DIR] [--json] [--no-size]
 bernstein worktrees gc     [--workdir DIR] [--apply] [--yes] [--dry] [--force-unsaved]
 bernstein worktrees unlock [--workdir DIR] [--force] [--json]
 ```
 
 - `list` - tabular dump with path, task id, state, age, size, PID. Use
   `--json` for scripting. The JSON `reapable` field already reflects the
-  unsaved-work veto.
+  unsaved-work veto. For large trees, `--no-size` skips the recursive byte
+  count. The table shows `?` and JSON reports `"size_bytes": null`. Git
+  checks for unsaved work still run. Garbage collection and its audit
+  records continue to use the usual byte count.
 - `gc` previews eligible worktrees by default. Use `--apply` to remove them
   after confirmation, or `--yes` to apply without prompting. `--dry`
   (alias `--dry-run`) forces a preview even with either apply flag.
@@ -283,11 +286,13 @@ without a `.git` anchor as corrupt regardless of task record. An empty
 corrupt directory is reaped automatically. A corrupt directory that
 still holds files cannot be probed for unsaved work, so `gc` preserves
 it and reports it; inspect the contents, salvage anything you need, then
-delete the directory by hand (or rerun `gc --force-unsaved`).
+delete the directory by hand. `--force-unsaved` leaves it alone too: without
+`.git` nothing shows whether the files are yours.
 
 **`gc` skipped a worktree with unsaved work.** This is the safety guard:
 the worktree has uncommitted changes or commits not merged into the
-integration branch. Open the directory and commit/push or salvage the
+integration branch, or a separate repository in it has changes or commits
+that are on no remote. Open the directory and commit/push or salvage the
 work. Once it is clean and merged, `gc` reaps it normally. To delete it
 regardless - destroying the unsaved work - rerun with `--force-unsaved`
 (an extra confirmation is required).

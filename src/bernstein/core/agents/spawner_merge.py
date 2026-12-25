@@ -1105,6 +1105,7 @@ def merge_worktree_branch(
     session_id: str,
     workdir: Path,
     repo_root: Path | None = None,
+    approved_commit: str = "",
 ) -> MergeResult:
     """Merge the agent's worktree branch with conflict detection.
 
@@ -1116,6 +1117,8 @@ def merge_worktree_branch(
         session_id: The session whose branch should be merged.
         workdir: Project working directory (fallback merge root).
         repo_root: Optional explicit repo root for the merge.
+        approved_commit: The commit a person approved, when the branch
+            changes protected files.
 
     Returns:
         MergeResult with success status and any conflicting files.
@@ -1127,6 +1130,7 @@ def merge_worktree_branch(
             merge_root,
             branch_name,
             message=f"Merge {branch_name}",
+            approved_commit=approved_commit,
         )
         if result.success:
             logger.info("Merged worktree branch %s into current branch", branch_name)

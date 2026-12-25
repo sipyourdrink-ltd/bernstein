@@ -13,7 +13,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import click
 import httpx
@@ -59,6 +59,9 @@ from bernstein.core.orchestration.process_utils import (
     classify_pidfile_liveness,
 )
 from bernstein.core.plan_loader import PlanConfig, PlanLoadError, load_plan, load_plan_from_yaml
+
+if TYPE_CHECKING:
+    from bernstein.core.config.seed_config import SeedConfig
 
 logger = logging.getLogger(__name__)
 
@@ -323,31 +326,19 @@ def _load_dry_run_tasks(plan_file: Path | None) -> list[Any]:
 def _confirm_run(
     *,
     goal: str | None,
-    seed_file: str | None,
+    seed: SeedConfig | None,
     model_override: str | None = None,
     cli_override: str | None = None,
 ) -> bool:
-    """Show confirmation prompt before execution. Returns True to proceed."""
-    effective_goal = goal
-    team: list[str] | None = None
-
-    _peek_path: Path | None = Path(seed_file) if seed_file is not None else find_seed_file()
-    _seed = None
-    if _peek_path is not None:
-        with suppress(Exception):
-            from bernstein.core.seed import parse_seed as _parse_seed
-
-            _seed = _parse_seed(_peek_path)
-            if effective_goal is None:
-                effective_goal = _seed.goal
-            team = list(_seed.team) if _seed.team != "auto" else None
-
+    """Preview the validated policy, including a saved plan's goal-less seed."""
     from bernstein.core.plan_approval import configure_plan_models
 
+    effective_goal = goal if goal is not None else seed.goal if seed else None
+    team = list(seed.team) if seed and seed.team != "auto" else None
     configure_plan_models(
-        _seed.role_model_policy if _seed else None,
-        default_model=model_override or (_seed.model if _seed else None),
-        default_cli=cli_override or (_seed.cli if _seed and _seed.cli != "auto" else None),
+        seed.role_model_policy if seed else None,
+        default_model=model_override or (seed.model if seed else None),
+        default_cli=cli_override or (seed.cli if seed and seed.cli != "auto" else None),
     )
 
     if effective_goal:
@@ -2265,7 +2256,7 @@ def exec_restart() -> None:
             "double an explicit falsy _restart_on_exit."
         )
 
-    argv = [sys.executable, "-m", "bernstein.cli.main", "run"]
+    argv = [sys.executable, "-P", "-m", "bernstein.cli.main", "run"]
     if sys.platform == "win32":
         # Windows: execv creates a child process and the parent stays alive,
         # so we spawn explicitly and exit the current process.
@@ -2291,7 +2282,7 @@ def exec_restart() -> None:
 @click.option(
     "--goal",
     default=None,
-    help="Inline goal (skips bernstein.yaml).",
+    help="Override the goal and retain the selected seed policy.",
 )
 @click.option(
     "--seed",
@@ -2307,8 +2298,9 @@ def exec_restart() -> None:
 )
 @click.option(
     "--cells",
-    default=1,
-    show_default=True,
+    type=click.IntRange(min=1),
+    default=None,
+    show_default="seed or 1",
     help="Number of parallel orchestration cells (1 = single-cell, >1 = MultiCellOrchestrator).",
 )
 @click.option(
@@ -2698,7 +2690,7 @@ def run(
     goal: str | None,
     seed_file: str | None,
     port: int,
-    cells: int,
+    cells: int | None,
     remote: bool,
     cli: str | None,
     model: str | None,
@@ -2803,7 +2795,7 @@ def _run_impl(
     goal: str | None,
     seed_file: str | None,
     port: int,
-    cells: int,
+    cells: int | None,
     remote: bool,
     cli: str | None,
     model: str | None,
@@ -2872,6 +2864,14 @@ def _run_impl(
       bernstein run plan.yaml --budget 5usd --hard-budget 10usd  # soft + hard caps (#1320)
       bernstein run --budget-cap 5.00          # abort spawn if preflight p90 > $5
     """
+    from bernstein.core.config.seed import resolve_launch_seed
+
+    using_plan = from_plan is not None and plan_file is None
+    selected = resolve_launch_seed(Path.cwd(), Path(seed_file) if seed_file is not None else None)
+    if selected is not None:
+        seed_file = str(selected)
+    validated_seed = validate_seed_or_exit(seed_file, from_plan=using_plan)
+
     # Opt-in operator observability (spec 2026-05-17).  Defaults to off.
     # Prints the one-time notice and emits first_run_* events around the
     # body.  Fail-closed: any internal failure is swallowed.
@@ -2993,7 +2993,7 @@ def _run_impl(
         bootstrap_from_goal,
         bootstrap_from_seed,
     )
-    from bernstein.core.seed import SeedError
+    from bernstein.core.config.seed_config import SeedError
 
     _propagate_env_flags(
         profile=cprofile,
@@ -3079,15 +3079,6 @@ def _run_impl(
         # Applies only to modes that merge agent work back -- --dry-run
         # returned above and --plan-only skips this block.
         _abort_if_default_branch_merge_target(workdir)
-        # Validate the seed before estimating cost (issue #2785): a seed the
-        # run would reject must not first print an estimate "at sonnet
-        # pricing", and the estimate must reflect the validated seed's
-        # effective default model rather than the sonnet fallback. Only seed
-        # mode is validated here; inline-goal, --plan-file and --from-plan
-        # runs carry no seed to validate at this point.
-        validated_seed = None
-        if goal is None and plan_file is None and from_plan is None:
-            validated_seed = validate_seed_or_exit(seed_file)
         _abort_if_no_cli_adapter(
             cli=cli,
             seed=validated_seed,
@@ -3214,7 +3205,9 @@ def _run_impl(
                     workdir=workdir,
                     port=port,
                     cells=cells,
-                    cli=cli or "auto",
+                    seed_path=selected,
+                    from_plan=using_plan,
+                    cli=cli,
                     model=model,
                     tasks=tasks,
                     ab_test=ab_test,
@@ -3245,7 +3238,7 @@ def _run_impl(
             raise SystemExit(1) from exc
 
     # Confirmation prompt before execution (skip with --auto-approve)
-    if not auto_approve and not _confirm_run(goal=goal, seed_file=seed_file, model_override=model, cli_override=cli):
+    if not auto_approve and not _confirm_run(goal=goal, seed=validated_seed, model_override=model, cli_override=cli):
         return
 
     if goal is not None:
@@ -3262,12 +3255,19 @@ def _run_impl(
                     workdir=workdir,
                     port=port,
                     cells=cells,
-                    cli=cli or "auto",  # Default to "auto" if not specified
+                    seed_path=selected,
+                    from_plan=using_plan,
+                    cli=cli,
                     model=model,
                     force_fresh=force_fresh,
                     open_ui=open_ui,
                 )
                 persist_server_port(port, workdir)
+        except SeedError as exc:
+            from bernstein.cli.utils.errors import seed_parse_error
+
+            seed_parse_error(exc).print()
+            raise SystemExit(1) from exc
         except RuntimeError as exc:
             from bernstein.cli.errors import bootstrap_failed
 
@@ -3292,14 +3292,12 @@ def _run_impl(
     if not quiet:
         console.print(f"[dim]Using seed file:[/dim] {path}")
     try:
-        # CLI --cells overrides seed file value when explicitly set (cells > 1)
-        cli_cells: int | None = cells if cells > 1 else None
         with _make_profile_ctx(cprofile, workdir), _quiet_bootstrap_console(quiet):
             bootstrapped = bootstrap_from_seed(
                 seed_path=path,
                 workdir=workdir,
                 port=port,
-                cells=cli_cells,
+                cells=cells,
                 remote=remote,
                 cli=cli,
                 model=model,

@@ -83,6 +83,9 @@ logger = logging.getLogger(__name__)
 #: alphabet excludes path separators and ``..`` (CodeQL path-injection).
 _IDENTITY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
+#: Default lifetime of a token scoped to tasks.
+TASK_TOKEN_EXPIRY_S: Final = 4 * 3600
+
 
 # ---------------------------------------------------------------------------
 # Identity status
@@ -1475,7 +1478,7 @@ class AgentIdentityStore:
 
         now = time.time()
         # Use shorter expiry (4 h) for task-scoped tokens to limit blast radius.
-        default_expiry = 14400 if scoped_task_ids else 86400
+        default_expiry = TASK_TOKEN_EXPIRY_S if scoped_task_ids else 86400
         expiry_s = int(token_expiry_s if token_expiry_s > 0 else default_expiry)
         tenant_id = normalize_tenant_id(str((metadata or {}).get("tenant_id", "default")))
         raw_token = create_jwt(

@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+
+from bernstein.core.git.agent_worktree import agent_git
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -114,9 +118,10 @@ def run_git(
     # tests/unit/test_git_ops.py:75 and :103 assert the exact kwargs of this
     # call with no ``env`` key present; an unconditional ``env=None`` would
     # change both for no behavioural reason.
-    extra: dict[str, Any] = {"env": dict(env)} if env is not None else {}
+    # In a worktree that a container could write to, ``agent_git`` changes both.
+    argv, extra = agent_git(args, cwd, env)
     result = subprocess.run(
-        ["git", *args],
+        ["git", *argv],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -138,6 +143,106 @@ def run_git(
         stdout=result.stdout,
         stderr=result.stderr,
     )
+
+
+def run_git_z(
+    args: list[str],
+    cwd: Path,
+    *,
+    timeout: int = 30,
+    names: Iterable[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> tuple[list[str] | None, str]:
+    """Run a git command that prints NUL-ended records and return them unchanged.
+
+    :func:`run_git` reads text, which turns a carriage return in a file name
+    into a newline and drops bytes that are not UTF-8. Use this one where the
+    names decide what may be deleted.
+
+    Args:
+        args: Git sub-command and arguments, with the ``-z`` it needs.
+        cwd: Working directory for the command.
+        timeout: Seconds before the command is killed.
+        names: Records to pass on stdin, NUL-ended.
+        env: Complete environment for the child. ``None`` inherits ours.
+
+    Returns:
+        ``(records, stderr)``. *records* is ``None`` when git failed, timed out
+        or could not start, which is not the same as an empty answer.
+    """
+    try:
+        argv, extra = agent_git(args, cwd, env)
+        result = subprocess.run(
+            ["git", *argv],
+            cwd=cwd,
+            capture_output=True,
+            timeout=timeout,
+            input=b"".join(os.fsencode(name) + b"\0" for name in names),
+            env=extra.get("env"),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc)
+    stderr = result.stderr.decode("utf-8", "replace").strip()
+    if result.returncode != 0:
+        return None, stderr
+    return [os.fsdecode(record) for record in result.stdout.split(b"\0") if record], stderr
+
+
+def _folded(path: str) -> str:
+    """Return *path* as a file system compares it that ignores case and Unicode form."""
+    path = path.replace(os.sep, "/")
+    if path.isascii():
+        return path.lower()
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", path).casefold())
+
+
+class TrackedFiles:
+    """The files that a repository tracks, to ask what a cleanup may delete.
+
+    Someone committed those, so they are not leftovers of a run, whatever their
+    name. A file can have more names than the one git lists: many file systems
+    ignore case, and a directory on the way can be a link. In doubt two names
+    count as one, because the price is only a leftover that stays.
+    """
+
+    def __init__(self, checkout: Path, names: Iterable[str]) -> None:
+        folded = [_folded(name) for name in names]
+        self._files: set[str] = set()
+        self._folders: set[str] = set()
+        for root in {os.path.abspath(checkout), os.path.realpath(checkout)}:
+            prefix = _folded(root).rstrip("/")
+            for name in folded:
+                self._files.add(f"{prefix}/{name}")
+                folder = f"{prefix}/{name}".rpartition("/")[0]
+                while folder and folder not in self._folders:
+                    self._folders.add(folder)
+                    folder = folder.rpartition("/")[0]
+
+    def overlaps(self, path: Path) -> bool:
+        """Return True when *path* is a tracked file, contains one, or is in a directory that replaced one."""
+        parent, name = os.path.split(os.path.abspath(path))
+        for folder in {parent, os.path.realpath(parent)}:
+            place = _folded(os.path.join(folder, name))
+            if place in self._folders:
+                return True
+            while place:
+                if place in self._files:
+                    return True
+                place = place.rpartition("/")[0]
+        return False
+
+
+def tracked_files(checkout: Path) -> TrackedFiles | None:
+    """Return the files that the repository at *checkout* tracks.
+
+    ``None`` when git could not answer; outside a repository there are none.
+    """
+    # All of them: a pathspec would miss the other names a directory can have.
+    names, stderr = run_git_z(["ls-files", "-z"], checkout, timeout=10)
+    if names is not None:
+        return TrackedFiles(checkout, names)
+    return TrackedFiles(checkout, []) if "not a git repository" in stderr else None
 
 
 # ------------------------------------------------------------------
@@ -366,6 +471,31 @@ def fetch(cwd: Path, remote: str = "origin") -> GitResult:
     return run_git(["fetch", remote], cwd, timeout=60)
 
 
+def operation_in_progress(cwd: Path) -> str | None:
+    """Return which git operation someone has not finished in the checkout *cwd*, or ``None``.
+
+    Ours end before we let go of the checkout. So this one is a person's, and
+    an ``--abort`` from us would throw away what they resolved so far.
+    """
+    markers = {
+        "MERGE_HEAD": "merge",
+        "rebase-merge": "rebase",
+        "rebase-apply": "rebase",
+        "CHERRY_PICK_HEAD": "cherry-pick",
+        "REVERT_HEAD": "revert",
+    }
+    answer, _ = run_git_z(
+        ["rev-parse", "--path-format=absolute", *(part for name in markers for part in ("--git-path", name))],
+        cwd,
+        timeout=10,
+    )
+    places = answer[0].splitlines() if answer else []
+    for place, operation in zip(places, markers.values(), strict=False):
+        if os.path.lexists(place):
+            return operation
+    return None
+
+
 def _safe_abort(cwd: Path, kind: str) -> None:
     """Best-effort ``git <kind> --abort`` that never raises.
 
@@ -399,6 +529,10 @@ def _rebase_or_merge(cwd: Path, remote: str, branch: str) -> GitResult | None:
     Returns:
         Failed merge result if both rebase and merge fail, else None.
     """
+    unfinished = operation_in_progress(cwd)
+    if unfinished is not None:
+        logger.warning("Not updating %s: someone has a %s in progress there", cwd, unfinished)
+        return GitResult(returncode=1, stdout="", stderr=f"a {unfinished} is in progress in {cwd}")
     try:
         rebase_r = run_git(["rebase", f"{remote}/{branch}"], cwd, timeout=120)
     except (subprocess.SubprocessError, OSError) as exc:

@@ -22,13 +22,10 @@ on:
         required: false
         default: false
         type: boolean
-      # Same idea as copr_only, for the other channel most likely to need a
-      # solo replay: the registry listing depends on the Docker image that
-      # publish-docker.yml builds, so it is the one publish step most likely
-      # to still be missing after the other three channels have already gone
-      # out. Replaying the full graph in that case would re-upload release
-      # assets and resubmit the RPM build instead of just retrying the
-      # listing.
+      # Same idea as copr_only, for the MCP registry listing. It needs both
+      # the PyPI package and the Docker image, and publish-docker.yml
+      # dispatches this path when the image is the last of the two to land.
+      # Unlike the tag path, it also fails when the image is missing.
       registry_only:
         description: "Run only the MCP registry publish for the given tag"
         required: false
@@ -287,11 +284,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: [trusted-source, build]
     timeout-minutes: 10
-    # Approval stays only on the `publish` job below: that is the one job in
-    # this graph whose OIDC exchange is scoped to the pypi environment (PyPI
-    # trusted publishing). This job does its own token/API auth instead, so
-    # gating it on the same environment only added a second approval click
-    # for no additional protection.
+    # PyPI trusted publishing is scoped to the pypi environment, and the
+    # `publish` job is the only one in this graph that uses it. This job does
+    # its own token/API auth, so it runs under release-channels, which also
+    # has a required reviewer.
     environment: release-channels
     permissions:
       contents: write
@@ -680,31 +676,108 @@ jobs:
             --build-id "${BUILD_ID}" \
             --deadline-seconds "${COPR_WATCH_SECONDS}"
 
+  registry-readiness:
+    name: Check the artifacts the MCP registry listing names
+    runs-on: ubuntu-latest
+    needs: [trusted-source, publish]
+    # Runs on the tag path once PyPI has published, and on a registry-only
+    # run where the upstream graph is skipped. It has no environment, so the
+    # wait happens before anyone is asked to approve the listing.
+    if: always() && needs.trusted-source.result == 'success' && (inputs.registry_only || needs.publish.result == 'success')
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      ready: ${{ steps.artifacts.outputs.ready }}
+    steps:
+      - name: Harden runner (audit mode)
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.trusted-source.outputs.sha }}
+          persist-credentials: false
+      # The registry rejects a listing whose PyPI package or OCI image does
+      # not exist. The two are published by separate workflows that can each
+      # wait for an approval, so neither order is guaranteed. Whichever lands
+      # last submits the listing: this job when the image is already there,
+      # publish-docker.yml (through registry_only) when the package is.
+      - name: Look for the PyPI package and the release image
+        id: artifacts
+        env:
+          REGISTRY_ONLY: ${{ inputs.registry_only || false }}
+          IMAGE_WAIT_SECONDS: ${{ inputs.registry_only && '300' || '60' }}
+          PYPI_WAIT_SECONDS: "600"
+        run: |
+          set -uo pipefail
+          image_status() {
+            local host rest repo tag token accept
+            # ghcr.io/OWNER/NAME:VERSION -> host / repo : tag
+            host="${OCI_REF%%/*}"
+            rest="${OCI_REF#*/}"
+            repo="${rest%:*}"
+            tag="${rest##*:}"
+            accept="application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
+            token=$(curl -fsSL "https://${host}/token?scope=repository:${repo}:pull" | python3 -c "import sys,json; print(json.load(sys.stdin).get('token',''))" 2>/dev/null || true)
+            curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${token}" -H "Accept: ${accept}" "https://${host}/v2/${repo}/manifests/${tag}" || true
+          }
+          pypi_status() {
+            curl -s -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/${PYPI_REF}/json" || true
+          }
+          # Sets `status` to the last HTTP status; succeeds once it is 200.
+          wait_for() {
+            local probe="$1" deadline=$(( $(date +%s) + $2 ))
+            while :; do
+              status=$("$probe")
+              [ "$status" = "200" ] && return 0
+              [ "$(date +%s)" -ge "$deadline" ] && return 1
+              sleep 20
+            done
+          }
+
+          package_ref() {
+            python3 -c "import json,sys; print(next((p['identifier'] + ('/' + p['version'] if sys.argv[1] == 'pypi' else '') for p in json.load(open('server.json')).get('packages', []) if p.get('registryType') == sys.argv[1]), ''))" "$1"
+          }
+          OCI_REF=$(package_ref oci) || exit 1
+          PYPI_REF=$(package_ref pypi) || exit 1
+
+          if [ -n "$OCI_REF" ] && ! wait_for image_status "$IMAGE_WAIT_SECONDS"; then
+            if [ "$REGISTRY_ONLY" != "true" ] && [ "$status" = "404" ]; then
+              echo "::notice::${OCI_REF} is not published yet; publish-docker.yml dispatches the MCP registry listing after it pushes the image"
+              echo "ready=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::${OCI_REF} did not resolve in its registry (last status ${status}); the MCP registry listing was not submitted. Publish the image with publish-docker.yml, then re-run this job."
+            exit 1
+          fi
+          if [ -n "$PYPI_REF" ] && ! wait_for pypi_status "$PYPI_WAIT_SECONDS"; then
+            echo "::error::${PYPI_REF} did not resolve on PyPI (last status ${status}); the MCP registry listing was not submitted. Re-run this job once the package is live."
+            exit 1
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
   # MCP registry listing (#2369). server.json is regenerated from
   # pyproject.toml by scripts/gen_distribution_manifests.py, so the listing
   # cannot drift from the released package version; the version check below
-  # blocks the submission rather than shipping a stale manifest. Registry
-  # submission is not on the release critical path (external review
-  # latency), so a registry outage cannot fail the release itself.
+  # blocks the submission rather than shipping a stale manifest. No other
+  # job waits for the listing, so a registry outage turns this run red
+  # without holding back the other channels.
   publish-mcp-registry:
     name: Publish MCP registry listing
     runs-on: ubuntu-latest
-    needs: [trusted-source, publish]
-    # Mirrors the publish-copr condition: run on the tag path once PyPI has
-    # published, and on a registry-only republish where the upstream graph
-    # is skipped.
-    if: always() && needs.trusted-source.result == 'success' && (inputs.registry_only || needs.publish.result == 'success')
-    # Wider than the other publish jobs: the GHCR-image wait step below polls
-    # for the OCI image the listing pins (built in parallel by
-    # publish-docker.yml, up to ~14 min) before submitting.
-    timeout-minutes: 25
-    continue-on-error: true
-    # Approval stays only on the `publish` job below. This job also holds
-    # id-token: write, but the MCP registry's GitHub OIDC exchange only
+    needs: [trusted-source, registry-readiness]
+    # `always()` because a registry-only run skips the jobs further up the
+    # graph. The listing is submitted only when both artifacts it names are
+    # live, and a failed submission fails the run.
+    if: always() && needs.registry-readiness.result == 'success' && needs.registry-readiness.outputs.ready == 'true'
+    timeout-minutes: 10
+    # PyPI trusted publishing is scoped to the pypi environment. This job also
+    # holds id-token: write, but the MCP registry's GitHub OIDC exchange only
     # checks the token's repository-owner claim (io.github.<owner>/* is
     # granted to any workflow run in the org) -- it does not check which
-    # environment, if any, the run declared, so gating it on the pypi
-    # environment added an approval click without adding protection.
+    # environment, if any, the run declared. It runs under release-channels,
+    # which also has a required reviewer.
     environment: release-channels
     permissions:
       contents: read
@@ -831,56 +904,7 @@ jobs:
           tar xz -f "$asset" mcp-publisher
           rm -f "$asset"
           ./mcp-publisher --version
-      - name: Wait for the release image in GHCR
-        id: waitimg
-        run: |
-          set -uo pipefail
-          # The MCP registry validates that every OCI package in the listing
-          # resolves in its registry before it accepts the submission. The GHCR
-          # image is built by publish-docker.yml, which the github-release job
-          # dispatches in parallel with this job, so the image is usually still
-          # building when this job reaches the publish step. Submitting then
-          # returns HTTP 400 "OCI image ... does not exist in the registry" and
-          # the listing is dropped for that release. Poll GHCR for the exact
-          # reference the listing pins and only publish once it resolves.
-          OCI_REF=$(python3 -c "import json; pkgs=json.load(open('server.json')).get('packages',[]); print(next((p['identifier'] for p in pkgs if p.get('registryType')=='oci'), ''))")
-          if [ -z "$OCI_REF" ]; then
-            echo "::notice::server.json has no OCI package; nothing to wait for"
-            echo "image_present=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "listing pins OCI image: $OCI_REF"
-          # ghcr.io/OWNER/NAME:VERSION -> host / repo : tag
-          host="${OCI_REF%%/*}"
-          rest="${OCI_REF#*/}"
-          repo="${rest%:*}"
-          tag="${rest##*:}"
-          manifest_url="https://${host}/v2/${repo}/manifests/${tag}"
-          token_url="https://${host}/token?scope=repository:${repo}:pull"
-          accept="application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
-          # Up to ~18 min covers the observed cold-cache GHCR build window
-          # (~1.5-14 min) with headroom; poll every 20s.
-          deadline=$(( $(date +%s) + 1080 ))
-          attempt=0
-          while :; do
-            attempt=$((attempt + 1))
-            token=$(curl -fsSL "$token_url" | python3 -c "import sys,json; print(json.load(sys.stdin).get('token',''))" 2>/dev/null || true)
-            status=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${token}" -H "Accept: ${accept}" "$manifest_url" || echo "000")
-            if [ "$status" = "200" ]; then
-              echo "image present after ${attempt} attempt(s): ${OCI_REF}"
-              echo "image_present=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            if [ "$(date +%s)" -ge "$deadline" ]; then
-              echo "::warning::${OCI_REF} did not resolve in GHCR within the wait window (last status ${status}); skipping the MCP registry publish. Re-run this job once publish-docker.yml has pushed the image; the publish is idempotent."
-              echo "image_present=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "attempt ${attempt}: image not ready yet (status ${status}); retrying in 20s"
-            sleep 20
-          done
       - name: Publish server.json
-        if: steps.waitimg.outputs.image_present == 'true'
         run: |
           set -uo pipefail
           ./mcp-publisher login github-oidc

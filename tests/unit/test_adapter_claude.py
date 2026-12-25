@@ -246,7 +246,7 @@ class TestSpawnCommandArgs:
         cmd, _, __ = self._spawn(tmp_path, mcp_config=None)
         parsed = json.loads(cmd[cmd.index("--mcp-config") + 1])
         bridge = parsed["mcpServers"]["bernstein"]
-        assert bridge["args"] == ["-m", "bernstein.mcp"]
+        assert bridge["args"] == ["-P", "-m", "bernstein.mcp"]
 
     def test_bernstein_bridge_spec_answers_initialize_over_stdio(self, tmp_path: Path) -> None:
         """Regression for #4313: subprocess round-trip, no orchestrator involved.
@@ -411,7 +411,7 @@ class TestSpawnPipeline:
 
         wrapper_cmd = popen.call_args_list[1].args[0]
         assert wrapper_cmd[0] == sys.executable
-        assert wrapper_cmd[1] == "-c"
+        assert wrapper_cmd[1:3] == ["-P", "-c"]
 
 
 # ---------------------------------------------------------------------------
@@ -760,6 +760,31 @@ class TestWrapperScriptCompletionMarker:
             timeout=5,
         )
         assert not marker_path.exists()
+
+    @pytest.mark.parametrize(
+        "status",
+        [
+            {"is_error": True, "api_error_status": 529},
+            {"is_error": False, "terminal_reason": "aborted_streaming"},
+            {"is_error": False, "api_error_status": None, "terminal_reason": "completed"},
+        ],
+    )
+    def test_completion_marker_preserves_explicit_terminal_status(self, tmp_path: Path, status: dict) -> None:
+        marker = tmp_path / "completion"
+        script = ClaudeCodeAdapter._wrapper_script(completion_path=str(marker))
+        event = {"type": "result", "subtype": "success", "result": "partial answer", **status}
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            input=json.dumps(event) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert proc.returncode == 0
+        payload = json.loads(marker.read_text())
+        assert payload["subtype"] == "success"
+        for name, value in status.items():
+            assert payload[name] == value
 
 
 # ---------------------------------------------------------------------------

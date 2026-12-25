@@ -21,6 +21,7 @@ Typical usage::
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -57,6 +58,7 @@ class _ThreadResult:
     exit_code: int | None = None
     error_detail: str = ""
     stop_requested: bool = False
+    spawn_result: SpawnResult | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -133,8 +135,11 @@ class InProcessAgent:
         def run_worker() -> None:
             self._run_worker(prompt, workdir, model_config, session, mcp_config, timeout_seconds)
 
+        # The adapter builds the agent's environment in this thread and finds
+        # the agent's own token in the context of the spawn that started it.
         thread = threading.Thread(
-            target=run_worker,
+            target=contextvars.copy_context().run,
+            args=(run_worker,),
             name=f"in-process-agent-{session_id}",
             daemon=True,
         )
@@ -319,6 +324,7 @@ class InProcessAgent:
                 mcp_config=mcp_config,
                 timeout_seconds=timeout_seconds,
             )
+            session.spawn_result = result
             log_path = result.log_path
 
             # Wait for the spawned process so the thread reports its actual exit.

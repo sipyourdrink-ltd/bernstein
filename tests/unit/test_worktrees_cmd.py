@@ -24,6 +24,7 @@ from bernstein.cli.commands.worktrees_cmd import (
     run_gc,
     worktrees_group,
 )
+from bernstein.core.git.salvage import mark_as_ours
 from bernstein.core.security.audit import AuditLog
 from bernstein.core.worktrees.classifier import (
     GC_LOCK_RELPATH,
@@ -590,6 +591,7 @@ def _add_real_worktree(repo_root: Path, session_id: str, *, dirty: bool = False)
         ["git", "-C", str(repo_root), "worktree", "add", "-q", "--detach", str(wt)],
         check=True,
     )
+    mark_as_ours(wt)
     if dirty:
         (wt / "scratch.txt").write_text("uncommitted change")
     return wt
@@ -741,9 +743,11 @@ def test_run_gc_writes_event_without_hook_registry(
 
 
 def test_run_gc_corrupt_worktree_records_unknown_head(repo_root: Path) -> None:
-    """A corrupt worktree (no .git) is reaped with head_sha=null, no crash."""
+    """An empty corrupt worktree (no .git) is reaped with head_sha=null, no crash."""
     sid = "corrupt-audited"
     wt = _make_worktree_dir(repo_root, sid, with_git=False)
+    for file in wt.iterdir():  # With files in it, it stays: nobody can tell whose they are.
+        file.unlink()
     row = _orphan_row(repo_root, sid)
     assert row.state is WorktreeState.CORRUPT
     log = _audit_log(repo_root)
@@ -1090,3 +1094,36 @@ def test_cli_gc_dry_run_does_not_prompt(repo_root: Path) -> None:
 
     assert result.exit_code == 0, result.output
     assert "Reap" not in result.output or "worktree(s)?" not in result.output
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_list_can_skip_size_without_changing_the_unsaved_work_veto(
+    repo_root: Path, monkeypatch: pytest.MonkeyPatch, dirty: bool
+) -> None:
+    """Skipping the byte count changes only the display, never deletion eligibility."""
+    from bernstein.core.worktrees import classifier
+
+    tree = _make_worktree_dir(repo_root, "list-only")
+    if dirty:
+        (tree / "draft.txt").write_text("keep me")
+    runner = CliRunner()
+    args = ["list", "--workdir", str(repo_root)]
+    normal = runner.invoke(worktrees_group, [*args, "--json"])
+    assert normal.exit_code == 0, normal.output
+    [before] = json.loads(normal.output)
+    assert before["size_bytes"] > 0
+    assert before["reapable"] is not dirty
+
+    def unexpected_walk(_path: Path) -> int:
+        pytest.fail("list --no-size must not walk the directory for a byte count")
+
+    monkeypatch.setattr(classifier, "_dir_size", unexpected_walk)
+    quick = runner.invoke(worktrees_group, [*args, "--no-size", "--json"])
+    assert quick.exit_code == 0, quick.output
+    [after] = json.loads(quick.output)
+    assert after["size_bytes"] is None
+    assert after["state"] == before["state"]
+    assert after["reapable"] == before["reapable"]
+    displayed = runner.invoke(worktrees_group, [*args, "--no-size"])
+    assert displayed.exit_code == 0, displayed.output
+    assert "?" in displayed.output

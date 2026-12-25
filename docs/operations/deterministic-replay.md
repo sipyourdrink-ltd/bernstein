@@ -159,6 +159,19 @@ sorted and fixed separators, and **excludes the wall-clock envelope** (`ts`,
 `elapsed_s`). The timing fields stay on the row for the operator timeline; they
 are skipped only in the hash.
 
+When the orchestrator checks for newly finished tasks before stopping, it
+records their verification results in the same tick as earlier completions.
+Use `bernstein replay latest --as-json` to inspect `task_completed` and
+`task_verification_failed` events. An interrupted gate records
+`verification_gate_exception`. A non-conflict merge failure records
+`merge_back_failed`. Both use the existing reopen budget. A task held
+for review can pass verification before its merge, so check for a
+separate `task_merged` event to confirm the merge.
+
+Use `bernstein replay latest --verify --as-json`
+to check the journal and read the selected `run_id`. Both commands prefer
+the latest orchestration run over per-task retry checkpoints.
+
 **Field-coverage contract.** The Merkle hash authenticates the
 decision-relevant content of each row and leaves the wall-clock envelope
 unauthenticated. Tampering with any authenticated field changes the recomputed

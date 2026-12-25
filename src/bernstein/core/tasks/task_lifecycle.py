@@ -23,6 +23,7 @@ import httpx
 from bernstein.adapters.base import AdapterCooldownError
 from bernstein.core import defaults as _defaults
 from bernstein.core.agent_log_aggregator import AgentLogAggregator
+from bernstein.core.agents.container import WorkspaceProtectionError
 from bernstein.core.agents.spawn_errors import ModelNotConfiguredError
 from bernstein.core.completion_budget import CompletionBudget
 from bernstein.core.context import append_decision
@@ -40,6 +41,7 @@ from bernstein.core.fast_path import (
     get_l1_model_config,
     try_fast_path_batch,
 )
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.merge_preview import (
     MergePreviewConflict,
     MergePreviewError,
@@ -57,6 +59,7 @@ from bernstein.core.replay.review_board import (
 from bernstein.core.router import RouterError
 from bernstein.core.rule_enforcer import RulesConfig, load_rules_config, run_rule_enforcement
 from bernstein.core.security.quarantine import is_transient_host_failure
+from bernstein.core.security.sanitize import sanitize_log
 from bernstein.core.spawn_analyzer import SpawnAnalyzer, SpawnFailureAnalysis
 from bernstein.core.tasks.artifact_completion import is_artifact_mode, verify_task_completion
 from bernstein.core.tasks.auto_spawn_guard import AutoSpawnGuard, meta_task_kind
@@ -82,6 +85,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
     from pathlib import Path
 
+    from bernstein.core.git.protected_changes import ProtectedChange
     from bernstein.core.git_ops import MergeResult
     from bernstein.core.traces import AgentTrace
     from bernstein.core.wal import WALWriter
@@ -2819,10 +2823,13 @@ def claim_and_spawn_batches(
         # Pre-flight: auto-decompose large tasks before claiming.
         # Creates a lightweight manager task that breaks the large task into
         # 3-5 atomic subtasks; the original stays open until subtasks complete.
-        # Respects auto_decompose config - disabled by default.
+        # Respects auto_decompose config - disabled by default. A task that
+        # resumes a preserved worktree continues work already on its branch,
+        # which splitting it would abandon.
         if (
             getattr(orch._config, "auto_decompose", False)
             and len(batch) == 1
+            and batch[0].id not in orch._preserved_worktrees
             and should_auto_decompose(
                 batch[0],
                 orch._decomposed_task_ids,
@@ -3376,6 +3383,9 @@ def claim_and_spawn_batches(
                         )
                     except Exception as fail_exc:
                         logger.warning("Could not mark task %s as failed: %s", task.id, fail_exc)
+                if isinstance(exc, WorkspaceProtectionError):
+                    # No agent ran, and a retry would be refused the same way.
+                    orch._retried_task_ids.update(task.id for task in batch)
                 orch._spawn_failures.pop(batch_key, None)
                 spawn_failure_history.pop(batch_key, None)
                 continue
@@ -3494,6 +3504,15 @@ _GATE_REPAIR_INSTRUCTION = (
     "Make the existing tests and lint pass. Do not rewrite the feature. Keep the diff as small as possible."
 )
 
+#: Stands between the task's own description and the gate output. The repair
+#: normally resumes the finished branch, but a later attempt of the same task
+#: (or an orchestrator restart, which clears old worktrees) starts from main.
+_GATE_REPAIR_CONTEXT = (
+    "## The previous attempt failed the merge gate\n"
+    "An agent already finished the task above. Continue from its work on this branch. "
+    "If the branch does not contain that work, do the task first."
+)
+
 #: How much of the real gate output the repair goal keeps. The tail is what
 #: a human would scroll to first -- the actual assertion/error, not the
 #: framework preamble above it.
@@ -3546,12 +3565,19 @@ def _maybe_schedule_gate_repair(
     branch before the caller falls through to the existing fail/quarantine
     path (issue #4463).
 
-    Creates exactly one new task whose description is
+    Creates exactly one new task whose description ends with
     :func:`_build_gate_repair_goal` and whose metadata is pre-seeded with
     ``gate_repair_attempted=True`` -- so if *that* task's own quality gate
     also fails, this function sees the flag already set and declines a
     second repair, falling through to the caller's normal reopen/permanent-
-    fail handling exactly as it runs today. The failing worktree is
+    fail handling exactly as it runs today.
+
+    The repair is the next retry of *task*, not a task beside it. It carries
+    the same fields and lineage a retry does, so the retry pass leaves the
+    failed original alone (:func:`note_queued_retries`), the retry budget
+    keeps counting, a success releases the tasks that depend on the
+    original, and an attempt that has to start from main still knows the
+    whole task. The failing worktree is
     preserved (``orch._preserved_worktrees``) so the repair task's next
     claim resumes it via ``spawn_for_resume`` instead of starting a fresh
     branch from main.
@@ -3576,16 +3602,37 @@ def _maybe_schedule_gate_repair(
         logger.warning("gate_repair: task=%s action=skip reason=no_server_url", task.id)
         return None
 
-    goal = _build_gate_repair_goal(qg_result)
     body: dict[str, Any] = {
-        "title": f"[GATE-REPAIR] {task.title[:80]}",
-        "description": goal,
+        # Unchanged, as on every retry: quarantine and the duplicate-agent
+        # check compare titles.
+        "title": task.title,
+        "description": f"{task.description}\n\n{_GATE_REPAIR_CONTEXT}\n\n{_build_gate_repair_goal(qg_result)}",
         "role": task.role,
         "priority": max(1, task.priority - 1),
-        "scope": "small",
-        "complexity": "medium",
+        "scope": task.scope.value,
+        "dispatch_tier": task.dispatch_tier.value,
+        "complexity": task.complexity.value,
+        "estimated_minutes": task.estimated_minutes,
+        "task_type": task.task_type.value,
+        "model": task.model,
+        "effort": task.effort,
+        "deadline": task.deadline,
+        "retry_count": task.retry_count + 1,
+        "max_retries": task.max_retries,
+        "retry_delay_s": task.retry_delay_s,
+        "max_output_tokens": task.max_output_tokens,
+        "max_turns": task.max_turns,
+        "meta_messages": list(task.meta_messages),
+        "depends_on": task.depends_on,
         "owned_files": task.owned_files,
-        "metadata": {"gate_repair_of": task.id, "gate_repair_attempted": True},
+        "completion_signals": [{"type": s.type, "value": s.value} for s in task.completion_signals],
+        "metadata": {
+            **task.metadata,
+            "original_task_id": _lineage_id(task),
+            "retry_of": task.id,
+            "gate_repair_of": task.id,
+            "gate_repair_attempted": True,
+        },
     }
     try:
         resp = orch._client.post(f"{server_url}/tasks", json=body)
@@ -3893,12 +3940,23 @@ def _evaluate_approval_gate(
             session.id,
         )
         return True
-    if orch._approval_gate is None:
-        return False
-
+    gate = orch._approval_gate
     try:
-        override_mode, timeout_s = _resolve_approval_workflow(orch, task)
-        approval_result = orch._approval_gate.evaluate(
+        override_mode, timeout_s = (None, None) if gate is None else _resolve_approval_workflow(orch, task)
+        mode = None if gate is None else override_mode or gate.mode
+        # Asked in every mode, and before a pull request publishes the branch.
+        answer = orch._spawner.review_protected_change(session, for_push=mode == "pr")
+        if answer is False:
+            logger.warning(
+                "approval_decision: task=%s session=%s decision=held -- a change to protected files was not approved, "
+                "skipping merge",
+                task.id,
+                session.id,
+            )
+            return True
+        if gate is None or (answer is True and mode == "review"):
+            return False
+        approval_result = gate.evaluate(
             task,
             session_id=session.id,
             override_mode=override_mode,
@@ -3920,7 +3978,8 @@ def _evaluate_approval_gate(
                 )
             return True
         if not approval_result.approved:
-            _create_approval_pr(orch, task, session, completion_data)
+            commit = orch._spawner.commit_to_push(session.id)
+            _create_approval_pr(orch, task, session, completion_data, commit=commit)
             return True
     except Exception:
         logger.exception(
@@ -3932,6 +3991,47 @@ def _evaluate_approval_gate(
         )
         return True
     return False
+
+
+def ask_about_protected_change(orch: Any, change: ProtectedChange) -> bool:
+    """Put a change to protected files to a person and wait for the answer.
+
+    The question joins the review queue (``bernstein pending``, ``approve``,
+    ``reject``) whatever approval mode the run uses. No answer in time is a
+    refusal.
+    """
+    from bernstein.core.approval import ApprovalGate, ApprovalMode
+
+    task = _task_of_change(orch, change)
+    names = ", ".join(sanitize_log(name) for name in change.files)
+    question = f"Commit {change.commit[:12]} changes protected files: {names}"
+    orch._notify(
+        event="task.approval_needed",
+        title=f"Approval required: {task.title}",
+        body=f"Task {task.id} waits for a decision. {question}.",
+        task_id=task.id,
+    )
+    workflow = getattr(orch._config, "approval_workflow", None)
+    gate = orch._approval_gate or ApprovalGate(mode=ApprovalMode.REVIEW, workdir=orch._workdir)
+    result = gate.evaluate(
+        task,
+        session_id=change.session_id,
+        diff=change.diff,
+        prompt=question,
+        override_mode=ApprovalMode.REVIEW,
+        timeout_s=float(workflow.timeout_hours * 3600) if workflow is not None and workflow.enabled else None,
+    )
+    return result.approved
+
+
+def _task_of_change(orch: Any, change: ProtectedChange) -> Task:
+    try:
+        resp = orch._client.get(f"{orch._config.server_url}/tasks/{change.task_id}")
+        resp.raise_for_status()
+        return Task.from_dict(resp.json())
+    except Exception as exc:
+        logger.warning("Asking about task %s without its title: %s", change.task_id, exc)
+        return Task(id=change.task_id, title=change.task_id, description="", role="")
 
 
 def _resolve_approval_workflow(orch: Any, task: Task) -> tuple[Any, float | None]:
@@ -3971,6 +4071,8 @@ def _create_approval_pr(
     task: Task,
     session: AgentSession,
     completion_data: CompletionData | None,
+    *,
+    commit: str = "",
 ) -> None:
     """Create a PR for approval-gate PR mode.
 
@@ -4001,6 +4103,7 @@ def _create_approval_pr(
         model=session.model_config.model,
         cost_usd=cost_usd,
         test_summary=test_summary,
+        commit=commit,
     )
     if pr_url:
         logger.info("Approval gate: PR created for task %s: %s", task.id, pr_url)
@@ -4109,11 +4212,9 @@ def _reap_and_cleanup_session(
     through the bounded reopen/permanent-fail budget instead of leaving the
     task on the open queue for uncapped retry.
 
-    ``preserve_worktree`` (issue #4463) is set by the caller when a bounded
-    gate-repair task was just scheduled on this session's branch: the
-    worktree and its ``agent/<id>`` branch must survive so the repair task's
-    resumed spawn (see ``_maybe_schedule_gate_repair``) has something to
-    resume.
+    ``preserve_worktree`` defers immediate cleanup when verification was
+    interrupted or a bounded gate-repair task needs this session's branch.
+    The existing orphan sweep may later retain the work on a salvage branch.
     """
     # issue #2365: capture the task diff as a content-addressed review artifact
     # (the bytes a reviewer inspects on the board), for merged and unmerged
@@ -4226,10 +4327,9 @@ def _reap_and_cleanup_session(
         )
     elif preserve_worktree:
         logger.info(
-            "gate_repair: preserving worktree and branch agent/%s for task %s so the "
-            "scheduled repair task can resume the same branch",
-            session.id,
+            "Deferring worktree cleanup for task %s (branch agent/%s)",
             task.id,
+            session.id,
         )
     else:
         orch._spawner.cleanup_worktree(session.id)
@@ -5438,9 +5538,8 @@ def _resolve_janitor_result(
     verify_futures: dict[str, Any],
     result: Any,
 ) -> bool:
-    """Resolve janitor verification for a single task."""
+    """Record a failed check immediately. Success still depends on the remaining gates and merge."""
     if task.id not in verify_futures:
-        result.verified.append(task.id)
         return True
 
     try:
@@ -5450,9 +5549,7 @@ def _resolve_janitor_result(
         passed = False
         failed_signals = ["janitor verification exception"]
 
-    if passed:
-        result.verified.append(task.id)
-    else:
+    if not passed:
         result.verification_failures.append((task.id, failed_signals))
     return passed
 
@@ -5516,7 +5613,17 @@ def _process_single_completed_task(
         if worktree is not None:
             cache_diff_lines = _get_git_diff_line_count_in_worktree(worktree)
 
-        janitor_passed, qg_result = _run_verification_gates(orch, task, session, result, janitor_passed)
+        gate_interrupted = False
+        try:
+            janitor_passed, qg_result = _run_verification_gates(orch, task, session, result, janitor_passed)
+        except Exception:
+            # Preserve the worktree and route the interruption through the
+            # same bounded failure action as a failed verification.
+            logger.exception("Verification gates interrupted for task %s", task.id)
+            gate_interrupted = True
+            janitor_passed = False
+            if not any(tid == task.id for tid, _ in result.verification_failures):
+                _fail_verification(result, task.id, ["verification_gate_exception"])
         orch._record_provider_health(session, success=janitor_passed)
         _record_bandit_outcome(orch, task, session, janitor_passed)
 
@@ -5532,18 +5639,34 @@ def _process_single_completed_task(
             else None
         )
 
-        skip_merge = _evaluate_approval_gate(orch, task, session, completion_data, janitor_passed)
-        cache_verified, cache_diff_lines, merge_failed = _reap_and_cleanup_session(
-            orch,
-            task,
-            session,
-            result,
-            janitor_passed,
-            skip_merge,
-            completion_data,
-            cache_diff_lines,
-            preserve_worktree=gate_repair_task_id is not None,
-        )
+        if gate_interrupted and session.status != "dead":
+            # Stop the live session without merging, while preserving its work.
+            # Otherwise an idle recycler can later consume its completion marker
+            # without knowing that this verification was interrupted.
+            cache_verified, cache_diff_lines, merge_failed = _reap_and_cleanup_session(
+                orch,
+                task,
+                session,
+                result,
+                janitor_passed=False,
+                skip_merge=True,
+                _completion_data=completion_data,
+                cache_diff_lines=cache_diff_lines,
+                preserve_worktree=True,
+            )
+        elif not gate_interrupted:
+            skip_merge = _evaluate_approval_gate(orch, task, session, completion_data, janitor_passed)
+            cache_verified, cache_diff_lines, merge_failed = _reap_and_cleanup_session(
+                orch,
+                task,
+                session,
+                result,
+                janitor_passed,
+                skip_merge,
+                completion_data,
+                cache_diff_lines,
+                preserve_worktree=gate_repair_task_id is not None,
+            )
 
     task_m, cost_usd = _record_completion_metrics(
         orch,
@@ -5555,7 +5678,10 @@ def _process_single_completed_task(
         agent_just_reaped,
     )
 
-    _post_completion_bulletin(orch, task, janitor_passed, cache_verified, cache_diff_lines)
+    # The merge handler already posted the alert. A failed merge must not
+    # publish a success or cache the rejected result.
+    if not merge_failed:
+        _post_completion_bulletin(orch, task, janitor_passed, cache_verified, cache_diff_lines)
 
     if task.result_summary:
         try:
@@ -5609,9 +5735,14 @@ def _process_single_completed_task(
     # takes precedence (it already reopens/fails) so the two paths never both
     # act on the same completion.
     elif janitor_passed and merge_failed:
+        _fail_verification(result, task.id, ["merge_back_failed"])
         _apply_merge_failure_action(orch, task)
     else:
         _apply_janitor_verdict_action(orch, task, janitor_passed)
+        # Commit one verdict at a time. A later interrupted completion must
+        # neither publish its provisional pass nor erase prior successes.
+        if janitor_passed:
+            result.verified.append(task.id)
 
 
 _JANITOR_REOPEN_MAX_DEFAULT = 2
@@ -5918,14 +6049,16 @@ def _get_changed_files_in_worktree(worktree_path: Path) -> list[str]:
     import subprocess
 
     try:
+        git_args, git_env = agent_git(["diff", "--name-only", "HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         if result.returncode == 0:
             return [f for f in result.stdout.splitlines() if f.strip()]
@@ -5947,14 +6080,16 @@ def _get_git_diff_line_count_in_worktree(worktree_path: Path) -> int:
     import subprocess
 
     try:
+        git_args, git_env = agent_git(["diff", "--numstat", "HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "diff", "--numstat", "HEAD"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         if result.returncode != 0:
             return 0
@@ -5986,14 +6121,16 @@ def _worktree_fork_point(worktree_path: Path) -> str:
     import subprocess
 
     def _git(*args: str) -> str:
+        git_args, git_env = agent_git(args, worktree_path)
         result = subprocess.run(
-            ["git", *args],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=15,
+            **git_env,
         )
         return result.stdout.strip() if result.returncode == 0 else ""
 
@@ -6026,14 +6163,16 @@ def _get_git_diff_text_in_worktree(worktree_path: Path) -> str:
     import subprocess
 
     try:
+        git_args, git_env = agent_git(["diff", _worktree_fork_point(worktree_path)], worktree_path)
         result = subprocess.run(
-            ["git", "diff", _worktree_fork_point(worktree_path)],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=15,
+            **git_env,
         )
         if result.returncode == 0:
             return result.stdout

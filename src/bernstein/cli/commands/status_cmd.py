@@ -16,11 +16,11 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 from bernstein.cli.helpers import (
+    BANNER,
     ServerAuthError,
     console,
     is_json,
     is_process_alive,
-    print_banner,
     print_json,
     server_get,
 )
@@ -216,8 +216,6 @@ def status(as_json: bool, no_color: bool, view_mode: str | None) -> None:
         print_json(data)
         return
 
-    print_banner()
-
     # Resolve view mode: CLI flag > persisted > standard
     mode = ViewMode(view_mode.lower()) if view_mode is not None else load_view_mode(Path.cwd())
     vc = get_view_config(mode)
@@ -225,6 +223,7 @@ def status(as_json: bool, no_color: bool, view_mode: str | None) -> None:
     # Detect non-TTY (piped output) or explicit --no-color
     force_no_color = no_color or not sys.stdout.isatty()
     con = make_console(no_color=force_no_color)
+    con.print(BANNER, style="blue")
 
     render_status(data, console=con, view_config=vc)
     con.print(f"Quarantined declarations: {data['quarantined_declarations']}")
@@ -941,7 +940,7 @@ def _doctor_check_auth(checks: list[dict[str, Any]], *, env: Mapping[str, str] |
         "Auth: claude",
         claude_authed,
         claude_detail,
-        "export ANTHROPIC_API_KEY=key or: claude login" if not claude_authed else "",
+        "export ANTHROPIC_API_KEY=key or: claude auth login" if not claude_authed else "",
     )
 
     # Codex
@@ -1265,8 +1264,8 @@ def _doctor_render_table(
     table.add_column("Fix")
 
     for c in checks:
-        icon = "[green]\u2713[/green]" if c["ok"] else "[red]\u2717[/red]"
-        table.add_row(c["name"], icon, c["detail"], f"[dim]{c['fix']}[/dim]" if c["fix"] else "")
+        status_label = "[green]PASS[/green]" if c["ok"] else "[red]FAIL[/red]"
+        table.add_row(c["name"], status_label, c["detail"], f"[dim]{c['fix']}[/dim]" if c["fix"] else "")
 
     console.print(table)
     _doctor_print_fix_summary(auto_fix, fixed, manual_needed)

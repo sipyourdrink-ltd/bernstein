@@ -11,9 +11,10 @@ Authentication
 The endpoint is mounted outside the bearer-auth gate because Claude Code's
 hook runner cannot carry Bearer tokens.  Instead, each request is signed
 with HMAC-SHA256 using the shared secret configured via
-``BERNSTEIN_HOOK_SECRET`` (or ``BERNSTEIN_AUTH_TOKEN`` as a fallback).
-Requests without a matching ``X-Bernstein-Hook-Signature-256`` header are
-rejected with 401.
+``BERNSTEIN_HOOK_SECRET``. When it is unset, spawned agents sign with a secret
+derived from ``BERNSTEIN_AUTH_TOKEN``, and a sender the operator runs may sign
+with that token itself. Requests without a matching
+``X-Bernstein-Hook-Signature-256`` header are rejected with 401.
 
 Security
 --------------------
@@ -41,26 +42,28 @@ from bernstein.core.hooks_receiver import (
     process_hook_event,
     validate_session_id,
 )
+from bernstein.core.run_auth_token import HOOK_SECRET_ENV, OPERATOR_TOKEN_ENV, derive_hook_secret
 from bernstein.core.server.webhook_signatures import verify_hmac_sha256
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-_HOOK_SECRET_ENV = "BERNSTEIN_HOOK_SECRET"
-_HOOK_SECRET_FALLBACK_ENV = "BERNSTEIN_AUTH_TOKEN"
 _HOOK_SIGNATURE_HEADER = "x-bernstein-hook-signature-256"
 
 
-def _resolve_hook_secret() -> str:
-    """Return the shared HMAC secret for hook requests.
+def _accepted_hook_secrets() -> tuple[str, ...]:
+    """Return the HMAC secrets a hook request may be signed with.
 
-    Prefers ``BERNSTEIN_HOOK_SECRET``; falls back to ``BERNSTEIN_AUTH_TOKEN``
-    so existing deployments keep working without extra configuration.
+    A configured ``BERNSTEIN_HOOK_SECRET`` is the only one. Without it, agents
+    sign with the secret derived from ``BERNSTEIN_AUTH_TOKEN``; the token itself
+    stays valid for existing senders, since whoever holds it can already call
+    every route.
     """
-    secret = os.environ.get(_HOOK_SECRET_ENV, "").strip()
+    secret = os.environ.get(HOOK_SECRET_ENV, "").strip()
     if secret:
-        return secret
-    return os.environ.get(_HOOK_SECRET_FALLBACK_ENV, "").strip()
+        return (secret,)
+    operator_token = os.environ.get(OPERATOR_TOKEN_ENV, "").strip()
+    return (derive_hook_secret(operator_token), operator_token) if operator_token else ()
 
 
 def _verify_hook_signature(request: Request, body: bytes) -> JSONResponse | None:
@@ -77,8 +80,8 @@ def _verify_hook_signature(request: Request, body: bytes) -> JSONResponse | None
     middleware is bypassed and this helper is not invoked because the
     caller never reaches it.
     """
-    secret = _resolve_hook_secret()
-    if not secret:
+    secrets = _accepted_hook_secrets()
+    if not secrets:
         return JSONResponse(
             status_code=401,
             content={
@@ -91,7 +94,7 @@ def _verify_hook_signature(request: Request, body: bytes) -> JSONResponse | None
             },
         )
     provided = request.headers.get(_HOOK_SIGNATURE_HEADER, "")
-    if not provided or not verify_hmac_sha256(body, provided, secret, prefix="sha256="):
+    if not provided or not any(verify_hmac_sha256(body, provided, secret, prefix="sha256=") for secret in secrets):
         return JSONResponse(
             status_code=401,
             content={"detail": "Invalid or missing hook signature"},

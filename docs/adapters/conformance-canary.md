@@ -228,15 +228,15 @@ covered under *Chronic-skip handling*.
 | Adapter | Binary | Last-green version | Verified | Receipt |
 |---|---|---|---|---|
 | agy | `agy` | 1.0.0 | 2026-07-11T05:57:23Z (not probed) | `006fb946868d` |
-| aider | `aider` | 0.86.2 | 2026-12-17T11:18:32Z | `8d3c5e231f62` |
-| claude | `claude` | 2.1.328 | 2026-12-17T11:18:32Z | `225725b8adda` |
-| codex | `codex` | 0.171.0 | 2026-12-17T11:18:32Z | `64a6f0905cb7` |
-| copilot | `copilot` | 1.0.128 | 2026-12-17T11:18:32Z | `1940c5223b8a` |
-| gemini | `gemini` | 0.70.0 | 2026-12-17T11:18:32Z | `a674a1642ea6` |
-| kimi | `kimi` | 1.51.0 | 2026-12-17T11:18:32Z | `44c5231e3479` |
-| opencode | `opencode` | 1.19.6 | 2026-12-17T11:18:32Z | `c4bcae6d4b01` |
-| pydantic_ai | `clai` | 2.82.0 | 2026-12-17T11:18:32Z | `b4c62788c863` |
-| qwen | `qwen` | 0.28.0 | 2026-12-17T11:18:32Z | `84d9721ff308` |
+| aider | `aider` | 0.86.2 | 2026-12-19T10:52:29Z | `35a8311033e8` |
+| claude | `claude` | 2.1.328 | 2026-12-19T10:52:29Z | `f5c202bf9b15` |
+| codex | `codex` | 0.171.0 | 2026-12-19T10:52:29Z | `95782775f8be` |
+| copilot | `copilot` | 1.0.129 | 2026-12-19T10:52:29Z | `9e5329aea269` |
+| gemini | `gemini` | 0.70.0 | 2026-12-19T10:52:29Z | `dac615b15c7d` |
+| kimi | `kimi` | 1.51.0 | 2026-12-19T10:52:29Z | `d0bd2a58e467` |
+| opencode | `opencode` | 1.19.6 | 2026-12-19T10:52:29Z | `7f1c9b8b26f8` |
+| pydantic_ai | `clai` | 2.82.0 | 2026-12-19T10:52:29Z | `11941b579b01` |
+| qwen | `qwen` | 0.28.0 | 2026-12-19T10:52:29Z | `18c895d820da` |
 <!-- last-green:end -->
 
 ## Operator knobs

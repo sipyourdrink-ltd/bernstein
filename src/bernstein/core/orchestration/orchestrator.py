@@ -63,7 +63,7 @@ from bernstein.core.context_degradation_detector import (
     ContextDegradationDetector,
 )
 from bernstein.core.context_recommendations import RecommendationEngine
-from bernstein.core.cost.budget_actions import BudgetAction, BudgetPolicy, apply_policy
+from bernstein.core.cost.budget_actions import BudgetAction, BudgetActionResult, BudgetPolicy, apply_policy
 from bernstein.core.cost_tracker import CostTracker
 from bernstein.core.defaults import ORCHESTRATOR
 from bernstein.core.dep_validator import DependencyValidator
@@ -77,6 +77,7 @@ from bernstein.core.fast_path import (
     load_fast_path_config,
 )
 from bernstein.core.file_locks import FileLockManager
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.hook_events import HookEvent
 from bernstein.core.incident import IncidentManager
 from bernstein.core.knowledge.task_graph import TaskGraph
@@ -140,6 +141,7 @@ from bernstein.core.orchestration.tick_pipeline import (
     fetch_active_holds,
     fetch_all_tasks,
     group_by_role,
+    known_task_epoch,
     parse_backlog_file,
 )
 from bernstein.core.orchestration.tick_pipeline import (
@@ -174,6 +176,7 @@ from bernstein.core.skills.provenance import record_usage
 from bernstein.core.slo import SLOTracker, apply_error_budget_adjustments, error_budget_from_task_board
 from bernstein.core.task_grouping import compact_small_tasks
 from bernstein.core.task_lifecycle import (
+    ask_about_protected_change,
     auto_decompose_task,
     claim_and_spawn_batches,
     collect_completion_data,
@@ -185,6 +188,7 @@ from bernstein.core.task_lifecycle import (
     retry_or_fail_task,
     should_auto_decompose,
 )
+from bernstein.core.tasks.lifecycle import LANE_FINISHED_STATUSES
 from bernstein.core.token_monitor import check_token_growth
 from bernstein.core.wal import WALEntry, WALReader, WALRecovery, WALWriter
 from bernstein.core.wal_replay import WALReplayEngine
@@ -907,6 +911,8 @@ class Orchestrator:
                 if _approval_mode != ApprovalMode.AUTO
                 else None
             )
+        # In every mode, "auto" included, a change to protected files waits for a person.
+        self._spawner.set_protected_change_reviewer(lambda change: ask_about_protected_change(self, change))
 
         # Manager queue review: trigger after N completions/failures or stall.
         self._completions_since_review: int = 0
@@ -1403,24 +1409,34 @@ class Orchestrator:
     def _evaluate_budget_policy(self, tasks: list[Task]) -> Any | None:
         """Evaluate the budget policy for this tick and apply model downgrades.
 
-        When ``budget_usd`` is 0 (unlimited) the policy is not evaluated and
-        ``None`` is returned. Otherwise the policy is evaluated against the
-        current spend ratio; on ``DOWNGRADE_MODEL`` the task model fields are
-        rewritten in place so downstream spawn code picks up the cheaper
-        tier. Transitions between actions emit a single notification so the
-        operator is warned on escalation without log spam.
+        A reached hard cap (``--hard-budget``) is an ``ABORT`` on its own:
+        neither the soft budget nor the policy rules can lift it. Below the
+        hard cap, a ``budget_usd`` of 0 (unlimited) means the policy is not
+        evaluated and ``None`` is returned. Otherwise the policy is evaluated
+        against the current spend ratio; on ``DOWNGRADE_MODEL`` the task model
+        fields are rewritten in place so downstream spawn code picks up the
+        cheaper tier. Transitions between actions emit a single notification
+        so the operator is warned on escalation without log spam.
 
         Args:
             tasks: Ready tasks eligible for spawn this tick.
 
         Returns:
-            The :class:`BudgetActionResult` produced by
-            :func:`apply_policy`, or ``None`` when no budget is configured.
+            The :class:`BudgetActionResult` to act on, or ``None`` when no
+            soft budget is configured and no hard cap is reached.
         """
-        if self._cost_tracker.budget_usd <= 0:
+        tracker = self._cost_tracker
+        if tracker.hard_cap_reached:
+            result = BudgetActionResult(
+                action=BudgetAction.ABORT,
+                threshold_pct=1.0,
+                percentage_used=tracker.spent_usd / tracker.hard_budget_usd,
+                message=f"Hard budget of ${tracker.hard_budget_usd:.2f} reached; aborting run.",
+            )
+        elif tracker.budget_usd <= 0:
             return None
-        status = self._cost_tracker.status()
-        result = apply_policy(self._budget_policy, status.percentage_used, tasks=tasks)
+        else:
+            result = apply_policy(self._budget_policy, tracker.status().percentage_used, tasks=tasks)
         if result.action != self._last_budget_action:
             logger.info(
                 "Budget policy transition: %s -> %s at %.1f%% spend (threshold %.0f%%) - %s",
@@ -2048,7 +2064,7 @@ class Orchestrator:
             task.id: max(1, task.priority - 1) for task in ready_tasks if task.id in critical_path_ids
         }
         # Build task creation timestamp map for fair scheduling
-        task_created_at = {task.id: task.created_at for task in ready_tasks}
+        task_created_at = {task.id: task.created_at for task in ready_tasks if task.created_at > 0}
         batches = group_by_role(
             ready_tasks,
             self._config.max_tasks_per_agent,
@@ -2144,22 +2160,24 @@ class Orchestrator:
             )
             result.cost_dispatch_halt = cost_dispatch_halt.decision_hash
         elif budget_decision is not None and budget_decision.action == BudgetAction.ABORT:
-            _bs = self._cost_tracker.status()
+            _spent_usd = self._cost_tracker.spent_usd
+            _cap_usd = self._cost_tracker.stop_cap_usd
             logger.warning(
                 "Budget exhausted - $%.2f spent of $%.2f budget. "
-                "Fix: increase budget with --budget N or wait for running tasks to complete",
-                _bs.spent_usd,
-                _bs.budget_usd,
+                "Fix: increase budget with %s N or wait for running tasks to complete",
+                _spent_usd,
+                _cap_usd,
+                "--hard-budget" if self._cost_tracker.hard_cap_reached else "--budget",
             )
             self._notify(
                 "budget.exhausted",
                 "Budget cap reached",
-                f"Spending cap of ${_bs.budget_usd:.2f} reached. "
-                f"${_bs.spent_usd:.2f} spent ({_bs.percentage_used * 100:.0f}%). "
+                f"Spending cap of ${_cap_usd:.2f} reached. "
+                f"${_spent_usd:.2f} spent ({budget_decision.percentage_used * 100:.0f}%). "
                 "Agent spawning paused.",
-                budget_usd=round(_bs.budget_usd, 2),
-                spent_usd=round(_bs.spent_usd, 4),
-                percent_used=round(_bs.percentage_used * 100, 1),
+                budget_usd=round(_cap_usd, 2),
+                spent_usd=round(_spent_usd, 4),
+                percent_used=round(budget_decision.percentage_used * 100, 1),
             )
             # ABORT used to only skip spawn, so in-flight agents
             # kept draining budget until they completed on their own.  Now
@@ -2192,15 +2210,13 @@ class Orchestrator:
             with contextlib.suppress(Exception):
                 from bernstein.core.git_hygiene import run_hygiene
 
-                active_ids = {s.id for s in self._agents.values() if s.status != "dead"}
-                run_hygiene(self._workdir, active_session_ids=active_ids)
+                run_hygiene(self._workdir, active_session_ids=self._worktree_holders(tasks_by_status))
 
         # 4x-ii. Periodic worktree garbage collection
         # Gated behind _run_slow - worktree GC is IO-heavy.
         if _run_slow:
             try:
-                active_ids = {s.id for s in self._agents.values() if s.status != "dead"}
-                cleaned = self._spawner.prune_orphan_worktrees(active_ids)
+                cleaned = self._spawner.prune_orphan_worktrees(self._worktree_holders(tasks_by_status))
                 if cleaned:
                     logger.info("Periodic worktree GC: cleaned %d orphan worktree(s)", cleaned)
             except Exception as exc:
@@ -2474,7 +2490,7 @@ class Orchestrator:
 
             # Defect 29 (2026-07-02, work/bernstein/proofs/d2/minimax/attempt-83808a8a):
             # process_completed_tasks (the post-/complete chain) ran at step
-            # 1c above, BEFORE the refetch. Any task that became terminal
+            # 4 above, BEFORE the refetch. Any task that became terminal
             # during this same tick - e.g. via reap_dead_agents' orphan
             # auto-complete at step 5, or via a /complete POST that landed
             # between step 1 and step 8b - was NOT in process_completed_tasks'
@@ -2483,6 +2499,10 @@ class Orchestrator:
             # can fire on this tick instead of waiting one full poll cycle.
             _newly_terminal_for_chain: list[Task] = []
             for bucket in ("done", "failed"):
+                # On refetch failure every original done row already ran in step 4.
+                # A reopen clears its processed marker for the next attempt.
+                if bucket == "done" and refreshed_tasks_by_status is tasks_by_status:
+                    continue
                 for task in refreshed_tasks_by_status.get(bucket, []):
                     if task.id not in self._processed_done_tasks:
                         _newly_terminal_for_chain.append(task)
@@ -2495,17 +2515,13 @@ class Orchestrator:
                     ", ".join(t.id for t in _newly_terminal_for_chain),
                 )
                 try:
-                    _chain_result = TickResult()
+                    # The journal records this tick's verdicts once, after the refetch.
                     # Pass both done and failed - process_completed_tasks
                     # registers every task in ``_processed_done_tasks`` and
                     # runs the post-/complete chain for the done ones only.
                     # A pure done-only filter here would strand failed tasks
                     # in the drain tracker.
-                    process_completed_tasks(
-                        self,
-                        _newly_terminal_for_chain.copy(),
-                        _chain_result,
-                    )
+                    process_completed_tasks(self, _newly_terminal_for_chain.copy(), result)
                 except Exception as exc:
                     logger.exception(
                         "8b pre-summary process_completed_tasks raised (tick #%d): %s",
@@ -4207,25 +4223,29 @@ class Orchestrator:
             if src.is_dir():
                 has_wip = False
                 try:
+                    git_args, git_env = agent_git(["status", "--porcelain"], src)
                     status = subprocess.run(
-                        ["git", "status", "--porcelain"],
+                        ["git", *git_args],
                         cwd=src,
                         capture_output=True,
                         text=True,
                         timeout=5,
                         check=False,
+                        **git_env,
                     )
                     has_wip = status.returncode == 0 and bool(status.stdout.strip())
                     if not has_wip:
                         # Also preserve if the branch has commits not in
                         # the parent (covers ``git commit`` without push).
+                        git_args, git_env = agent_git(["log", "-1", "--format=%H"], src)
                         rev = subprocess.run(
-                            ["git", "log", "-1", "--format=%H"],
+                            ["git", *git_args],
                             cwd=src,
                             capture_output=True,
                             text=True,
                             timeout=5,
                             check=False,
+                            **git_env,
                         )
                         has_wip = rev.returncode == 0 and bool(rev.stdout.strip())
                 except (OSError, subprocess.SubprocessError) as exc:
@@ -4301,11 +4321,13 @@ class Orchestrator:
 
         Scans ``.sdd/worktrees/`` for directories whose name is not in the
         current run's active sessions.  For any such directory with a
-        non-empty ``git status --porcelain`` the directory is renamed into
+        non-empty ``git status --porcelain`` git moves the worktree to
         ``.sdd/worktrees/preserved/<session_id>-<timestamp>`` and a bulletin
         message is posted so a fresh agent can pick it up.  Worktrees with
         a clean status are left untouched -- the normal zombie cleanup will
-        remove them.
+        remove them.  So are those that a live process uses, those that a
+        person made, and those that git cannot move: a plain rename would
+        cut them off from their index and detached commits.
 
         Errors are logged at debug level and swallowed; this runs on the
         startup hot-path and must never block orchestrator boot.
@@ -4314,6 +4336,10 @@ class Orchestrator:
             List of preserved worktree paths (after the move).
         """
         import subprocess
+
+        from bernstein.core.git.git_basic import run_git
+        from bernstein.core.git.salvage import made_by_us
+        from bernstein.core.git.worktree import session_in_use
 
         worktree_base = self._workdir / ".sdd" / "worktrees"
         if not worktree_base.is_dir():
@@ -4329,16 +4355,18 @@ class Orchestrator:
             # Skip bookkeeping dirs (.locks) and the preserved root itself
             if entry.name.startswith(".") or entry.name == "preserved":
                 continue
-            if entry.name in active_session_ids:
+            if entry.name in active_session_ids or session_in_use(self._workdir, entry.name, ignore_own_lock=True):
                 continue
             try:
+                git_args, git_env = agent_git(["status", "--porcelain"], entry)
                 result = subprocess.run(
-                    ["git", "status", "--porcelain"],
+                    ["git", *git_args],
                     cwd=entry,
                     capture_output=True,
                     text=True,
                     timeout=5,
                     check=False,
+                    **git_env,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 logger.debug("git status failed for %s: %s", entry, exc)
@@ -4348,11 +4376,16 @@ class Orchestrator:
                 continue
 
             try:
+                if (entry / ".git").is_file() and not made_by_us(entry, entry.name):
+                    continue  # A person works there and expects it to stay in its place.
                 preserved_root.mkdir(parents=True, exist_ok=True)
                 dest = preserved_root / f"{entry.name}-{int(time.time())}"
-                entry.rename(dest)
-            except OSError as exc:
+                moved = run_git(["worktree", "move", str(entry), str(dest)], self._workdir)
+            except (OSError, subprocess.SubprocessError) as exc:
                 logger.debug("Failed to preserve worktree %s: %s", entry, exc)
+                continue
+            if not moved.ok:
+                logger.warning("Leaving %s with uncommitted work in its place: %s", entry, moved.stderr.strip())
                 continue
 
             preserved.append(dest)
@@ -4410,6 +4443,20 @@ class Orchestrator:
     def _process_completed_tasks(self, done_tasks: list[Task], result: TickResult) -> None:
         """Delegate to task_lifecycle.process_completed_tasks."""
         process_completed_tasks(self, done_tasks, result)
+
+    def _worktree_holders(self, tasks_by_status: Mapping[str, list[Task]]) -> set[str]:
+        """Session ids whose worktree and branch the periodic cleanup must keep.
+
+        Live agents, plus finished ones whose preserved worktree is waiting
+        for the agent that resumes it (crash recovery, gate repair). Once the
+        task it is kept for has finished, no agent will: a crashed task is
+        failed and retried under a new id.
+        """
+        live = {s.id for s in self._agents.values() if s.status != "dead"}
+        finished = {t.id for status in LANE_FINISHED_STATUSES for t in tasks_by_status.get(status.value, [])}
+        return live | {
+            worktree.name for task_id, worktree in self._preserved_worktrees.items() if task_id not in finished
+        }
 
     def _maybe_retry_task(self, task: Task) -> bool:
         """Delegate to task_lifecycle.maybe_retry_task."""
@@ -4803,10 +4850,10 @@ class Orchestrator:
         # First transition: SHUTDOWN everyone and emit the exhaust event.
         if self._budget_stop_fired_at is None:
             self._budget_stop_fired_at = time.time()
-            reason = (
-                f"budget exhausted: ${status.spent_usd:.4f} of ${status.budget_usd:.2f} "
-                f"({status.percentage_used * 100:.1f}%)"
-            )
+            # should_stop is only True with a positive cap, so this cannot divide by zero.
+            cap_usd = self._cost_tracker.stop_cap_usd
+            percent_used = status.spent_usd / cap_usd * 100
+            reason = f"budget exhausted: ${status.spent_usd:.4f} of ${cap_usd:.2f} ({percent_used:.1f}%)"
             logger.warning(
                 "Budget kill-switch fired - sending SHUTDOWN to %d live agent(s); SIGKILL after %ds grace period",
                 len(live_sessions),
@@ -4817,22 +4864,21 @@ class Orchestrator:
                     self._send_shutdown_signals(reason)
             self._post_bulletin(
                 "alert",
-                f"budget.exhaust: ${status.spent_usd:.4f}/${status.budget_usd:.2f} "
-                f"({status.percentage_used * 100:.1f}%); "
+                f"budget.exhaust: ${status.spent_usd:.4f}/${cap_usd:.2f} ({percent_used:.1f}%); "
                 f"SHUTDOWN sent to {len(live_sessions)} agent(s)",
             )
             self._notify(
                 "budget.exhaust",
                 "Budget exhausted - terminating agents",
                 (
-                    f"Spent ${status.spent_usd:.4f} of ${status.budget_usd:.2f} "
-                    f"({status.percentage_used * 100:.1f}%). SHUTDOWN sent to "
+                    f"Spent ${status.spent_usd:.4f} of ${cap_usd:.2f} "
+                    f"({percent_used:.1f}%). SHUTDOWN sent to "
                     f"{len(live_sessions)} in-flight agent(s); SIGKILL after "
                     f"{self._cost_tracker.kill_grace_period_s}s grace."
                 ),
-                budget_usd=round(status.budget_usd, 4),
+                budget_usd=round(cap_usd, 4),
                 spent_usd=round(status.spent_usd, 6),
-                percent_used=round(status.percentage_used * 100, 2),
+                percent_used=round(percent_used, 2),
                 live_agents=len(live_sessions),
                 grace_period_s=int(self._cost_tracker.kill_grace_period_s),
             )
@@ -5081,7 +5127,9 @@ class Orchestrator:
         - Dead/gone agent: retry immediately via ``_retry_or_fail_task``.
           The agent is confirmed gone (not tracked, or marked dead), so
           waiting for a timeout is pointless.
-        - Live but slow agent: fail after ``stale_claim_timeout_s``.
+        - Live agent: keep the claim for the agent's own runtime budget,
+          which the reaper extends or ends. Fail only once
+          ``stale_claim_timeout_s`` has passed after that budget ran out.
 
         Args:
             claimed_tasks: Tasks with status "claimed" from the current tick.
@@ -5129,11 +5177,17 @@ class Orchestrator:
                     )
                 continue
 
-            # Agent is alive but the claim may be stale (slow agent).
-            if task.id in self._task_to_session:
-                claim_epoch = task.claimed_at if task.claimed_at is not None else task.created_at
+            # Agent is alive but the claim may be stale. The timeout counts from
+            # the end of the agent's budget: this check runs before the reaper in
+            # the tick, and the reaper may still extend that budget.
+            if agent is not None:
+                claim_epoch = known_task_epoch(task.claimed_at if task.claimed_at is not None else task.created_at)
+                if not claim_epoch:
+                    # No measured age. The reaper still enforces the live agent's runtime budget.
+                    continue
                 age_s = now - claim_epoch
-                if age_s < timeout:
+                budget_s = agent.timeout_s if agent.timeout_s is not None else self._config.max_agent_runtime_s
+                if min(age_s, now - agent.spawn_ts - budget_s) < timeout:
                     continue
 
                 try:
@@ -5141,7 +5195,10 @@ class Orchestrator:
                         self._client,
                         self._config.server_url,
                         task.id,
-                        reason=f"Stale claim: task stuck in claimed state for {age_s / 60:.0f}m with no live agent",
+                        reason=(
+                            f"Stale claim: task still claimed after {age_s / 60:.0f}m, "
+                            f"past the {budget_s / 60:.0f}m runtime budget of agent {agent_id}"
+                        ),
                     )
                     released += 1
                     logger.warning(
@@ -5626,7 +5683,15 @@ class Orchestrator:
             if (claimed_dir / backlog_file.name).exists():
                 continue
 
-            content = backlog_file.read_text(encoding="utf-8")
+            try:
+                content = backlog_file.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                logger.warning("ingest_backlog: %s is not UTF-8 - skipping", backlog_file.name)
+                self._claim_backlog_file(backlog_file, open_dir, claimed_dir)
+                continue
+            except OSError as exc:
+                logger.warning("ingest_backlog: could not read %s - %s", backlog_file.name, exc)
+                continue
             try:
                 parsed_task = parse_backlog_text(backlog_file.name, content)
             except BacklogParseError as exc:

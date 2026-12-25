@@ -45,6 +45,7 @@ def _build_orch_stub(
     sessions: list[AgentSession],
     *,
     budget_usd: float = 1.0,
+    hard_budget_usd: float = 0.0,
     kill_grace_period_s: int = 30,
 ) -> SimpleNamespace:
     """Build an orchestrator-shaped stub with only the fields
@@ -57,6 +58,7 @@ def _build_orch_stub(
     tracker = CostTracker(
         run_id="test-budget-killswitch",
         budget_usd=budget_usd,
+        hard_budget_usd=hard_budget_usd,
         kill_grace_period_s=kill_grace_period_s,
     )
     spawner = MagicMock()
@@ -113,6 +115,20 @@ class TestBudgetKillSwitchTransition:
         assert stub._budget_stop_fired_at is not None
         # No SIGKILL yet - grace period still in effect.
         stub._spawner.kill.assert_not_called()
+
+    def test_hard_cap_alone_is_the_amount_reported(self, tmp_path: Path) -> None:
+        stub = _build_orch_stub(tmp_path, [_session("A-1")], budget_usd=0.0, hard_budget_usd=1.0)
+        stub._cost_tracker.record("A-0", "T-0", "opus", 0, 0, cost_usd=1.5)
+
+        stub._enforce_budget_killswitch()
+
+        # Without a soft budget the messages used to read "$1.5000 of $0.00 (0.0%)".
+        assert "$1.5000 of $1.00 (150.0%)" in stub._send_shutdown_signals.call_args.args[0]
+        assert "$1.5000/$1.00 (150.0%)" in stub._post_bulletin.call_args.args[1]
+        notify_call = next(c for c in stub._notify.call_args_list if c.args[0] == "budget.exhaust")
+        assert "$1.5000 of $1.00 (150.0%)" in notify_call.args[2]
+        assert notify_call.kwargs["budget_usd"] == 1.0
+        assert notify_call.kwargs["percent_used"] == 150.0
 
     def test_dead_sessions_skipped(self, tmp_path: Path) -> None:
         alive = _session("A-live")

@@ -217,8 +217,8 @@ def test_check_file_overlap_records_wait_with_real_holder_ids() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _budget_stub(*, budget_usd: float, spent: float = 0.0) -> SimpleNamespace:
-    tracker = CostTracker(run_id="test-budget-eval", budget_usd=budget_usd)
+def _budget_stub(*, budget_usd: float, spent: float = 0.0, hard_budget_usd: float = 0.0) -> SimpleNamespace:
+    tracker = CostTracker(run_id="test-budget-eval", budget_usd=budget_usd, hard_budget_usd=hard_budget_usd)
     if spent > 0:
         tracker.record("A-0", "T-0", "opus", 0, 0, cost_usd=spent)
     stub = SimpleNamespace(
@@ -269,6 +269,25 @@ def test_evaluate_budget_policy_abort_transition_notifies() -> None:
     assert result.action is BudgetAction.ABORT
     assert stub._notify.call_count == 1
     assert stub._notify.call_args.args[0] == "budget.policy.abort"
+
+
+@pytest.mark.parametrize("budget_usd", [0.0, 100.0])
+def test_evaluate_budget_policy_hard_cap_aborts_whatever_the_soft_budget(budget_usd: float) -> None:
+    stub = _budget_stub(budget_usd=budget_usd, hard_budget_usd=1.0, spent=2.0)
+    stub._budget_policy = BudgetPolicy(rules=[])  # a policy without an ABORT rule must not lift the cap
+    result = stub._evaluate_budget_policy([])
+    assert result is not None
+    assert result.action is BudgetAction.ABORT
+    assert result.percentage_used == pytest.approx(2.0)  # of the hard cap, not of the soft budget
+    assert "$1.00" in result.message
+    assert stub._notify.call_args.args[0] == "budget.policy.abort"
+
+
+def test_evaluate_budget_policy_below_the_hard_cap_keeps_the_soft_rules() -> None:
+    assert _budget_stub(budget_usd=0.0, hard_budget_usd=1.0, spent=0.5)._evaluate_budget_policy([]) is None
+    result = _budget_stub(budget_usd=10.0, hard_budget_usd=20.0, spent=8.5)._evaluate_budget_policy([])
+    assert result is not None
+    assert result.action is BudgetAction.PAUSE
 
 
 def test_evaluate_budget_policy_no_renotify_when_action_unchanged() -> None:

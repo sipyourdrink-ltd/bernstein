@@ -183,7 +183,8 @@ def templates_show(template_name: str) -> None:
             console.print(f"Available: {', '.join(available)}")
         raise SystemExit(1)
 
-    console.print(src.read_text())
+    # Preserve bracketed YAML, encoding and line endings just as `templates use` does (#7955).
+    click.echo(src.read_bytes(), nl=False)
 
 
 @templates_hooks_group.command("list")

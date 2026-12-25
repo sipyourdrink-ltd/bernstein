@@ -16,7 +16,7 @@ from bernstein.core.fast_path import (
     get_l1_model_config,
     try_fast_path_batch,
 )
-from bernstein.core.models import Complexity, ModelConfig, Scope, Task
+from bernstein.core.models import CompletionSignal, Complexity, ModelConfig, Scope, Task
 
 from bernstein.core import fast_path as fast_path_module
 from bernstein.core.agents.spawn_errors import ModelNotConfiguredError
@@ -94,6 +94,14 @@ class TestClassifyTask:
         result = classify_task(task)
         assert result.level == TaskLevel.L0
         assert result.action == FastPathAction.RUFF_FORMAT
+
+    def test_declared_completion_signals_keep_the_task_off_l0(self) -> None:
+        """A formatter run cannot be presumed to produce a declared artefact."""
+        task = _make_task(title="Format the codebase", complexity=Complexity.LOW, scope=Scope.SMALL)
+        task.completion_signals = [CompletionSignal(type="path_exists", value="docs/REPORT.md")]
+        result = classify_task(task)
+        assert result.level != TaskLevel.L0
+        assert result.action is None
 
     def test_formatting_classified_l0(self) -> None:
         task = _make_task(title="Apply formatting to utils.py", complexity=Complexity.LOW)

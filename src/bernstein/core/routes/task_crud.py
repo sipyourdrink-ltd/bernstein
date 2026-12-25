@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ from bernstein.core.eu_ai_act import (
     merge_bernstein_risk,
     merge_eu_ai_act_risk,
 )
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.lifecycle import IllegalTransitionError
 from bernstein.core.log_safe import for_log
 from bernstein.core.persistence.store import RoleMismatchError
@@ -105,7 +107,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
 
-    from bernstein.core.models import NodeInfo, Task
+    from bernstein.core.models import NodeInfo
+    from bernstein.core.tasks.models import Task
     from bernstein.core.tenanting import TenantRegistry
 
 router = APIRouter()
@@ -718,14 +721,16 @@ def _run_auto_commit_pre_complete(
 
     branch_name: str | None = None
     try:
+        git_args, git_env = agent_git(["rev-parse", "--abbrev-ref", "HEAD"], worktree_path)
         branch_proc = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
         if branch_proc.returncode == 0:
             branch_name = branch_proc.stdout.strip() or None
@@ -747,14 +752,16 @@ def _run_auto_commit_pre_complete(
         return
 
     try:
+        git_args, git_env = agent_git(["log", "-50", f"--grep={task.id}", "--fixed-strings"], worktree_path)
         already = subprocess.run(
-            ["git", "log", "-50", f"--grep={task.id}", "--fixed-strings"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
         if already.returncode == 0 and already.stdout.strip():
             logger.info(
@@ -773,37 +780,43 @@ def _run_auto_commit_pre_complete(
 
     files_to_commit: list[str] = []
     try:
+        git_args, git_env = agent_git(["merge-base", "HEAD", "origin/main"], worktree_path)
         merge_base_proc = subprocess.run(
-            ["git", "merge-base", "HEAD", "origin/main"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
         if merge_base_proc.returncode == 0 and merge_base_proc.stdout.strip():
             base = merge_base_proc.stdout.strip().splitlines()[0]
+            git_args, git_env = agent_git(["diff", "--name-only", f"{base}..HEAD"], worktree_path)
             diff_proc = subprocess.run(
-                ["git", "diff", "--name-only", f"{base}..HEAD"],
+                ["git", *git_args],
                 cwd=worktree_path,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=5,
+                **git_env,
             )
             if diff_proc.returncode == 0:
                 files_to_commit.extend(line.strip() for line in diff_proc.stdout.splitlines() if line.strip())
 
+        git_args, git_env = agent_git(["status", "--porcelain", "--untracked-files=all"], worktree_path)
         status_proc = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
         if status_proc.returncode == 0:
             for line in status_proc.stdout.splitlines():
@@ -849,14 +862,16 @@ def _run_auto_commit_pre_complete(
             )
             return
 
+        git_args, git_env = agent_git(["add", "--", *commit_set], worktree_path)
         add_proc = subprocess.run(
-            ["git", "add", "--", *commit_set],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         if add_proc.returncode != 0:
             logger.warning(
@@ -869,14 +884,16 @@ def _run_auto_commit_pre_complete(
             return
 
         commit_message = f"auto: {task.id} pre-/complete"
+        git_args, git_env = agent_git(["commit", "-m", commit_message], worktree_path)
         commit_proc = subprocess.run(
-            ["git", "commit", "-m", commit_message],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=15,
+            **git_env,
         )
         if commit_proc.returncode != 0:
             stderr = (commit_proc.stderr or commit_proc.stdout or "").strip()
@@ -1423,17 +1440,41 @@ async def create_tasks_batch(body: BatchCreateRequest, request: Request) -> Batc
     )
 
 
+class TaskSelfCreateResponse(TaskResponse):
+    """Created subtask, with a warning only if the parent wait could not be confirmed."""
+
+    parent_wait_status: Literal["unconfirmed"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    parent_wait_message: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+def _publish_subtask_update(bus: SSEBus, task: Task) -> None:
+    # A notification failure must not hide an existing child or prevent the parent transition.
+    try:
+        bus.publish("task_update", json.dumps({"id": task.id, "status": task.status.value}), tenant_id=task.tenant_id)
+    except Exception:  # intentional-broad-except: SSE is best effort after the child has been created
+        logger.warning("Subtask update notification unavailable")
+
+
 @router.post(
     "/tasks/self-create",
     status_code=201,
-    responses={404: {"description": "Parent task not found"}},
+    responses={
+        404: {"description": "Parent task not found"},
+        409: {"description": "Key already used for another request or parent cannot wait"},
+        503: {"description": "Could not publish the keyed split. Retry with the same key and body."},
+    },
 )
-async def self_create_subtask(body: TaskSelfCreate, request: Request) -> TaskResponse:
+async def self_create_subtask(body: TaskSelfCreate, request: Request) -> TaskSelfCreateResponse:
     """Create a subtask linked to a parent task.
 
-    Agents call this to decompose work during execution.  The parent
-    task is automatically transitioned to ``WAITING_FOR_SUBTASKS`` on
-    the first subtask creation (if it is not already in that state).
+    With ``idempotency_key``, publish the child and parent wait together.
+    Repeating the same request returns the existing child, including after
+    restart. A different body with that key in the same tenant returns 409.
+
+    Without a key, the first subtask initiates a separate transition to
+    ``WAITING_FOR_SUBTASKS``. If ``parent_wait_status`` is ``unconfirmed``,
+    the child exists. Check the parent before taking further action.
+    Do not repeat the creation request.
     """
     store = _get_store(request)
     sse_bus = _get_sse_bus(request)
@@ -1477,29 +1518,40 @@ async def self_create_subtask(body: TaskSelfCreate, request: Request) -> TaskRes
         full_body.estimated_minutes = minutes_for_level(score.level)
 
     with start_span("task.self_create", {"parent_task_id": body.parent_task_id}):
-        task = await store.create(full_body)
-        sse_bus.publish(
-            "task_update",
-            json.dumps({"id": task.id, "status": task.status.value}),
-            tenant_id=task.tenant_id,
-        )
+        wait_unconfirmed = False
+        waiting = None
+        if body.idempotency_key is not None:
+            payload = body.model_dump_json(exclude={"idempotency_key"})
+            task, waiting, created = await store.create_subtask_once(
+                full_body,
+                key_digest=hashlib.sha256(body.idempotency_key.encode()).hexdigest(),
+                request_digest=hashlib.sha256(payload.encode()).hexdigest(),
+            )
+            if not created:
+                return TaskSelfCreateResponse.model_validate(task_to_response(task), from_attributes=True)
+            _publish_subtask_update(sse_bus, task)
+        else:
+            task = await store.create(full_body)
+            _publish_subtask_update(sse_bus, task)
+            # Legacy callers can already see the child even if the parent update fails.
+            if parent.status.value not in ("waiting_for_subtasks", "done", "failed", "closed"):
+                try:
+                    subtask_count = store.count_subtasks(body.parent_task_id)
+                    waiting = await store.wait_for_subtasks(body.parent_task_id, subtask_count)
+                except Exception:  # intentional-broad-except: report an uncertain parent wait with the child ID
+                    wait_unconfirmed = True
 
-        # Auto-transition parent to waiting if not already
-        if parent.status.value not in ("waiting_for_subtasks", "done", "failed", "closed"):
-            subtask_count = store.count_subtasks(body.parent_task_id)
-            with suppress(Exception):
-                await store.wait_for_subtasks(body.parent_task_id, subtask_count)
-                sse_bus.publish(
-                    "task_update",
-                    json.dumps({"id": parent.id, "status": "waiting_for_subtasks"}),
-                    tenant_id=parent.tenant_id,
-                )
-
+        if waiting is not None:
+            _publish_subtask_update(sse_bus, waiting)
         with _task_plugin_notification():
             get_plugin_manager(_get_workdir(request), record_declaration_failures=True).fire_task_created(
                 task_id=task.id, role=task.role, title=task.title
             )
-        return task_to_response(task)
+        response = TaskSelfCreateResponse.model_validate(task_to_response(task), from_attributes=True)
+        if wait_unconfirmed:
+            response.parent_wait_status = "unconfirmed"
+            response.parent_wait_message = "Subtask created. Check the parent task. Do not create this subtask again."
+        return response
 
 
 @router.get(

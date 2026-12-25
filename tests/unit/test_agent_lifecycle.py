@@ -1608,6 +1608,7 @@ def test_salvage_merge_records_journal_row(tmp_path: Path) -> None:
     subprocess.run(["git", "init"], cwd=wt, capture_output=True, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=wt, check=True)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "--allow-empty", "-m", "seed"], cwd=wt, capture_output=True, check=True)
     (wt / "file.txt").write_text("partial content\n", encoding="utf-8")
 
     session = AgentSession(
@@ -1666,6 +1667,7 @@ def test_save_partial_work_records_the_salvage_row_before_returning(tmp_path: Pa
     subprocess.run(["git", "init"], cwd=wt, capture_output=True, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=wt, check=True)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "--allow-empty", "-m", "seed"], cwd=wt, capture_output=True, check=True)
     (wt / "code.py").write_text("x = 1\n", encoding="utf-8")
 
     session = AgentSession(
@@ -1714,6 +1716,7 @@ def test_failed_salvage_merge_records_nothing(tmp_path: Path) -> None:
     subprocess.run(["git", "init"], cwd=wt, capture_output=True, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=wt, check=True)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "--allow-empty", "-m", "seed"], cwd=wt, capture_output=True, check=True)
     (wt / "conflict.txt").write_text("conflict\n", encoding="utf-8")
 
     session = AgentSession(
@@ -1753,6 +1756,7 @@ def test_skip_merge_records_nothing(tmp_path: Path) -> None:
     subprocess.run(["git", "init"], cwd=wt, capture_output=True, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=wt, check=True)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "--allow-empty", "-m", "seed"], cwd=wt, capture_output=True, check=True)
     (wt / "norec.txt").write_text("norec\n", encoding="utf-8")
 
     session = AgentSession(

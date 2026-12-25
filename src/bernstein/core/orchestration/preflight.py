@@ -6,6 +6,7 @@ with actionable error messages if prerequisites are missing.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -104,6 +105,7 @@ def _check_binary(cli: str, *, env: Mapping[str, str] | None = None) -> None:
     Raises:
         SystemExit: If the binary is not found.
     """
+    from bernstein.adapters.registry import closest_adapter_name
     from bernstein.cli.errors import BernsteinError
 
     binary = _resolve_cli_binary(cli)
@@ -112,29 +114,38 @@ def _check_binary(cli: str, *, env: Mapping[str, str] | None = None) -> None:
     path_val = env.get("PATH") if env is not None else None
     if shutil.which(binary, path=path_val) is None:
         hint = _CLI_INSTALL_HINT.get(cli, f"See documentation for {binary!r}")
+        closest = closest_adapter_name(cli)
         BernsteinError(
             what=f"{binary!r} not found in PATH",
             why=f"The {cli} CLI adapter is required but not installed",
-            fix=f"Install: {hint}",
+            fix=f"Did you mean {closest!r}? If not, install: {hint}" if closest else f"Install: {hint}",
         ).print()
         raise SystemExit(1)
 
 
 def _claude_has_oauth_session(*, env: Mapping[str, str] | None = None) -> bool:
-    """Check if Claude Code has an active OAuth session (no API key needed)."""
+    """Check the sign-in state visible to a spawned Claude Code worker."""
+    from bernstein.core.agents.spawner_env import build_spawner_env
+
+    worker_env = build_spawner_env("claude", base_env=env)
+    binary = shutil.which("claude", path=worker_env.get("PATH", ""))
+    if binary is None:
+        return False
     try:
         result = subprocess.run(
-            ["claude", "--version"],
+            [binary, "auth", "status", "--json"],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             timeout=5,
-            env=dict(env) if env is not None else None,
+            env=worker_env,
         )
-        # If claude --version works, the binary is functional.
-        # Claude Code with OAuth doesn't need ANTHROPIC_API_KEY.
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+        if result.returncode != 0:
+            return False
+        status = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
+    return isinstance(status, dict) and status.get("loggedIn") is True
 
 
 def _gemini_has_gcloud_auth() -> bool:
@@ -313,7 +324,7 @@ def _check_claude_auth(env: Mapping[str, str] | None = None) -> tuple[str, str, 
         return (
             "No Claude authentication found",
             "Neither ANTHROPIC_API_KEY nor an active OAuth session was detected",
-            "export ANTHROPIC_API_KEY=your-key, or log in via: claude login",
+            "export ANTHROPIC_API_KEY=your-key, or log in via: claude auth login",
         )
     return None
 
@@ -523,6 +534,50 @@ def check_adapter_configured(
 
     console.print(NO_ADAPTER_CONFIGURED, style="bold red", markup=False, highlight=False)
     raise SystemExit(1)
+
+
+def check_rules_file(workdir: Path, cli: str | None = None) -> None:
+    """Refuse to start a run whose ``.bernstein/rules.yaml`` has a mistake in it.
+
+    The merge step blocks on such a file, so every agent of the run would do its
+    work, bill for it, and then be held for the same reason.
+
+    A ``permission_rules:`` deny or ask rule also stops the run when the chosen
+    adapter cannot refuse a tool call.
+
+    Args:
+        workdir: Project root.
+        cli: Adapter the run was started with, when already known.
+
+    Raises:
+        SystemExit: With every mistake printed, when the file has any.
+    """
+    from rich.markup import escape
+
+    from bernstein.cli.errors import BernsteinError, ExitCode, handle_cli_error
+    from bernstein.core.security.permission_rules import blocking_rule_ids, check_permission_rules_file
+    from bernstein.core.security.rule_enforcer import load_rules_config
+
+    config = load_rules_config(workdir)
+    problems = list(config.problems) if config is not None else []
+    rules, rule_problems = check_permission_rules_file(workdir)
+    problems.extend(rule_problems)
+    blocking = blocking_rule_ids(rules)
+    if blocking and cli not in (None, "auto", "claude"):
+        problems.append(
+            f"permission rule '{blocking[0]}' needs a tool call to be stopped, and adapter "
+            f"'{cli}' cannot do that; use claude or remove the deny and ask rules"
+        )
+    if not problems:
+        return
+    raise handle_cli_error(
+        BernsteinError(
+            what="Rules in .bernstein/rules.yaml cannot be enforced as written",
+            why=escape("\n    ".join(["", *problems])),
+            fix="Correct the file, then start the run again",
+            exit_code=ExitCode.CONFIG,
+        )
+    )
 
 
 def _routing_note(agent_count: int) -> str:

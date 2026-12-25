@@ -10,6 +10,7 @@ import logging
 import os
 import subprocess
 import sys
+import sysconfig
 import time
 from contextlib import suppress
 from dataclasses import dataclass
@@ -19,13 +20,16 @@ import httpx
 
 from bernstein.core.process_utils import is_process_alive
 from bernstein.core.router import TierAwareRouter, load_providers_from_yaml
+from bernstein.core.run_auth_token import AGENT_TOKEN_ENV
 from bernstein.core.runtime_state import rotate_log_file
 from bernstein.core.seed import SeedConfig, seed_to_initial_task
-from bernstein.core.server.seed_selection import _apply_selected_seed
+from bernstein.core.server.orphan_watchdog import configure_orphan_watchdog
+from bernstein.core.server.seed_selection import apply_selected_seed
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from bernstein.core.config.seed_config import SeedOverrides
     from bernstein.core.protocols.cluster.cluster_tls import TLSConfig
 
 logger = logging.getLogger(__name__)
@@ -342,10 +346,11 @@ def _start_server(
     from bernstein.core.server.dashboard_tokens import is_loopback_host
 
     env = os.environ.copy()
-    _apply_selected_seed(env, seed_path)
+    apply_selected_seed(env, seed_path)
     if cluster_enabled:
         env["BERNSTEIN_CLUSTER_ENABLED"] = "1"
     env["BERNSTEIN_BIND_HOST"] = bind_host
+    configure_orphan_watchdog(env)
     env["BERNSTEIN_LOOPBACK_HOST_GUARD"] = "1" if is_loopback_host(bind_host) else "0"
     if auth_token:
         env["BERNSTEIN_AUTH_TOKEN"] = auth_token
@@ -363,6 +368,7 @@ def _start_server(
 
     server_cmd = [
         sys.executable,
+        "-P",
         "-m",
         "uvicorn",
         "bernstein.core.server:app",
@@ -370,6 +376,9 @@ def _start_server(
         bind_host,
         "--port",
         str(port),
+        # uvicorn would otherwise put the cwd first on sys.path (see server_supervisor).
+        "--app-dir",
+        sysconfig.get_path("stdlib"),
     ]
     if cluster_tls is not None:
         cluster_tls.validate_paths()
@@ -554,7 +563,7 @@ def _inject_worker_task(
 def _start_spawner(
     workdir: Path,
     port: int,
-    cells: int = 1,
+    cells: int | None = None,
     server_url: str | None = None,
     auth_token: str | None = None,
     cluster_enabled: bool = False,
@@ -562,6 +571,7 @@ def _start_spawner(
     adapter: str | None = None,
     model: str | None = None,
     seed_path: Path | None = None,
+    seed_overrides: SeedOverrides | None = None,
 ) -> int:
     """Launch the spawner process in the background.
 
@@ -606,12 +616,15 @@ def _start_spawner(
         env["BERNSTEIN_ADAPTER"] = adapter
     if model:
         env["BERNSTEIN_MODEL"] = model
+    seed = apply_selected_seed(env, seed_path, seed_overrides)
+    if cells is None:
+        cells = seed.cells if seed else 1
     if seed_path:
-        env["BERNSTEIN_SEED_PATH"] = str(seed_path)
         logger.info("_start_spawner: propagating seed_path=%s via BERNSTEIN_SEED_PATH + --seed-path", seed_path)
 
     argv = [
         sys.executable,
+        "-P",
         "-m",
         "bernstein.core.orchestration.orchestrator",
         "--port",
@@ -659,6 +672,9 @@ def _resolve_bind_host() -> str:
 def _resolve_auth_token(workdir: Path | None = None) -> str | None:
     """Resolve the Bearer token used by bootstrap to talk to its own server.
 
+    An agent that starts a server of its own is that server's operator, so the
+    token issued to it by the outer server is dropped here.
+
     Precedence:
         1. Explicit ``BERNSTEIN_AUTH_TOKEN`` env var (operator-configured).
         2. Auto-generated token (mints a bearer stored under ``.sdd/runtime``
@@ -681,6 +697,7 @@ def _resolve_auth_token(workdir: Path | None = None) -> str | None:
     Returns:
         The resolved Bearer token, or ``None`` when auth is disabled.
     """
+    os.environ.pop(AGENT_TOKEN_ENV, None)
     existing = os.environ.get("BERNSTEIN_AUTH_TOKEN")
     if existing:
         return existing

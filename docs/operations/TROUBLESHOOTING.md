@@ -318,6 +318,14 @@ Claude Code but are never staged or committed. If you still see this on an
 older Bernstein version, manually run `git rm --cached .claude/skills/bernstein-*.md`
 and add the paths to `.git/info/exclude` to unblock merges.
 
+### 9a. A finished task is not merged and the run waits
+
+**Symptom:** The task is `done`, but its work is not merged and no new agents start. The log says `Approval gate: task <id> pending review`.
+
+**Cause:** The task changes a [protected file](security-and-identity.md#protected-files), such as a CI workflow or `.bernstein/rules.yaml`. Such work waits for you in every approval mode.
+
+**Resolution:** Run `bernstein pending` to see the files and the commit. Read the change with `git diff HEAD...<commit>`, then run `bernstein approve <id>` or `bernstein reject <id>`. After an hour without an answer (or `timeout_hours` of an approval workflow) the run goes on without this work.
+
 ---
 
 ## 10. Config File Errors (bernstein.yaml)
@@ -336,6 +344,14 @@ python3 -c "import yaml; yaml.safe_load(open('bernstein.yaml'))"
 - Required top-level fields: `cli`, `roles`. Optional: `budget_usd`, `max_agents`, `model`, `effort`.
 - Boolean values must be `true`/`false` (not `yes`/`no` in strict mode).
 - Refer to `CONFIG.md` for the full schema.
+
+### 10a. `Rules in .bernstein/rules.yaml cannot be enforced as written`
+
+**Symptom:** `bernstein run` exits `3` with this message and starts no agents. If the file breaks while a run is in progress, finished tasks are not merged and the log names `rules.yaml` as the reason.
+
+**Cause:** A mistake in `.bernstein/rules.yaml`: YAML that does not parse, an unknown `type` or `severity`, a missing field, or a regex that does not compile. Such a rule used to be skipped with a warning, or to report a violation without blocking, so the work it should have stopped was merged.
+
+**Resolution:** Correct each line the message lists. The comment at the top of this repository's own [`.bernstein/rules.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/rules.yaml) lists every field.
 
 ---
 
@@ -386,6 +402,7 @@ grep mcp_servers bernstein.yaml           # project-level overrides
 ```bash
 grep -i "timeout" .sdd/runtime/<session>.log
 ```
+Once the agent's worktree has been removed, its log is in `.sdd/runtime/agent_logs/<session>/`.
 
 **Resolution:**
 - Increase `timeout_seconds` per-agent or in the orchestrator config.
@@ -476,6 +493,14 @@ The `bernstein stop` command cleans these up, but hard kills (SIGKILL, power los
 ---
 
 ## 17. JSONL State File Corruption
+
+Older task journals can lack `created_at` even when every row is intact.
+Replay reports `0.0` for an unknown creation time. If a task with that
+marker finishes, its numeric archive duration is also `0.0` and should be
+excluded from elapsed-time calculations. A later valid timestamp can fill
+the gap. Missing fields retain the last known value. An explicit `null`
+clears a nullable timestamp, including completion when a task reopens.
+Keep the original journal. Do not substitute restart time for missing history.
 
 **Symptom:** Task server fails to start with a JSON parse error. A JSONL state file (for example `.sdd/metrics/tasks.jsonl`) contains incomplete lines, or the shared JSON backlog `.sdd/runtime/task-backlog.json` fails to parse.
 
