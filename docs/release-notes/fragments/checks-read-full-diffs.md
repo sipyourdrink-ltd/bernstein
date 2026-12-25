@@ -6,7 +6,7 @@ judge, the model reviews, the dead-code check, the blast-radius ceiling and
 `.gitattributes` marks as binary, or gives a converter, git leaves the changed
 lines out, so these checks did not see them. They now read every file as text.
 
-The settings of git no longer change what these checks read. `color.ui=always`,
+Valid settings of git no longer change what these checks read. `color.ui=always`,
 for example, left rules and guardrails without a single changed line, and
 `diff.srcPrefix` gave them wrong file names. The merge gate and the scope check
 now also see a submodule that `diff.ignoreSubmodules` hides.
@@ -47,8 +47,8 @@ tasks:
 - several tasks share a branch, as in a batch;
 - the work is judged without a merge preview, or lands by fast-forward.
 
-If a task is rejected for such a change, bring the run branch up to date before the
-agent merges the main line.
+If a task is rejected in the first case, bring the run branch up to date before the
+agent merges the main line. That does not help in the other two.
 
 Files that really are binary are now read as text too, and a pattern can match in
 one: limit a rule with `files` or `exclude` where that is not wanted. Reviews
