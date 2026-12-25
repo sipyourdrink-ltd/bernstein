@@ -232,13 +232,34 @@ def _diff_of_commits(commits: list[str], workdir: Path, *options: str) -> bytes:
     return b"".join(diffs)
 
 
+def _commits_that_name(task_id: str, workdir: Path) -> list[str]:
+    """Return the newest commits on HEAD whose message contains *task_id*.
+
+    ``git rev-list`` rather than ``git log``, which a setting of the user or of
+    the repository can stop. The encoding is fixed for the same reason: with
+    another one no message matches.
+
+    Raises:
+        subprocess.SubprocessError: Git failed or took too long, which is not
+            the same as finding no commit.
+        OSError: Git could not start.
+    """
+    if not commit_exists("HEAD", workdir):
+        return []
+    search = [f"--max-count={_ATTRIBUTION_MAX_COMMITS}", "--encoding=UTF-8", "--fixed-strings", f"--grep={task_id}"]
+    found = subprocess.run(
+        ["git", "rev-list", *search, "HEAD"], cwd=workdir, capture_output=True, timeout=30, check=True
+    )
+    return found.stdout.decode().split()
+
+
 def _attribute_task_work(task: Task, workdir: Path) -> tuple[list[str], list[str], str]:
     """Attribute concrete repo work to *the task being judged*.
 
     Resolution order (each step logged):
-      1. Commits on HEAD whose message contains the task id (fixed-string
-         ``git log --grep``) -- the strongest signal that a commit belongs to
-         this task. Changed files are the union across those commits.
+      1. Commits on HEAD whose message contains the task id (fixed string)
+         -- the strongest signal that a commit belongs to this task. Changed
+         files are the union across those commits.
       2. Fallback: files changed in the last commit, restricted to the
          task's ``owned_files`` when set. This is explicitly weaker (it can
          see another task's landing commit) and the returned reason says so.
@@ -250,41 +271,25 @@ def _attribute_task_work(task: Task, workdir: Path) -> tuple[list[str], list[str
     Returns:
         Tuple of (attributed commit shas, attributed changed files, human
         reason describing HOW attribution was decided).
-    """
-    try:
-        log_result = subprocess.run(
-            [
-                "git",
-                "log",
-                f"--max-count={_ATTRIBUTION_MAX_COMMITS}",
-                "--format=%H",
-                "--fixed-strings",
-                f"--grep={task.id}",
-            ],
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        logger.warning("janitor attribution: git log --grep failed for task=%s: %s", task.id, exc)
-        log_result = None
 
-    if log_result is not None and log_result.returncode == 0:
-        commits = [line.strip() for line in log_result.stdout.splitlines() if line.strip()]
-        if commits:
-            files: list[str] = []
-            try:
-                shown = _diff_of_commits(commits, workdir, "--name-only").decode("utf-8", errors="replace")
-                files.extend(line.strip() for line in shown.splitlines() if line.strip())
-            except (subprocess.SubprocessError, OSError) as exc:
-                logger.warning("janitor attribution: no file names for task=%s: %s", task.id, exc)
-            unique_files = sorted(set(files))
-            reason = (
-                f"commit-message match: {len(commits)} commit(s) reference task id {task.id!r} "
-                f"({[c[:12] for c in commits]}), {len(unique_files)} changed file(s)"
-            )
-            return commits, unique_files, reason
+    Raises:
+        subprocess.SubprocessError: Git could not search the commits.
+        OSError: Git could not start for that search.
+    """
+    commits = _commits_that_name(task.id, workdir)
+    if commits:
+        files: list[str] = []
+        try:
+            shown = _diff_of_commits(commits, workdir, "--name-only").decode("utf-8", errors="replace")
+            files.extend(line.strip() for line in shown.splitlines() if line.strip())
+        except (subprocess.SubprocessError, OSError) as exc:
+            logger.warning("janitor attribution: no file names for task=%s: %s", task.id, exc)
+        unique_files = sorted(set(files))
+        reason = (
+            f"commit-message match: {len(commits)} commit(s) reference task id {task.id!r} "
+            f"({[c[:12] for c in commits]}), {len(unique_files)} changed file(s)"
+        )
+        return commits, unique_files, reason
 
     # Fallback: last-commit diff scoped to owned_files. Weaker attribution --
     # says the repo moved in this task's file territory, not that THIS task
@@ -1200,8 +1205,14 @@ async def run_janitor(
         attributed_commits: list[str] = []
         attributed_files: list[str] = []
         attribution_reason = "attribution skipped: workdir is not a git repo"
+        diff_unreadable = _repository_unreadable
         if _attribution_possible:
-            attributed_commits, attributed_files, attribution_reason = _attribute_task_work(task, workdir)
+            try:
+                attributed_commits, attributed_files, attribution_reason = _attribute_task_work(task, workdir)
+            except (subprocess.SubprocessError, OSError) as exc:
+                # The last commit is no substitute here: the task may have others.
+                diff_unreadable = True
+                attribution_reason = f"attribution failed: git could not search the commits ({exc})"
             logger.info(
                 "janitor attribution: task=%s commits=%s files=%s reason=%s",
                 task.id,
@@ -1268,8 +1279,8 @@ async def run_janitor(
                     )
 
         # Without a git repo there is nothing to compare, as in the guard above.
-        diff = None if _repository_unreadable else ""
-        if _attribution_possible:
+        diff = None if diff_unreadable else ""
+        if _attribution_possible and not diff_unreadable:
             diff = _read_git_diff(task, workdir, attributed_commits=attributed_commits)
         guardrail_results: list[GuardrailResult]
         if diff is None:

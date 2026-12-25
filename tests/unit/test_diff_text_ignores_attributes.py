@@ -11,7 +11,7 @@ import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from bernstein.core.models import CompletionSignal, JanitorResult, Task
@@ -490,6 +490,68 @@ def test_the_janitor_rejects_work_whose_diff_it_could_not_read(tmp_path: Path, a
 
     assert not result.passed
     assert "guardrail:readable_diff" in [name for name, _, _ in result.signal_results]
+
+
+def _secret_outside_the_owned_files(tmp_path: Path) -> Path:
+    """Return a repository whose last commit names the task."""
+    repo = _repository(tmp_path)
+    (repo / "app.py").write_text(_ADDED + "\n", "utf-8")
+    (repo / "leak.py").write_text(f"key = '{_SECRET}'\n", "utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", f"work {_TASK.id}")
+    return repo
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "i18n.logOutputEncoding=UTF-16",
+        "i18n.commitEncoding=UTF-16",
+        "log.date=nonsense",
+        "log.diffMerges=nonsense",
+        "format.pretty=nonsense",
+        "grep.patternType=nonsense",
+    ],
+)
+def test_no_setting_of_git_hides_the_commits_of_a_task_from_the_janitor(tmp_path: Path, setting: str) -> None:
+    repo = _secret_outside_the_owned_files(tmp_path)
+    _git(repo, "config", *setting.split("="))
+
+    names = {name for name, _, _ in _judged(repo).signal_results}
+
+    # Git shows no commit at all with some of these, and then the work is rejected as well.
+    assert names & {"guardrail:secret_detection", "guardrail:readable_diff"}
+
+
+@pytest.mark.parametrize("failure", ["exit code", "timeout", "no start"])
+def test_the_janitor_rejects_work_whose_commits_it_could_not_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    repo = _secret_outside_the_owned_files(tmp_path)
+    run = subprocess.run
+
+    def without_the_search(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if not any(str(arg).startswith("--grep=") for arg in args):
+            return run(args, **kwargs)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(args, 30)
+        if failure == "no start":
+            raise OSError("cannot start git")
+        return run(["git", "rev-parse", "--verify", "no-such-revision"], **kwargs)
+
+    monkeypatch.setattr(janitor.subprocess, "run", without_the_search)
+
+    result = _judged(repo)
+
+    assert not result.passed
+    assert "guardrail:readable_diff" in [name for name, _, _ in result.signal_results]
+
+
+def test_a_repository_without_commits_has_no_unreadable_diff(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "app.py").write_text("x = 1\n", "utf-8")
+
+    assert "guardrail:readable_diff" not in [name for name, _, _ in _judged(tmp_path).signal_results]
 
 
 def test_the_janitor_takes_a_first_commit_for_an_empty_diff(tmp_path: Path) -> None:
