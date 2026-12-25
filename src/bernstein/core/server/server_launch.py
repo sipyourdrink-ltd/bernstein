@@ -10,6 +10,7 @@ import logging
 import os
 import subprocess
 import sys
+import sysconfig
 import time
 from contextlib import suppress
 from dataclasses import dataclass
@@ -367,6 +368,7 @@ def _start_server(
 
     server_cmd = [
         sys.executable,
+        "-P",
         "-m",
         "uvicorn",
         "bernstein.core.server:app",
@@ -374,6 +376,9 @@ def _start_server(
         bind_host,
         "--port",
         str(port),
+        # uvicorn would otherwise put the cwd first on sys.path (see server_supervisor).
+        "--app-dir",
+        sysconfig.get_path("stdlib"),
     ]
     if cluster_tls is not None:
         cluster_tls.validate_paths()
@@ -619,6 +624,7 @@ def _start_spawner(
 
     argv = [
         sys.executable,
+        "-P",
         "-m",
         "bernstein.core.orchestration.orchestrator",
         "--port",

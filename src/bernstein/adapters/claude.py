@@ -732,7 +732,7 @@ class ClaudeCodeAdapter(CLIAdapter):
 
             try:
                 wrapper_proc = subprocess.Popen(
-                    [sys.executable, "-c", wrapper],
+                    [sys.executable, "-P", "-c", wrapper],
                     stdin=claude_proc.stdout,
                     stdout=log_file,
                     stderr=stderr_file,
@@ -904,7 +904,7 @@ class ClaudeCodeAdapter(CLIAdapter):
         # bernstein.mcp.server has no __main__ guard on its own - see #4313.
         bridge_server: dict[str, Any] = {
             "command": sys.executable,
-            "args": ["-m", "bernstein.mcp"],
+            "args": ["-P", "-m", "bernstein.mcp"],
         }
         effective_mcp: dict[str, Any] = {}
         if mcp_config:

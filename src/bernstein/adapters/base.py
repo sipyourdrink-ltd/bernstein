@@ -476,6 +476,7 @@ def build_worker_cmd(
     resolved_heartbeat_dir = str(heartbeat_dir) if heartbeat_dir is not None else os.environ.get(HEARTBEAT_DIR_ENV, "")
     return [
         sys.executable,
+        "-P",
         "-m",
         "bernstein.core.orchestration.worker",
         "--role",
