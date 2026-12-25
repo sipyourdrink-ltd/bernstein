@@ -81,6 +81,13 @@ def test_the_committed_render_matches_what_the_dashboard_draws(snapshot: Any) ->
     )
 
 
+def test_no_color_in_the_shell_does_not_reach_the_render(snapshot: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--update`` from a ``NO_COLOR`` shell must not publish a grey picture."""
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    assert snapshot.render() == RENDER_PATH.read_text(encoding="utf-8")
+
+
 def test_two_renders_in_one_process_agree(snapshot: Any) -> None:
     """A byte gate is only meaningful if the render is a function of the fixture.
 
