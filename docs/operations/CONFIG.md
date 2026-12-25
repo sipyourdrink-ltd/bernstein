@@ -128,14 +128,19 @@ export BERNSTEIN_INTERNAL_LLM_MODEL=coder-model
 ```
 
 A CLI provider answers one prompt and is not an agent. It starts in an empty
-temporary directory, so it reads no project settings, instruction files or
-`.env`, and it gets a filtered environment. Sign-in variables of the CLI and
-proxy and certificate variables are passed; name any other variable it needs in
-`BERNSTEIN_ALLOWED_API_KEY_ENVS` (comma separated). Where the CLI has an option
-for it, it also runs without tools and without auto-approval. `codex` still
-starts the MCP servers of your own `config.toml`, `goose` is only set to chat
-mode, and a CLI not listed in the table gets the directory and the environment
-only.
+temporary directory, so it picks up no project settings, instruction files or
+`.env` from where it runs, and it gets a filtered environment. Sign-in,
+endpoint, proxy and certificate variables of the CLI are passed; name any other
+variable it needs, key or not, in `BERNSTEIN_ALLOWED_API_KEY_ENVS` (comma
+separated). Where the CLI has an option for it, it also runs without tools and
+without auto-approval.
+
+The prompt holds text from tasks and diffs. `claude` reads a file named there
+as `@path` unless that is turned off, which takes CLI 2.1.299 or newer; older
+versions ignore the setting silently. `codex` still starts the MCP servers of
+your own `config.toml`, `gemini` still starts your own hooks, extensions and
+MCP servers (every tool call is denied), `goose` is only set to chat mode, and a
+CLI not listed in the table gets the directory and the environment only.
 
 ### `role_model_policy` - Per-role agent configuration
 

@@ -6,14 +6,17 @@ variable *names* it could see. No values are recorded and no real CLI runs.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from bernstein.core.routing import llm
 from bernstein.core.routing.llm import _call_cli_provider
 
 pytestmark = [
@@ -44,6 +47,7 @@ seen = {{
     "argv": sys.argv[1:],
     "names": [n for n in {probed} if n in os.environ],
     "goose_mode": os.environ.get("GOOSE_MODE"),
+    "mentions_off": os.environ.get("CLAUDE_CODE_DISABLE_FILE_MENTIONS"),
     "stdin": sys.stdin.read(),
 }}
 open({record}, "w").write(json.dumps(seen))
@@ -126,7 +130,8 @@ async def test_codex_runs_non_interactively_read_only_without_a_shell_tool(launc
 
     assert argv[:2] == ["exec", "review this"]
     assert _value_of(argv, "--sandbox") == "read-only"
-    assert _value_of(argv, "--disable") == "shell_tool"
+    disabled = {argv[i + 1] for i, arg in enumerate(argv) if arg == "--disable"}
+    assert {"shell_tool", "apps", "plugins", "multi_agent", "view_image", "browser_use", "computer_use"} <= disabled
     assert {"--skip-git-repo-check", "--ignore-rules", "--ephemeral"} <= set(argv)
 
 
@@ -165,3 +170,106 @@ async def test_goose_runs_in_chat_mode_without_a_session(launch: Any) -> None:
     assert seen["goose_mode"] == "chat"
     assert seen["argv"][:3] == ["run", "--text", "review this"]
     assert "--no-session" in seen["argv"]
+
+
+async def test_claude_gets_no_file_mentions_whatever_the_parent_says(
+    launch: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "0")
+    monkeypatch.setenv("BERNSTEIN_ALLOWED_API_KEY_ENVS", "CLAUDE_CODE_DISABLE_FILE_MENTIONS")
+
+    seen = await launch("claude")
+
+    settings = json.loads(_value_of(seen["argv"], "--settings"))
+    assert seen["mentions_off"] == "1"
+    assert settings["env"]["CLAUDE_CODE_DISABLE_FILE_MENTIONS"] == "1"
+    assert settings["permissions"]["blockReadsOutsideWorkingDirectories"] is True
+
+
+@pytest.mark.parametrize(
+    ("provider", "name"),
+    [
+        ("gemini", "GOOGLE_GEMINI_BASE_URL"),
+        ("gemini", "GOOGLE_VERTEX_BASE_URL"),
+        ("gemini", "NODE_USE_SYSTEM_CA"),
+        ("qwen", "NODE_USE_SYSTEM_CA"),
+        ("claude", "CLAUDE_CODE_SKIP_BEDROCK_AUTH"),
+        ("claude", "CLAUDE_CODE_SKIP_VERTEX_AUTH"),
+        ("claude", "CLAUDE_CODE_SKIP_FOUNDRY_AUTH"),
+        ("claude", "CLAUDE_CODE_USE_MANTLE"),
+        ("claude", "CLAUDE_CODE_USE_ANTHROPIC_AWS"),
+        ("claude", "ANTHROPIC_AWS_WORKSPACE_ID"),
+        ("claude", "VERTEX_REGION_CLAUDE_EXAMPLE"),
+        ("claude", "AWS_ROLE_ARN"),
+        ("aider", "AWS_WEB_IDENTITY_TOKEN_FILE"),
+        ("goose", "AWS_CONTAINER_CREDENTIALS_FULL_URI"),
+        ("claude", "AWS_CA_BUNDLE"),
+    ],
+)
+async def test_variables_that_select_the_endpoint_or_sign_in_are_passed(
+    monkeypatch: pytest.MonkeyPatch, provider: str, name: str
+) -> None:
+    monkeypatch.setenv(name, "test-placeholder")
+
+    assert name in llm._cli_env(provider)
+
+
+def _running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _cli_with_a_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, parent_stays: bool) -> Path:
+    """A fake CLI whose child keeps the output pipes open; returns the child's pid file."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pid_file = tmp_path / "child.pid"
+    fake = bin_dir / "claude"
+    lines = ["#!/bin/sh", "sleep 30 &", f"echo $! > {pid_file}"]
+    if parent_stays:
+        lines.append("wait")
+    fake.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    return pid_file
+
+
+async def _assert_gone(pid_file: Path) -> None:
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 5
+    while _running(pid) and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    assert not _running(pid)
+
+
+@pytest.mark.parametrize("parent_stays", [True, False], ids=["cli_running", "cli_exited"])
+async def test_a_timeout_ends_the_children_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent_stays: bool
+) -> None:
+    pid_file = _cli_with_a_child(tmp_path, monkeypatch, parent_stays=parent_stays)
+    monkeypatch.setattr(llm, "_CLI_TIMEOUT_SECONDS", 1)
+    started = time.monotonic()
+
+    with pytest.raises(RuntimeError, match="timed out"):
+        await _call_cli_provider("review this", "some-model", "claude")
+
+    assert time.monotonic() - started < 10
+    await _assert_gone(pid_file)
+
+
+async def test_a_cancelled_call_ends_the_children_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pid_file = _cli_with_a_child(tmp_path, monkeypatch, parent_stays=True)
+    task = asyncio.create_task(_call_cli_provider("review this", "some-model", "claude"))
+    while not (pid_file.exists() and pid_file.read_text(encoding="utf-8").strip()):
+        await asyncio.sleep(0.05)
+    started = time.monotonic()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert time.monotonic() - started < 10
+    await _assert_gone(pid_file)

@@ -114,18 +114,54 @@ def get_client(provider: str) -> AsyncOpenAI:
 # as it has an option for that:
 #
 # * claude: no built-in tools, no MCP servers, only the operator's own settings,
-#   no hooks and no auto memory.
-# * codex: no shell tool, read-only sandbox, no execpolicy rules. It has no option
-#   that turns off the MCP servers of the operator's config.toml alone.
+#   no hooks, no auto memory and no "@path" file mentions.
+# * codex: the features in _CODEX_OFF disabled, read-only sandbox, no execpolicy
+#   rules. It has no option that turns off the MCP servers of the operator's
+#   config.toml alone.
 # * gemini: a policy that denies every tool (added per call, see _GEMINI_DENY).
 # * qwen: no customizations, and the first tool call ends the run.
 # * aider: ask mode, which edits nothing.
 # * goose: GOOSE_MODE=chat. No documented option removes its tools for one run.
 #
 # A CLI too old to know one of these options exits with an error.
+#
+# The claude CLI replaces "@path" in a prompt with the content of that file before
+# the model runs, and neither the tool list nor the block on outside reads covers
+# that. The variable that turns it off needs CLI 2.1.299, the block 2.1.257; older
+# ones ignore them without an error. The variables go into the settings and into
+# the environment of the process: a value that the operator exports wins over the
+# one in --settings.
+_CLAUDE_ENV: dict[str, str] = {
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1",
+}
 _CLAUDE_SETTINGS = json.dumps(
-    {"disableAllHooks": True, "autoMemoryEnabled": False, "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}}
+    {
+        "disableAllHooks": True,
+        "autoMemoryEnabled": False,
+        "env": _CLAUDE_ENV,
+        "permissions": {"blockReadsOutsideWorkingDirectories": True},
+    }
 )
+
+# Tool sources of codex that are on by default.
+_CODEX_OFF: tuple[str, ...] = (
+    "shell_tool",
+    "apps",
+    "plugins",
+    "remote_plugin",
+    "hooks",
+    "multi_agent",
+    "view_image",
+    "image_generation",
+    "browser_use",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "in_app_browser",
+    "computer_use",
+)
+
+_CLI_TIMEOUT_SECONDS = 120
 
 _CLI_FLAGS: dict[str, tuple[str, str, list[str]]] = {
     "gemini": ("-p", "-m", ["--approval-mode", "default", "--skip-trust"]),
@@ -134,7 +170,14 @@ _CLI_FLAGS: dict[str, tuple[str, str, list[str]]] = {
     "codex": (
         "exec",
         "--model",
-        ["--sandbox", "read-only", "--disable", "shell_tool", "--skip-git-repo-check", "--ignore-rules", "--ephemeral"],
+        [
+            "--sandbox",
+            "read-only",
+            *(arg for feature in _CODEX_OFF for arg in ("--disable", feature)),
+            "--skip-git-repo-check",
+            "--ignore-rules",
+            "--ephemeral",
+        ],
     ),
     # goose takes the prompt under its ``run`` subcommand; ``--prompt`` is not
     # a flag it defines, and without ``run`` there is no subcommand to parse.
@@ -191,6 +234,8 @@ _NETWORK_KEYS: tuple[str, ...] = (
     "SSL_CERT_DIR",
     "REQUESTS_CA_BUNDLE",
     "NODE_EXTRA_CA_CERTS",
+    "NODE_USE_SYSTEM_CA",
+    "CURL_CA_BUNDLE",
 )
 _AWS_KEYS: tuple[str, ...] = (
     "AWS_REGION",
@@ -202,6 +247,14 @@ _AWS_KEYS: tuple[str, ...] = (
     "AWS_CONFIG_FILE",
     "AWS_SHARED_CREDENTIALS_FILE",
     "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_CA_BUNDLE",
 )
 _GOOGLE_KEYS: tuple[str, ...] = (
     "GEMINI_API_KEY",
@@ -210,6 +263,8 @@ _GOOGLE_KEYS: tuple[str, ...] = (
     "GOOGLE_CLOUD_PROJECT",
     "GOOGLE_CLOUD_PROJECT_ID",
     "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_GEMINI_BASE_URL",
+    "GOOGLE_VERTEX_BASE_URL",
 )
 _COMMON_MODEL_KEYS: tuple[str, ...] = (
     *_GOOGLE_KEYS,
@@ -257,6 +312,11 @@ _CLI_ENV_KEYS: dict[str, tuple[str, ...]] = {
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
         "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_MANTLE",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+        "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+        "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+        "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
         "CLAUDE_CODE_CLIENT_CERT",
         "CLAUDE_CODE_CLIENT_KEY",
         "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
@@ -295,6 +355,9 @@ _CLI_ENV_KEYS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# Families of names, one per model or per setting.
+_CLI_ENV_PREFIXES: dict[str, tuple[str, ...]] = {"claude": ("ANTHROPIC_AWS_", "VERTEX_REGION_CLAUDE_")}
+
 # Part of the base allowlist for coding agents, of no use for one answer.
 _NOT_FOR_ONE_ANSWER: tuple[str, ...] = (
     "BERNSTEIN_HOOK_SECRET",
@@ -317,19 +380,42 @@ def _cli_env(provider: str) -> dict[str, str]:
     from bernstein.adapters.env_isolation import build_filtered_env
 
     declared = [n.strip() for n in os.environ.get("BERNSTEIN_ALLOWED_API_KEY_ENVS", "").split(",") if n.strip()]
-    env = build_filtered_env([*_NETWORK_KEYS, *_CLI_ENV_KEYS.get(provider, _COMMON_MODEL_KEYS), *declared])
+    prefixes = _CLI_ENV_PREFIXES.get(provider, ())
+    family = [name for name in os.environ if name.startswith(prefixes)]
+    env = build_filtered_env([*_NETWORK_KEYS, *_CLI_ENV_KEYS.get(provider, _COMMON_MODEL_KEYS), *family, *declared])
     for name in _NOT_FOR_ONE_ANSWER:
         env.pop(name, None)
+    # Set last, so that neither the parent environment nor a declared name turns
+    # them back.
+    if provider == "claude":
+        env.update(_CLAUDE_ENV)
     if provider == "goose":
         env["GOOSE_MODE"] = "chat"
     return env
 
 
+async def _end_process_tree(proc: _asyncio.subprocess.Process) -> None:
+    """Kill *proc* and what it started, and wait a bounded time for it.
+
+    A child of the CLI holds the output pipes, so killing only the CLI leaves the
+    wait open for as long as that child runs.
+    """
+    from bernstein.core.config.platform_compat import kill_process_group
+
+    kill_process_group(proc.pid, 9)
+    with suppress(ProcessLookupError):
+        proc.kill()
+    # A child that left the process group can still hold the pipes.
+    with suppress(TimeoutError):
+        async with _asyncio.timeout(5):
+            await proc.wait()
+
+
 async def _call_cli_provider(prompt: str, model: str, provider: str) -> str:
     """Run the LLM call via a CLI subprocess.
 
-    The CLI runs in an empty temporary directory, so it reads no settings or
-    instructions from the project, with a filtered environment and the options
+    The CLI runs in an empty temporary directory, so it picks up no settings or
+    instructions from the project on its own, with a filtered environment and the options
     listed at :data:`_CLI_FLAGS`. A CLI that is not listed there gets the
     directory and the environment only.
 
@@ -345,6 +431,8 @@ async def _call_cli_provider(prompt: str, model: str, provider: str) -> str:
         RuntimeError: If the CLI call fails.
     """
     import shlex
+
+    from bernstein.core.config.platform_compat import process_group_popen_kwargs
 
     cli_binary = provider
     if provider in _CLI_FLAGS:
@@ -377,22 +465,21 @@ async def _call_cli_provider(prompt: str, model: str, provider: str) -> str:
                 stdin=_asyncio.subprocess.DEVNULL,
                 stdout=_asyncio.subprocess.PIPE,
                 stderr=_asyncio.subprocess.PIPE,
+                **process_group_popen_kwargs(),
             )
             try:
-                async with _asyncio.timeout(120):
+                async with _asyncio.timeout(_CLI_TIMEOUT_SECONDS):
                     stdout_bytes, stderr_bytes = await proc.communicate()
-            finally:
-                if proc.returncode is None:
-                    with suppress(ProcessLookupError):
-                        proc.kill()
-                    await proc.wait()
+            except BaseException:
+                await _end_process_tree(proc)
+                raise
         _stdout = stdout_bytes.decode() if stdout_bytes else ""
         _stderr = stderr_bytes.decode() if stderr_bytes else ""
         if proc.returncode != 0:
             raise RuntimeError(f"{cli_binary} CLI exited {proc.returncode}: {_stderr[:200]}")
         return _stdout.strip()
     except TimeoutError as exc:
-        raise RuntimeError(f"{cli_binary} CLI timed out after 120s") from exc
+        raise RuntimeError(f"{cli_binary} CLI timed out after {_CLI_TIMEOUT_SECONDS}s") from exc
     except FileNotFoundError as exc:
         raise RuntimeError(f"{cli_binary} CLI not found - install it first") from exc
     except RuntimeError:
