@@ -235,13 +235,17 @@ def _get_worktree_changed_files(worktree_path: Path) -> list[str] | None:
         diff_files = [f.strip() for f in result.stdout.splitlines() if f.strip()]
 
         # Also include untracked files (new files not yet committed)
+        git_args, git_env = agent_git(
+            ["-C", str(worktree_path), "ls-files", "--others", "--exclude-standard"], worktree_path
+        )
         result2 = subprocess.run(
-            ["git", "-C", str(worktree_path), "ls-files", "--others", "--exclude-standard"],
+            ["git", *git_args],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         untracked = [f.strip() for f in result2.stdout.splitlines() if f.strip()]
         return list(dict.fromkeys(diff_files + untracked))  # deduplicate, preserve order
@@ -400,13 +404,15 @@ def _get_worktree_branch(worktree_path: Path) -> str | None:
         Branch name string, or None if it cannot be determined.
     """
     with contextlib.suppress(Exception):
+        git_args, git_env = agent_git(["-C", str(worktree_path), "rev-parse", "--abbrev-ref", "HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "-C", str(worktree_path), "rev-parse", "--abbrev-ref", "HEAD"],
+            ["git", *git_args],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
         if result.returncode == 0:
             return result.stdout.strip() or None

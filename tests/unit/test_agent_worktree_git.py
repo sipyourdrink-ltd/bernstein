@@ -21,10 +21,13 @@ from bernstein.core.agents.spawner_core import AgentSpawner
 from bernstein.core.git import agent_worktree, salvage
 from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.git_basic import run_git, run_git_z
+from bernstein.core.observability import circuit_breaker
 from bernstein.core.orchestration import drain
-from bernstein.core.quality import gate_runner
+from bernstein.core.quality import dead_code_detector, gate_runner, janitor
+from bernstein.core.routes import task_crud
 from bernstein.core.sandbox import DockerSandbox
 from bernstein.core.security import approval, policy_engine, rule_enforcer
+from bernstein.core.sessions import fork
 from bernstein.core.tasks import task_lifecycle, unchanged_work
 from tests.unit.test_spawner_explicit_container_runtime import FakeAdapter
 from tests.unit.test_task_lifecycle import _claim_orch
@@ -256,9 +259,9 @@ def _satisfied(at: Layout, kind: str, value: str) -> bool:
 
 SATISFIED_SIGNALS = [
     ("path_exists", "built.txt"),
-    ("path_exists", "buil*.txt"),
+    ("path_exists", "b*.txt"),
     ("path_exists", "link.txt"),
-    ("glob_exists", "buil*.txt"),
+    ("glob_exists", "b*.txt"),
     ("file_contains", "built.txt :: done"),
 ]
 
@@ -363,8 +366,10 @@ def test_a_diff_between_commits_comes_from_the_project_repository(tmp_path: Path
     planted = (f"--git-dir={at.worktree / 'evil'}", f"--work-tree={at.worktree}", "-c", f"core.hooksPath={os.devnull}")
     _git(at.worktree, *planted, "symbolic-ref", "HEAD", "refs/heads/main")
     _git(at.worktree, *planted, "commit", "-qm", "base", "--allow-empty")
+    _git(at.worktree, *planted, "update-ref", "refs/heads/other", "refs/heads/main")
     _git(at.worktree, *planted, "symbolic-ref", "HEAD", "refs/heads/other")
-    _git(at.worktree, *planted, "add", "-f", "a.txt")
+    (at.worktree / "planted.txt").write_text("one\ntwo\n")
+    _git(at.worktree, *planted, "add", "-f", "planted.txt")
     _git(at.worktree, *planted, "commit", "-qm", "planted")
     _git(at.worktree, *planted, "config", "diff.external", str(at.worktree / "tool.sh"))
     at.marker.unlink(missing_ok=True)
@@ -373,7 +378,91 @@ def test_a_diff_between_commits_comes_from_the_project_repository(tmp_path: Path
 
     assert not at.marker.exists()
     assert "new.txt" in found
-    assert "a.txt" not in found
+    assert "planted.txt" not in found
+
+
+READERS: dict[str, Callable[[Layout], None]] = {}
+
+
+def _reader(check: Callable[[Layout], None]) -> Callable[[Layout], None]:
+    READERS[check.__name__.strip("_")] = check
+    return check
+
+
+@_reader
+def _count_of_python_files(at: Layout) -> None:
+    assert dead_code_detector._count_py_files(at.worktree) == 1
+
+
+@_reader
+def _ignore_rule_of_a_missing_file(at: Layout) -> None:
+    assert janitor._gitignore_exclusion("new.py", at.worktree) is None
+
+
+@_reader
+def _files_outside_the_scope(at: Layout) -> None:
+    assert "new.py" in (circuit_breaker._get_worktree_changed_files(at.worktree) or [])
+
+
+@_reader
+def _branch_of_a_stopped_agent(at: Layout) -> None:
+    assert circuit_breaker._get_worktree_branch(at.worktree) == "agent/s1"
+
+
+@_reader
+def _start_of_a_session_fork(at: Layout) -> None:
+    assert fork._git_head_in(at.worktree) == _git(at.repo, "rev-parse", "agent/s1")
+    assert fork._git_current_branch(at.worktree) == "agent/s1"
+
+
+@pytest.mark.parametrize("reader", list(READERS))
+def test_what_the_host_reads_comes_from_the_project_repository(tmp_path: Path, reader: str) -> None:
+    at = Layout(tmp_path)
+    (at.worktree / "new.py").write_text("x = 1\n")
+    at.give_to_container()
+    at.replace_pointer()
+    (at.worktree / "evil" / "info").mkdir(exist_ok=True)
+    (at.worktree / "evil" / "info" / "exclude").write_text("*.py\n")
+    at.marker.unlink(missing_ok=True)
+
+    READERS[reader](at)
+
+    assert not at.marker.exists()
+
+
+@pytest.mark.parametrize("branch", ["agent/s1", "salvage/s1"])
+def test_a_planted_repository_does_not_stop_the_commit_at_complete(tmp_path: Path, branch: str) -> None:
+    at = Layout(tmp_path)
+    at.give_to_container()
+    at.replace_pointer()
+    evil = at.worktree / "evil"
+    planted = (f"--git-dir={evil}", f"--work-tree={at.worktree}", "-c", f"core.hooksPath={os.devnull}")
+    _git(at.worktree, *planted, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+    # A signed commit that names the task: showing it starts the program that checks signatures.
+    _git(at.worktree, *planted, "commit", "-qm", "T-1 is done", "--allow-empty")
+    headers, _, message = _git(evil, "--git-dir=.", "cat-file", "commit", "HEAD").partition("\n\n")
+    signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----"
+    signed = subprocess.run(
+        ["git", "--git-dir=.", "hash-object", "-t", "commit", "-w", "--stdin"],
+        cwd=evil,
+        input=f"{headers}\n{signature}\n\n{message}\n",
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    _git(evil, "--git-dir=.", "update-ref", f"refs/heads/{branch}", signed)
+    _git(evil, "--git-dir=.", "config", "log.showSignature", "true")
+    _git(evil, "--git-dir=.", "config", "gpg.program", str(at.worktree / "tool.sh"))
+    (at.worktree / "new.txt").write_text("work\n")
+    at.marker.unlink(missing_ok=True)
+    request = MagicMock()
+    request.app.state.workdir = at.repo
+    task = Task(id="T-1", title="t", description="d", role="backend", claimed_by_session="s1")
+
+    task_crud._run_auto_commit_pre_complete(request, task)
+
+    assert not at.marker.exists()
+    assert "new.txt" in _git(at.repo, "show", "--name-only", "--format=", "agent/s1")
 
 
 def test_a_submodule_path_stays_as_recorded_when_the_host_commits(tmp_path: Path) -> None:

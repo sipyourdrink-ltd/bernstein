@@ -721,14 +721,16 @@ def _run_auto_commit_pre_complete(
 
     branch_name: str | None = None
     try:
+        git_args, git_env = agent_git(["rev-parse", "--abbrev-ref", "HEAD"], worktree_path)
         branch_proc = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
         if branch_proc.returncode == 0:
             branch_name = branch_proc.stdout.strip() or None
@@ -750,14 +752,16 @@ def _run_auto_commit_pre_complete(
         return
 
     try:
+        git_args, git_env = agent_git(["log", "-50", f"--grep={task.id}", "--fixed-strings"], worktree_path)
         already = subprocess.run(
-            ["git", "log", "-50", f"--grep={task.id}", "--fixed-strings"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
         if already.returncode == 0 and already.stdout.strip():
             logger.info(
@@ -776,14 +780,16 @@ def _run_auto_commit_pre_complete(
 
     files_to_commit: list[str] = []
     try:
+        git_args, git_env = agent_git(["merge-base", "HEAD", "origin/main"], worktree_path)
         merge_base_proc = subprocess.run(
-            ["git", "merge-base", "HEAD", "origin/main"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
         if merge_base_proc.returncode == 0 and merge_base_proc.stdout.strip():
             base = merge_base_proc.stdout.strip().splitlines()[0]
