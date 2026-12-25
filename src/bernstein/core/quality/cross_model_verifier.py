@@ -12,7 +12,7 @@ import contextlib
 import json
 import logging
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -37,6 +37,14 @@ logger = logging.getLogger(__name__)
 _memoized_calls: dict[Path, Any] = {}
 
 
+class UnreadableReviewError(RuntimeError):
+    """The reviewer answered, but the reply holds no verdict."""
+
+    def __init__(self, verdict: CrossModelVerdict) -> None:
+        super().__init__(verdict.feedback)
+        self.verdict = verdict
+
+
 async def _raw_review_call(
     *,
     reviewer_model: str,
@@ -49,14 +57,22 @@ async def _raw_review_call(
     Wrapped by ``memoize_persistent`` on first use; a change to *this*
     function's body invalidates every cached entry - that is the whole
     point of fingerprint memoization.
+
+    Raises:
+        UnreadableReviewError: The reply holds no verdict. Raising keeps it
+            out of the cache, so the next attempt asks the reviewer again.
     """
-    return await call_llm(
+    raw = await call_llm(
         prompt=prompt,
         model=reviewer_model,
         provider=provider,
         max_tokens=max_tokens,
         temperature=0.0,
     )
+    parsed = _parse_response(raw, reviewer_model)
+    if parsed.verdict == "inconclusive":
+        raise UnreadableReviewError(parsed)
+    return raw
 
 
 def _memoized_review_call(workdir: Path) -> Any:
@@ -147,7 +163,9 @@ class CrossModelVerifierConfig:
         max_diff_chars: Truncate diff at this length for cost control.
         max_tokens: Token cap for the reviewer response.
         block_on_issues: When True, a ``request_changes`` verdict prevents merge
-            and creates a fix task.  When False, findings are logged only.
+            and creates a fix task, and a review that did not take place
+            prevents merge without a fix task (see
+            ``REVIEW_OUTAGE_HOLDS_MERGE``).  When False, both are logged only.
         voting_config: When set, enables multi-model voting via VotingProtocol.
             voter_models must also be supplied to verify_with_cross_model.
             When None, single-reviewer QUORUM(1,1) behaviour is used.
@@ -318,8 +336,9 @@ async def verify_with_cross_model(
     consensus.  Otherwise falls back to single-reviewer QUORUM(1, 1) behaviour
     for full backward compatibility.
 
-    On LLM failure, returns an "approve" verdict so a transient outage never
-    blocks the pipeline permanently.
+    When the reviewer cannot be reached or its reply holds no verdict, returns
+    "inconclusive": no review took place.  Nothing is cached or recorded in the
+    rework ledger then, so a later attempt asks the reviewer again.
 
     Args:
         task: The completed task.
@@ -330,7 +349,8 @@ async def verify_with_cross_model(
             voting.  Required when ``config.voting_config`` is set.
 
     Returns:
-        CrossModelVerdict with approve/request_changes decision.
+        CrossModelVerdict with an approve, request_changes or inconclusive
+        verdict.
     """
     # --- Multi-model voting path ---
     if config.voting_config is not None and voter_models:
@@ -415,18 +435,23 @@ async def verify_with_cross_model(
                 prompt=prompt,
                 max_tokens=config.max_tokens,
             )
-    except RuntimeError as exc:
+    except UnreadableReviewError as exc:
+        return replace(exc.verdict, writer_model=writer_model)
+    except (TimeoutError, RuntimeError, OSError, ValueError) as exc:
+        # ValueError is how the client reports a missing API key; a rejected
+        # key arrives as RuntimeError. Both mean the same here.
         logger.warning(
-            "cross_model_verifier: LLM call failed for task %s: %s - defaulting to approve",
+            "cross_model_verifier: LLM call failed for task %s: %s - no review took place",
             task.id,
             exc,
         )
         return CrossModelVerdict(
-            verdict="approve",
+            verdict="inconclusive",
             feedback=f"Reviewer call failed: {exc}",
             issues=[],
             reviewer_model=reviewer,
             writer_model=writer_model,
+            inconclusive_reason=REVIEW_CALL_FAILED,
         )
 
     verdict = _parse_response(raw, reviewer, writer_model=writer_model)
