@@ -562,6 +562,61 @@ def test_an_empty_mark_is_written_again(tmp_path: Path) -> None:
     assert done.returncode == 0, done.stderr
 
 
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "filter.x.clean",
+        "filter.x.smudge",
+        "filter.x.process",
+        "diff.x.textconv",
+        "diff.x.command",
+        "diff.external",
+        "merge.x.driver",
+        "filter.lfs.clean",
+    ],
+)
+def test_a_host_driver_that_a_worktree_could_select_gets_no_container(tmp_path: Path, setting: str) -> None:
+    at = Layout(tmp_path)
+    _git(at.repo, "config", setting, "tools/driver.sh")
+
+    with pytest.raises(container.WorkspaceProtectionError, match=setting.replace(".", r"\.")):
+        at.give_to_container()
+
+    assert not (at.repo / ".git" / "worktrees" / "s1" / "bernstein-contained").exists()
+
+
+def test_an_external_diff_from_the_environment_gets_no_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    at = Layout(tmp_path)
+    monkeypatch.setenv("GIT_EXTERNAL_DIFF", "tools/driver.sh")
+
+    with pytest.raises(container.WorkspaceProtectionError, match="GIT_EXTERNAL_DIFF"):
+        at.give_to_container()
+
+
+def test_the_git_lfs_filter_still_stores_what_it_returns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    at = Layout(tmp_path)
+    # A stand-in for git-lfs that turns any content into a pointer.
+    stand_in = tmp_path / "bin" / "git-lfs"
+    stand_in.parent.mkdir()
+    stand_in.write_text("#!/bin/sh\ncat >/dev/null\necho pointer\n")
+    stand_in.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stand_in.parent}{os.pathsep}{os.environ['PATH']}")
+    _git(at.repo, "config", "filter.lfs.clean", "git-lfs clean -- %f")
+    _git(at.repo, "config", "filter.lfs.smudge", "git-lfs smudge -- %f")
+    _git(at.repo, "config", "filter.lfs.required", "true")
+    at.give_to_container()
+    (at.worktree / ".gitattributes").write_text("*.big filter=lfs\n")
+    (at.worktree / "data.big").write_text("contents\n")
+
+    for command in (("add", "-A"), ("commit", "-m", "big")):
+        done = _wrapped(at, *command)
+        assert done.returncode == 0, done.stderr
+
+    assert _git(at.repo, "show", "agent/s1:data.big") == "pointer"
+
+
 def _mounts(args: list[str]) -> list[str]:
     return [args[i + 1] for i, value in enumerate(args) if value == "--volume"]
 

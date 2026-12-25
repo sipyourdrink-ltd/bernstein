@@ -16,3 +16,8 @@ with a repository above it, or the protection cannot be written, the agent does
 not start: its task fails with the reason and is not retried. Bernstein does not
 run that agent without a container instead. Install git 2.31 or later, or turn
 container isolation off on purpose.
+
+The same happens while the host's git settings define a filter, diff or merge
+driver, `diff.external` or `GIT_EXTERNAL_DIFF`, since `.gitattributes` in the
+worktree could select it. The drivers that `git lfs install` writes are
+accepted and work as before. The reason names the settings to remove.

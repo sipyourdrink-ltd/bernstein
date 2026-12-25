@@ -14,10 +14,10 @@ only after a check, once per process, that git does behave that way.
 Which worktrees those are is noted in their git directory, which no container
 gets. Every other directory is left exactly as it was.
 
-This does not cover programs that the host's own git settings name, such as
-clean filters and textconv drivers: ``.gitattributes`` in the worktree can
-select one of them for the worktree's own files. One that is named by a path
-into the worktree runs whatever the container left at that path.
+``.gitattributes`` in the worktree can select the filter, diff and merge
+programs that the host's git settings define, so a container also gets no
+worktree while those settings define one other than git-lfs's own. The check
+does not cover programs that other host settings name.
 """
 
 from __future__ import annotations
@@ -52,6 +52,21 @@ _SETTINGS = (
     ("submodule.recurse", "false"),
 )
 _OPTIONS_WITH_VALUE = frozenset({"-c", "-C", "--git-dir", "--work-tree", "--namespace"})
+
+# The settings whose programs ``.gitattributes`` can select, and ``diff.external``.
+_DRIVER_SETTINGS = (
+    r"^(filter\..*\.(clean|smudge|process)|diff\..*\.(command|textconv)|diff\.external|merge\..*\.driver)$"
+)
+# What ``git lfs install`` writes.
+_LFS_DRIVERS = frozenset(
+    {
+        ("filter.lfs.clean", "git-lfs clean -- %f"),
+        ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+        ("filter.lfs.smudge", "git-lfs smudge --skip -- %f"),
+        ("filter.lfs.process", "git-lfs filter-process"),
+        ("filter.lfs.process", "git-lfs filter-process --skip"),
+    }
+)
 
 # Set once the installed git has passed ``_stays_out_of_nested_repositories``.
 _git_checked = False
@@ -225,6 +240,35 @@ def _check_git() -> None:
     _git_checked = True
 
 
+def _check_drivers(worktree: Path, git_dir: Path) -> None:
+    """Make sure the host's git settings define no program a worktree could select.
+
+    Raises:
+        OSError: When they do, or when they could not be read.
+    """
+    env = {name: value for name, value in os.environ.items() if name != "GIT_CONFIG_PARAMETERS"}
+    env.update(GIT_DIR=str(git_dir), GIT_WORK_TREE=str(worktree))
+    command = ["git", "config", "--null", "--get-regexp", _DRIVER_SETTINGS]
+    try:
+        listing = subprocess.run(command, cwd=worktree, env=env, capture_output=True, check=False, timeout=30)
+    except subprocess.SubprocessError as exc:
+        raise OSError(f"could not read the git settings: {exc}") from exc
+    # 1: no setting matches.
+    if listing.returncode not in (0, 1):
+        raise OSError(f"could not read the git settings: {listing.stderr.decode(errors='replace').strip()}")
+
+    # The last value of a setting is the one git uses.
+    settings = dict(os.fsdecode(record).partition("\n")[::2] for record in listing.stdout.split(b"\0") if record)
+    found = sorted(key for key, value in settings.items() if value and (key, value) not in _LFS_DRIVERS)
+    if env.get("GIT_EXTERNAL_DIFF"):
+        found.append("GIT_EXTERNAL_DIFF")
+    if found:
+        raise OSError(
+            "the host's git settings define programs that .gitattributes in a worktree can select "
+            f"({', '.join(found)}); only git-lfs's own are accepted"
+        )
+
+
 def mark_contained(workspace: Path) -> Path | None:
     """Note that a container gets *workspace*. Call this before the container starts.
 
@@ -234,8 +278,9 @@ def mark_contained(workspace: Path) -> Path | None:
 
     Raises:
         OSError: When the note cannot be written, when *workspace* is a linked
-            worktree whose registration is not found, or when the installed
-            git does not pass the check.
+            worktree whose registration is not found, when the installed git
+            does not pass the check, or when the host's git settings define a
+            program that the worktree could select.
     """
     root = Path(os.path.realpath(workspace))
     if not (root / ".git").is_file():
@@ -247,6 +292,7 @@ def mark_contained(workspace: Path) -> Path | None:
             return None
         raise OSError(f"{root} is not registered as a worktree of a repository above it")
     _check_git()
+    _check_drivers(root, git_dir)
     return _write_mark(git_dir)
 
 
