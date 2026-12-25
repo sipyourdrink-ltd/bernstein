@@ -94,6 +94,10 @@ class _Spawner:
     def get_worktree_path(self, session_id: str) -> Path | None:
         return self.paths.get(session_id)
 
+    def check_alive(self, session: AgentSession) -> bool:
+        """The agent has exited, so its finished tasks do not wait for one another."""
+        return False
+
     def review_protected_change(self, session: AgentSession, **_: Any) -> None:
         """Nothing protected is touched; the agent may still be at work meanwhile."""
         self.before_merge()
