@@ -63,6 +63,12 @@ from bernstein.core.platform_compat import (
     process_group_popen_kwargs,
     reap_process_group,
 )
+from bernstein.core.security.permission_rules import (
+    blocking_rule_ids,
+    encode_rules,
+    operator_root_for,
+    require_permission_rules,
+)
 
 if TYPE_CHECKING:
     from bernstein.core.config.platform_compat import ProcessReapReceipt
@@ -270,6 +276,10 @@ _RATE_LIMIT_CACHE_TTL: float = COST.rate_limit_cache_ttl_s
 # Cooldown applied when rate-limiting is detected (seconds).
 _RATE_LIMIT_COOLDOWN: float = COST.rate_limit_cooldown_s
 
+# A hook that the agent runtime times out does not refuse the call, so this has
+# to outlast any wait in the approval queue; the gate applies the queue's own TTL.
+_RULES_HOOK_TIMEOUT_SECONDS = 7 * 24 * 3600
+
 
 class ClaudeCodeAdapter(CLIAdapter):
     """Spawn and monitor Claude Code CLI sessions."""
@@ -278,6 +288,7 @@ class ClaudeCodeAdapter(CLIAdapter):
     # ``_infer_adapter_name_for_provider`` (via the registry's
     # provider-alias table). Unchanged from the old substring branch.
     provides = ("claude", "anthropic")
+    enforces_permission_rules = True
     model_vendor = "anthropic"
 
     external_endpoints = (("api.anthropic.com", 443),)
@@ -767,6 +778,8 @@ class ClaudeCodeAdapter(CLIAdapter):
         workdir: Path,
         session_id: str,
         server_url: str | None = None,
+        *,
+        rules_on_command_line: bool = False,
     ) -> None:
         """Write Claude Code hooks config to ``.claude/settings.local.json``.
 
@@ -834,6 +847,10 @@ class ClaudeCodeAdapter(CLIAdapter):
 
             gate_hooks = render_gate_hooks("claude", session_id=session_id)
             if gate_hooks:
+                # With permission rules the PreToolUse gate travels on the
+                # command line and covers the path policy too.
+                if rules_on_command_line:
+                    gate_hooks.pop("PreToolUse", None)
                 for event_name, entries in gate_hooks.items():
                     hooks_config.setdefault(event_name, []).extend(entries)
 
@@ -882,6 +899,13 @@ class ClaudeCodeAdapter(CLIAdapter):
         explicit_max_turns: int | None = None,
     ) -> SpawnResult:
         self.enforce_network_policy()
+        # Read before anything is launched: a rule that cannot be applied
+        # refuses the spawn.
+        if self._permission_rules is None:
+            operator_root = operator_root_for(workdir)
+            rules = require_permission_rules(operator_root)
+        else:
+            rules, operator_root = self._permission_rules
         # Issue #1797: encode any attached images into the prompt body
         # as base64 with the correct MIME type so the upstream model API
         # sees them. The Claude Code CLI does not accept attachments
@@ -896,7 +920,7 @@ class ClaudeCodeAdapter(CLIAdapter):
 
         # Inject Claude Code hooks for real-time tool-use and lifecycle monitoring.
         # Must happen before process launch so the agent picks up the config.
-        self._inject_hooks_config(workdir, session_id)
+        self._inject_hooks_config(workdir, session_id, rules_on_command_line=bool(blocking_rule_ids(rules)))
 
         # Inject Bernstein MCP bridge so agents can report progress, check
         # sibling status, and read the bulletin board.  Uses the bernstein.mcp
@@ -944,6 +968,21 @@ class ClaudeCodeAdapter(CLIAdapter):
             budget_multiplier=budget_multiplier,
             explicit_max_turns=explicit_max_turns,
         )
+        if blocking_rule_ids(rules):
+            from bernstein.adapters.hook_gate_render import render_rules_settings
+
+            cmd.extend(
+                [
+                    "--settings",
+                    render_rules_settings(
+                        session_id=session_id,
+                        rules_token=encode_rules(rules),
+                        worktree=str(workdir.resolve()),
+                        operator_root=str(operator_root.resolve()),
+                        timeout_seconds=_RULES_HOOK_TIMEOUT_SECONDS,
+                    ),
+                ]
+            )
 
         # Wrap with bernstein-worker for process visibility
         pid_dir = workdir / ".sdd" / "runtime" / "pids"
