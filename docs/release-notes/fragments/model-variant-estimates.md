@@ -17,5 +17,5 @@ not applied.
 
 Limits can act differently for these two models. `--budget-cap` can admit a run
 that it refused before, and the confirmation for runs above $10 can stay away.
-Where cost history exists, the estimate made before an agent starts rises, so a
-`cost_policy` cap can hold back an agent that it admitted before.
+The estimate made before an agent starts rises, so a `cost_policy` cap can hold
+back an agent that it admitted before.
