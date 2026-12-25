@@ -5839,9 +5839,13 @@ def _only_idle_tasks_refused(orch: Any, found: list[tuple[Task, _Checked]]) -> b
     The branch is then empty, so the passed tasks can keep their verdict. The
     worktree is read again for that: a commit made while the checks ran belongs
     to nobody's verdict, and a task that had to change files cannot have passed
-    on an empty branch.
+    on an empty branch. If git gives no answer now, the earlier one is not
+    enough, and all the tasks go back.
     """
     if len({check.janitor_passed for _task, check in found}) < 2:
+        return False
+    session = found[0][1].session
+    if session is None or note_worktree_change(orch._spawner, session) is not False:
         return False
     return all(
         not changed_nothing(orch, task, check.session)
@@ -5864,7 +5868,8 @@ def _check_shared_branch(
     They share a branch and a worktree, so there is one merge or one pull
     request: only if every task passes and none is held by the approval gate.
     A task refused for changing nothing does not count against the others while
-    the branch is empty. They are settled then, and nothing is merged.
+    the branch is empty. They are settled then, and nothing is merged. Nor is a
+    pull request opened: it would be empty, or show commits of other tasks.
     """
     found = [(task, _check_completed_task(orch, task, verify_futures, result, record=False)) for task in shared]
     nothing_to_merge = _only_idle_tasks_refused(orch, found)
@@ -5883,6 +5888,8 @@ def _check_shared_branch(
     session = found[0][1].session
     passed = [task for task, check in found if check.janitor_passed]
     answers = [_ask_approval_gate(orch, task, session, True) for task in passed] if session is not None else []
+    if nothing_to_merge:
+        answers = ["merge" if answer == "pr" else answer for answer in answers]
     if session is not None and "pr" in answers and "hold" not in answers:
         _open_approval_pr(orch, passed, session, found[0][1].completion_data)
     held = refused or any(answer != "merge" for answer in answers)
