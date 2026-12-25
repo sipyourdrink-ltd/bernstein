@@ -131,6 +131,16 @@ def test_failed_tests_point_to_the_option(project: _Project, caplog: pytest.LogC
     assert "quality_gates.env_passthrough" in caplog.text
 
 
+@_ENTRY_POINTS
+@pytest.mark.parametrize("report", ["cannot start", "1 passed, 1 error"])
+def test_a_failed_command_without_a_failed_test_does_not_pass(run: Any, report: str, project: _Project) -> None:
+    """A suite that misses a withheld variable can stop before it reports a failure."""
+    result = run(SandboxValidator(project.root, project.command), project.diff(f"print({report!r})", "exit(3)"))
+
+    assert not result.passed
+    assert "exit code 3" in (result.error or "")
+
+
 # ---------------------------------------------------------------------------
 # The operator's list reaches the sandbox
 # ---------------------------------------------------------------------------

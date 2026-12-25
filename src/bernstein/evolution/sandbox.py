@@ -147,7 +147,7 @@ class SandboxValidator:
         try:
             self._create_worktree(worktree_path, f"sandbox-{proposal_id}")
             self._apply_diff(worktree_path, diff)
-            tests_passed, tests_failed, tests_total, output = self._run_tests(worktree_path)
+            tests_passed, tests_failed, tests_total, output, error = self._run_tests(worktree_path)
 
             # Write test output
             worktree_path.mkdir(parents=True, exist_ok=True)
@@ -158,7 +158,7 @@ class SandboxValidator:
 
             return SandboxResult(
                 proposal_id=proposal_id,
-                passed=tests_failed == 0,
+                passed=tests_failed == 0 and error is None,
                 tests_passed=tests_passed,
                 tests_failed=tests_failed,
                 tests_total=tests_total,
@@ -167,6 +167,7 @@ class SandboxValidator:
                 delta=candidate_score - baseline_score,
                 duration_seconds=duration,
                 log_path=log_path,
+                error=error,
             )
         except Exception as exc:
             duration = time.time() - start
@@ -268,12 +269,12 @@ class SandboxValidator:
 
             # Step 3 - run tests
             test_cmd = self.test_command if full_tests else "uv run python scripts/run_tests.py -x"
-            passed_count, failed_count, total, output = self._run_tests(sandbox_dir, cmd=test_cmd)
+            passed_count, failed_count, total, output, error = self._run_tests(sandbox_dir, cmd=test_cmd)
 
             # Write log
             Path(log_path).write_text(output, encoding="utf-8")
 
-            tests_ok = failed_count == 0 and total > 0
+            tests_ok = failed_count == 0 and total > 0 and error is None
             candidate_score = passed_count / total if total > 0 else 0.0
 
             return SandboxResult(
@@ -287,7 +288,7 @@ class SandboxValidator:
                 delta=candidate_score - 1.0,
                 duration_seconds=round(time.time() - start, 2),
                 log_path=log_path,
-                error=None if tests_ok else f"Tests failed ({failed_count}/{total})",
+                error=None if tests_ok else error or f"Tests failed ({failed_count}/{total})",
             )
 
         except RuntimeError as exc:
@@ -330,8 +331,12 @@ class SandboxValidator:
         self,
         worktree: Path,
         cmd: str | None = None,
-    ) -> tuple[int, int, int, str]:
-        """Run the test suite and return (passed, failed, total, output)."""
+    ) -> tuple[int, int, int, str, str | None]:
+        """Run the test suite and return (passed, failed, total, output, error).
+
+        The error is set when the command failed without reporting a failed test,
+        for example because the suite could not start.
+        """
         command = cmd or self.test_command
         env, withheld = self._environment.build()
         try:
@@ -362,9 +367,13 @@ class SandboxValidator:
                         failed = int(m_failed.group(1))
                     total = passed + failed
 
-            if result.returncode != 0 and withheld:
-                logger.warning("Sandbox tests failed. %s", withheld_hint(withheld, output))
-            return passed, failed, total, output
+            error = None
+            if result.returncode != 0:
+                if withheld:
+                    logger.warning("Sandbox tests failed. %s", withheld_hint(withheld, output))
+                if failed == 0:
+                    error = f"Test command ended with exit code {result.returncode} and no failed test"
+            return passed, failed, total, output, error
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"Tests timed out after {SANDBOX_TIMEOUT}s") from None
 

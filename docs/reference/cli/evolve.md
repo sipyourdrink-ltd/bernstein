@@ -20,7 +20,7 @@ not apply or roll back an upgrade.
 
 `bernstein evolve run` tests each proposal it may apply in a temporary git worktree. The tests run code the proposal changed, so they get the same filtered environment as quality-gate commands: provider keys, `DATABASE_URL` and `SSH_AUTH_SOCK` are withheld, and Bernstein's own credentials always are. To hand over a variable the tests need, list its name under `quality_gates.env_passthrough` in `bernstein.yaml`; see [environment of gate commands](../../architecture/quality-pipeline.md#environment-of-gate-commands). If `quality_gates` cannot be read, the command warns and passes nothing extra.
 
-The worktree is not a security sandbox: the tests run as your user and can read your files.
+A test command that ends with an error counts as a failed validation, even when it reports no failed test. The command is `uv run python scripts/run_tests.py -x`, so in a project without that script no proposal passes. The worktree is not a security sandbox: the tests run as your user and can read your files.
 
 ## Exporting a report
 
