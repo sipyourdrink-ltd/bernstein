@@ -1779,3 +1779,53 @@ def test_n3_and_n4_replay_cap_and_forged_disk_resolution_guard(tmp_path: Path) -
         channel="acp-stdio",
     )
     assert resolved.decision is ApprovalDecision.REJECT
+
+
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError("queue lock"), PermissionError("disk"), RuntimeError("no key"), ValueError("empty key")],
+    ids=lambda error: type(error).__name__,
+)
+def test_cancel_stops_the_worker_when_a_rejection_cannot_be_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception
+) -> None:
+    from bernstein.core.approval.models import PendingApproval
+    from bernstein.core.protocols.acp import runner as runner_module
+    from bernstein.core.protocols.acp.handlers import ACPHandlerRegistry
+
+    tried: list[str] = []
+    reaped: list[_ActiveWorker | None] = []
+
+    def fail(approval_id: str, *_args: Any, **_kwargs: Any) -> None:
+        tried.append(approval_id)
+        raise error
+
+    def unreadable() -> None:
+        raise PermissionError("approvals directory")
+
+    async def _run() -> list[str]:
+        registry = ACPHandlerRegistry()
+        session = ACPSession(session_id="sess-1", cwd=str(tmp_path))
+        bridge = runner_module.ACPApprovalGateBridge(workdir=tmp_path, session=session, registry=registry)
+        pushed = [
+            bridge.queue.push(
+                PendingApproval(session_id="sess-1", agent_role="backend", tool_name="Write", tool_args={"n": n})
+            )
+            for n in range(2)
+        ]
+        monkeypatch.setattr(bridge.queue, "resolve", fail)
+        monkeypatch.setattr(bridge.queue, "refresh_from_disk", unreadable)
+        monkeypatch.setattr(runner_module, "_reap_worker", reaped.append)
+        runner = EmbeddedOrchestratorRunner(registry=registry)
+        runner._active_bridges["sess-1"] = bridge  # pyright: ignore[reportPrivateUsage]
+        runner._set_active_worker("sess-1", worker)  # pyright: ignore[reportPrivateUsage]
+        assert await runner.cancel_session("sess-1", "user cancelled")
+        return [approval.id for approval in pushed]
+
+    worker = _ActiveWorker(adapter=GeminiAdapter(), proc=None, pid=0)
+    with caplog.at_level(logging.WARNING, logger=runner_module.__name__):
+        pending = asyncio.run(_run())
+
+    assert sorted(tried) == sorted(pending)
+    assert reaped == [worker]
+    assert all(approval_id in caplog.text for approval_id in pending)

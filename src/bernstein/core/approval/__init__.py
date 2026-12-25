@@ -20,6 +20,7 @@ alongside them.
 
 from __future__ import annotations
 
+from bernstein.core.approval.config import DEFAULT_TTL_SECONDS
 from bernstein.core.approval.models import (
     ApprovalDecision,
     ApprovalNonceExpired,
@@ -34,7 +35,6 @@ from bernstein.core.approval.models import (
     local_shell_principal,
 )
 from bernstein.core.approval.queue import (
-    DEFAULT_TTL_SECONDS,
     ApprovalQueue,
     get_default_queue,
     promote_to_always_allow,

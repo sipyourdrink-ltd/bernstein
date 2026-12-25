@@ -192,8 +192,9 @@ integrations keep working without breakage. On HTTP, legacy `prompt` and
   `tool_call_update`, `plan`, and `usage_update`).
 - **Live approval-gate bridging:** In `manual` mode on `stdio`,
   `ACPApprovalGateBridge` forwards pending `ApprovalQueue` items over
-  `session/request_permission`, ignores forged unsigned `*.resolved.json` disk
-  files for in-process approvals, records the nonce-checked resolution with a
+  `session/request_permission`, ignores every `*.resolved.json` file on disk
+  for its own requests, signed or not (so `bernstein approve --tool` cannot
+  answer them), records the nonce-checked resolution with a
   client-asserted `ApprovalPrincipal` (`acp-client-asserted:<clientInfo.name>`),
   and interrupts pending waits on `session/cancel` or transport EOF. Each
   embedded turn is gated under `run_agent_turn` (`"run agent turn: <goal

@@ -327,6 +327,10 @@ class _NotifyingApprovalQueue(ApprovalQueue):
             self._in_process_ids.discard(approval_id)
             return resolution
 
+    def _read_published(self, pending: PendingApproval) -> ResolvedApproval | None:
+        """Ignore disk decisions for in-process ids; only the ACP client answers those."""
+        return None if pending.id in self._in_process_ids else super()._read_published(pending)
+
     def refresh_from_disk(self) -> None:
         """Reload out-of-process pending approvals without letting disk files override in-process items."""
         with self._lock:
@@ -367,10 +371,18 @@ class ACPApprovalGateBridge:
         self._task = asyncio.create_task(self._watch_loop())
 
     def reject_all_pending(self, reason: str) -> None:
-        """Reject any open pending approvals for this session on cancel/shutdown."""
-        self.queue.refresh_from_disk()
+        """Reject any open pending approvals for this session on cancel/shutdown.
+
+        A rejection that cannot be recorded is logged, not raised: the caller
+        still has to try the other requests and stop the worker. The request
+        stays pending, and its timeout denies it.
+        """
+        try:
+            self.queue.refresh_from_disk()
+        except OSError as exc:
+            logger.warning("ACP cancel: could not re-read pending approvals (%s)", type(exc).__name__)
         for pending in self.queue.list_pending(session_id=self._session.session_id):
-            with contextlib.suppress(KeyError, ApprovalNonceExpired):
+            try:
                 self.queue.resolve(
                     pending.id,
                     ApprovalDecision.REJECT,
@@ -378,6 +390,11 @@ class ACPApprovalGateBridge:
                     reason=reason,
                     source="acp-cancel",
                 )
+            except (KeyError, ApprovalNonceExpired):
+                continue  # already decided or expired
+            except (OSError, RuntimeError, ValueError) as exc:
+                # The last two are an audit key that is missing or unusable.
+                logger.warning("ACP cancel: approval %s was not rejected (%s)", pending.id, type(exc).__name__)
 
     async def stop(self) -> None:
         """Stop background watcher cleanly, interrupting any in-flight permission RPC."""
