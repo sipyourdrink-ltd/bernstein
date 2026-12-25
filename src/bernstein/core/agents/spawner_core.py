@@ -8071,7 +8071,7 @@ class AgentSpawner:
                 # one is not destroyed here, so it is not started either.
                 asyncio.run(sbx_session.restart_after_timeout())  # pyright: ignore[reportAttributeAccessIssue,reportUnknownArgumentType,reportUnknownMemberType]
             if work is not None:
-                work.head_branch = self._sandbox_head_branch(sbx_session, timeout_s)
+                self._name_detached_head(sbx_session, timeout_s)
             bundle_result = asyncio.run(
                 sbx_session.exec(["git", "bundle", "create", bundle_in_sandbox, *revisions], timeout=timeout_s)
             )
@@ -8136,13 +8136,11 @@ class AgentSpawner:
             if work is not None and not work.retrieved:
                 work.failure = str(exc)
 
-    def _sandbox_head_branch(self, sbx_session: SandboxSession, timeout_s: int) -> str:
-        """Name the branch the sandbox is on, making one for a detached HEAD."""
-        head = asyncio.run(sbx_session.exec(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], timeout=timeout_s))
-        if head.exit_code == 0:
-            return head.stdout.decode("utf-8", errors="replace").strip()
-        made = asyncio.run(sbx_session.exec(["git", "branch", "-f", DETACHED_BRANCH, "HEAD"], timeout=timeout_s))
-        return DETACHED_BRANCH if made.exit_code == 0 else ""
+    def _name_detached_head(self, sbx_session: SandboxSession, timeout_s: int) -> None:
+        """Make a branch for a detached HEAD, so the bundle and fetch take its commits."""
+        head = asyncio.run(sbx_session.exec(["git", "symbolic-ref", "--quiet", "HEAD"], timeout=timeout_s))
+        if head.exit_code != 0:
+            asyncio.run(sbx_session.exec(["git", "branch", "-f", DETACHED_BRANCH, "HEAD"], timeout=timeout_s))
 
     def _check_task_server_reachability(self, sbx_session: SandboxSession) -> None:
         """Warn once when the sandbox cannot reach the host task server.

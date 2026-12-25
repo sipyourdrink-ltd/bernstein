@@ -36,8 +36,6 @@ class SandboxWork:
     #: Set once the sandbox is being destroyed: nothing more will be retrieved.
     retrieval_over: threading.Event = field(default_factory=threading.Event)
     retrieved: bool = False
-    #: Branch the sandbox had checked out when its commits were retrieved.
-    head_branch: str = ""
     failure: str = ""
     #: ``None`` until settled; then why the work cannot be merged, or ``""``.
     problem: str | None = None
@@ -73,7 +71,7 @@ def land_sandbox_work(session: AgentSession, work: SandboxWork, *, workdir: Path
         reason = work.failure or "the log has no reason"
         return f"the commits of its sandbox were not retrieved ({reason})"
     try:
-        return _land(session, work.head_branch, workdir, worktree)
+        return _land(session, workdir, worktree)
     except (OSError, subprocess.SubprocessError) as exc:
         return (
             f"git could not move the commits of its sandbox onto agent/{session.id} ({exc}); "
@@ -81,7 +79,7 @@ def land_sandbox_work(session: AgentSession, work: SandboxWork, *, workdir: Path
         )
 
 
-def _land(session: AgentSession, head_branch: str, workdir: Path, worktree: Path | None) -> str:
+def _land(session: AgentSession, workdir: Path, worktree: Path | None) -> str:
     prefix = f"refs/remotes/sandbox/{session.id}/"
     own_branch = f"agent/{session.id}"
     run_dir = worktree if worktree is not None and worktree.is_dir() else workdir
@@ -97,10 +95,15 @@ def _land(session: AgentSession, head_branch: str, workdir: Path, worktree: Path
 
     session.worktree_changed = True
     waiting = ", ".join(new)
-    preferred = [prefix + name for name in (own_branch, head_branch) if name and prefix + name in new]
-    if not preferred and len(new) > 1:
-        return f"its sandbox holds commits on several branches and none is the one it was on; they wait in {waiting}"
-    chosen = preferred[0] if preferred else new[0]
+    # One branch is merged, so it has to hold every new commit; the agent's own
+    # name wins among several that do. Otherwise some work would be left behind.
+    ordered = sorted(new, key=lambda ref: ref != prefix + own_branch)
+    chosen = next(
+        (tip for tip in ordered if all(_succeeds(run_dir, "merge-base", "--is-ancestor", ref, tip) for ref in new)),
+        None,
+    )
+    if chosen is None:
+        return f"its sandbox holds commits on branches that have diverged; they wait in {waiting}"
     if run_dir != worktree:
         return f"it has no host worktree to merge from; the commits of its sandbox wait in {waiting}"
     if _output(worktree, "symbolic-ref", "--quiet", "HEAD") != f"refs/heads/{own_branch}":
@@ -118,9 +121,6 @@ def _land(session: AgentSession, head_branch: str, workdir: Path, worktree: Path
     start = fork_point(worktree)
     session.worktree_changed = start is None or not _succeeds(worktree, "diff", "--quiet", start, "HEAD")
     logger.info("Agent %s: %s now holds %s from its sandbox", session.id, own_branch, chosen)
-    others = [ref for ref in new if ref != chosen]
-    if others:
-        logger.warning("Agent %s: only %s is merged, not %s", session.id, chosen, ", ".join(others))
     return ""
 
 

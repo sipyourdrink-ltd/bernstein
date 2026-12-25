@@ -180,30 +180,34 @@ def test_an_agent_that_committed_nothing_is_not_done(tmp_path: Path) -> None:
     assert _merged(repo) == {".gitignore"}
 
 
-def test_of_several_branches_the_one_the_agent_was_on_is_merged(tmp_path: Path) -> None:
+def test_of_several_branches_the_one_holding_every_commit_is_merged(tmp_path: Path) -> None:
     def work(clone: Path) -> None:
         _git(clone, "checkout", "-q", "-b", "scratch")
         _add(clone, "scratch.txt")
-        _git(clone, "checkout", "-q", "-b", "feature", "run")
+        _git(clone, "checkout", "-q", "-b", "feature")
         _add(clone, "feature.txt")
+        _git(clone, "checkout", "-q", "scratch")
 
     orch, repo, _server = _run(tmp_path, work)
 
     assert orch.tick().verified == ["T-1"]
-    assert _merged(repo) == {".gitignore", "feature.txt"}
+    assert _merged(repo) == {".gitignore", "scratch.txt", "feature.txt"}
 
 
-def test_the_task_branch_wins_over_the_branch_the_agent_was_on(tmp_path: Path) -> None:
+@pytest.mark.parametrize("first", [_OWN, "side"], ids=["task-branch", "other-branch"])
+def test_a_branch_left_behind_keeps_the_task_not_done(tmp_path: Path, first: str) -> None:
     def work(clone: Path) -> None:
-        _git(clone, "checkout", "-q", "-b", _OWN)
-        _add(clone, "task.txt")
-        _git(clone, "checkout", "-q", "-b", "scratch", "run")
-        _add(clone, "scratch.txt")
+        _git(clone, "checkout", "-q", "-b", first)
+        _add(clone, "first.txt")
+        _git(clone, "checkout", "-q", "run")
+        _add(clone, "second.txt")
 
-    orch, repo, _server = _run(tmp_path, work)
+    orch, repo, server = _run(tmp_path, work)
 
-    assert orch.tick().verified == ["T-1"]
-    assert _merged(repo) == {".gitignore", "task.txt"}
+    assert orch.tick().verified == []
+    assert _closed(server) == []
+    assert _merged(repo) == {".gitignore"}
+    assert _git(repo, "rev-parse", f"refs/remotes/sandbox/{_SID}/{first}")
 
 
 def test_commits_on_branches_none_of_which_is_the_agents_wait(tmp_path: Path) -> None:
