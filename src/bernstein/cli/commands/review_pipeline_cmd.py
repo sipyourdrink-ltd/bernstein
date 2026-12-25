@@ -266,6 +266,13 @@ def _print_contour_table(result: ContourResult, *, pr_number: int, ruleset: Revi
         )
     console.print(table)
 
+    if any(record.missing_reviews for record in result.passes):
+        console.print()
+        console.print("[bold]Reviews that did not take place:[/bold]")
+        for record in result.passes:
+            for missing in record.missing_reviews:
+                console.print(f"  [yellow]-[/yellow] pass {record.index}: {missing}")
+
     if result.reason:
         console.print()
         console.print(f"[yellow]{result.reason}[/yellow]")

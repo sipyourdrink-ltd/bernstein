@@ -296,7 +296,7 @@ def _parse_response(raw: str, reviewer_model: str, writer_model: str = "") -> Cr
     elif raw_verdict == "approve":
         verdict = "approve"
     else:
-        problem = "unknown or missing verdict" if data else "unparseable response"
+        problem = "unknown or missing verdict" if data else "unparseable response, possibly cut off"
         logger.warning("cross_model_verifier: %s - no review took place: %.200s", problem, text)
         return CrossModelVerdict(
             verdict="inconclusive",

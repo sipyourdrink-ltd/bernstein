@@ -798,6 +798,11 @@ class TestParseIntentResponse:
         assert result.verdict == "inconclusive"
         assert "no verification took place" in result.reason
 
+    def test_cut_off_reply_says_so(self) -> None:
+        result = _parse_intent_response('{"verdict": "no", "reason": "The task asked for', "m")
+        assert result.verdict == "inconclusive"
+        assert "cut off" in result.reason
+
     def test_unknown_verdict_is_inconclusive(self) -> None:
         raw = '{"verdict": "maybe", "reason": "who knows"}'
         result = _parse_intent_response(raw, "m")

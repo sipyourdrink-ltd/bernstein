@@ -208,3 +208,59 @@ def test_contour_receipt_for_an_outage_is_not_signed_as_an_approval(
     out = capsys.readouterr().out
     assert "NEEDS OPERATOR" in out
     assert "request_changes" not in out
+
+
+def test_contour_approval_names_the_reviewer_that_did_not_answer(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One of two reviewers is down and the stage needs only one: approved, but not silently."""
+    (project / "review.yaml").write_text(
+        """version: 1
+name: contour
+stages:
+  - name: s
+    aggregator:
+      strategy: any
+    agents:
+      - role: lead
+        model: up
+      - role: security
+        model: down
+""",
+        encoding="utf-8",
+    )
+
+    async def _caller(*, model: str, **_kwargs: Any) -> str:
+        if model == "down":
+            raise RuntimeError("provider down")
+        return '{"verdict": "approve", "feedback": "ok", "issues": []}'
+
+    monkeypatch.setattr(review_pipeline_cmd, "gh_pr_view_json", lambda *_a, **_k: {})
+    monkeypatch.setattr(
+        review_pipeline_cmd,
+        "check_rollup_from_pr",
+        lambda *_a, **_k: CheckRollup(state="green", checks=()),
+    )
+    monkeypatch.setattr(
+        review_pipeline_cmd,
+        "diff_from_pr",
+        lambda *_a, **_k: DiffSource(title="t", description="d", diff="+x", pr_number=7),
+    )
+    monkeypatch.setattr("bernstein.core.quality.review_pipeline.runner._default_llm_caller", _caller)
+
+    code = review_pipeline_cmd.run_review_pipeline_cli(
+        pipeline_path=str(project / "review.yaml"),
+        pr_number=7,
+        validate_only=False,
+        dry_run=False,
+        workdir=str(project),
+        until_checks_green=True,
+        max_passes=3,
+    )
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "APPROVED" in out
+    assert "Reviews that did not take place" in out
+    assert "security (down)" in out
+    assert "lead (up)" not in out

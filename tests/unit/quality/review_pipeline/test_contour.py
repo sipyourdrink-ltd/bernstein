@@ -456,3 +456,49 @@ def test_outage_on_the_last_pass_is_not_reported_as_requested_changes() -> None:
     assert "review did not take place" in result.reason
     assert "the checks are red" in result.reason
     assert "requests changes" not in result.reason
+
+
+def test_outage_is_still_named_when_no_fix_runner_is_configured() -> None:
+    review, _ = _scripted([_verdict("inconclusive")])
+
+    result = run_review_contour(
+        _PIPELINE,
+        fetch_diff=_diff,
+        read_rollup=lambda: _RED,
+        review=review,  # type: ignore[arg-type]
+        max_passes=3,
+    )
+
+    assert "review did not take place" in result.reason
+    assert "no fix runner configured" in result.reason
+
+
+def test_approval_records_the_reviewer_that_did_not_answer() -> None:
+    answered = AgentVerdict(role="lead", model="m1", verdict="approve", feedback="ok")
+    missing = AgentVerdict(
+        role="security",
+        model="m2",
+        verdict="inconclusive",
+        feedback="reviewer call failed: 401",
+        inconclusive_reason="runner-died-before-output",
+    )
+    stage = StageVerdict(
+        stage="s",
+        verdict="approve",
+        approve_count=1,
+        total_count=2,
+        pass_score=0.5,
+        agents=[answered, missing],
+    )
+    verdict = PipelineVerdict(verdict="approve", feedback="f", pass_score=1.0, stages=[stage])
+
+    result = run_review_contour(
+        _PIPELINE,
+        fetch_diff=_diff,
+        read_rollup=lambda: _GREEN,
+        review=lambda _d: verdict,
+        max_passes=3,
+    )
+
+    assert result.outcome == "approved"
+    assert result.passes[0].missing_reviews == ("s/security (m2): runner-died-before-output",)

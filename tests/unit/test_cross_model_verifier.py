@@ -338,6 +338,15 @@ class TestReviewThatDidNotHappen:
         assert "no review took place" in verdict.feedback
 
     @pytest.mark.asyncio
+    async def test_cut_off_reply_says_so(self, tmp_path: Path) -> None:
+        raw = '{"verdict": "request_changes", "issues": ["the lock is never rel'
+
+        verdict = await self._verify(tmp_path, AsyncMock(return_value=raw))
+
+        assert verdict.verdict == "inconclusive"
+        assert "cut off" in verdict.feedback
+
+    @pytest.mark.asyncio
     async def test_unreadable_reply_is_not_cached(self, tmp_path: Path) -> None:
         llm = AsyncMock(side_effect=["not json", _APPROVE])
 

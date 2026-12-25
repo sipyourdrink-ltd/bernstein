@@ -422,7 +422,7 @@ def _parse_intent_response(raw: str, model: str) -> IntentVerdict:
     elif raw_verdict == "yes":
         verdict = "yes"
     else:
-        problem = "unknown or missing verdict" if data else "unparseable response"
+        problem = "unknown or missing verdict" if data else "unparseable response, possibly cut off"
         logger.warning("intent_verification: %s - no verification took place: %.200s", problem, text)
         return IntentVerdict(
             verdict="inconclusive",

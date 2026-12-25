@@ -452,6 +452,8 @@ class PassRecord:
             emitter was wired.
         failing_checks: Names of the checks that were red.
         fix_pushed: Whether the fix pass after this review landed a commit.
+        missing_reviews: One line per reviewer that gave no usable review in
+            this pass, also when the pass was approved without it.
     """
 
     index: int
@@ -462,6 +464,7 @@ class PassRecord:
     receipt_entry_hash: str = ""
     failing_checks: tuple[str, ...] = ()
     fix_pushed: bool = False
+    missing_reviews: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -590,6 +593,7 @@ def run_review_contour(
             ruleset_digest=ruleset.digest,
             receipt_entry_hash=anchor,
             failing_checks=tuple(c.name for c in rollup.failing),
+            missing_reviews=tuple(verdict.missing_reviews),
         )
         logger.info(
             "review contour: %s pass %d/%d verdict=%s checks=%s",
@@ -621,6 +625,8 @@ def run_review_contour(
         if fix_runner is None:
             records.append(record)
             reason = "no fix runner configured; pass --fix with a fix command to let the contour continue"
+            if verdict.verdict == "inconclusive":
+                reason = f"{_outage_reason(verdict)}; {reason}"
             break
 
         request = FixRequest(
