@@ -30,7 +30,7 @@ import shlex
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -270,7 +270,11 @@ def _check_drivers(worktree: Path, git_dir: Path) -> None:
         if listing.returncode not in (0, 1):
             raise OSError(f"could not read the git settings: {listing.stderr.decode(errors='replace').strip()}")
         # The last value of a setting is the one git uses.
-        settings = dict(os.fsdecode(record).partition("\n")[::2] for record in listing.stdout.split(b"\0") if record)
+        settings: dict[str, str] = {}
+        for record in listing.stdout.split(b"\0"):
+            if record:
+                key, _, value = os.fsdecode(record).partition("\n")
+                settings[key] = value
         refused.update(key for key, value in settings.items() if value and (key, value) not in _ACCEPTED_DRIVERS)
 
     found = sorted(refused)
@@ -339,11 +343,17 @@ def _nested_entries(root: Path, env: Mapping[str, str]) -> list[str]:
     return sorted({os.fsdecode(record.split(b"\t", 1)[1]) for record in records if record.startswith(b"160000 ")})
 
 
+class GitRunKwargs(TypedDict, total=False):
+    """Keyword arguments :func:`agent_git` adds to a subprocess call."""
+
+    env: dict[str, str]
+
+
 def agent_git(
     args: Sequence[str],
     cwd: Path | str,
     env: Mapping[str, str] | None = None,
-) -> tuple[list[str], dict[str, Any]]:
+) -> tuple[list[str], GitRunKwargs]:
     """Prepare a host git command that runs in *cwd*.
 
     Args:
