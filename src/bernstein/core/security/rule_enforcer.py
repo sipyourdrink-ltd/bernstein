@@ -287,7 +287,7 @@ def _get_git_diff(run_dir: Path) -> str | None:
     """
     for base in ("main", "HEAD~1"):
         try:
-            revision = base_revision(base, run_dir)
+            revision = base_revision(base, run_dir) if base == "main" else base
             git_args, git_env = agent_git(["diff", *FULL_TEXT, f"{revision}..HEAD"], run_dir)
             result = subprocess.run(
                 ["git", *git_args],

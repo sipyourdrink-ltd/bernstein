@@ -1116,6 +1116,17 @@ def test_a_tag_named_like_the_base_does_not_change_what_a_policy_reads(tmp_path:
     assert [file.path for file in policy.files] == ["app.py", "later.txt"]
 
 
+def test_a_branch_named_head_does_not_change_what_a_rule_reads(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    _commit_app(repo, _ADDED + "\n")
+    # Without a local main, the rules read the last commit. This branch has the work already in its last but one.
+    _git(repo, "branch", "-D", "main")
+    later = _git(repo, "commit-tree", "-p", "HEAD", "-m", "later", "HEAD^{tree}")
+    _git(repo, "update-ref", "refs/heads/HEAD", later)
+
+    assert _rule_hits(repo) == [["app.py"]]
+
+
 @pytest.mark.parametrize("base", ["origin/main", "refs/remotes/origin/main", "v1", "HEAD~1", "sha", "short sha"])
 def test_a_policy_base_can_still_be_any_revision(tmp_path: Path, base: str) -> None:
     repo = _repository(tmp_path)
