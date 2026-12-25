@@ -1,8 +1,8 @@
 ### AI CLIs used for planning, judging and review no longer run in the project
 
 When the internal, judge or review provider is a CLI, it now starts in an empty
-temporary directory, with a filtered environment, no auto-approval and as few
-tools as the CLI has options to leave. Project settings, instruction files and
+temporary directory, with a filtered environment, no auto-approval and the
+tools described here switched off. Project settings, instruction files and
 `.env` files in the project are no longer picked up by these calls.
 
 - `claude` also gets `@path` file mentions turned off. This needs CLI 2.1.299:
@@ -18,7 +18,7 @@ tools as the CLI has options to leave. Project settings, instruction files and
   task.
 - `codex` fails on a feature name it does not know, so a version that lacks or
   drops one of the names Bernstein disables fails every call.
-- Not every CLI can switch everything off: `codex` still offers `apply_patch`
-  (in a read-only sandbox), `tool_search`, `request_user_input` and goals, and
-  starts the MCP servers of your own `config.toml`; `gemini` still starts your own hooks, extensions and MCP
+- Not every CLI can switch everything off: `codex` can still offer `apply_patch`
+  (in a read-only sandbox) and `tool_search`, and starts the MCP servers of your
+  own `config.toml`; `gemini` still starts your own hooks, extensions and MCP
   servers, and `goose` is only set to chat mode.

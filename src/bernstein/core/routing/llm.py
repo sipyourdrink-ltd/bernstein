@@ -110,15 +110,15 @@ def get_client(provider: str) -> AsyncOpenAI:
 
 # Known CLI binaries: the arguments before the prompt, the model flag, and the
 # arguments that keep the call to a single answer. The prompts hold text from the
-# project and from agents, so each CLI gets as few tools as it has options to
-# leave, and no auto-approval:
+# project and from agents, so each CLI gets no auto-approval and has these tools
+# switched off:
 #
 # * claude: no built-in tools, no MCP servers, only the operator's own settings,
 #   no hooks, no auto memory and no "@path" file mentions.
-# * codex: the features in _CODEX_OFF and web search disabled, read-only sandbox,
-#   no execpolicy rules. apply_patch, tool_search, request_user_input and goals
-#   are still offered, and it has no option that turns off the MCP servers of the
-#   operator's config.toml alone.
+# * codex: the features in _CODEX_OFF, web search and request_user_input
+#   disabled, read-only sandbox, no execpolicy rules. apply_patch and, for some
+#   setups, tool_search can still be offered, and it has no option that turns off
+#   the MCP servers of the operator's config.toml alone.
 # * gemini: a policy that denies every tool (added per call, see _GEMINI_DENY).
 # * qwen: no customizations, and the first tool call ends the run.
 # * aider: ask mode, which edits nothing.
@@ -146,8 +146,9 @@ _CLAUDE_SETTINGS = json.dumps(
     }
 )
 
-# Features of codex that bring tools and are on by default. Web search is not a
-# feature flag; it is turned off with a config value in _CLI_FLAGS.
+# Feature flags of codex that are turned off because they bring tools. Web search
+# and request_user_input are not feature flags; _CLI_FLAGS turns them off with
+# config values.
 _CODEX_OFF: tuple[str, ...] = (
     "shell_tool",
     "apps",
@@ -162,6 +163,7 @@ _CODEX_OFF: tuple[str, ...] = (
     "browser_use_full_cdp_access",
     "in_app_browser",
     "computer_use",
+    "goals",
 )
 
 _CLI_TIMEOUT_SECONDS = 120
@@ -179,6 +181,8 @@ _CLI_FLAGS: dict[str, tuple[str, str, list[str]]] = {
             *(arg for feature in _CODEX_OFF for arg in ("--disable", feature)),
             "-c",
             'web_search="disabled"',
+            "-c",
+            "tools.experimental_request_user_input.enabled=false",
             "--skip-git-repo-check",
             "--ignore-rules",
             "--ephemeral",
@@ -344,6 +348,7 @@ _CLI_ENV_KEYS: dict[str, tuple[str, ...]] = {
         "OPENAI_ORG_ID",
         "AZURE_OPENAI_API_KEY",
         "CODEX_API_KEY",
+        "CODEX_ACCESS_TOKEN",
         "CODEX_CA_CERTIFICATE",
         "CODEX_HOME",
     ),

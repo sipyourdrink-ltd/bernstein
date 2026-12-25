@@ -133,7 +133,9 @@ async def test_codex_runs_non_interactively_read_only_without_a_shell_tool(launc
     disabled = {argv[i + 1] for i, arg in enumerate(argv) if arg == "--disable"}
     assert {"shell_tool", "apps", "plugins", "multi_agent", "view_image", "browser_use", "computer_use"} <= disabled
     assert {"--skip-git-repo-check", "--ignore-rules", "--ephemeral"} <= set(argv)
-    assert 'web_search="disabled"' in [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
+    assert "goals" in disabled
+    configured = {argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"}
+    assert {'web_search="disabled"', "tools.experimental_request_user_input.enabled=false"} <= configured
 
 
 async def test_gemini_is_given_a_policy_that_denies_every_tool(launch: Any) -> None:
@@ -220,6 +222,7 @@ async def test_claude_gets_no_file_mentions_whatever_the_parent_says(
         ("claude", "ANTHROPIC_DEFAULT_FABLE_MODEL"),
         ("claude", "ANTHROPIC_BEDROCK_REGION_PREFIX"),
         ("codex", "CODEX_CA_CERTIFICATE"),
+        ("codex", "CODEX_ACCESS_TOKEN"),
     ],
 )
 async def test_variables_that_select_the_endpoint_or_sign_in_are_passed(
