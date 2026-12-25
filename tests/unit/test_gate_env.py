@@ -56,7 +56,49 @@ _KEPT = (
     "SSL_CERT_FILE",
     "REQUESTS_CA_BUNDLE",
     "NODE_EXTRA_CA_CERTS",
+    "NODE_USE_SYSTEM_CA",
+    "UV_SYSTEM_CERTS",
+    "UV_NATIVE_TLS",
     "CI",
+    "GITHUB_ACTIONS",
+    "LD_LIBRARY_PATH",
+)
+
+#: Without these a command could do more than the operator allowed.
+_RESTRICTIONS = (
+    "UV_OFFLINE",
+    "UV_PYTHON_DOWNLOADS",
+    "PIP_NO_INDEX",
+    "npm_config_offline",
+    "NPM_CONFIG_OFFLINE",
+    "CARGO_NET_OFFLINE",
+    "GOTOOLCHAIN",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_ALLOW_PROTOCOL",
+    "BERNSTEIN_NETWORK_POLICY",
+)
+
+#: Say where packages come from. Withheld, because the URL or file can hold a token.
+_PACKAGE_SOURCES = (
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+    "PIP_FIND_LINKS",
+    "PIP_CONFIG_FILE",
+    "UV_INDEX_URL",
+    "UV_DEFAULT_INDEX",
+    "UV_INDEX",
+    "UV_EXTRA_INDEX_URL",
+    "UV_FIND_LINKS",
+    "UV_CONFIG_FILE",
+    "UV_PYTHON_INSTALL_MIRROR",
+    "npm_config_registry",
+    "NPM_CONFIG_REGISTRY",
+    "NPM_CONFIG_USERCONFIG",
+    "YARN_NPM_REGISTRY_SERVER",
+    "GOPROXY",
+    "GOPRIVATE",
+    "GOSUMDB",
+    "RUSTUP_DIST_SERVER",
 )
 
 #: As ``os.environ`` spells them on Windows, where Python upper-cases every name.
@@ -69,7 +111,9 @@ _WINDOWS = (
     "PROGRAMFILES",
     "PROGRAMFILES(X86)",
     "PROGRAMDATA",
+    "ALLUSERSPROFILE",
     "COMMONPROGRAMFILES",
+    "OS",
     "APPDATA",
     "LOCALAPPDATA",
     "USERPROFILE",
@@ -109,6 +153,8 @@ def probe(tmp_path: Path) -> _EnvProbe:
 
 @pytest.fixture(autouse=True)
 def _canaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _PACKAGE_SOURCES:
+        monkeypatch.delenv(name, raising=False)
     for name in (*_BLOCKED, *_WITHHELD):
         monkeypatch.setenv(name, _CANARY)
 
@@ -276,7 +322,7 @@ def test_passthrough_reaches_a_thread_the_generated_test_gate_starts() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", [*_KEPT, *_WINDOWS])
+@pytest.mark.parametrize("name", [*_KEPT, *_RESTRICTIONS, *_WINDOWS])
 def test_tool_variables_survive(name: str) -> None:
     from bernstein.core.quality.gate_env import build_gate_env
 
@@ -285,6 +331,16 @@ def test_tool_variables_survive(name: str) -> None:
         "HOME": "/home/me",
         name: "kept",
     }
+
+
+@pytest.mark.parametrize("name", _PACKAGE_SOURCES)
+def test_package_sources_need_the_passthrough(name: str) -> None:
+    from bernstein.core.quality.gate_env import build_gate_env
+
+    base = {"PATH": "/bin", name: _CANARY}
+
+    assert build_gate_env(base_env=base) == {"PATH": "/bin"}
+    assert build_gate_env([name], base_env=base) == base
 
 
 def test_no_hook_secret_is_derived_from_the_operator_token() -> None:
@@ -324,6 +380,87 @@ def test_withheld_names_are_logged_once_per_run_without_values(
     assert len(ignored) == 1
     assert "BERNSTEIN_AUTH_TOKEN" in ignored[0]
     assert _CANARY not in caplog.text
+
+
+def test_withheld_package_sources_are_warned_about_once_per_run(
+    probe: _EnvProbe, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    for name in _PACKAGE_SOURCES:
+        monkeypatch.setenv(name, f"https://user:{_CANARY}@packages.example.test/simple")
+    listed = "UV_INDEX_URL"
+    with caplog.at_level(logging.INFO, logger="bernstein.core.quality.gate_env"):
+        asyncio.run(GateRunner(_config(probe, [listed], gates=2), tmp_path).run_all(_task(), tmp_path))
+
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "quality_gates.env_passthrough" in warnings[0]
+    named = set(warnings[0].replace(",", " ").replace(".", " ").split())
+    # Windows folds the two spellings of an npm name into one variable.
+    assert {name.upper() for name in _PACKAGE_SOURCES if name != listed} <= {name.upper() for name in named}
+    assert listed not in named
+    assert _CANARY not in caplog.text
+    assert set(probe.seen()) & set(_PACKAGE_SOURCES) == {listed}
+
+
+def test_no_warning_without_a_withheld_package_source(
+    probe: _EnvProbe, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO, logger="bernstein.core.quality.gate_env"):
+        asyncio.run(GateRunner(_config(probe, []), tmp_path).run_all(_task(), tmp_path))
+
+    assert [record.levelname for record in caplog.records] == ["INFO"]
+
+
+def _gate_details(root: Path, script: str, *, name: str = "security_scan", changed: tuple[str, ...] = ()) -> str:
+    (root / "gate.py").write_text(script, encoding="utf-8")
+    command = f'"{Path(sys.executable).as_posix()}" "{(root / "gate.py").as_posix()}"'
+    step = GatePipelineStep(name=name, required=True, condition="always", command_override=command)
+    runner = GateRunner(QualityGatesConfig(large_file_threshold=1), root)
+    return asyncio.run(runner.run_gate(step, _task(), root, list(changed))).details
+
+
+def test_failed_gate_names_what_was_withheld(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for number in range(40):
+        monkeypatch.setenv(f"AAA_UNRELATED_{number:02}", _CANARY)
+    monkeypatch.setenv("GOPROXY", _CANARY)
+    monkeypatch.setenv("ZZZ_SERVICE_URL", _CANARY)
+
+    details = _gate_details(tmp_path, "import os\nos.environ['ZZZ_SERVICE_URL']\n")
+
+    *output, hint = details.splitlines()
+    assert "KeyError: 'ZZZ_SERVICE_URL'" in output
+    # The variable the output mentions comes first, then the package source.
+    assert hint.index("ZZZ_SERVICE_URL") < hint.index("GOPROXY") < hint.index("AAA_UNRELATED_00")
+    assert "AAA_UNRELATED_39" not in hint
+    assert " more" in hint
+    assert "quality_gates.env_passthrough" in hint
+    assert len(hint) < 400
+    assert not any(name in hint for name in _BLOCKED)
+    assert _CANARY not in details
+
+
+def test_a_very_long_variable_name_does_not_flood_the_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("A" * 5000, _CANARY)
+
+    assert len(_gate_details(tmp_path, "raise SystemExit(1)\n")) < 600
+
+
+def test_no_hint_when_the_gate_passes_or_starts_no_command(tmp_path: Path) -> None:
+    assert "env_passthrough" not in _gate_details(tmp_path, "print('fine')\n")
+
+    (tmp_path / "big.txt").write_text("a\nb\nc\n", encoding="utf-8")
+    details = _gate_details(tmp_path, "", name="large_file", changed=("big.txt",))
+    assert "big.txt" in details
+    assert "env_passthrough" not in details
+
+
+def test_evasion_benchmark_output_does_not_depend_on_the_host_environment(tmp_path: Path) -> None:
+    from bernstein.eval.bench.gate_evasion_suite import _scrub
+
+    details = _gate_details(tmp_path, "print('finding')\nraise SystemExit(1)\n")
+
+    assert "env_passthrough" in details
+    assert _scrub(details, tmp_path).strip() == "finding"
 
 
 # ---------------------------------------------------------------------------

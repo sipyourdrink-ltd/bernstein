@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 #: Part of the gate cache key. Raise it when the lists below change, so results
 #: produced under the old environment are not reused.
-GATE_ENV_POLICY_VERSION = 1
+GATE_ENV_POLICY_VERSION = 2
 
 #: Kept for gates on top of what every agent gets.
 _GATE_ALLOWLIST: frozenset[str] = frozenset(
@@ -73,7 +73,7 @@ _GATE_ALLOWLIST: frozenset[str] = frozenset(
         "https_proxy",
         "all_proxy",
         "no_proxy",
-        # --- Certificates (paths) ---
+        # --- Certificates ---
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
         "REQUESTS_CA_BUNDLE",
@@ -82,6 +82,12 @@ _GATE_ALLOWLIST: frozenset[str] = frozenset(
         "NODE_EXTRA_CA_CERTS",
         "GIT_SSL_CAINFO",
         "CARGO_HTTP_CAINFO",
+        # Use the certificate store of the system; uv renamed its switch.
+        "NODE_USE_SYSTEM_CA",
+        "UV_SYSTEM_CERTS",
+        "UV_NATIVE_TLS",
+        # --- Shared libraries ---
+        "LD_LIBRARY_PATH",
         # --- Windows ---
         # Upper case because that is how ``os.environ`` spells every name there;
         # the agent list has some of these in mixed case only.
@@ -90,14 +96,17 @@ _GATE_ALLOWLIST: frozenset[str] = frozenset(
         "PROGRAMFILES(X86)",
         "PROGRAMW6432",
         "PROGRAMDATA",
+        "ALLUSERSPROFILE",
         "COMMONPROGRAMFILES",
         "COMMONPROGRAMFILES(X86)",
         "HOMEDRIVE",
         "HOMEPATH",
         "NUMBER_OF_PROCESSORS",
         "PROCESSOR_ARCHITECTURE",
+        "OS",
         # --- Output and test behaviour ---
         "CI",
+        "GITHUB_ACTIONS",
         "NO_COLOR",
         "FORCE_COLOR",
         "TZ",
@@ -107,7 +116,14 @@ _GATE_ALLOWLIST: frozenset[str] = frozenset(
         "UV_FROZEN",
         "UV_LOCKED",
         "UV_NO_SYNC",
+        "UV_PYTHON_DOWNLOADS",
+        "PIP_NO_INDEX",
+        "npm_config_offline",
+        "NPM_CONFIG_OFFLINE",
         "CARGO_NET_OFFLINE",
+        "GOTOOLCHAIN",
+        "GIT_TERMINAL_PROMPT",
+        "GIT_ALLOW_PROTOCOL",
         "BERNSTEIN_NETWORK_POLICY",
         "BERNSTEIN_PROFILE_MODE",
         "BERNSTEIN_SOVEREIGN_MODE",
@@ -121,6 +137,40 @@ _NOT_FOR_GATES: frozenset[str] = frozenset({"SSH_AUTH_SOCK"})
 _NEVER_PASSED: frozenset[str] = frozenset({OPERATOR_TOKEN_ENV, AGENT_TOKEN_ENV, HOOK_SECRET_ENV})
 _NEVER_PASSED_PREFIX = "CF_ACCESS_"
 
+#: Say where packages and toolchains come from, in upper case. A token can sit
+#: in any part of such a URL, or in the file the variable points to, so they are
+#: withheld. Without them tools turn to the public registry, so that is a warning.
+_PACKAGE_SOURCES: frozenset[str] = frozenset(
+    {
+        "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
+        "PIP_FIND_LINKS",
+        "PIP_CONFIG_FILE",
+        "UV_INDEX_URL",
+        "UV_DEFAULT_INDEX",
+        "UV_INDEX",
+        "UV_EXTRA_INDEX_URL",
+        "UV_FIND_LINKS",
+        "UV_CONFIG_FILE",
+        "UV_PYTHON_INSTALL_MIRROR",
+        "UV_PYPY_INSTALL_MIRROR",
+        "NPM_CONFIG_REGISTRY",
+        "NPM_CONFIG_USERCONFIG",
+        "YARN_NPM_REGISTRY_SERVER",
+        "GOPROXY",
+        "GOPRIVATE",
+        "GONOPROXY",
+        "GOSUMDB",
+        "GONOSUMDB",
+        "RUSTUP_DIST_SERVER",
+    }
+)
+
+#: Start of the line a failed gate gets about withheld variables.
+WITHHELD_HINT_PREFIX = "Environment variables withheld from this gate: "
+_HINT_NAMES = 6
+_HINT_NAME_CHARS = 48
+
 #: Set by the shell itself; not worth reporting.
 _SHELL_BOOKKEEPING: frozenset[str] = frozenset({"_", "PWD", "OLDPWD", "SHLVL"})
 
@@ -128,6 +178,10 @@ _SHELL_BOOKKEEPING: frozenset[str] = frozenset({"_", "PWD", "OLDPWD", "SHLVL"})
 def _never_passed(name: str) -> bool:
     upper = name.upper()
     return upper in _NEVER_PASSED or upper.startswith(_NEVER_PASSED_PREFIX)
+
+
+def _is_package_source(name: str) -> bool:
+    return name.upper() in _PACKAGE_SOURCES
 
 
 def build_gate_env(passthrough: Iterable[str] = (), *, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -161,15 +215,19 @@ class GateEnvironment:
         self._reported = False
         self._lock = threading.Lock()
 
-    def build(self) -> dict[str, str]:
-        """Return the environment for one command of this run."""
+    def build(self) -> tuple[dict[str, str], set[str]]:
+        """Return the environment for one command of this run and the names withheld.
+
+        The names leave out shell bookkeeping and what no setting can pass.
+        """
         source = dict(os.environ)
         env = build_gate_env(self._passthrough, base_env=source)
+        withheld = {name for name in source.keys() - env.keys() - _SHELL_BOOKKEEPING if not _never_passed(name)}
         with self._lock:
             first, self._reported = not self._reported, True
         if first:
-            self._report(source.keys() - env.keys())
-        return env
+            self._report(withheld)
+        return env, withheld
 
     def cache_key(self) -> dict[str, object]:
         """Return the part of a gate cache key that depends on the environment.
@@ -189,7 +247,14 @@ class GateEnvironment:
             logger.warning(
                 "quality_gates.env_passthrough lists %s, which gate commands never receive", ", ".join(ignored)
             )
-        names = sorted(name for name in withheld - _SHELL_BOOKKEEPING if not _never_passed(name))
+        sources = sorted(filter(_is_package_source, withheld))
+        if sources:
+            logger.warning(
+                "Gate commands run without %s, so tools may use a public registry instead of yours. "
+                "To keep yours, list the name under quality_gates.env_passthrough.",
+                ", ".join(sources),
+            )
+        names = sorted(withheld.difference(sources))
         if names:
             logger.info(
                 "Gate commands run without these environment variables: %s. "
@@ -201,20 +266,42 @@ class GateEnvironment:
 # Gates run in worker threads and reach their subprocess calls through several
 # modules, so the policy travels in the context of the run. Outside a run the
 # default applies: no passthrough.
-_current: ContextVar[GateEnvironment | None] = ContextVar("bernstein_gate_environment", default=None)
+_current: ContextVar[tuple[GateEnvironment, set[str]] | None] = ContextVar("bernstein_gate_environment", default=None)
 
 
 @contextmanager
-def gate_env_scope(environment: GateEnvironment) -> Generator[None]:
-    """Apply *environment* to the gate commands started in this context."""
-    token = _current.set(environment)
+def gate_env_scope(environment: GateEnvironment) -> Generator[set[str]]:
+    """Apply *environment* to the gate commands started in this context.
+
+    Yields the names withheld from those commands; empty until one starts.
+    """
+    withheld: set[str] = set()
+    token = _current.set((environment, withheld))
     try:
-        yield
+        yield withheld
     finally:
         _current.reset(token)
 
 
 def current_gate_env() -> dict[str, str]:
     """Return the environment a gate command started here has to run with."""
-    environment = _current.get()
-    return environment.build() if environment is not None else build_gate_env()
+    current = _current.get()
+    if current is None:
+        return build_gate_env()
+    environment, withheld_in_scope = current
+    env, withheld = environment.build()
+    withheld_in_scope |= withheld
+    return env
+
+
+def withheld_hint(withheld: Iterable[str], details: str) -> str:
+    """Return one line for a failed gate, naming a few of the *withheld* variables.
+
+    Names the output in *details* mentions come first, then package sources. The
+    line reaches the agent that repairs the failure, so it states a fact and
+    does not ask for a configuration change.
+    """
+    names = sorted(withheld, key=lambda name: (name not in details, not _is_package_source(name), name))
+    shown = ", ".join(name[:_HINT_NAME_CHARS] for name in names[:_HINT_NAMES])
+    more = f" and {len(names) - _HINT_NAMES} more" if len(names) > _HINT_NAMES else ""
+    return f"{WITHHELD_HINT_PREFIX}{shown}{more} (see quality_gates.env_passthrough)"

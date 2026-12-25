@@ -199,10 +199,12 @@ They get a filtered environment, not a copy of the orchestrator's
 | ----- | -------------------- |
 | The [agent base allowlist](../operations/env-isolation.md), except `SSH_AUTH_SOCK` | yes |
 | Cache and toolchain locations of uv, pip, pyenv, npm, pnpm, yarn, Cargo, Go and Java | yes |
-| Proxy and certificate variables, Windows system variables, `CI`, `NO_COLOR`, `FORCE_COLOR`, `TZ` | yes |
-| Offline and lock switches of uv, Cargo and git; Bernstein's network posture | yes |
+| Proxy variables, including a password inside a proxy URL | yes |
+| Certificate variables, `LD_LIBRARY_PATH`, Windows system variables, `CI`, `GITHUB_ACTIONS`, `NO_COLOR`, `FORCE_COLOR`, `TZ` | yes |
+| Switches that restrict a tool: offline and lock switches of uv, `UV_PYTHON_DOWNLOADS`, `PIP_NO_INDEX`, `npm_config_offline`, `CARGO_NET_OFFLINE`, `GOTOOLCHAIN`, `GIT_TERMINAL_PROMPT`, `GIT_ALLOW_PROTOCOL`; Bernstein's network posture | yes |
 | Names listed in `quality_gates.env_passthrough` | yes |
 | `BERNSTEIN_AUTH_TOKEN`, `BERNSTEIN_AGENT_TOKEN`, `BERNSTEIN_HOOK_SECRET`, `CF_ACCESS_*` | never, even when listed |
+| Package index, registry and mirror settings, for example `PIP_INDEX_URL`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX`, `npm_config_registry`, `NPM_CONFIG_USERCONFIG`, `GOPROXY` | no, with a warning |
 | Everything else, for example `DATABASE_URL`, provider keys and private index credentials | no |
 
 A suite that needs one of the withheld variables names it:
@@ -217,16 +219,31 @@ List names only: a value or a wildcard is rejected when the seed is parsed.
 Agent-written code can read every variable you list, so prefer credentials made
 for testing.
 
-When a gate fails only under Bernstein, look for `Gate commands run without
-these environment variables` in the orchestrator log. Each gate run that starts
-a command logs the withheld names once at `INFO`, never the values. Changing
-`env_passthrough`, or setting or unsetting a listed variable, also changes the
-gate cache key, so the gate runs again.
+**Private index or mirror.** A token can sit in any part of an index URL, so
+these variables are withheld. Without them a tool uses its configuration files
+or the public registry. There an install can fail, or fetch a public package
+with the same name as a private one. If you set your index in the environment,
+list the variable:
+
+```yaml
+quality_gates:
+  env_passthrough: [UV_DEFAULT_INDEX]
+```
+
+Each gate run that starts a command logs once what it withheld, names only:
+index and mirror settings as a `WARNING`, the rest at `INFO`. The details of a
+failed gate end with a line that names up to six withheld variables, first those
+its output mentions. An agent that repairs the failure sees that line too.
+
+Changing `env_passthrough`, or setting or unsetting a listed variable, changes
+the gate cache key, so the gate runs again. Changing only the value of a listed
+variable does not: remove `.sdd/caching/gate_cache.json` to run the gate again.
 
 **This is not a sandbox.** A gate command still runs as the same user on the
 same host. It can read the files that user can read, including credential files,
 and it can use the network. Gate plugins run inside the Bernstein process and
-are not filtered at all.
+are not filtered at all. Commands from `.bernstein/rules.yaml` are not filtered
+yet either.
 
 ### Adding a custom gate
 

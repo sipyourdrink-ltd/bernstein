@@ -23,7 +23,7 @@ from bernstein.core.quality.gate_commands import (
     _module_name_from_path,
     _resolve_import_from,
 )
-from bernstein.core.quality.gate_env import GateEnvironment, gate_env_scope
+from bernstein.core.quality.gate_env import GateEnvironment, gate_env_scope, withheld_hint
 from bernstein.core.quality.gate_pipeline import (
     COMMAND_ERROR_PREFIX as _COMMAND_ERROR_PREFIX,
 )
@@ -233,8 +233,10 @@ class GateRunner:
                 "quality_gate.required": step.required,
             },
         ) as span:
-            with gate_env_scope(self._gate_environment):
+            with gate_env_scope(self._gate_environment) as withheld:
                 result = await self._execute_gate(step, task, run_dir, changed_files)
+            if withheld and result.status in {"fail", "timeout", "command_not_found", "inconclusive"}:
+                result.details = f"{result.details}\n{withheld_hint(withheld, result.details)}"
             result.duration_ms = int((time.perf_counter() - started) * 1000)
             if span is not None:
                 span.set_attribute("quality_gate.status", result.status)
