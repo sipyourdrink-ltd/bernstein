@@ -5,5 +5,6 @@ environment as the run that produced the bundle instead of everything in your
 shell. The code still runs on your machine as your user, and the command's help
 says so.
 
-A check that needs a tool outside `/usr/local/bin:/usr/bin:/bin`, or a variable
-from your shell, now fails verification.
+A check whose program is outside `/usr/local/bin:/usr/bin:/bin` is now refused
+with `gate_not_executable`, and a check that needs a variable from your shell
+now fails.

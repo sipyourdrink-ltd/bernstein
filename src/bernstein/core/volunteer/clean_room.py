@@ -148,6 +148,10 @@ REASON_PATCH_CONFLICT = "patch_conflict"
 #: loaded after the patch was applied (missing, unreadable, or invalid).
 REASON_MANIFEST_UNREADABLE = "manifest_unreadable"
 
+#: A gate's program could not be run on this machine, under the environment the
+#: gates get. Same code as the producing run uses for it.
+REASON_GATE_NOT_EXECUTABLE = "gate_not_executable"
+
 #: Every stable refusal code this module can produce.
 CLEAN_ROOM_REFUSAL_REASONS: frozenset[str] = frozenset(
     {
@@ -155,6 +159,7 @@ CLEAN_ROOM_REFUSAL_REASONS: frozenset[str] = frozenset(
         REASON_BASE_COMMIT_UNAVAILABLE,
         REASON_PATCH_CONFLICT,
         REASON_MANIFEST_UNREADABLE,
+        REASON_GATE_NOT_EXECUTABLE,
     }
 )
 
@@ -261,8 +266,8 @@ class CleanRoomResult:
             :class:`~bernstein.core.security.result_receipt_bundle.GateResult`.
             Empty when verification stopped before gates ran.
         refusal_reason: A stable code (see the ``REASON_*`` module constants)
-            naming why verification stopped before gates ran, or ``None``
-            when it reached the gate phase.
+            naming why verification stopped before every gate had run, or
+            ``None`` when all of them ran.
         refusal_detail: One human-readable sentence for ``refusal_reason``.
     """
 
@@ -432,12 +437,21 @@ def verify_in_clean_room(
             attested_log_sha256 = str(attested.get("log_sha256", ""))
 
             remaining = max(budget - spent, 0.0)
-            outcome, stdout, stderr = run_under_wall_clock(
-                gate.argv,
-                limit_seconds=remaining,
-                cwd=dest,
-                env=gate_env,
-            )
+            try:
+                outcome, stdout, stderr = run_under_wall_clock(
+                    gate.argv,
+                    limit_seconds=remaining,
+                    cwd=dest,
+                    env=gate_env,
+                )
+            except OSError as exc:
+                return CleanRoomResult(
+                    bundle_digest=bundle_digest,
+                    patch_applied=True,
+                    divergences=tuple(divergences),
+                    refusal_reason=REASON_GATE_NOT_EXECUTABLE,
+                    refusal_detail=f"gate {command!r} could not be executed: {exc}",
+                )
             spent += outcome.elapsed_seconds
             actual_exit_code = outcome.exit_code if outcome.exit_code is not None else -1
             actual_log = _decode(stdout) + _decode(stderr)

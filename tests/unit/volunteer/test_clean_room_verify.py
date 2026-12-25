@@ -49,6 +49,7 @@ from bernstein.core.security.result_receipt_bundle import (
     build_result_bundle,
 )
 from bernstein.core.volunteer.clean_room import (
+    CLEAN_ROOM_REFUSAL_REASONS,
     REASON_PATCH_CONFLICT,
     build_clean_room_receipt,
     clean_room_receipt_from_result,
@@ -378,3 +379,19 @@ def test_verify_bundle_help_says_the_patch_runs_on_this_machine() -> None:
 
     assert result.exit_code == 0
     assert "runs on this machine" in " ".join(result.output.split())
+
+
+def test_a_gate_program_that_is_not_found_is_a_refusal(tmp_path: Path) -> None:
+    repo, base_commit = _fixture_repo(tmp_path, gates=[["no-such-gate-program"]])
+    key = _key()
+    gate = GateResult(command="no-such-gate-program", exit_code=0, log="")
+    bundle = _bundle(key, base_commit=base_commit, patch="", gates=(gate,))
+
+    result = verify_in_clean_room(
+        build_result_bundle(bundle, signing_key=key), repo_root=repo, public_key=key.public_key()
+    )
+
+    assert result.passed is False
+    assert result.refusal_reason == "gate_not_executable"
+    assert result.refusal_reason in CLEAN_ROOM_REFUSAL_REASONS
+    assert "no-such-gate-program" in str(result.refusal_detail)
