@@ -513,6 +513,8 @@ def check_guardrail_violations(orch: Any, result: Any) -> None:
             continue
 
         diff = _get_worktree_diff(Path(worktree_path))
+        if diff is None:
+            logger.warning("The work of agent %s was not scanned for secrets: git diff failed", session.id)
         if not diff:
             continue
 

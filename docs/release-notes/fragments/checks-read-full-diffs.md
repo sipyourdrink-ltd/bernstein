@@ -14,6 +14,7 @@ Files that really are binary are therefore read too, and a pattern can match in
 one: limit a rule with `files` or `exclude` where that is not wanted. Reviews
 with a length limit read such files last.
 
-If git cannot produce the whole diff, for example because of a file above 1 GB, a
-`forbidden_pattern` rule now counts as violated and `bernstein policy check`
-fails with the reason.
+If git cannot produce the diff, for example because of a file above 1 GB or a
+broken setting, a `forbidden_pattern` rule now counts as violated and
+`bernstein policy check` fails with the reason. This includes a directory that is
+no git repository. A secret scan of a running agent that could not run is logged.

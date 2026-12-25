@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import yaml
 
 from bernstein.core.git.agent_worktree import agent_git
-from bernstein.core.git.git_basic import FULL_TEXT, decode_diff
+from bernstein.core.git.git_basic import FULL_TEXT, commit_exists, decode_diff
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -268,8 +268,15 @@ def load_policy_engine(workdir: Path) -> PolicyEngine | None:
 
 
 def build_policy_diff(run_dir: Path, *, base_ref: str = "main") -> PolicyDiff:
-    """Collect a repo diff and changed-file contents for policy evaluation."""
+    """Collect a repo diff and changed-file contents for policy evaluation.
 
+    Raises:
+        OSError: Git could not produce the diff.
+    """
+
+    if not commit_exists(base_ref, run_dir):
+        logger.warning("Policies see an empty diff: %r does not exist in %s", base_ref, run_dir)
+        return PolicyDiff(diff_text="", files=())
     diff_text = _run_git(run_dir, ["diff", *FULL_TEXT, f"{base_ref}...HEAD"])
     file_paths = [
         line.strip()
@@ -557,10 +564,10 @@ def _run_opa_eval(policy_path: Path, payload: dict[str, Any]) -> object:
 
 
 def _run_git(run_dir: Path, args: list[str]) -> str:
-    """Run a git command and return stdout, or an empty string on failure.
+    """Run a git command and return stdout.
 
     Raises:
-        OSError: Git stopped in the middle of its output.
+        OSError: Git failed, possibly in the middle of its output.
     """
 
     git_args, git_env = agent_git(args, run_dir)
@@ -573,10 +580,8 @@ def _run_git(run_dir: Path, args: list[str]) -> str:
         **git_env,
     )
     if completed.returncode != 0:
-        if completed.stdout:
-            detail = completed.stderr.decode("utf-8", errors="replace").strip()
-            raise OSError(detail or f"git {args[0]} stopped before the end")
-        return ""
+        detail = completed.stderr.decode("utf-8", errors="replace").strip().partition("\n")[0]
+        raise OSError(detail or f"git {args[0]} exited with {completed.returncode}")
     return decode_diff(completed.stdout)
 
 

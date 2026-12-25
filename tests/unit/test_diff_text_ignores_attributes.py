@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -15,7 +17,7 @@ from bernstein.core.models import Task
 from bernstein.cli.commands.security_review_cmd import _resolve_diff_text
 from bernstein.core.agents.spawner_merge import _incoming_change
 from bernstein.core.diff_paths import extract_paths_from_unified_diff, git_diff_paths
-from bernstein.core.observability.circuit_breaker import _get_worktree_diff
+from bernstein.core.observability.circuit_breaker import _get_worktree_diff, check_guardrail_violations
 from bernstein.core.quality import cross_model_verifier, dead_code_detector, integration_test_gen, janitor
 from bernstein.core.quality.arch_conformance import _extract_added_imports_per_file
 from bernstein.core.quality.quality_gates import _extract_agent_test_files, _get_intent_diff
@@ -331,3 +333,88 @@ def test_a_file_name_is_not_cut_short(separator: str) -> None:
 
     assert git_diff_paths(diff) == [name]
     assert extract_paths_from_unified_diff(diff) == (name,)
+
+
+def _lose_the_new_content(repo: Path) -> None:
+    blob = _git(repo, "rev-parse", "HEAD:app.py")
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+
+
+def _set_an_unknown_algorithm(repo: Path) -> None:
+    _git(repo, "config", "diff.algorithm", "unknown")
+
+
+def _damage_the_repository(repo: Path) -> None:
+    (repo / ".git" / "HEAD").unlink()
+
+
+# Each time git ends with an error before it prints anything.
+_FAILURES = [_lose_the_new_content, _set_an_unknown_algorithm, _damage_the_repository]
+
+
+@pytest.mark.parametrize("trunk", ["main", "trunk"])
+@pytest.mark.parametrize("fail", _FAILURES)
+def test_a_rule_is_violated_when_git_fails_before_it_prints_anything(
+    tmp_path: Path, fail: Callable[[Path], None], trunk: str
+) -> None:
+    repo = _repository(tmp_path)
+    _git(repo, "branch", "-q", "-m", "main", trunk)
+    _commit_app(repo, _ADDED + "\n")
+    fail(repo)
+
+    result = run_rule_enforcement(_TASK, repo, repo, RulesConfig(rules=[_NO_EVAL]))
+
+    assert [violation.blocked for violation in result.violations] == [True]
+    assert "could not produce the whole diff" in result.violations[0].detail
+
+
+def test_a_rule_reads_the_last_commit_when_there_is_no_main(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    _git(repo, "branch", "-q", "-m", "main", "trunk")
+    _commit_app(repo, _ADDED + "\n")
+
+    result = run_rule_enforcement(_TASK, repo, repo, RulesConfig(rules=[_NO_EVAL]))
+
+    assert [violation.files for violation in result.violations] == [["app.py"]]
+
+
+def test_a_first_commit_without_main_is_no_failed_diff(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    _git(repo, "branch", "-q", "-m", "main", "trunk")
+
+    assert run_rule_enforcement(_TASK, repo, repo, RulesConfig(rules=[_NO_EVAL])).passed
+
+
+@pytest.mark.parametrize("fail", _FAILURES)
+def test_the_policy_check_stops_when_git_fails_before_it_prints_anything(
+    tmp_path: Path, fail: Callable[[Path], None]
+) -> None:
+    repo = _repository(tmp_path)
+    _commit_app(repo, _ADDED + "\n")
+    fail(repo)
+
+    with pytest.raises(OSError, match=r"unable to read|unknown|(?i:not a git repository)"):
+        build_policy_diff(repo)
+
+
+def test_the_policy_check_says_that_the_base_does_not_exist(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    repo = _repository(tmp_path)
+    _git(repo, "branch", "-q", "-m", "main", "trunk")
+
+    assert build_policy_diff(repo).diff_text == ""
+    assert "'main' does not exist" in caplog.text
+
+
+def test_a_secret_scan_that_could_not_run_is_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    repo = _repository(tmp_path)
+    (repo / "app.py").write_text(_ADDED + "\n", "utf-8")
+    _set_an_unknown_algorithm(repo)
+    orchestrator = SimpleNamespace(
+        _agents={_SESSION: SimpleNamespace(id=_SESSION, status="running")},
+        _spawner=SimpleNamespace(get_worktree_path=lambda _session: repo),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        check_guardrail_violations(orchestrator, SimpleNamespace(reaped=[]))
+
+    assert f"agent {_SESSION} was not scanned for secrets" in caplog.text

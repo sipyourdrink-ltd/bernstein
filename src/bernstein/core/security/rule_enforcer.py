@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from bernstein.core.diff_paths import diff_lines
 from bernstein.core.git.agent_worktree import agent_git
-from bernstein.core.git.git_basic import FULL_TEXT, decode_diff
+from bernstein.core.git.git_basic import FULL_TEXT, commit_exists, decode_diff
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -279,18 +279,15 @@ def _get_git_diff(run_dir: Path) -> str | None:
     """Return committed changes relative to ``main``.
 
     Uses ``git diff main..HEAD`` so that already-committed agent changes
-    are visible.  Falls back to ``git diff HEAD~1..HEAD`` when ``main``
-    is not available (e.g. detached-HEAD CI builds), and finally to an
-    empty string on any error.  Returns ``None`` when git timed out or
-    stopped in the middle of a diff, for example at a file too large to
-    compare.
+    are visible.  Falls back to ``git diff HEAD~1..HEAD`` when there is no
+    ``main`` (e.g. detached-HEAD CI builds) or no difference to it, and
+    finally to an empty string.  Returns ``None`` when git could not produce
+    a diff between commits that exist, for example because of a file too
+    large to compare.
     """
-    for diff_args in (
-        ["diff", *FULL_TEXT, "main..HEAD"],
-        ["diff", *FULL_TEXT, "HEAD~1..HEAD"],
-    ):
+    for base in ("main", "HEAD~1"):
         try:
-            git_args, git_env = agent_git(diff_args, run_dir)
+            git_args, git_env = agent_git(["diff", *FULL_TEXT, f"{base}..HEAD"], run_dir)
             result = subprocess.run(
                 ["git", *git_args],
                 cwd=run_dir,
@@ -298,12 +295,19 @@ def _get_git_diff(run_dir: Path) -> str | None:
                 timeout=30,
                 **git_env,
             )
-            if result.stdout:
-                return decode_diff(result.stdout) if result.returncode == 0 else None
-        except subprocess.TimeoutExpired:
+            if result.returncode != 0 and commit_exists(base, run_dir):
+                logger.warning(
+                    "git diff %s..HEAD failed in %s: %s",
+                    base,
+                    run_dir,
+                    result.stderr.decode("utf-8", errors="replace").strip().partition("\n")[0],
+                )
+                return None
+        except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+            logger.warning("git diff %s..HEAD failed in %s: %s", base, run_dir, exc)
             return None
-        except (OSError, ValueError):
-            continue
+        if result.returncode == 0 and result.stdout:
+            return decode_diff(result.stdout)
     return ""
 
 
@@ -404,7 +408,8 @@ def _check_forbidden_pattern(rule: RuleSpec, diff: str | None) -> RuleViolation 
             description=rule.description or f"Forbidden pattern: {rule.pattern}",
             blocked=rule.severity == "error",
             detail=f"[{rule.id}] git could not produce the whole diff, so the pattern was not checked",
-            fix_hint="Remove files that are too large for `git diff --text` from the change",
+            fix_hint="Run `git diff --text main..HEAD` in the worktree to see what stops it, "
+            "for example a file that is too large",
         )
 
     additions = _parse_diff_additions(diff, rule.files)

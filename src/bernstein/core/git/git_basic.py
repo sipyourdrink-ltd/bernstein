@@ -303,6 +303,17 @@ def decode_diff(output: bytes) -> str:
     return "\n".join(line.replace("\r", "\n" + line[0]) if "\r" in line else line for line in lines)
 
 
+def commit_exists(rev: str, cwd: Path) -> bool:
+    """Return ``False`` only if git says that *rev* names no commit.
+
+    For a caller whose diff against *rev* failed: any other answer, also an
+    error, means that the diff itself is the problem.
+    """
+    git_args, git_env = agent_git(["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], cwd)
+    probe = subprocess.run(["git", *git_args], cwd=cwd, capture_output=True, timeout=30, **git_env)
+    return probe.returncode != 1
+
+
 def binary_files_last(diff: str) -> str:
     """Return a :data:`FULL_TEXT` *diff* for a reader that only takes its beginning.
 
