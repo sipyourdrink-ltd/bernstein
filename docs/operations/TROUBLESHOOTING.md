@@ -720,6 +720,13 @@ or new files in its worktree`. `bernstein status` shows the reason. See issue
 was done, and git found no change in the agent's worktree. Files that a
 `.gitignore` rule matches do not count: they are never merged back.
 
+An agent with several tasks has one branch, so the work of one task can be
+merged together with another. The retry then has nothing left to change and can
+end as failed. The reason then adds `Merge <commit> of agent <session>, which
+also had task <id>, may already contain this work`. Check that commit before you
+run the task again. The merge is not named after the orchestrator has restarted
+or dropped that agent's session.
+
 A task may end without a change when:
 
 - its role plans or judges: `manager`, `vp`, `visionary`, `analyst`, `reviewer`

@@ -2555,7 +2555,7 @@ def _handle_orphan_no_signals(
             try:
                 retry_or_fail_task(
                     task_id,
-                    no_change_reason(session),
+                    no_change_reason(orch, task, session),
                     client=orch._client,
                     server_url=base,
                     max_task_retries=orch._config.max_task_retries,

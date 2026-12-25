@@ -6056,7 +6056,7 @@ def _retry_unchanged_task(orch: Any, task: Task, agent: AgentSession) -> None:
     try:
         retry_or_fail_task(
             task.id,
-            no_change_reason(agent),
+            no_change_reason(orch, task, agent),
             client=orch._client,
             server_url=orch._config.server_url,
             max_task_retries=orch._config.max_task_retries,

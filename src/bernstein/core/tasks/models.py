@@ -1300,6 +1300,10 @@ class AgentSession:
     # as unchanged, so that the commit is not read as the agent's change.
     wip_commit: str = ""
 
+    # The merge commit that took this agent's branch into the run branch, if a
+    # merge made one. Named when a sibling task is later found unchanged.
+    merge_commit: str = ""
+
     # Spawn-time prompt budget measurement (#4377). Stamped before the
     # adapter is invoked so the cost is queryable without waiting for the
     # session to end.

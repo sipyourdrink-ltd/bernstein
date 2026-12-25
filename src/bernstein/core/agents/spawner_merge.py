@@ -892,6 +892,8 @@ def merge_and_cleanup_worktree(
             quality_gate_config=quality_gate_config,
             run_id=run_id,
         )
+        if merge_result is not None and merge_result.success:
+            session.merge_commit = merge_result.merge_commit
         # A process that outlived the reap may have committed while the merge
         # waited for its lock or its gates; this reading then drops "no change".
         note_worktree(session, worktree_path)  # pyright: ignore[reportUnknownArgumentType]

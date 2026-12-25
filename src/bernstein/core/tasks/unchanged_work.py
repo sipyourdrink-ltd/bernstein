@@ -211,9 +211,33 @@ def changed_nothing(orch: Any, task: Task, session: AgentSession | None) -> bool
     return must_change_files(task, getattr(orch, "_latest_tasks_by_id", {}).values())
 
 
-def no_change_reason(session: AgentSession) -> str:
+def no_change_reason(orch: Any, task: Task, session: AgentSession) -> str:
     """Return the failure reason for a task whose agent changed nothing."""
     return (
         f"Agent {session.id} finished without changing anything: "
         "git sees no commits and no edited or new files in its worktree"
-    )
+    ) + _merged_with_sibling(orch, task)
+
+
+def _merged_with_sibling(orch: Any, task: Task) -> str:
+    """Name the merge that may already hold the work of *task*, or return ``""``.
+
+    An agent with several tasks has one branch, so merging it for one task also
+    merges what the agent had committed for the others. Their retries then find
+    nothing left to change. git cannot tell whose work a commit is, hence "may",
+    and the task is still not done. Nothing is named once the orchestrator no
+    longer holds that agent's session.
+    """
+    # A retry is a new task: the shared agent had the one it descends from.
+    lineage = {task.id, task.metadata.get("original_task_id"), task.metadata.get("retry_of")}
+    shared = [
+        agent
+        for agent in orch._agents.values()
+        if agent.merge_commit and len(agent.task_ids) > 1 and lineage.intersection(agent.task_ids)
+    ]
+    if not shared:
+        return ""
+    agent = max(shared, key=lambda candidate: candidate.spawn_ts)
+    siblings = [task_id for task_id in agent.task_ids if task_id not in lineage]
+    had = f", which also had {'task' if len(siblings) == 1 else 'tasks'} {', '.join(siblings)}," if siblings else ""
+    return f". Merge {agent.merge_commit[:9]} of agent {agent.id}{had} may already contain this work"
