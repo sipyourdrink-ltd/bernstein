@@ -146,10 +146,10 @@ _MODEL_COST_USD_PER_1K: dict[str, float] = {
     "o4-mini": 0.00275,  # ($1.10 + $4.40) / 2 / 1000
     "o4": 0.0075,  # ($3 + $12) / 2 / 1000
     "o3": 0.005,  # ($2 + $8) / 2 / 1000
-    # Gemini (Google) - per 1M tokens: 3-pro ~$3/$15, 3.1-pro $0.50/$3, 3-flash $0.15/$1
+    # Gemini (Google) - per 1M tokens: 3-pro ~$3/$15, 3.1-pro $2/$12, 3-flash $0.50/$3
     "gemini-3": 0.009,  # ($3 + $15) / 2 / 1000
-    MODEL_GEMINI_3_1_PRO: 0.00175,  # ($0.50 + $3.00) / 2 / 1000
-    "gemini-3-flash": 0.000575,  # ($0.15 + $1.00) / 2 / 1000
+    MODEL_GEMINI_3_1_PRO: 0.007,  # ($2 + $12) / 2 / 1000
+    "gemini-3-flash": 0.00175,  # ($0.50 + $3) / 2 / 1000
     # Qwen - open-weight, very cheap via API
     "qwen3-coder": 0.00056,  # ($0.22 + $0.90) / 2 / 1000
     "qwen-max": 0.001,

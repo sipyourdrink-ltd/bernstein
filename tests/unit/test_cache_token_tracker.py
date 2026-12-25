@@ -103,8 +103,8 @@ def test_cache_usage_record_to_dict() -> None:
 @pytest.mark.parametrize(
     ("model", "expected"),
     [
-        # Contains "gemini-3", whose discount is twenty times larger.
-        ("gemini-3-flash", 0.145),
+        # Contains "gemini-3", whose discount is several times larger.
+        ("gemini-3-flash", 0.45),
         # The table has a read price but a null write price for this model.
         ("minimax-m3", 0.48),
     ],

@@ -59,8 +59,10 @@ MODEL_COSTS_PER_1M_TOKENS: dict[str, ModelUsdPer1MTokens] = {
     "o3": {"input": 2.0, "output": 8.0},
     "o4-mini": {"input": 1.1, "output": 4.4},
     "gemini-3": {"input": 3.0, "output": 15.0, "cache_read": 0.1},
-    MODEL_GEMINI_3_1_PRO: {"input": 0.50, "output": 3.00, "cache_read": 0.02},
-    "gemini-3-flash": {"input": 0.15, "output": 1.00, "cache_read": 0.005},
+    # Standard paid tier on 2026-12-25; 3.1 Pro costs more above 200k prompt tokens.
+    # https://ai.google.dev/gemini-api/docs/pricing
+    MODEL_GEMINI_3_1_PRO: {"input": 2.00, "output": 12.00, "cache_read": 0.20},
+    "gemini-3-flash": {"input": 0.50, "output": 3.00, "cache_read": 0.05},
     "qwen3-coder": {"input": 0.22, "output": 0.9},
     # DeepSeek V4 family (FEAT deepseek-v4-flash-eu, added 2026-05-07).
     # Hosted prices from deepseek.com release pages; the structural

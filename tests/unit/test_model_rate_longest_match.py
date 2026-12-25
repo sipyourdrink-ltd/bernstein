@@ -79,19 +79,19 @@ def test_unknown_models_keep_their_defaults() -> None:
 
 def test_run_estimate_and_cold_start_band_use_the_variant_rate(tmp_path: Path) -> None:
     # Ten tasks at 50k to 150k tokens each.
-    assert estimate_run_cost(10, "google/gemini-3.1-pro") == (0.88, 2.62)
+    assert estimate_run_cost(10, "google/gemini-3.1-pro") == (3.5, 10.5)
     band = compute_band(
         role="docs", adapter="opencode", model="google/gemini-3.1-pro", task_count=10, metrics_dir=tmp_path
     )
     assert band.cold_start
-    assert (band.p50, band.p90) == pytest.approx((0.875, 2.625), abs=0.01)
+    assert (band.p50, band.p90) == pytest.approx((3.5, 10.5), abs=0.01)
 
 
 def test_plan_estimate_uses_the_variant_rate(monkeypatch: pytest.MonkeyPatch) -> None:
     for name, value in (("_ROLE_MODEL_OVERRIDES", {}), ("_ROLE_CLI_OVERRIDES", {}), ("_DEFAULT_CLI", None)):
         monkeypatch.setattr(f"bernstein.core.security.plan_approval.{name}", value)
     estimate = create_plan("Tidy docs", [_task("google/gemini-3-flash")]).task_estimates[0]
-    assert estimate.estimated_cost_usd == pytest.approx(estimate.estimated_tokens / 1000 * 0.000575)
+    assert estimate.estimated_cost_usd == pytest.approx(estimate.estimated_tokens / 1000 * 0.00175)
 
 
 def test_preflight_estimates_the_role_that_really_costs_most(tmp_path: Path) -> None:
@@ -124,7 +124,7 @@ def test_history_converts_cost_to_tokens_at_the_variant_rate(tmp_path: Path) -> 
     # Ten runs that each cost what 50k tokens cost on this model.
     bandit = EpsilonGreedyBandit()
     for _ in range(10):
-        bandit.record("docs", "gemini-3-flash", success=True, cost_usd=50 * 0.000575)
+        bandit.record("docs", "gemini-3-flash", success=True, cost_usd=50 * 0.00175)
     bandit.save(tmp_path)
 
     estimate = estimate_spawn_cost(_task("gemini-3-flash"), metrics_dir=tmp_path)
