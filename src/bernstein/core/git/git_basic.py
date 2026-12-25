@@ -331,6 +331,17 @@ def commit_exists(rev: str, cwd: Path) -> bool:
     return probe.returncode != 1
 
 
+def base_revision(name: str, cwd: Path) -> str:
+    """Return the full name of the local branch *name*, or *name* if there is none.
+
+    Git itself prefers a tag of that name. A full commit id and ``HEAD`` stay as
+    they are, as in git, even if a branch is called that.
+    """
+    branch = f"refs/heads/{name}"
+    is_branch = name != "HEAD" and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", name) and commit_exists(branch, cwd)
+    return branch if is_branch else name
+
+
 def binary_files_last(diff: str) -> str:
     """Return a :data:`FULL_TEXT` *diff* for a reader that only takes its beginning.
 

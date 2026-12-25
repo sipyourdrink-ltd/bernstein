@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from bernstein.core.diff_paths import classify_diff_lines, extract_paths_from_unified_diff
 from bernstein.core.git.agent_worktree import agent_git
-from bernstein.core.git.git_basic import FULL_TEXT, commit_exists, decode_diff
+from bernstein.core.git.git_basic import FULL_TEXT, base_revision, commit_exists, decode_diff
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -287,7 +287,8 @@ def _get_git_diff(run_dir: Path) -> str | None:
     """
     for base in ("main", "HEAD~1"):
         try:
-            git_args, git_env = agent_git(["diff", *FULL_TEXT, f"{base}..HEAD"], run_dir)
+            revision = base_revision(base, run_dir)
+            git_args, git_env = agent_git(["diff", *FULL_TEXT, f"{revision}..HEAD"], run_dir)
             result = subprocess.run(
                 ["git", *git_args],
                 cwd=run_dir,

@@ -1027,3 +1027,39 @@ def test_the_janitor_judges_by_signals_alone_where_there_is_no_repository(tmp_pa
     (tmp_path / "app.py").write_text("x = 1\n", "utf-8")
 
     assert _judged(tmp_path).passed
+
+
+def _tag_the_work_as_main(tmp_path: Path) -> Path:
+    repo = _repository(tmp_path)
+    _commit_app(repo, _ADDED + "\n")
+    _git(repo, "tag", "main")
+    _commit_file(repo, "later.txt", "x = 1\n")
+    return repo
+
+
+def test_a_tag_named_like_the_base_does_not_change_what_a_rule_reads(tmp_path: Path) -> None:
+    assert _rule_hits(_tag_the_work_as_main(tmp_path)) == [["app.py"]]
+
+
+def test_a_tag_named_like_the_base_does_not_change_what_a_policy_reads(tmp_path: Path) -> None:
+    policy = build_policy_diff(_tag_the_work_as_main(tmp_path))
+
+    assert f"+{_ADDED}" in policy.diff_text
+    assert [file.path for file in policy.files] == ["app.py", "later.txt"]
+
+
+@pytest.mark.parametrize("base", ["origin/main", "refs/remotes/origin/main", "v1", "HEAD~1", "sha", "short sha"])
+def test_a_policy_base_can_still_be_any_revision(tmp_path: Path, base: str) -> None:
+    repo = _repository(tmp_path)
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "tag", "v1")
+    sha = _git(repo, "rev-parse", "HEAD")
+    _commit_app(repo, _ADDED + "\n")
+    if base == "sha":
+        base = sha
+        # Git takes such a name for the commit, not for the branch.
+        _git(repo, "update-ref", f"refs/heads/{sha}", "HEAD")
+    elif base == "short sha":
+        base = sha[:10]
+
+    assert f"+{_ADDED}" in build_policy_diff(repo, base_ref=base).diff_text

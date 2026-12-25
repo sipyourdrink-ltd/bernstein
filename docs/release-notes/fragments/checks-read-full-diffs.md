@@ -22,6 +22,9 @@ Rules, policies and import boundaries read a file whatever its name is. Before,
 a rule with `files` missed `my file.py` and `café.py`, and a policy saw no
 content for the second. A rule checks a renamed file under both names.
 
+A tag with the name of the base branch no longer changes what rules and policies
+compare with.
+
 The janitor's guardrails read the whole diff instead of its first 10,000
 characters, so they can find more in a long one. The limit remains for the judge's
 prompt.
