@@ -240,9 +240,11 @@ This is a guard against an agent's mistakes, not a sandbox.
 - Claude Code managed settings outrank the command line. With
   `allowManagedHooksOnly` or a managed `disableAllHooks`, the hook may not run,
   and Bernstein does not detect that.
-- On Windows without Git Bash, Claude Code runs command hooks in PowerShell.
-  The hook command is POSIX shell, so Windows PowerShell 5.1 may not refuse
-  the call. This has not been tested on Windows.
+- On Windows the hook needs Git Bash. Without it, Claude Code runs command hooks
+  in PowerShell, and the hook command is POSIX shell. Claude Code documents that
+  a hook that fails there can block the call, so allowed calls may be refused
+  too; a version without that behaviour may let a denied call through. Neither
+  case has been tested.
 - The hook keeps the `PYTHONPATH` the run started with. Other environment
   variables that redirect Python are not covered.
 - `deny` and `ask` path rules also apply relative to a checkout under
