@@ -104,7 +104,7 @@ final gatekeeper) ships at `templates/review/default-3-phase.yaml`.
 | `version` | `1` | Schema version. |
 | `name` | `null` | Optional; audit/docs only. |
 | `pass_threshold` | `0.5` | Default pass fraction used by the `weighted` strategy when a stage doesn't override it. |
-| `block_on_fail` | `true` | When true, a `request_changes` pipeline verdict blocks the janitor/merge gate, the same way the legacy cross-model verifier does. |
+| `block_on_fail` | `true` | When true, a `request_changes` or `inconclusive` pipeline verdict blocks the janitor/merge gate, the same way the legacy cross-model verifier does. |
 | `stages` | required, min 1 | Sequential - no diamond joins. Stage names must be unique. |
 | `rules` | `null` | Where the review ruleset lives: a path string, or a mapping with `path` / `raise` / `guard`. `null` falls back to `.bernstein/review-rules.md`. |
 
@@ -198,10 +198,13 @@ against no standard at all.
 2. run the pipeline against the PR's current diff;
 3. stop when the pipeline approves and - under `--until-checks-green` - the
    checks are green;
-4. otherwise run a fix pass whose inputs are the verdict *and* the failing
+4. stop with `needs-operator` when the review did not take place
+   (`inconclusive`), no reviewer reported an issue and no failing check holds
+   the approval back - there is nothing to fix;
+5. otherwise run a fix pass whose inputs are the verdict *and* the failing
    checks' log excerpts (fetched with the existing `gh run view --log-failed`
    wrapper), then start the next pass;
-5. at `--max-passes`, stop with an explicit `needs-operator` outcome and a
+6. at `--max-passes`, stop with an explicit `needs-operator` outcome and a
    non-zero exit code - never an approval.
 
 The fix pass is an operator-supplied command: `--fix-command` (or
@@ -217,7 +220,8 @@ approves by default.
 Every pass emits a review receipt through the existing `review-receipt`
 machinery, binding the reviewed diff hash, the ruleset digest, the pass index
 and the verdict, signed with the install's Ed25519 identity and anchored in
-the review lineage spine. Each pass records the previous pass's anchor, so the
+the review lineage spine. The verdict is `inconclusive` when the review did
+not take place. Each pass records the previous pass's anchor, so the
 passes form a chain:
 
 ```
@@ -252,12 +256,31 @@ total weight, regardless of strategy:
 | `weighted` | Approve-weighted score (`aggregator.weights`, keyed by role or model, default weight `1.0`) meets or exceeds the effective pass threshold (stage override, else pipeline `pass_threshold`, else `0.5`). |
 
 A pipeline verdict is `request_changes` if any stage whose own strategy
-is `all` fails, or if the overall weighted pass fraction across stages
-falls below the pipeline's `pass_threshold` (`verdict.py:aggregate_pipeline`).
-`should_block_merge()` then blocks the janitor merge gate exactly when the
-pipeline verdict is `request_changes` and `block_on_fail` is true - the
-same block/allow contract the single-pass cross-model verifier already
-uses.
+is `all` fails, or if the fraction of approving stages falls below the
+pipeline's `pass_threshold` (`verdict.py:aggregate_pipeline`).
+`should_block_merge()` then blocks the janitor merge gate exactly when
+`block_on_fail` is true and the pipeline verdict is `request_changes` or
+`inconclusive` - the same block/allow contract the single-pass cross-model
+verifier already uses.
+
+### Reviews that did not take place
+
+A reviewer whose call fails (provider down, missing or rejected key, timeout)
+or whose reply holds no verdict is `inconclusive`. It stays in the stage's
+total and is never counted as an approval:
+
+- The stage still approves when the remaining approvals meet its rule. One of
+  five reviewers down does not stop a `majority` stage with three approvals.
+- The stage is `request_changes` when it would be rejected even if every
+  missing reviewer had approved.
+- Otherwise the stage is `inconclusive`.
+
+The same rule turns stage verdicts into the pipeline verdict. The command
+exits 0 only on `approve`; for `inconclusive` it lists the reviews that are
+missing and exits 1. When the run writes audit events, the stage event has the
+reason for each reviewer (`runner-died-before-output` for a failed call,
+`evidence-unreadable` for a reply without a verdict), and the closing event
+lists the missing reviews, also when the pipeline approves.
 
 A single-stage, single-agent pipeline using `strategy: any` reproduces
 today's legacy single-pass verifier output byte-for-byte
