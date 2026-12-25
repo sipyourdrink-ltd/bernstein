@@ -2,9 +2,9 @@
 
 Release history lives in ``docs/release-notes/``, one ``vX.Y.Z.md`` page per
 tagged version. ``fetch_release_notes()`` retrieves the page for the installed
-version from a remote URL with a timeout. When the network is unavailable, an
-installed prerelease can use a local page for its version. The general fallback is the
-newest stable page in ``docs/release-notes/``.
+version from a remote URL with a timeout. When the network is unavailable, the
+installed version uses its corresponding readable local page. If no page matches,
+the fallback is the newest stable page in ``docs/release-notes/``.
 """
 
 from __future__ import annotations
@@ -134,16 +134,13 @@ def _fetch_remote(url: str) -> str | None:
         return None
 
 
-def _read_prerelease_notes(notes_dir: Path, version: str) -> str | None:
+def _read_version_notes(notes_dir: Path, version: str) -> str | None:
     from packaging.version import InvalidVersion, Version
 
     try:
         installed = Version(version)
     except InvalidVersion:
         return None
-    if not installed.is_prerelease:
-        return None
-
     # Build backends may normalize the installed version. Prefer an exact
     # filename, then read equivalent filenames in a predictable order.
     exact_name = f"v{version}.md"
@@ -154,12 +151,12 @@ def _read_prerelease_notes(notes_dir: Path, version: str) -> str | None:
         except InvalidVersion:
             continue
         except (OSError, UnicodeError):
-            logger.debug("Local prerelease notes unreadable: %s", path)
+            logger.debug("Local version notes unreadable: %s", path)
     return None
 
 
 def _find_local_changelog(workdir: Path, *, version: str | None = None) -> str | None:
-    """Read local notes for a prerelease, the latest stable release, or a pointer.
+    """Read local notes for the installed version, latest stable release, or a pointer.
 
     Args:
         workdir: Project root directory.
@@ -169,15 +166,15 @@ def _find_local_changelog(workdir: Path, *, version: str | None = None) -> str |
         File contents, or None if nothing readable was found.
     """
     if version:
-        prerelease = _read_prerelease_notes(workdir / _RELEASE_NOTES_DIR, version)
-        if prerelease is not None:
-            return prerelease
+        matching = _read_version_notes(workdir / _RELEASE_NOTES_DIR, version)
+        if matching is not None:
+            return matching
 
     latest = latest_release_notes_path(workdir)
     if latest is not None:
         try:
             return latest.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeError):
             logger.debug("Local release notes unreadable: %s", latest)
 
     for rel in _LOCAL_PATHS:

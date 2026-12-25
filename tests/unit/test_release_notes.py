@@ -144,6 +144,42 @@ class TestFetchReleaseNotes:
             result = fetch_release_notes(workdir=project_with_release_notes)
         assert "newest release" in result
 
+    @pytest.mark.parametrize("version", ["3.9.0", "3.9"])
+    def test_offline_stable_matches_installed_version_before_newer_page(
+        self, project_with_release_notes: Path, version: str
+    ) -> None:
+        with (
+            patch("bernstein.cli.release_notes.installed_version", return_value=version),
+            patch("bernstein.cli.release_notes._fetch_remote", return_value=None),
+        ):
+            result = fetch_release_notes(workdir=project_with_release_notes)
+        assert result == (project_with_release_notes / "docs/release-notes/v3.9.0.md").read_text(encoding="utf-8")
+
+    def test_offline_stable_prefers_exact_filename(self, project_with_release_notes: Path) -> None:
+        notes = project_with_release_notes / "docs" / "release-notes"
+        (notes / "v3.9.md").write_text("# Exact stable release\n", encoding="utf-8")
+        with (
+            patch("bernstein.cli.release_notes.installed_version", return_value="3.9"),
+            patch("bernstein.cli.release_notes._fetch_remote", return_value=None),
+        ):
+            result = fetch_release_notes(workdir=project_with_release_notes)
+        assert result == "# Exact stable release\n"
+
+    @pytest.mark.parametrize("future_page_exists", [True, False])
+    def test_offline_unreadable_stable_uses_latest_or_pointer(
+        self, project_with_release_notes: Path, future_page_exists: bool
+    ) -> None:
+        notes = project_with_release_notes / "docs" / "release-notes"
+        (notes / "v3.9.0.md").write_bytes(b"\xff")
+        if not future_page_exists:
+            (notes / "v3.12.0.md").unlink()
+        with (
+            patch("bernstein.cli.release_notes.installed_version", return_value="3.9.0"),
+            patch("bernstein.cli.release_notes._fetch_remote", return_value=None),
+        ):
+            result = fetch_release_notes(workdir=project_with_release_notes)
+        assert ("newest release" if future_page_exists else "pointer") in result
+
     @pytest.mark.parametrize("version", ["4.0.0-rc1", "4.0.0rc1"])
     def test_offline_prerelease_matches_equivalent_notes(
         self, project_with_prerelease_notes: Path, version: str
@@ -181,17 +217,18 @@ class TestFetchReleaseNotes:
             result = fetch_release_notes(workdir=project_with_prerelease_notes)
         assert ("newest release" if stable_page_exists else "pointer") in result
 
-    def test_offline_override_url_uses_stable_notes(self, project_with_prerelease_notes: Path) -> None:
+    @pytest.mark.parametrize("version", ["3.9.0", "4.0.0-rc1"])
+    def test_offline_override_url_uses_stable_notes(self, project_with_prerelease_notes: Path, version: str) -> None:
         with (
-            patch("bernstein.cli.release_notes.installed_version", return_value="4.0.0-rc1"),
+            patch("bernstein.cli.release_notes.installed_version", return_value=version),
             patch("bernstein.cli.release_notes._fetch_remote", return_value=None) as fetch,
         ):
             result = fetch_release_notes(url="https://example.com/notes", workdir=project_with_prerelease_notes)
         fetch.assert_called_once_with("https://example.com/notes")
         assert "newest release" in result
 
-    @pytest.mark.parametrize("version", ["3.9.0", "4.0.0-rc2"])
-    def test_offline_without_matching_prerelease_uses_latest_stable(
+    @pytest.mark.parametrize("version", ["3.10.0", "4.0.0-rc2", "4.0.0.dev1"])
+    def test_offline_without_matching_version_uses_latest_stable(
         self, project_with_prerelease_notes: Path, version: str
     ) -> None:
         with (
