@@ -281,3 +281,17 @@ def test_register_upgrades_an_entry_without_safe_path_once(tmp_path) -> None:
     assert first.action == "updated"
     assert second.action == "already_registered"
     assert json.loads(cfg.read_text())["mcpServers"][SERVER_ID]["args"] == ["-P", "-m", "bernstein.mcp"]
+
+
+def test_register_keeps_what_the_operator_added_to_the_entry(tmp_path) -> None:
+    cfg = tmp_path / "config.json"
+    old = {"command": "/old/python", "args": ["-m", "bernstein.mcp"], "env": {"EXAMPLE_SETTING": "kept"}}
+    cfg.write_text(json.dumps({"mcpServers": {SERVER_ID: old}}))
+    host = get_host("claude-desktop")
+
+    register_host(host, path=cfg)
+
+    written = json.loads(cfg.read_text())["mcpServers"][SERVER_ID]
+    assert written == {**bernstein_server_entry(), "env": {"EXAMPLE_SETTING": "kept"}}
+    assert is_stale(host, path=cfg) is False
+    assert register_host(host, path=cfg).action == "already_registered"

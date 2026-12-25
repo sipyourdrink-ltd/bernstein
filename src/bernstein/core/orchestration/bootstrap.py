@@ -242,10 +242,10 @@ def _register_mcp_discovery(workdir: Path) -> None:
         logger.debug("Bernstein MCP server already registered in %s; skipping rewrite", mcp_path)
         return
 
-    servers["bernstein"] = {
-        "command": sys.executable,
-        "args": desired_args,
-    }
+    # An entry the operator has edited keeps its ``command``, ``env`` and any
+    # other key; only the ``args`` are Bernstein's to change.
+    kept: dict[str, object] = current if isinstance(current, dict) else {}
+    servers["bernstein"] = {"command": sys.executable, **kept, "args": desired_args}
     existing["mcpServers"] = servers
     mcp_path.write_text(_json.dumps(existing, indent=2) + "\n")
     logger.debug("Registered Bernstein MCP server in %s", mcp_path)

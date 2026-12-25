@@ -130,6 +130,12 @@ def _backup(path: Path, *, now: datetime | None = None) -> Path:
     return backup
 
 
+def _merged_entry(existing: object) -> dict[str, object]:
+    """Return the canonical entry, keeping any other key ``existing`` carries."""
+    kept = cast("dict[str, object]", existing) if isinstance(existing, dict) else {}
+    return {**kept, **bernstein_server_entry()}
+
+
 def is_registered(host: HostSpec, *, path: Path | None = None) -> bool:
     """Return True when the host config already has the Bernstein entry."""
     target = path or host.config_path()
@@ -150,7 +156,8 @@ def is_stale(host: HostSpec, *, path: Path | None = None) -> bool:
     """Return True when an existing entry differs from the canonical entry.
 
     A host is stale when it has a ``bernstein`` entry but the recorded
-    command/args do not match :func:`bernstein_server_entry`. The
+    command/args do not match :func:`bernstein_server_entry`; other keys the
+    operator added to the entry do not count. The
     ``doctor --substrate`` reporter surfaces this so operators can re-run
     ``desktop-register`` after upgrading Python.
     """
@@ -167,7 +174,7 @@ def is_stale(host: HostSpec, *, path: Path | None = None) -> bool:
     entry = servers.get(SERVER_ID)
     if entry is None:
         return False
-    return entry != bernstein_server_entry()
+    return entry != _merged_entry(entry)
 
 
 def register_host(
@@ -201,8 +208,8 @@ def register_host(
     raw_servers = config.get(host.config_key)
     servers: dict[str, Any] = cast("dict[str, Any]", raw_servers).copy() if isinstance(raw_servers, dict) else {}
 
-    desired = bernstein_server_entry()
     existing_entry: Any = servers.get(SERVER_ID)
+    desired = _merged_entry(existing_entry)
 
     if existing_entry == desired:
         return RegisterResult(host.name, target, "already_registered", None)
