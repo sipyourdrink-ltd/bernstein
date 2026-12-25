@@ -96,6 +96,7 @@ class TestSignVerifyRoundTrip:
     @pytest.mark.parametrize("name", _VECTOR_NAMES)
     def test_committed_vector_verifies_against_the_pinned_public_key(self, name: str) -> None:
         doc = _load(name)
+        assert doc["runtime"]["measurement"] == "sha256:" + "0" * 64
         assert verify_trust_record(doc, _PUBKEY.read_bytes()) is True
 
     def test_a_freshly_signed_record_verifies(self) -> None:

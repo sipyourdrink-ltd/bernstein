@@ -11,7 +11,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sys
 from pathlib import Path
+
+import pytest
 
 from bernstein.core.observability.trust_record import TrustRecordEmitter, verify_trust_record
 from bernstein.core.replay.journal import EventJournal, JournalVerifyResult, verify_events
@@ -99,8 +102,14 @@ def _public_key_pem_from_cnf_jwk(doc: dict) -> bytes:
     )
 
 
-def test_fixture_run_emits_valid_trust_record(tmp_path: Path) -> None:
+@pytest.mark.parametrize("core_only", [False, True], ids=["installed", "without-trace-extra"])
+def test_fixture_run_emits_valid_trust_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, core_only: bool) -> None:
     """Load fixture run journal and verify emitted Trust Record matches expected output."""
+    if core_only:
+        # Both environments must emit the same signed bytes, even if a
+        # previous test loaded the optional SDK.
+        monkeypatch.setitem(sys.modules, "agentrust_trace", None)
+        monkeypatch.delitem(sys.modules, "agentrust_trace.adapters", raising=False)
     # Load the fixture run journal
     journal_lines = _FIXTURE_RUN_PATH.read_text(encoding="utf-8").strip().splitlines()
     events = [json.loads(line) for line in journal_lines if line.strip()]
@@ -155,7 +164,7 @@ def test_fixture_run_emits_valid_trust_record(tmp_path: Path) -> None:
     assert trust_record["runtime"]["platform"] == "software-only"
     assert (
         trust_record["runtime"]["measurement"]
-        == "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        == "sha256:96bbe97ba3990448c3368ef0936700d193fa1e7ff06c99adbc5d567a9b4ea1fe"
     )
     assert trust_record["policy"]["enforcement_mode"] == "enforce"
     assert trust_record["appraisal"]["status"] == "none"
@@ -190,5 +199,5 @@ def test_fixture_run_emits_valid_trust_record(tmp_path: Path) -> None:
     # and excluding a human-authored test module from that scan is the thing
     # tests/unit/test_trust_record_vectors_spellcheck_scope.py exists to prevent.
     assert hashlib.sha256(trust_record["signature"].encode()).hexdigest() == (
-        "930ef25357b0a2a0e8d42aaea29b9ce19170810dd89551a864675f60ad67b083"
+        "311d140dd823d57ca9f075bf756d5712958fb9bfac0c878f5b12478828d573af"
     )

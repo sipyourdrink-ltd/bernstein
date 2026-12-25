@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Re-mint the trust-record test vectors in this directory (issues #4760-#4764).
+"""Mint current-profile Trust Records in a new directory (issues #4760-#4764).
 
-Run by hand from a source checkout, never by the test suite::
+Keep the historical signed files in this directory intact::
 
-    uv run python tests/fixtures/trust-record-vectors/_build_trust_record_vectors.py
+    uv run --extra trace python tests/fixtures/trust-record-vectors/_build_trust_record_vectors.py OUTPUT_DIR
 
 Records two real runs through the actual ``EventJournal`` write path (not a
 hand-built journal): a single-execution Trust Record for the first, and a
@@ -15,19 +15,9 @@ supplementary-plane parent+child pair whose parent ``cnf.jwk`` carries a
 key outside the Basic Multilingual Plane (see step 4 below). All seven are
 written alongside the deterministic Ed25519 key that signed them.
 
-Why the vectors are committed rather than generated at test time
-------------------------------------------------------------------
-Mirrors ``tests/fixtures/receipt-vectors/_build_audit_receipt_vectors.py``: a
-generator that drifts along with the encoder cannot detect the drift.
-``tests/unit/test_trust_record_format_vectors.py`` re-verifies the
-*committed* signatures and field surface with today's encoder; regenerating
-inside that test would move both sides of the comparison at once and prove
-nothing.
-
-Running this script is therefore a deliberate re-mint, not a reproduction.
-Re-mint only when the Trust Record format itself changed, and review the
-result as new evidence -- the diff cannot tell you which part of it was the
-encoder.
+The committed records predate software measurements. Tests verify those
+signatures separately and run this generator twice to check that the
+current profile produces deterministic bytes.
 
 Determinism
 -----------
@@ -50,6 +40,7 @@ just across runs.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import itertools
 import sys
@@ -95,8 +86,6 @@ _SUPPLEMENTARY_PLANE_JWK_MEMBERS: dict[str, str] = {
     "\U0001f600": "supplementary-plane",
 }
 
-OUT_DIR = Path(__file__).resolve().parent
-
 
 def _frozen_clock() -> mock._patch:
     """Patch ``time.time`` (as seen by ``EventJournal``) to a fixed, deterministic sequence."""
@@ -107,7 +96,8 @@ def _frozen_clock() -> mock._patch:
     )
 
 
-def main() -> None:
+def main(out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=False)
     key = Ed25519PrivateKey.from_private_bytes(_SIGN_SEED)
     private_pem = key.private_bytes(
         serialization.Encoding.PEM,
@@ -152,7 +142,7 @@ def main() -> None:
         solo_journal.record("run_completed", status="ok")
 
         solo_output = emitter.emit_trust_record(solo_journal.path, run_id, "trust-record-vector-solo")
-        solo_path = OUT_DIR / "single-execution-trust-record.json"
+        solo_path = out_dir / "single-execution-trust-record.json"
         solo_path.write_text(solo_output + "\n", encoding="utf-8")
         print(f"Wrote single-execution vector: {solo_path}  ({len(solo_output)} bytes)")
 
@@ -174,7 +164,7 @@ def main() -> None:
         parent_journal.record("agent_spawned", agent="child-1")
 
         parent_output = emitter.emit_trust_record(parent_journal.path, run_id, "trust-record-vector-parent")
-        parent_path = OUT_DIR / "delegated-parent-trust-record.json"
+        parent_path = out_dir / "delegated-parent-trust-record.json"
         parent_path.write_text(parent_output + "\n", encoding="utf-8")
         print(f"Wrote delegated-parent vector: {parent_path}  ({len(parent_output)} bytes)")
 
@@ -200,7 +190,7 @@ def main() -> None:
             # the credential id names the narrower grant this hop acted under.
             credential_id="trust-record-vector-delegation-credential:scope=narrow",
         )
-        child_path = OUT_DIR / "delegated-child-trust-record.json"
+        child_path = out_dir / "delegated-child-trust-record.json"
         child_path.write_text(child_output + "\n", encoding="utf-8")
         print(f"Wrote delegated-child vector: {child_path}  ({len(child_output)} bytes)")
 
@@ -226,7 +216,7 @@ def main() -> None:
             parent_record=child_output,
             credential_id="trust-record-vector-delegation-credential:scope=restricted",
         )
-        grandchild_path = OUT_DIR / "delegated-grandchild-trust-record.json"
+        grandchild_path = out_dir / "delegated-grandchild-trust-record.json"
         grandchild_path.write_text(grandchild_output + "\n", encoding="utf-8")
         print(f"Wrote delegated-grandchild vector: {grandchild_path}  ({len(grandchild_output)} bytes)")
 
@@ -237,7 +227,7 @@ def main() -> None:
         # to cover all three hops so the aggregate's references[] surface
         # exercises the full delegation chain, not just the first two hops.
         aggregate_output = emitter.emit_aggregate_trust_record(run_id, [parent_output, child_output, grandchild_output])
-        aggregate_path = OUT_DIR / "aggregate-trust-record.json"
+        aggregate_path = out_dir / "aggregate-trust-record.json"
         aggregate_path.write_text(aggregate_output + "\n", encoding="utf-8")
         print(f"Wrote run-level aggregate vector: {aggregate_path}  ({len(aggregate_output)} bytes)")
 
@@ -274,7 +264,7 @@ def main() -> None:
             "trust-record-vector-supp-parent",
             cnf_jwk_members=_SUPPLEMENTARY_PLANE_JWK_MEMBERS,
         )
-        supp_parent_path = OUT_DIR / "supplementary-plane-parent-trust-record.json"
+        supp_parent_path = out_dir / "supplementary-plane-parent-trust-record.json"
         supp_parent_path.write_text(supp_parent_output + "\n", encoding="utf-8")
         print(f"Wrote supplementary-plane parent vector: {supp_parent_path}  ({len(supp_parent_output)} bytes)")
 
@@ -296,17 +286,19 @@ def main() -> None:
             parent_record=supp_parent_output,
             credential_id="trust-record-vector-delegation-credential:scope=narrow",
         )
-        supp_child_path = OUT_DIR / "supplementary-plane-child-trust-record.json"
+        supp_child_path = out_dir / "supplementary-plane-child-trust-record.json"
         supp_child_path.write_text(supp_child_output + "\n", encoding="utf-8")
         print(f"Wrote supplementary-plane child vector: {supp_child_path}  ({len(supp_child_output)} bytes)")
 
     # 3. Public key PEM -- pinned alongside as a second, independent check
     # that it agrees with the key recoverable from cnf.jwk. Not required
     # for verification itself.
-    pubkey_path = OUT_DIR / "trust-record-vectors-key.pem"
+    pubkey_path = out_dir / "trust-record-vectors-key.pem"
     pubkey_path.write_bytes(public_pem)
     print(f"Wrote public key: {pubkey_path}")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out_dir", type=Path, help="New directory for current-profile test vectors")
+    main(parser.parse_args().out_dir)
