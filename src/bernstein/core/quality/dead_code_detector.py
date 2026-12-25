@@ -230,14 +230,16 @@ def _find_callers_in_codebase(name: str, workdir: Path) -> list[str]:
 def _count_py_files(workdir: Path) -> int:
     """Count Python source files under *workdir* (fast glob)."""
     try:
+        git_args, git_env = agent_git(["ls-files", "--cached", "--others", "--exclude-standard", "*.py"], workdir)
         result = subprocess.run(
-            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "*.py"],
+            ["git", *git_args],
             cwd=workdir,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         return len(result.stdout.strip().splitlines())
     except (subprocess.TimeoutExpired, OSError):
