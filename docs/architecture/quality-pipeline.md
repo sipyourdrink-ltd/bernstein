@@ -72,7 +72,7 @@ Two LLM-mediated paths exist for ambiguous verification:
 - **`llm_review`** - synchronous, runs once per signal, expects a
   `PASS` / `FAIL` first line against a rubric (`janitor.py:_check_llm_review`).
 - **`llm_judge`** - async with retry. `JUDGE_MODEL = "anthropic/
-  claude-sonnet-4-20250514"`, `JUDGE_MAX_TOKENS = 1024`,
+  claude-sonnet-4.5"`, `JUDGE_MAX_TOKENS = 1024`,
   `JUDGE_CONFIDENCE_THRESHOLD = 0.7`; below the threshold, results are
   flagged for human review (`janitor.py`). The judge prompt template
   lives in `prompts/judge.md`.
@@ -258,10 +258,10 @@ The default reviewer mapping (`_WRITER_TO_REVIEWER` in `cross_model_verifier.py`
 
 | Writer family contains | Reviewer model                        |
 | ---------------------- | ------------------------------------- |
-| `claude`               | `google/gemini-flash-1.5`             |
-| `gemini`               | `anthropic/claude-haiku-4-5-...`      |
-| `gpt` / `codex`        | `gemini-flash-1.5` / `claude-haiku`   |
-| `qwen`                 | `claude-haiku`                        |
+| `claude`               | `google/gemini-3.5-flash-lite`        |
+| `gemini`               | `anthropic/claude-haiku-4.5`          |
+| `gpt`                  | `google/gemini-3.5-flash-lite`        |
+| `codex` / `qwen`       | `anthropic/claude-haiku-4.5`          |
 
 `CrossModelVerifierConfig` is `enabled=True` *as a class
 default*, but the orchestrator treats it as off unless
@@ -375,7 +375,7 @@ quality_gates:
 
   intent_verification:
     enabled: false               # LLM-based "did this satisfy intent?"
-    model: "google/gemini-flash-1.5"
+    model: "google/gemini-3.5-flash-lite"
     block_on_no: true
 ```
 

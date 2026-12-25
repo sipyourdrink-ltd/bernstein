@@ -212,7 +212,7 @@ bernstein plan generate "Add Redis-backed rate limiting to all API endpoints"
 
 # Custom model / provider:
 bernstein plan generate "Migrate auth from JWT to Paseto" \
-  --model anthropic/claude-haiku-4-5 --provider openrouter
+  --model anthropic/claude-haiku-4.5 --provider openrouter
 
 # Preview without writing:
 bernstein plan generate "Add OpenTelemetry tracing" --dry-run
