@@ -87,6 +87,40 @@ class TestRedactCreditCard:
     def test_sequential_digits_are_not_treated_as_a_card(self) -> None:
         assert redact_pii("order 1234567890123456") == "order 1234567890123456"
 
+    def test_named_card_fields_keep_quotes_and_adjacent_fields(self) -> None:
+        payload = '{"card_number": "3782 822463 10005", "creditCardNumber":"3056-930902-5904", "n": 7}'
+        assert (
+            redact_sensitive_text(payload) == '{"card_number": "[REDACTED]", "creditCardNumber":"[REDACTED]", "n": 7}'
+        )
+
+    def test_filter_recognizes_a_named_card_after_interpolation(self) -> None:
+        record = logging.LogRecord("test", logging.INFO, "", 0, "CARD: %s", ("4222222222222",), None)
+        assert PiiRedactingFilter().filter(record)
+        assert record.getMessage() == "CARD: [REDACTED]"
+        assert record.args == ()
+
+    @pytest.mark.parametrize("length", [12, 13, 14, 15, 16, 17, 18, 19, 20])
+    def test_named_card_length_bounds(self, length: int) -> None:
+        # Synthetic checksum-valid runs, including both out-of-range neighbors.
+        card = "4" + "0" * (length - 2) + ("6" if length % 2 else "2")
+        expected = "[REDACTED]" if 13 <= length <= 19 else card
+        assert redact_pii(f"debit-card={card}") == f"debit-card={expected}"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "order_card=378282246310005",
+            "discard=378282246310005",
+            "card=378282246310005x",
+            "card=3782 822463 10006",
+            "card=3782.822463.10005",
+            "card=378282246310005-12345",
+            "card=3782 822463\n10005",
+        ],
+    )
+    def test_non_card_values_are_unchanged(self, text: str) -> None:
+        assert redact_pii(text) == text
+
 
 class TestRedactIBAN:
     @pytest.mark.parametrize(
