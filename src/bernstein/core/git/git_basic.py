@@ -339,6 +339,15 @@ def base_revision(name: str, cwd: Path) -> str:
     return branch if is_branch else name
 
 
+def gate_base_revision(name: str, cwd: Path) -> str:
+    """Return the revision that a quality gate compares with, given its base *name*.
+
+    As :func:`base_revision`, but the default ``main`` always means the branch.
+    If there is none, git fails, even if a tag has that name.
+    """
+    return "refs/heads/main" if name == "main" else base_revision(name, cwd)
+
+
 def binary_files_last(diff: str) -> str:
     """Return a :data:`FULL_TEXT` *diff* for a reader that only takes its beginning.
 

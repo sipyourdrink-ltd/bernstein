@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from bernstein.core.git_basic import run_git
+from bernstein.core.git_basic import gate_base_revision, run_git
 from bernstein.core.quality.gate_env import current_gate_env
 
 logger = logging.getLogger(__name__)
@@ -113,7 +113,7 @@ class BenchmarkGate:
         with tempfile.TemporaryDirectory(prefix="benchmark-base-", dir=temp_parent) as temp_dir:
             temp_path = Path(temp_dir)
             add_result = run_git(
-                ["worktree", "add", "--detach", str(temp_path), self._base_ref],
+                ["worktree", "add", "--detach", str(temp_path), gate_base_revision(self._base_ref, self._workdir)],
                 self._workdir,
                 timeout=60,
             )
