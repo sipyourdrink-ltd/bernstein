@@ -275,7 +275,9 @@ def effective_egress(manifest: VolunteerManifest) -> tuple[str, ...]:
     return tuple(sorted({*manifest.egress_allowlist, *PACKAGE_REGISTRY_HOSTS}))
 
 
-def sandbox_env(profile: VolunteerSandboxProfile, *, path: str = "/usr/local/bin:/usr/bin:/bin") -> dict[str, str]:
+def sandbox_env(
+    profile: VolunteerSandboxProfile | None = None, *, path: str = "/usr/local/bin:/usr/bin:/bin"
+) -> dict[str, str]:
     """Build the task sandbox's environment from the profile alone.
 
     Never reads ``os.environ``.  A filter over the host environment is only as
@@ -285,6 +287,9 @@ def sandbox_env(profile: VolunteerSandboxProfile, *, path: str = "/usr/local/bin
 
     Adapter credentials are absent by construction, not by exclusion -- they
     live in the adapter process, which runs outside this sandbox.
+
+    Without a *profile* the full :data:`SANDBOX_ENV_ALLOWLIST` applies, for
+    callers that run gates without selecting a backend.
     """
     values = {
         "BERNSTEIN_VOLUNTEER": "1",
@@ -295,7 +300,8 @@ def sandbox_env(profile: VolunteerSandboxProfile, *, path: str = "/usr/local/bin
         "PATH": path,
         "TMPDIR": "/tmp",
     }
-    return {key: values[key] for key in profile.env_allowlist if key in values}
+    allowlist = SANDBOX_ENV_ALLOWLIST if profile is None else profile.env_allowlist
+    return {key: values[key] for key in allowlist if key in values}
 
 
 def backend_options(
