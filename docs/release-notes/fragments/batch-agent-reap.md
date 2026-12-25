@@ -10,7 +10,9 @@ unfinished is retried or failed without being completed from what it left
 behind. Tasks that are reported done together share one branch, so it is merged, or
 opened as one pull request, only if all of them pass their checks and approval.
 If one fails a check, the others are sent back with it, and no gate repair is
-scheduled for such an agent. If approval rejects or holds one, nothing is
+scheduled for such an agent. A task refused only because its agent changed
+nothing is the exception: the branch is empty then, so it alone is retried and
+the others keep their result. If approval rejects or holds one, nothing is
 merged and all of them stay done. If a waiting task is closed, reopened or failed by hand after its agent
 has ended, that agent's work is not merged; it is kept on a salvage ref. At the
 end of a run a waiting task is processed even if its agent is still working, so

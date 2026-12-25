@@ -4252,6 +4252,7 @@ def _reap_and_cleanup_session(
     *,
     preserve_worktree: bool = False,
     reaped: dict[str, MergeResult | None] | None = None,
+    nothing_to_merge: bool = False,
 ) -> tuple[bool, int, bool]:
     """Reap agent, handle merge, cleanup worktree.
 
@@ -4268,6 +4269,9 @@ def _reap_and_cleanup_session(
     ``reaped`` is shared by the tasks of one agent that land together: the
     first call stops the agent, merges its branch and removes the worktree, and
     the later ones settle their task against that same merge result.
+
+    ``nothing_to_merge`` settles the task as merged without merging: the branch
+    was empty when it was judged, and what it holds by now was not checked.
     """
     first = reaped is None or session.id not in reaped
     # issue #2365: capture the task diff as a content-addressed review artifact
@@ -4284,7 +4288,7 @@ def _reap_and_cleanup_session(
     if first:
         merge_result = orch._spawner.reap_completed_agent(
             session,
-            skip_merge=skip_merge,
+            skip_merge=skip_merge or nothing_to_merge,
             defer_cleanup=True,
         )
         if reaped is not None:
@@ -5695,6 +5699,7 @@ class _Checked:
     agent_just_reaped: bool
     skip_merge: bool | None = None  # None: the approval gate has not been asked yet
     idle_agent: AgentSession | None = None  # set when the task had to change files and did not
+    nothing_to_merge: bool = False  # the branch is empty; see _only_idle_tasks_refused
 
 
 def _record_verdict(orch: Any, task: Task, janitor_passed: bool) -> None:
@@ -5828,6 +5833,26 @@ def _shared_branches(orch: Any, tasks: list[Task]) -> dict[str, list[Task]]:
     return {task.id: shared for shared in branches.values() if len(shared) > 1 for task in shared}
 
 
+def _only_idle_tasks_refused(orch: Any, found: list[tuple[Task, _Checked]]) -> bool:
+    """Return whether tasks passed next to siblings refused only for changing nothing.
+
+    The branch is then empty, so the passed tasks can keep their verdict. The
+    worktree is read again for that: a commit made while the checks ran belongs
+    to nobody's verdict, and a task that had to change files cannot have passed
+    on an empty branch.
+    """
+    if len({check.janitor_passed for _task, check in found}) < 2:
+        return False
+    return all(
+        not changed_nothing(orch, task, check.session)
+        if check.janitor_passed
+        else check.idle_agent is not None
+        and not check.gate_interrupted
+        and changed_nothing(orch, task, check.idle_agent)
+        for task, check in found
+    )
+
+
 def _check_shared_branch(
     orch: Any,
     shared: list[Task],
@@ -5838,9 +5863,12 @@ def _check_shared_branch(
 
     They share a branch and a worktree, so there is one merge or one pull
     request: only if every task passes and none is held by the approval gate.
+    A task refused for changing nothing does not count against the others while
+    the branch is empty. They are settled then, and nothing is merged.
     """
     found = [(task, _check_completed_task(orch, task, verify_futures, result, record=False)) for task in shared]
-    refused = not all(check.janitor_passed for _task, check in found)
+    nothing_to_merge = _only_idle_tasks_refused(orch, found)
+    refused = not nothing_to_merge and not all(check.janitor_passed for _task, check in found)
     interrupted = any(check.gate_interrupted for _task, check in found)
     for task, check in found:
         refused_for_sibling = refused and check.janitor_passed
@@ -5853,19 +5881,17 @@ def _check_shared_branch(
             _record_bandit_outcome(orch, task, check.session, check.janitor_passed)
 
     session = found[0][1].session
-    answers = (
-        []
-        if refused
-        else [_ask_approval_gate(orch, task, check.session, True) for task, check in found if check.session is not None]
-    )
+    passed = [task for task, check in found if check.janitor_passed]
+    answers = [_ask_approval_gate(orch, task, session, True) for task in passed] if session is not None else []
     if session is not None and "pr" in answers and "hold" not in answers:
-        _open_approval_pr(orch, shared, session, found[0][1].completion_data)
+        _open_approval_pr(orch, passed, session, found[0][1].completion_data)
     held = refused or any(answer != "merge" for answer in answers)
 
     checked: dict[str, _Checked] = {}
     for index, (task, check) in enumerate(found):
         check.gate_interrupted = interrupted
         check.skip_merge = held
+        check.nothing_to_merge = nothing_to_merge
         check.agent_just_reaped = check.agent_just_reaped and index == 0
         checked[task.id] = check
     return checked
@@ -5927,6 +5953,7 @@ def _process_single_completed_task(
                 completion_data,
                 cache_diff_lines,
                 preserve_worktree=gate_repair_task_id is not None,
+                nothing_to_merge=checked.nothing_to_merge,
                 **shared_reap,
             )
 
