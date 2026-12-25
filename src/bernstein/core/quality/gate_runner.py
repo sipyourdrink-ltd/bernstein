@@ -23,6 +23,7 @@ from bernstein.core.quality.gate_commands import (
     _module_name_from_path,
     _resolve_import_from,
 )
+from bernstein.core.quality.gate_env import GateEnvironment, gate_env_scope
 from bernstein.core.quality.gate_pipeline import (
     COMMAND_ERROR_PREFIX as _COMMAND_ERROR_PREFIX,
 )
@@ -143,6 +144,7 @@ class GateRunner:
         self._cache_entries: dict[str, dict[str, Any]] = {}
         self._changed_files_resolved = True
         self._gate_plugin_registry: GatePluginRegistry | None = None
+        self._gate_environment = GateEnvironment(config.env_passthrough)
 
     async def run_all(
         self,
@@ -231,7 +233,8 @@ class GateRunner:
                 "quality_gate.required": step.required,
             },
         ) as span:
-            result = await self._execute_gate(step, task, run_dir, changed_files)
+            with gate_env_scope(self._gate_environment):
+                result = await self._execute_gate(step, task, run_dir, changed_files)
             result.duration_ms = int((time.perf_counter() - started) * 1000)
             if span is not None:
                 span.set_attribute("quality_gate.status", result.status)
@@ -1915,6 +1918,7 @@ class GateRunner:
             "command_override": step.command_override,
             "base_ref": self._base_ref,
             "timeout_s": cfg.timeout_s,
+            "environment": self._gate_environment.cache_key(),
         }
         _gate_config_fields: dict[str, list[str]] = {
             "lint": ["lint_command"],

@@ -147,6 +147,8 @@ class QualityGatesSchema(BaseModel):
     verify_citations: bool = False
     verify_citations_offline: bool = False
     verify_citations_allowed_hosts: list[str] | None = None
+    # Names, not values, of extra environment variables gate commands receive.
+    env_passthrough: list[str] = Field(default_factory=list)
 
 
 class CouncilCandidateConfig(BaseModel):
