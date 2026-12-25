@@ -13,6 +13,7 @@ import pytest
 from bernstein.core.models import AgentSession, CompletionSignal, ModelConfig, Task
 from bernstein.core.orchestrator import TickResult
 
+from bernstein.cli.commands import diff_cmd
 from bernstein.core.agents import agent_lifecycle, container, spawner_core
 from bernstein.core.agents.spawn_analyzer import SpawnAnalyzer
 from bernstein.core.agents.spawner_core import AgentSpawner
@@ -269,7 +270,32 @@ def test_a_tracked_file_in_a_contained_worktree_counts_as_delivered(tmp_path: Pa
     at = Layout(tmp_path)
     at.give_to_container()
 
-    assert _satisfied(at, kind, value)
+    with patch.object(agent_lifecycle.subprocess, "run", wraps=subprocess.run) as run:
+        assert _satisfied(at, kind, value)
+
+    # Every git call takes the project's repository, not the one in the worktree.
+    assert run.call_args_list
+    assert all("env" in call.kwargs for call in run.call_args_list)
+
+
+def test_the_diff_command_reads_the_project_repository(tmp_path: Path) -> None:
+    at = Layout(tmp_path)
+    (at.worktree / "new.txt").write_text("work\n")
+    _git(at.worktree, "add", "new.txt")
+    _git(at.worktree, "commit", "-qm", "work")
+    at.give_to_container()
+    at.replace_pointer()
+    evil = at.worktree / "evil"
+    _git(evil, "--git-dir=.", "config", "diff.external", str(at.worktree / "tool.sh"))
+    _git(at.worktree, f"--git-dir={evil}", f"--work-tree={at.worktree}", "add", "-f", "new.txt")
+    at.marker.unlink(missing_ok=True)
+
+    diff = diff_cmd._get_diff_from_worktree(at.worktree)
+    stat = diff_cmd._get_stat_from_worktree(at.worktree)
+
+    assert not at.marker.exists()
+    assert "+work" in diff
+    assert "new.txt" in stat
 
 
 def test_a_submodule_path_stays_as_recorded_when_the_host_commits(tmp_path: Path) -> None:
