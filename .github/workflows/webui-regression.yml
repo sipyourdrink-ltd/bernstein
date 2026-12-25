@@ -9,6 +9,7 @@ on:
       - 'src/bernstein/core/server/**'
       - 'scripts/capture_webui_renders.py'
       - 'scripts/smoke_webui.py'
+      - 'scripts/smoke_demo_guide.py'
       - 'pyproject.toml'
       - 'uv.lock'
       - '.github/workflows/webui-regression.yml'
@@ -63,3 +64,9 @@ jobs:
 
       - name: Serve the shipped bundle and run the browser smoke
         run: uv run --locked --extra gui python scripts/smoke_webui.py
+
+      - name: Public demo guide keyboard and narrow-screen checks
+        run: |
+          uv run --locked --extra gui python scripts/smoke_demo_guide.py
+          uv run --locked --extra gui python scripts/smoke_demo_guide.py --color-scheme dark --out .cache/demo-guide-browser-dark
+
