@@ -273,8 +273,8 @@ jobs:
             --repo "${{ github.repository }}" \
             --head "$BRANCH" \
             --state open \
-            --json number \
-            --jq '.[0].number // ""')
+            --json number,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository | not)][0].number // ""')
           BODY="Nightly adapter conformance canary regeneration of the per-adapter last-green projection (packaged last_green.json + the docs table). Every row is anchored to the receipt that attested it; receipts for this run are attached to the workflow run as artifacts.
 
           Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

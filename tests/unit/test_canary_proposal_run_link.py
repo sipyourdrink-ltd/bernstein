@@ -22,12 +22,12 @@ WORKFLOW = REPO_ROOT / ".github/workflows/adapter-conformance-canary.yml"
 RUN_URL = "https://github.com/example/project/actions/runs/222"
 
 pytestmark = pytest.mark.skipif(
-    sys.platform == "win32" or shutil.which("bash") is None,
-    reason="the workflow step is a bash script",
+    sys.platform == "win32" or shutil.which("bash") is None or shutil.which("jq") is None,
+    reason="the workflow step is a bash script, and gh filters its answer with jq",
 )
 
 STAND_IN = """#!{python}
-import json, os, sys
+import json, os, subprocess, sys
 name = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
 with open(os.environ["CALL_LOG"], "a", encoding="utf-8") as log:
@@ -35,7 +35,8 @@ with open(os.environ["CALL_LOG"], "a", encoding="utf-8") as log:
 if name == "git" and args[:1] == ["diff"]:
     sys.exit(1)
 if name == "gh" and args[:2] == ["pr", "list"]:
-    print(os.environ["OPEN_PR"])
+    query = args[args.index("--jq") + 1]
+    subprocess.run(["jq", "-r", query], input=os.environ["OPEN_PRS"], text=True, check=True)
 """
 
 
@@ -53,7 +54,11 @@ def _proposal_script() -> str:
     return script
 
 
-def _run_step(tmp_path: Path, *, open_pr: str) -> list[list[str]]:
+def _pr(number: int, *, fork: bool = False) -> dict[str, object]:
+    return {"number": number, "isCrossRepository": fork}
+
+
+def _run_step(tmp_path: Path, *, open_prs: list[dict[str, object]]) -> list[list[str]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for name in ("gh", "git", "uv"):
@@ -64,7 +69,7 @@ def _run_step(tmp_path: Path, *, open_pr: str) -> list[list[str]]:
     env = {
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "CALL_LOG": str(log),
-        "OPEN_PR": open_pr,
+        "OPEN_PRS": json.dumps(open_prs),
         "GH_TOKEN": "stand-in",
         "REPO": "example/project",
     }
@@ -76,8 +81,9 @@ def _is_write(call: list[str]) -> bool:
     return call[0] == "gh" and call[1:3] != ["pr", "list"]
 
 
-def test_open_proposal_gets_the_link_of_the_current_run(tmp_path: Path) -> None:
-    calls = _run_step(tmp_path, open_pr="41")
+@pytest.mark.parametrize("open_prs", [[_pr(41)], [_pr(99, fork=True), _pr(41)]], ids=["alone", "next-to-a-fork"])
+def test_open_proposal_gets_the_link_of_the_current_run(tmp_path: Path, open_prs: list[dict[str, object]]) -> None:
+    calls = _run_step(tmp_path, open_prs=open_prs)
 
     (update,) = [call for call in calls if _is_write(call)]
     assert update[1:5] == ["api", "-X", "PATCH", "repos/example/project/pulls/41"]
@@ -87,8 +93,9 @@ def test_open_proposal_gets_the_link_of_the_current_run(tmp_path: Path) -> None:
     assert pushed < calls.index(update)
 
 
-def test_new_proposal_links_the_current_run(tmp_path: Path) -> None:
-    calls = _run_step(tmp_path, open_pr="")
+@pytest.mark.parametrize("open_prs", [[], [_pr(99, fork=True)]], ids=["none", "only-a-fork"])
+def test_new_proposal_links_the_current_run(tmp_path: Path, open_prs: list[dict[str, object]]) -> None:
+    calls = _run_step(tmp_path, open_prs=open_prs)
 
     (create,) = [call for call in calls if _is_write(call)]
     assert create[1:3] == ["pr", "create"]
