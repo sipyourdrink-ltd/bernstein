@@ -33,7 +33,7 @@ This writes (merging into any existing `context_servers` map):
   "context_servers": {
     "bernstein": {
       "command": "/path/to/python",
-      "args": ["-m", "bernstein.mcp"]
+      "args": ["-P", "-m", "bernstein.mcp"]
     }
   }
 }
@@ -57,7 +57,7 @@ Sentry-compatible DSN:
   "context_servers": {
     "bernstein": {
       "command": "/path/to/python",
-      "args": ["-m", "bernstein.mcp"],
+      "args": ["-P", "-m", "bernstein.mcp"],
       "env": {
         "BERNSTEIN_TELEMETRY_DSN": "https://<public_key>@<host>/<project_id>"
       }

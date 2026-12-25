@@ -536,14 +536,18 @@ def check_adapter_configured(
     raise SystemExit(1)
 
 
-def check_rules_file(workdir: Path) -> None:
+def check_rules_file(workdir: Path, cli: str | None = None) -> None:
     """Refuse to start a run whose ``.bernstein/rules.yaml`` has a mistake in it.
 
     The merge step blocks on such a file, so every agent of the run would do its
     work, bill for it, and then be held for the same reason.
 
+    A ``permission_rules:`` deny or ask rule also stops the run when the chosen
+    adapter cannot refuse a tool call.
+
     Args:
         workdir: Project root.
+        cli: Adapter the run was started with, when already known.
 
     Raises:
         SystemExit: With every mistake printed, when the file has any.
@@ -551,15 +555,25 @@ def check_rules_file(workdir: Path) -> None:
     from rich.markup import escape
 
     from bernstein.cli.errors import BernsteinError, ExitCode, handle_cli_error
+    from bernstein.core.security.permission_rules import blocking_rule_ids, check_permission_rules_file
     from bernstein.core.security.rule_enforcer import load_rules_config
 
     config = load_rules_config(workdir)
-    if config is None or not config.problems:
+    problems = list(config.problems) if config is not None else []
+    rules, rule_problems = check_permission_rules_file(workdir)
+    problems.extend(rule_problems)
+    blocking = blocking_rule_ids(rules)
+    if blocking and cli not in (None, "auto", "claude"):
+        problems.append(
+            f"permission rule '{blocking[0]}' needs a tool call to be stopped, and adapter "
+            f"'{cli}' cannot do that; use claude or remove the deny and ask rules"
+        )
+    if not problems:
         return
     raise handle_cli_error(
         BernsteinError(
             what="Rules in .bernstein/rules.yaml cannot be enforced as written",
-            why=escape("\n    ".join(["", *config.problems])),
+            why=escape("\n    ".join(["", *problems])),
             fix="Correct the file, then start the run again",
             exit_code=ExitCode.CONFIG,
         )

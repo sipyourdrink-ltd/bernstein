@@ -45,7 +45,7 @@ class TestBuildWorkerCmd:
             model="claude-sonnet-4-6",
         )
         assert result[0] == sys.executable
-        assert result[1:3] == ["-m", "bernstein.core.orchestration.worker"]
+        assert result[1:4] == ["-P", "-m", "bernstein.core.orchestration.worker"]
         assert "--role" in result
         assert result[result.index("--role") + 1] == "qa"
         assert "--session" in result
@@ -402,7 +402,7 @@ def test_worker_shutdown_only_removes_its_own_marker(
         log_path=tmp_path / "agent.log",
         heartbeat_dir=tmp_path / "heartbeats",
     )
-    monkeypatch.setattr(sys, "argv", command[2:])
+    monkeypatch.setattr(sys, "argv", command[3:])
 
     with pytest.raises(SystemExit) as excinfo:
         worker.main()

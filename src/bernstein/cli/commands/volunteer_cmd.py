@@ -426,6 +426,10 @@ def verify_bundle_cmd(bundle_path: Path, repo_root: Path, receipt_out: Path | No
     compares exit codes and log digests against what the bundle attests.
     Exits non-zero when the clean room does not reproduce the bundle.
 
+    The patch's code runs on this machine, as your user. The gates get the
+    volunteer sandbox's minimal environment, not yours, but the checkout is
+    not a sandbox: verify only bundles you are prepared to run.
+
     Always builds (but does not sign) a clean-room verification receipt so
     its digest can be printed alongside the report -- the same "the digest
     is the point, not decoration" reasoning ``verify`` already documents.

@@ -21,6 +21,7 @@ import os
 import signal
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -172,6 +173,7 @@ def _launch_server(state: _SupervisorState) -> int:
 
     server_cmd = [
         sys.executable,
+        "-P",
         "-m",
         "uvicorn",
         "bernstein.core.server:app",
@@ -179,6 +181,10 @@ def _launch_server(state: _SupervisorState) -> int:
         bind_host,
         "--port",
         str(port),
+        # uvicorn puts --app-dir (default: the cwd) first on sys.path, which -P
+        # does not stop. The stdlib directory is on the path already.
+        "--app-dir",
+        sysconfig.get_path("stdlib"),
     ]
     # ``--reload`` was removed 2026-04-17 per / incident 2026-04-11.
     # In a self-modifying system (bernstein agents constantly edit

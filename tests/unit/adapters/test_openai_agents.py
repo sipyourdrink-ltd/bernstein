@@ -169,10 +169,10 @@ class TestSpawnCommand:
             )
         cmd = popen.call_args.args[0]
         assert cmd[0] == sys.executable
-        assert cmd[1:3] == ["-m", "bernstein.core.orchestration.worker"]
+        assert cmd[1:4] == ["-P", "-m", "bernstein.core.orchestration.worker"]
         inner = _inner_cmd(cmd)
         assert inner[0] == sys.executable
-        assert inner[1:3] == ["-m", "bernstein.adapters.openai_agents_runner"]
+        assert inner[1:4] == ["-P", "-m", "bernstein.adapters.openai_agents_runner"]
         assert "--manifest" in inner
 
     def test_manifest_path_is_passed(self, tmp_path: Path) -> None:
