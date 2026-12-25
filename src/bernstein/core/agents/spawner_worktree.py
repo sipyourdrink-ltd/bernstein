@@ -13,11 +13,16 @@ git worktree - no checkout, no agent branch, nothing to merge back.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
-import subprocess
 from typing import TYPE_CHECKING
 
-from bernstein.core.git.salvage import preserve_runner_logs
+from bernstein.core.git.salvage import (
+    preserve_runner_logs,
+    prune_worktrees,
+    remove_worktree,
+    worktree_directories,
+)
 
 if TYPE_CHECKING:
     import threading
@@ -140,14 +145,18 @@ def cleanup_worktree(
     else:
         # No manager available -- try manual removal of the directory
         worktree_path = worktree_paths.get(session_id)
-        if worktree_path is not None and worktree_path.exists():
-            import shutil
+        if worktree_path is not None and os.path.lexists(worktree_path):
+            path = worktree_path
 
-            preserve_runner_logs(worktree_root, worktree_path, session_id)
-            try:
-                shutil.rmtree(worktree_path)
-            except OSError as exc:
-                logger.warning("Manual worktree removal failed for %s: %s", session_id, exc)
+            def _delete() -> bool:
+                try:
+                    shutil.rmtree(path)
+                except OSError as exc:
+                    logger.warning("Manual worktree removal failed for %s: %s", session_id, exc)
+                    return False
+                return True
+
+            remove_worktree(worktree_root, path, session_id, _delete)
     worktree_paths.pop(session_id, None)
     worktree_roots.pop(session_id, None)
     logger.info("Cleaned up worktree for dead agent %s", session_id)
@@ -182,29 +191,20 @@ def prune_orphan_worktrees(
     cleaned = 0
     for mgr in worktree_managers.values():
         # Prune git's internal worktree bookkeeping first
-        try:
-            subprocess.run(
-                ["git", "worktree", "prune"],
-                cwd=mgr.repo_root,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-            )
-        except Exception as exc:
-            logger.debug("git worktree prune failed: %s", exc)
+        prune_worktrees(mgr.repo_root)
 
-        base_dir = mgr.repo_root / ".sdd" / "worktrees"
-        if base_dir.exists():
-            for entry in base_dir.iterdir():
-                if entry.is_dir() and entry.name != ".locks" and entry.name not in active_session_ids:
-                    logger.info("Removing orphan worktree: %s", entry.name)
-                    mgr.cleanup(entry.name)
-                    # Also pop from spawner dicts in case they were tracked
-                    worktree_paths.pop(entry.name, None)
-                    worktree_roots.pop(entry.name, None)
-                    cleaned += 1
+        for entry in worktree_directories(mgr.repo_root / ".sdd" / "worktrees"):
+            if entry.name in active_session_ids:
+                continue
+            if mgr.is_held_by_another_process(entry.name):
+                logger.debug("Keeping worktree %s: a live process uses it", entry.name)
+                continue
+            logger.info("Removing orphan worktree: %s", entry.name)
+            mgr.cleanup(entry.name)
+            # Also pop from spawner dicts in case they were tracked
+            worktree_paths.pop(entry.name, None)
+            worktree_roots.pop(entry.name, None)
+            cleaned += not entry.exists()
 
         workspaces_dir = mgr.repo_root / ARTIFACT_WORKSPACES_RELPATH
         if workspaces_dir.exists():

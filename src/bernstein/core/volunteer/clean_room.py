@@ -106,6 +106,7 @@ from bernstein.core.security.result_receipt_bundle import (
     verify_result_bundle,
 )
 from bernstein.core.volunteer.manifest import VolunteerManifestError, load_manifest_from_repo
+from bernstein.core.volunteer.sandbox_profile import sandbox_env
 from bernstein.core.volunteer.wall_clock import run_under_wall_clock
 
 if TYPE_CHECKING:
@@ -147,6 +148,10 @@ REASON_PATCH_CONFLICT = "patch_conflict"
 #: loaded after the patch was applied (missing, unreadable, or invalid).
 REASON_MANIFEST_UNREADABLE = "manifest_unreadable"
 
+#: A gate's program could not be run on this machine, under the environment the
+#: gates get. Same code as the producing run uses for it.
+REASON_GATE_NOT_EXECUTABLE = "gate_not_executable"
+
 #: Every stable refusal code this module can produce.
 CLEAN_ROOM_REFUSAL_REASONS: frozenset[str] = frozenset(
     {
@@ -154,6 +159,7 @@ CLEAN_ROOM_REFUSAL_REASONS: frozenset[str] = frozenset(
         REASON_BASE_COMMIT_UNAVAILABLE,
         REASON_PATCH_CONFLICT,
         REASON_MANIFEST_UNREADABLE,
+        REASON_GATE_NOT_EXECUTABLE,
     }
 )
 
@@ -260,8 +266,8 @@ class CleanRoomResult:
             :class:`~bernstein.core.security.result_receipt_bundle.GateResult`.
             Empty when verification stopped before gates ran.
         refusal_reason: A stable code (see the ``REASON_*`` module constants)
-            naming why verification stopped before gates ran, or ``None``
-            when it reached the gate phase.
+            naming why verification stopped before every gate had run, or
+            ``None`` when all of them ran.
         refusal_detail: One human-readable sentence for ``refusal_reason``.
     """
 
@@ -347,14 +353,11 @@ def verify_in_clean_room(
             base commit. :func:`~bernstein.core.sandbox.snapshot.resume_worktree_snapshot`
             does not fetch.
         public_key: The key the bundle's signature is checked against.
-        env: Complete environment for every gate. ``None`` is passed straight
-            through to :func:`run_under_wall_clock`, which inherits the
-            current process's environment in that case -- the same default
-            that function already documents. A caller wanting hardened
-            containment for the re-run passes an explicit environment (for
-            example, :func:`~bernstein.core.volunteer.sandbox_profile.sandbox_env`
-            for a real sandbox profile); this function does not select or
-            build one itself.
+        env: Complete environment for every gate. ``None`` takes
+            :func:`~bernstein.core.volunteer.sandbox_profile.sandbox_env`,
+            which carries nothing over from this process: the gates run the
+            code of the attested patch. This is not isolation; that code still
+            runs on this machine as the current user.
         gate_budget_seconds: Wall clock for the whole gate phase, shared
             across gates. ``None`` takes the clean-room manifest's own
             ``max_wall_clock_minutes``.
@@ -364,6 +367,7 @@ def verify_in_clean_room(
         an ordinary verification failure -- those come back as ``refusal_*``
         fields or ``GateDivergence`` entries, not exceptions.
     """
+    gate_env = sandbox_env() if env is None else env
     verification = verify_result_bundle(bundle_envelope, public_key)
     bundle_digest = verification.digest
     if not verification.ok:
@@ -433,12 +437,21 @@ def verify_in_clean_room(
             attested_log_sha256 = str(attested.get("log_sha256", ""))
 
             remaining = max(budget - spent, 0.0)
-            outcome, stdout, stderr = run_under_wall_clock(
-                gate.argv,
-                limit_seconds=remaining,
-                cwd=dest,
-                env=env,
-            )
+            try:
+                outcome, stdout, stderr = run_under_wall_clock(
+                    gate.argv,
+                    limit_seconds=remaining,
+                    cwd=dest,
+                    env=gate_env,
+                )
+            except OSError as exc:
+                return CleanRoomResult(
+                    bundle_digest=bundle_digest,
+                    patch_applied=True,
+                    divergences=tuple(divergences),
+                    refusal_reason=REASON_GATE_NOT_EXECUTABLE,
+                    refusal_detail=f"gate {command!r} could not be executed: {exc}",
+                )
             spent += outcome.elapsed_seconds
             actual_exit_code = outcome.exit_code if outcome.exit_code is not None else -1
             actual_log = _decode(stdout) + _decode(stderr)

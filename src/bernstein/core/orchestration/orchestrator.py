@@ -77,6 +77,7 @@ from bernstein.core.fast_path import (
     load_fast_path_config,
 )
 from bernstein.core.file_locks import FileLockManager
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.hook_events import HookEvent
 from bernstein.core.incident import IncidentManager
 from bernstein.core.knowledge.task_graph import TaskGraph
@@ -140,6 +141,7 @@ from bernstein.core.orchestration.tick_pipeline import (
     fetch_active_holds,
     fetch_all_tasks,
     group_by_role,
+    known_task_epoch,
     parse_backlog_file,
 )
 from bernstein.core.orchestration.tick_pipeline import (
@@ -2062,7 +2064,7 @@ class Orchestrator:
             task.id: max(1, task.priority - 1) for task in ready_tasks if task.id in critical_path_ids
         }
         # Build task creation timestamp map for fair scheduling
-        task_created_at = {task.id: task.created_at for task in ready_tasks}
+        task_created_at = {task.id: task.created_at for task in ready_tasks if task.created_at > 0}
         batches = group_by_role(
             ready_tasks,
             self._config.max_tasks_per_agent,
@@ -4221,25 +4223,29 @@ class Orchestrator:
             if src.is_dir():
                 has_wip = False
                 try:
+                    git_args, git_env = agent_git(["status", "--porcelain"], src)
                     status = subprocess.run(
-                        ["git", "status", "--porcelain"],
+                        ["git", *git_args],
                         cwd=src,
                         capture_output=True,
                         text=True,
                         timeout=5,
                         check=False,
+                        **git_env,
                     )
                     has_wip = status.returncode == 0 and bool(status.stdout.strip())
                     if not has_wip:
                         # Also preserve if the branch has commits not in
                         # the parent (covers ``git commit`` without push).
+                        git_args, git_env = agent_git(["log", "-1", "--format=%H"], src)
                         rev = subprocess.run(
-                            ["git", "log", "-1", "--format=%H"],
+                            ["git", *git_args],
                             cwd=src,
                             capture_output=True,
                             text=True,
                             timeout=5,
                             check=False,
+                            **git_env,
                         )
                         has_wip = rev.returncode == 0 and bool(rev.stdout.strip())
                 except (OSError, subprocess.SubprocessError) as exc:
@@ -4315,11 +4321,13 @@ class Orchestrator:
 
         Scans ``.sdd/worktrees/`` for directories whose name is not in the
         current run's active sessions.  For any such directory with a
-        non-empty ``git status --porcelain`` the directory is renamed into
+        non-empty ``git status --porcelain`` git moves the worktree to
         ``.sdd/worktrees/preserved/<session_id>-<timestamp>`` and a bulletin
         message is posted so a fresh agent can pick it up.  Worktrees with
         a clean status are left untouched -- the normal zombie cleanup will
-        remove them.
+        remove them.  So are those that a live process uses, those that a
+        person made, and those that git cannot move: a plain rename would
+        cut them off from their index and detached commits.
 
         Errors are logged at debug level and swallowed; this runs on the
         startup hot-path and must never block orchestrator boot.
@@ -4328,6 +4336,10 @@ class Orchestrator:
             List of preserved worktree paths (after the move).
         """
         import subprocess
+
+        from bernstein.core.git.git_basic import run_git
+        from bernstein.core.git.salvage import made_by_us
+        from bernstein.core.git.worktree import session_in_use
 
         worktree_base = self._workdir / ".sdd" / "worktrees"
         if not worktree_base.is_dir():
@@ -4343,16 +4355,18 @@ class Orchestrator:
             # Skip bookkeeping dirs (.locks) and the preserved root itself
             if entry.name.startswith(".") or entry.name == "preserved":
                 continue
-            if entry.name in active_session_ids:
+            if entry.name in active_session_ids or session_in_use(self._workdir, entry.name, ignore_own_lock=True):
                 continue
             try:
+                git_args, git_env = agent_git(["status", "--porcelain"], entry)
                 result = subprocess.run(
-                    ["git", "status", "--porcelain"],
+                    ["git", *git_args],
                     cwd=entry,
                     capture_output=True,
                     text=True,
                     timeout=5,
                     check=False,
+                    **git_env,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 logger.debug("git status failed for %s: %s", entry, exc)
@@ -4362,11 +4376,16 @@ class Orchestrator:
                 continue
 
             try:
+                if (entry / ".git").is_file() and not made_by_us(entry, entry.name):
+                    continue  # A person works there and expects it to stay in its place.
                 preserved_root.mkdir(parents=True, exist_ok=True)
                 dest = preserved_root / f"{entry.name}-{int(time.time())}"
-                entry.rename(dest)
-            except OSError as exc:
+                moved = run_git(["worktree", "move", str(entry), str(dest)], self._workdir)
+            except (OSError, subprocess.SubprocessError) as exc:
                 logger.debug("Failed to preserve worktree %s: %s", entry, exc)
+                continue
+            if not moved.ok:
+                logger.warning("Leaving %s with uncommitted work in its place: %s", entry, moved.stderr.strip())
                 continue
 
             preserved.append(dest)
@@ -5162,7 +5181,10 @@ class Orchestrator:
             # the end of the agent's budget: this check runs before the reaper in
             # the tick, and the reaper may still extend that budget.
             if agent is not None:
-                claim_epoch = task.claimed_at if task.claimed_at is not None else task.created_at
+                claim_epoch = known_task_epoch(task.claimed_at if task.claimed_at is not None else task.created_at)
+                if not claim_epoch:
+                    # No measured age. The reaper still enforces the live agent's runtime budget.
+                    continue
                 age_s = now - claim_epoch
                 budget_s = agent.timeout_s if agent.timeout_s is not None else self._config.max_agent_runtime_s
                 if min(age_s, now - agent.spawn_ts - budget_s) < timeout:
@@ -5661,7 +5683,15 @@ class Orchestrator:
             if (claimed_dir / backlog_file.name).exists():
                 continue
 
-            content = backlog_file.read_text(encoding="utf-8")
+            try:
+                content = backlog_file.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                logger.warning("ingest_backlog: %s is not UTF-8 - skipping", backlog_file.name)
+                self._claim_backlog_file(backlog_file, open_dir, claimed_dir)
+                continue
+            except OSError as exc:
+                logger.warning("ingest_backlog: could not read %s - %s", backlog_file.name, exc)
+                continue
             try:
                 parsed_task = parse_backlog_text(backlog_file.name, content)
             except BacklogParseError as exc:

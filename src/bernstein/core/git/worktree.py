@@ -19,18 +19,30 @@ import logging
 import os
 import re as _re
 import shutil
+import stat
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from bernstein.core.git.git_basic import run_git
+from bernstein.core.git.git_basic import run_git, run_git_z, tracked_files
 from bernstein.core.git.git_ops import branch_delete, worktree_add, worktree_list, worktree_remove
 from bernstein.core.git.git_pr import _MERGE_DENY_EXACT, _MERGE_DENY_PREFIXES
-from bernstein.core.git.salvage import SalvageResult, preserve_runner_logs, salvage_worktree
+from bernstein.core.git.own_files import record_own_file
+from bernstein.core.git.salvage import (
+    LOCAL_EXCLUDES_FILENAME,
+    SalvageResult,
+    made_by_us,
+    mark_as_ours,
+    prune_worktrees,
+    push_salvage_branch,
+    remove_worktree,
+    same_directory,
+    worktree_directories,
+)
 from bernstein.core.git.worktree_isolation import validate_worktree_isolation
 from bernstein.core.persistence.file_locks import cross_process_lock
 from bernstein.core.platform_compat import IS_WINDOWS, process_alive, robust_rmtree
@@ -277,6 +289,7 @@ def _copy_files(repo_root: Path, worktree_path: Path, files: Sequence[str]) -> N
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
+            record_own_file(worktree_path, target)
             logger.info("Copied %s into worktree", file_name)
         except OSError as exc:
             logger.warning("Failed to copy %r into worktree: %s", file_name, exc)
@@ -518,7 +531,7 @@ def _run_git_config(worktree_path: Path, args: list[str]) -> bool:
     return True
 
 
-_LOCAL_EXCLUDES_FILENAME = "bernstein-local-excludes"
+_LOCAL_EXCLUDES_FILENAME = LOCAL_EXCLUDES_FILENAME
 
 # Keys whose meaning changes the moment ``extensions.worktreeConfig`` is
 # enabled. See :func:`_worktree_config_would_rescope_core_settings`.
@@ -855,6 +868,27 @@ def _graveyard_timestamp(now: float | None = None) -> str:
     return _dt.datetime.fromtimestamp(now if now is not None else time.time(), tz=_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
+def _graveyard_ref_at(repo_root: Path, session_id: str, sha: str) -> str | None:
+    """Return the newest graveyard ref of the session that points at *sha*, if any."""
+    refs, _ = run_git_z(
+        ["for-each-ref", "--sort=-version:refname", f"--points-at={sha}", "--format=%(refname)", _GRAVEYARD_REF_PREFIX],
+        repo_root,
+        timeout=_GRAVEYARD_GIT_TIMEOUT_S,
+    )
+    # A session name can begin with that of another one, so the rest has to be a time.
+    ours = _re.compile(_re.escape(f"{_GRAVEYARD_REF_PREFIX}{session_id}-") + r"\d{8}T\d{6}Z(-\d+)?")
+    return next((name for name in (refs[0].splitlines() if refs else ()) if ours.fullmatch(name)), None)
+
+
+def _free_graveyard_ref(repo_root: Path, bundle_dir: Path, name: str) -> str:
+    """Return a ref for *name* that nothing uses yet: a session can come by here twice in a second."""
+    free, number = name, 1
+    while _resolve_ref(repo_root, f"{_GRAVEYARD_REF_PREFIX}{free}") or (bundle_dir / f"{free}.bundle").exists():
+        number += 1
+        free = f"{name}-{number}"
+    return f"{_GRAVEYARD_REF_PREFIX}{free}"
+
+
 def preserve_branch_to_graveyard(
     repo_root: Path,
     session_id: str,
@@ -881,8 +915,12 @@ def preserve_branch_to_graveyard(
     (stale) worktree; the graveyard ref already preserves the commits
     so deletion is safe at the later step.
 
-    On any failure the function logs a warning and returns ``None`` - the
-    caller must not treat graveyard preservation as a hard prerequisite.
+    A worktree that has to stay comes by here on every start. When the
+    graveyard already has the same commit of the session, nothing is added.
+
+    On any failure the function logs a warning and returns ``None``. The ref can
+    be there even so, when only the bundle failed. Before a caller deletes the
+    branch, it has to check with :func:`_graveyard_ref_at`.
 
     Args:
         repo_root: Repository root directory.
@@ -901,13 +939,19 @@ def preserve_branch_to_graveyard(
         logger.debug("Graveyard skip: branch %s does not resolve", source_branch)
         return None
 
-    ts = _graveyard_timestamp(now)
-    ref_name = f"{_GRAVEYARD_REF_PREFIX}{session_id}-{ts}"
+    known = _graveyard_ref_at(repo_root, session_id, sha)
+    bundle_dir = repo_root / _GRAVEYARD_DIR_REL
+    ref_name = known or _free_graveyard_ref(repo_root, bundle_dir, f"{session_id}-{_graveyard_timestamp(now)}")
+    bundle_path: Path | None = bundle_dir / f"{ref_name.removeprefix(_GRAVEYARD_REF_PREFIX)}.bundle"
+    if known is not None and bundle_path.is_file():
+        logger.debug("Graveyard skip: %s has %s already", known, sha[:12])
+        return bundle_path
 
     # 1. Create the graveyard ref.
     try:
         update = subprocess.run(
-            ["git", "update-ref", ref_name, sha],
+            # With an empty old value git refuses to replace a ref that someone made meanwhile.
+            ["git", "update-ref", ref_name, sha, sha if known else ""],
             cwd=repo_root,
             capture_output=True,
             text=True,
@@ -928,9 +972,7 @@ def preserve_branch_to_graveyard(
         return None
 
     # 2. Export a bundle so commits survive ``git gc``.
-    bundle_dir = repo_root / _GRAVEYARD_DIR_REL
     bundle_dir.mkdir(parents=True, exist_ok=True)
-    bundle_path: Path | None = bundle_dir / f"{session_id}-{ts}.bundle"
     try:
         bundle = subprocess.run(
             ["git", "bundle", "create", str(bundle_path), ref_name],
@@ -1191,6 +1233,7 @@ class WorktreeManager:
             copy_entries: tuple[str, ...] = ()
             if self._setup_config is not None:
                 copy_entries = _copy_files_exclude_entries(self.repo_root, self._setup_config.copy_files)
+            mark_as_ours(worktree_path)
             _ensure_worktree_local_excludes(worktree_path, copy_entries)
 
             # Write lock file for stale detection (T487)
@@ -1369,8 +1412,7 @@ class WorktreeManager:
         session's runner logs are copied to ``.sdd/runtime/agent_logs/<id>/``
         and any uncommitted work in the worktree is salvaged via
         :func:`~bernstein.core.git.salvage.salvage_worktree` so the diff is
-        recoverable post-cleanup. The salvage step is purely
-        best-effort: on failure the original cleanup proceeds as before.
+        recoverable post-cleanup. When that fails, the worktree stays.
 
         Args:
             session_id: The session whose worktree should be removed.
@@ -1386,43 +1428,25 @@ class WorktreeManager:
         worktree_path = self._base_dir / session_id
         branch_name = f"agent/{session_id}"
 
-        # 0. Keep the runner logs and salvage uncommitted work BEFORE anything
-        #    destructive happens. The logs are copied here, not only by the
-        #    callers, so that no path to cleanup can forget them.
-        if self._salvage_on_cleanup and worktree_path.exists():
-            try:
-                preserve_runner_logs(self.repo_root, worktree_path, session_id)
-            except Exception as exc:
-                logger.warning(
-                    "Keeping the runner logs crashed for %s (continuing cleanup): %s",
-                    session_id,
-                    exc,
-                )
-            try:
-                self._last_salvage = salvage_worktree(
-                    self.repo_root,
-                    worktree_path,
-                    session_id,
-                    push=self._salvage_push,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Salvage step crashed for %s (continuing cleanup): %s",
-                    session_id,
-                    exc,
-                )
+        # 1. Keep the runner logs, salvage uncommitted work and remove the
+        #    worktree. The logs are copied here, not only by the callers, so that
+        #    no path to cleanup can forget them.
+        if self._salvage_on_cleanup and os.path.lexists(worktree_path):
 
-        # 1. Remove the worktree (--force handles dirty state)
-        try:
-            result = worktree_remove(self.repo_root, worktree_path)
-            if not result.ok and "not a working tree" not in result.stderr:
-                logger.warning(
-                    "git worktree remove failed for %s: %s",
-                    session_id,
-                    result.stderr.strip(),
-                )
-        except Exception as exc:
-            logger.warning("Failed to remove worktree for %s: %s", session_id, exc)
+            def _delete() -> bool:
+                self._force_remove(session_id, worktree_path)
+                return True  # What is left on failure is handled below.
+
+            outcome = remove_worktree(self.repo_root, worktree_path, session_id, _delete)
+            self._last_salvage = outcome.saved
+            if not outcome.removed:
+                self._push_salvaged(session_id)
+                return
+        elif (worktree_path / ".git").is_file() and not made_by_us(worktree_path, session_id):
+            logger.warning("Keeping %s: Bernstein did not make this worktree", worktree_path)
+            return
+        else:
+            self._force_remove(session_id, worktree_path)
 
         # 1b. Windows: git can leave the directory behind when a file inside
         # it is still locked (antivirus, indexers, a slow-to-exit child
@@ -1431,24 +1455,15 @@ class WorktreeManager:
         # the now-orphaned worktree metadata.  POSIX behaviour is unchanged.
         if IS_WINDOWS and worktree_path.exists():
             if robust_rmtree(worktree_path):
-                try:
-                    subprocess.run(
-                        ["git", "worktree", "prune"],
-                        cwd=self.repo_root,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=10,
-                    )
-                except Exception as exc:
-                    logger.debug("git worktree prune after residual removal failed: %s", exc)
+                prune_worktrees(self.repo_root)
             else:
                 logger.warning(
                     "Residual worktree directory could not be removed for %s: %s",
                     session_id,
                     worktree_path,
                 )
+
+        self._push_salvaged(session_id)
 
         # 1c. Preserve committed-but-unmerged work to the graveyard before the
         #     force branch delete (issue #2792). The step-0 salvage only
@@ -1458,7 +1473,10 @@ class WorktreeManager:
         #     commits reachable from no other branch, rescue them to
         #     ``refs/graveyard/<sid>-<ts>`` + a bundle. Gated on the same flag
         #     as the uncommitted salvage; a merged branch (the success path)
-        #     reports zero orphan commits and is deleted as before.
+        #     reports zero orphan commits and is deleted as before. When the
+        #     rescue fails, the branch is the only name those commits have, so
+        #     it stays.
+        keep_branch = False
         if self._salvage_on_cleanup:
             try:
                 orphan = _count_orphan_commits(self.repo_root, branch_name)
@@ -1469,7 +1487,10 @@ class WorktreeManager:
                         orphan if orphan > 0 else "an unknown number of",
                     )
                     preserve_branch_to_graveyard(self.repo_root, session_id, branch=branch_name)
+                    tip = _resolve_ref(self.repo_root, f"refs/heads/{branch_name}")
+                    keep_branch = tip is None or _graveyard_ref_at(self.repo_root, session_id, tip) is None
             except Exception as exc:  # defensive - never let preservation block cleanup
+                keep_branch = True
                 logger.warning(
                     "Committed-work graveyard preservation crashed for %s (continuing cleanup): %s",
                     session_id,
@@ -1481,13 +1502,16 @@ class WorktreeManager:
         #    branch no longer exists; branch_delete will report "not found"
         #    which we already swallow below.
         try:
-            result = branch_delete(self.repo_root, branch_name)
-            if not result.ok and "not found" not in result.stderr:
-                logger.warning(
-                    "git branch -D failed for %s: %s",
-                    branch_name,
-                    result.stderr.strip(),
-                )
+            if keep_branch:
+                logger.warning("Keeping branch %s: its commits could not be saved elsewhere", branch_name)
+            else:
+                result = branch_delete(self.repo_root, branch_name)
+                if not result.ok and "not found" not in result.stderr:
+                    logger.warning(
+                        "git branch -D failed for %s: %s",
+                        branch_name,
+                        result.stderr.strip(),
+                    )
         except Exception as exc:
             logger.warning("Failed to delete branch %s: %s", branch_name, exc)
 
@@ -1495,6 +1519,27 @@ class WorktreeManager:
         remove_worktree_lock(self.repo_root, session_id)
 
         logger.info("Cleaned up worktree for session %s", session_id)
+
+    def _force_remove(self, session_id: str, worktree_path: Path) -> None:
+        """Remove the worktree with everything in it. Logs a failure and does not raise."""
+        try:
+            result = worktree_remove(self.repo_root, worktree_path)
+            if "not a working tree" in result.stderr:
+                # An orphan that git does not list. Its content has been moved out.
+                if self._salvage_on_cleanup and worktree_path.is_dir():
+                    robust_rmtree(worktree_path)
+            elif not result.ok:
+                logger.warning("git worktree remove failed for %s: %s", session_id, result.stderr.strip())
+        except Exception as exc:
+            logger.warning("Failed to remove worktree for %s: %s", session_id, exc)
+
+    def _push_salvaged(self, session_id: str) -> None:
+        """Push the salvage branch of the last cleanup step, when there is one and pushing is on."""
+        saved = self._last_salvage
+        if not self._salvage_push or saved is None or saved.branch is None:
+            return
+        pushed, errors = push_salvage_branch(self.repo_root, saved.branch, session_id)
+        self._last_salvage = replace(saved, branch_pushed=pushed, errors=[*saved.errors, *errors])
 
     @property
     def last_salvage(self) -> SalvageResult | None:
@@ -1525,25 +1570,10 @@ class WorktreeManager:
         Returns:
             Number of worktrees cleaned up.
         """
-        try:
-            subprocess.run(
-                ["git", "worktree", "prune"],
-                cwd=self.repo_root,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-            )
-        except Exception as exc:
-            logger.debug("git worktree prune failed: %s", exc)
+        prune_worktrees(self.repo_root)
 
-        if not self._base_dir.exists():
-            return 0
         cleaned = 0
-        for entry in self._base_dir.iterdir():
-            if entry.name == ".locks" or not entry.is_dir():
-                continue
+        for entry in worktree_directories(self._base_dir):
             try:
                 with self._lock_slots(entry.name):
                     if entry.is_dir() and self._cleanup_if_stale_locked(entry.name):
@@ -1557,6 +1587,7 @@ class WorktreeManager:
             logger.debug("Keeping live worktree %s during stale cleanup", session_id)
             return False
 
+        worktree_path = self._base_dir / session_id
         # Preserve unmerged commits to the graveyard before we nuke
         # the branch. A crashed agent may have committed
         # work locally that never reached main; ``git worktree
@@ -1590,7 +1621,7 @@ class WorktreeManager:
         logger.info("Cleaning stale worktree: %s", session_id)
         self._last_salvage = None
         self._cleanup_locked(session_id)
-        return True
+        return not worktree_path.exists()
 
     def _is_session_live(self, session_id: str) -> bool:
         """Return True if the session still has a live process or lock."""
@@ -1598,19 +1629,16 @@ class WorktreeManager:
         lock_not_stale = not is_worktree_lock_stale(self.repo_root, session_id)
         return pid_alive or lock_not_stale
 
+    def is_held_by_another_process(self, session_id: str) -> bool:
+        """Return True when a live worker, or another live orchestrator, uses the worktree.
+
+        See :func:`session_in_use`.
+        """
+        return session_in_use(self.repo_root, session_id, ignore_own_lock=True)
+
     def _session_has_live_pid(self, session_id: str) -> bool:
         """Return True when the session has a live recorded worker process."""
-        pid_file = self.repo_root / ".sdd" / "runtime" / "pids" / f"{session_id}.json"
-        if not pid_file.exists():
-            return False
-        try:
-            data = json.loads(pid_file.read_text(encoding="utf-8"))
-            worker_pid = int(data.get("worker_pid", 0) or 0)
-        except (OSError, ValueError):
-            return False
-        if worker_pid <= 0:
-            return False
-        return process_alive(worker_pid)
+        return _live_pid(self.repo_root / ".sdd" / "runtime" / "pids" / f"{session_id}.json", "worker_pid") != 0
 
     def list_active(self) -> list[str]:
         """Return session IDs that currently have active worktrees.
@@ -1655,7 +1683,7 @@ class WorktreeManager:
             # Comparing paths rather than strings also makes the ``.name``
             # below provably the session id: once the parent is the base, the
             # name is what ``cleanup`` joins back on.
-            if Path(wt_path).parent == self._base_dir:
+            if same_directory(Path(wt_path).parent, self._base_dir):
                 session_ids.append(Path(wt_path).name)
 
         return session_ids
@@ -1735,13 +1763,19 @@ def write_worktree_lock(repo_root: Path, session_id: str, pid: int) -> Path:
 
 
 def remove_worktree_lock(repo_root: Path, session_id: str) -> None:
-    """Remove the lock file for a worktree session (T580).
+    """Remove the lock file for a worktree session (T580), unless the repository tracks it.
 
     Args:
         repo_root: Repository root directory.
         session_id: Agent session identifier.
     """
     lock_path = repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock"
+    if not os.path.lexists(lock_path):
+        return
+    tracked = tracked_files(repo_root)
+    if tracked is None or tracked.overlaps(lock_path):
+        logger.debug("Leaving %s: the repository tracks it, or git could not tell", lock_path)
+        return
     try:
         lock_path.unlink(missing_ok=True)
     except OSError as exc:
@@ -1756,19 +1790,45 @@ def is_worktree_lock_stale(repo_root: Path, session_id: str) -> bool:
         session_id: Agent session identifier.
 
     Returns:
-        True if the lock file is absent or the recorded PID is dead.
+        True if the lock file is absent or the recorded PID is dead. A lock
+        that cannot be read is not stale.
     """
-    lock_path = repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock"
-    if not lock_path.exists():
+    return _live_pid(repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock", "pid") == 0
+
+
+def session_in_use(repo_root: Path, session_id: str, *, ignore_own_lock: bool = False) -> bool:
+    """Return True when a live worker or a live orchestrator uses the worktree of *session_id*.
+
+    Args:
+        repo_root: Repository root directory.
+        session_id: Agent session identifier.
+        ignore_own_lock: Do not count a lock of this process. It writes its PID
+            into the lock of every worktree it creates, so for a caller that
+            knows its active sessions the lock says nothing more.
+    """
+    if _live_pid(repo_root / ".sdd" / "runtime" / "pids" / f"{session_id}.json", "worker_pid"):
         return True
+    holder = _live_pid(repo_root / _WORKTREE_LOCK_DIR / f"{session_id}.lock", "pid")
+    return holder != 0 and not (ignore_own_lock and holder == os.getpid())
+
+
+def _live_pid(path: Path, key: str) -> int:
+    """Return the PID that the JSON file at *path* names under *key* when that process runs.
+
+    0 when there is no such process, -1 when the file is there and cannot be
+    read: then nobody can tell.
+    """
     try:
-        data = json.loads(lock_path.read_text(encoding="utf-8"))
-        pid = int(data.get("pid", 0))
-    except (OSError, ValueError):
-        return True
-    if pid <= 0:
-        return True
-    return not process_alive(pid)
+        if not stat.S_ISREG(path.stat().st_mode):
+            return 0
+        data = json.loads(path.read_text(encoding="utf-8"))
+        pid = int(data.get(key) or 0) if isinstance(data, dict) else 0
+    except (FileNotFoundError, NotADirectoryError, OverflowError, TypeError, ValueError):
+        return 0
+    except OSError as exc:
+        logger.debug("Could not read %s: %s", path, exc)
+        return -1
+    return pid if pid > 0 and process_alive(pid) else 0
 
 
 # ---------------------------------------------------------------------------

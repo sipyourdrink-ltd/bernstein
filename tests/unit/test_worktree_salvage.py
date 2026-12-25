@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -17,6 +18,9 @@ from bernstein.core.git import salvage
 from bernstein.core.git.git_basic import GitResult, run_git
 from bernstein.core.git.salvage import salvage_worktree
 from bernstein.core.git.worktree import WorktreeManager
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 def _run(cmd: list[str], cwd: Path) -> None:
@@ -160,21 +164,23 @@ def test_salvage_logs_each_branch_step(
     _dirty_the_worktree(worktree_path)
     commands: list[list[str]] = []
 
-    def record_git(args: list[str], cwd: Path, *, timeout: int) -> GitResult:
+    def record_git(args: list[str], cwd: Path, *, timeout: int, env: Mapping[str, str] | None = None) -> GitResult:
         commands.append(args)
         if "push" in args:
             return push_result
-        return run_git(args, cwd, timeout=timeout)
+        return run_git(args, cwd, timeout=timeout, env=env)
 
     monkeypatch.setattr(salvage, "run_git", record_git)
     result = salvage_worktree(repo_root, worktree_path, session_id, **options)
 
     branch = f"salvage/{session_id}"
     should_push = options.get("push", True)
-    assert [cmd[0] for cmd in commands[:4]] == ["status", "diff", "rev-parse", "add"]
+    assert [cmd[0] for cmd in commands[:4]] == ["diff", "diff", "rev-parse", "add"]
     assert "commit" in commands[4]
-    assert commands[5] == ["branch", "-M", branch]
-    assert commands[6:] == ([["push", "--set-upstream", "origin", branch]] if should_push else [])
+    # Is there an earlier salvage under that name? Not here.
+    assert commands[5] == ["for-each-ref", "--format=%(objectname) %(refname)", f"refs/heads/{branch}"]
+    assert commands[6] == ["branch", "-M", branch]
+    assert commands[7:] == ([["push", "--set-upstream", "origin", branch]] if should_push else [])
     assert result.salvaged is True
     assert result.branch == branch
     assert result.branch_pushed is (should_push and push_result.ok)
@@ -350,7 +356,8 @@ def test_salvage_refuses_a_plain_directory_that_resolves_to_the_operator_branch(
 
     # No branch was created, and the reason is recorded.
     assert result.branch is None
-    assert any("non-agent branch" in e for e in result.errors), result.errors
+    assert not result.salvaged
+    assert result.errors
 
     # The operator's branch is untouched: same name, same commit, no rename.
     head_after = subprocess.run(
@@ -381,12 +388,9 @@ def test_salvage_refuses_a_plain_directory_that_resolves_to_the_operator_branch(
     ).stdout.strip()
     assert branches == "", f"unexpected salvage branch: {branches!r}"
 
-    # The work is still captured by the filesystem fallback.
-    assert result.salvaged is True
-    assert result.patch_path is not None
-    assert (result.patch_path / "diff.patch").is_file()
-    assert (result.patch_path / "untracked.json").is_file()
-    assert (result.patch_path / "README.txt").is_file()
+    # Git answers for the enclosing checkout here, so the copy misses the file and must not count.
+    assert result.salvaged is False
+    assert (stale_dir / "work.py").read_text(encoding="utf-8") == "agent output\n"
 
 
 def test_salvage_branch_leaves_out_backup_and_editor_files(

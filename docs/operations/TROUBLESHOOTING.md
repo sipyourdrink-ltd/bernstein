@@ -494,6 +494,14 @@ The `bernstein stop` command cleans these up, but hard kills (SIGKILL, power los
 
 ## 17. JSONL State File Corruption
 
+Older task journals can lack `created_at` even when every row is intact.
+Replay reports `0.0` for an unknown creation time. If a task with that
+marker finishes, its numeric archive duration is also `0.0` and should be
+excluded from elapsed-time calculations. A later valid timestamp can fill
+the gap. Missing fields retain the last known value. An explicit `null`
+clears a nullable timestamp, including completion when a task reopens.
+Keep the original journal. Do not substitute restart time for missing history.
+
 **Symptom:** Task server fails to start with a JSON parse error. A JSONL state file (for example `.sdd/metrics/tasks.jsonl`) contains incomplete lines, or the shared JSON backlog `.sdd/runtime/task-backlog.json` fails to parse.
 
 **Cause:** JSONL state files are persisted via append writes. If the process is killed mid-write, the last line may be truncated.

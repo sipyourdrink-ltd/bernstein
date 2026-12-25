@@ -60,6 +60,30 @@ def sample_tasks() -> list[Task]:
     ]
 
 
+def test_group_by_role_ages_only_measured_server_times() -> None:
+    from unittest.mock import MagicMock, patch
+
+    from bernstein.core.orchestration.tick_pipeline import fetch_all_tasks
+
+    row = {"title": "t", "description": "d", "role": "backend"}
+    rows = [
+        {**row, "id": "a-unknown", "priority": 2, "created_at": 0.0},
+        {**row, "id": "b-missing", "priority": 2},
+        {**row, "id": "recent", "priority": 1, "created_at": 9_999.0},
+        {**row, "id": "old", "priority": 2, "created_at": 9_650.0},
+    ]
+    client = MagicMock()
+    client.get.return_value.json.return_value = {"tasks": rows, "total": len(rows)}
+    with patch("bernstein.core.orchestration.tick_pipeline.time.time", return_value=10_000.0):
+        tasks = fetch_all_tasks(client, "http://fixture")["open"]
+        times = {task.id: task.created_at for task in tasks}
+        batches = group_by_role(
+            tasks, max_per_batch=1, task_created_at=times, age_threshold_seconds=100, boost_amount=1, max_age_boost=2
+        )
+    assert [batch[0].id for batch in batches] == ["old", "recent", "a-unknown", "b-missing"]
+    assert times["a-unknown"] == times["b-missing"] == 0.0
+
+
 def test_fair_scheduling_ages_old_tasks(sample_tasks: list[Task]) -> None:
     """Test that older lower-priority tasks get boosted ahead of newer P1 tasks."""
     # Group tasks with fair scheduling enabled

@@ -1,9 +1,13 @@
 # Permission modes
 
-Bernstein gives every spawned agent a permission mode that decides which
-tool calls run, which need approval, and which are blocked outright. You
-pick the mode once at startup; it stays fixed for the lifetime of the run
-and is applied consistently to every rule evaluation and approval gate.
+Bernstein has four permission modes. The mode is picked once at startup and
+stays fixed for the lifetime of the run.
+
+**The tool-call hook that applies `permission_rules:` does not use the mode or
+a rule's `severity`.** `deny` and `ask` hold as written in every mode. The
+relaxation described below is what `PermissionRuleEngine` computes when a
+caller passes it a mode; the hook passes none. See
+[Where the rules are applied](#where-the-rules-are-applied).
 
 This page is the operator's guide to choosing the right mode. If you
 just want a one-line answer:
@@ -18,7 +22,8 @@ just want a one-line answer:
 ## The four modes at a glance
 
 The modes form a strict ordering from most permissive to most
-restrictive. Critical rules are **never** relaxed in any mode.
+restrictive. Critical rules are **never** relaxed in any mode. The tables in
+this section and the next describe the rule engine, not the tool-call hook.
 
 | Mode      | Rank | One-liner                                                          |
 |-----------|:---:|---------------------------------------------------------------------|
@@ -93,8 +98,11 @@ deliberate choice, not a reaction to friction.
 
 ## How a tool call gets resolved
 
-When an agent invokes a tool, Bernstein walks four steps. The mode
-participates in step 2.
+The rule engine and resolution matrix resolve a call in four steps, with the
+mode taking part in step 2. The tool-call hook does not: it takes the first
+matching rule's action as written, and a call that no rule matches passes it.
+No run path calls `PermissionResolutionMatrix`, so steps 3 and 4 and the hook
+resolution rules below describe library code.
 
 1. **Match a rule.** `PermissionRuleEngine` walks the rule list in
    declaration order. First match wins. No match falls through to
@@ -134,8 +142,9 @@ Once you have an effective action and a hook outcome:
 6. No rule + hook = `ALLOW` → **ALLOW**
 7. No rule + hook = `NEUTRAL` → **ASK** (default to safety)
 
-If a tool call surprises you, the resolution chain above is the
-shortest path to a useful answer.
+If a `permission_rules` entry refused a call you expected to pass, or let one
+through, read [Where the rules are applied](#where-the-rules-are-applied)
+instead: the hook does not use the resolution chain above.
 
 ---
 
@@ -172,11 +181,86 @@ falls back to `default` with a warning.
 
 ---
 
+## Where the rules are applied
+
+A `deny` or `ask` rule is applied by a `PreToolUse` hook that the `claude`
+adapter passes to the agent on its command line, together with the rules as
+they were when the agent started.
+
+- `deny` refuses the call. Permission modes do not relax it, or `ask`.
+- `ask` goes to the approval queue, and is refused when `approvals.interactive`
+  is off. `approvals.smart_auto_approve` does not answer it. An always-allow
+  entry that an operator saved does, because a person decided it.
+- A decision made from another process, such as `bernstein approve-tool`, is
+  not yet seen by the waiting hook, so a queued `ask` is refused when its time
+  runs out. Today only a saved always-allow entry lets such a call through.
+- A `command` rule for `Bash` marked `deny` or `ask` also covers `Monitor` and
+  `PowerShell`.
+- A `deny` or `ask` command pattern is tried on the whole line and on each
+  command chained with `&&`, `||`, `;`, `|`, `&` or a newline. A backslash at
+  the end of a line joins it to the next, except for an `allow` when the tool is
+  `PowerShell` or the command contains `#`. An `allow` applies only when every
+  part matches it.
+
+What refuses, and when:
+
+- At run start: a rules file that cannot be read, a faulty rule or a section
+  name close to `permission_rules`, such as `permission_rule` (other unknown
+  names are ignored); and a `deny` or `ask` rule when the configured
+  adapter is neither `claude` nor `auto`.
+- At each spawn, failing that task after the run has started: a `deny` or `ask`
+  rule when routing or failover picks another adapter, or with a container, a
+  sandbox or a runtime bridge, none of which can refuse a single tool call.
+  `bernstein worker` spawns this way too.
+- ACP sessions, `bernstein compare` and other callers that start an adapter
+  themselves apply the rules with the `claude` adapter and do not refuse for
+  other adapters. They look for the rules in the directory they start in, or in
+  the project that owns a `.sdd/worktrees` or `.sdd/workspaces` directory.
+
+## Limits of the rules
+
+This is a guard against an agent's mistakes, not a sandbox.
+
+- `command` rules match the command text, so another spelling of the same
+  command passes. A tool name that no tool has never matches.
+- The line is split on separators only. Command substitution, backticks,
+  `bash -c`, aliases, variables, subshell brackets, shell keywords such as
+  `then`, and words placed before the command are not looked into. An `allow`
+  ending in `*` also covers substitutions and redirections that follow.
+- For `allow`, quotes are not parsed: a separator inside quotes or a heredoc
+  also cuts the line, so an `allow` such as `grep *` or `git commit *` does not
+  cover it and a following `deny` refuses it. An `allow` pattern that contains
+  a separator never matches. `deny` and `ask` can match quoted text.
+- An unpaired quote, such as an apostrophe in a comment, turns off the reading
+  that respects quotes. A `deny` or `ask` pattern can then miss a flag that
+  follows a quoted separator.
+- `path` rules see the path a file tool names. A shell command can open the
+  file, a search of a parent directory (`Grep`, `Glob`) can show its content or
+  name, and an MCP tool that names its argument differently is not matched.
+- Claude Code managed settings outrank the command line. With
+  `allowManagedHooksOnly` or a managed `disableAllHooks`, the hook may not run,
+  and Bernstein does not detect that.
+- On Windows the hook needs Git Bash. Without it, Claude Code runs command hooks
+  in PowerShell, and the hook command is POSIX shell. Claude Code documents that
+  a hook that fails there can block the call, so allowed calls may be refused
+  too; a version without that behaviour may let a denied call through. Neither
+  case has been tested.
+- The hook keeps the `PYTHONPATH` the run started with. Other environment
+  variables that redirect Python are not covered.
+- `deny` and `ask` path rules also apply relative to a checkout under
+  `.claude/worktrees/`, `.sdd/worktrees/` or `.sdd/workspaces/`. `allow` rules
+  and the `owned_files` policy do not, because an agent can create such a
+  directory itself. An in-scope edit inside a nested checkout is therefore
+  refused. This includes the subagents of a `mode: batch` step.
+- A rule path that is itself a symlink is not followed.
+- An agent with a shell can change the operator's files, including the rules
+  for later spawns and the approval records.
+
 ## Worked example
 
 You run an agent in `auto` mode. Your `.bernstein/rules.yaml` says
 (rules live in a flat list under the `permission_rules:` key; `id` and
-`action` are required, and a rule without them is skipped):
+`action` are required, and a rule without them refuses the start):
 
 ```yaml
 # .bernstein/rules.yaml
@@ -203,16 +287,14 @@ full field reference (`id`, `action`, `severity`, `tool`, `command`,
 
 The agent calls:
 
-- `Bash("rm -rf /")` → matches rule 1, severity critical, mode does
-  not relax → **DENY**.
-- `Bash("rm -rf *")` → matches rule 2, severity high, `auto` enforces
-  high → **ASK** the operator.
-- `Write("README.md", ...)` → matches rule 3, severity low, `auto`
-  relaxes low → **ALLOW**.
+- `Bash("rm -rf /")` matches rule 1: **DENY**.
+- `Bash("rm -rf *")` matches rule 2: **ASK**.
+- `Write("README.md", ...)` matches rule 3: **ASK**, although its severity is
+  low.
 
-Switch to `default` and rule 3 stays `ask`. Switch to `bypass` and
-rule 1 still denies, rule 2 relaxes to `allow`, rule 3 relaxes to
-`allow`.
+The results are the same in `default`, `plan`, `auto` and `bypass`. With
+`approvals.interactive` off, both `ask` rules refuse the call, so this file
+stops every `Write`.
 
 ---
 
@@ -222,7 +304,7 @@ rule 1 still denies, rule 2 relaxes to `allow`, rule 3 relaxes to
 |---------------------------------------------------------|--------------|
 | `src/bernstein/core/security/permission_mode.py`        | Canonical `PermissionMode` enum, `resolve_mode()`, compatibility matrix |
 | `src/bernstein/core/security/permission_rules.py`       | `PermissionRuleEngine` - matches rules, applies mode relaxation |
-| `src/bernstein/core/security/permission_matrix.py`      | `PermissionResolutionMatrix` - combines rule outcome with hook outcome |
+| `src/bernstein/core/security/permission_matrix.py`      | `PermissionResolutionMatrix` - combines rule outcome with hook outcome (not connected) |
 | `src/bernstein/core/security/approval.py`               | Approval gate - honours `bypass_enabled` when mode is `bypass` |
 | `tests/unit/test_permission_mode.py`                    | 62 tests (37 test functions, several parametrized) covering every cell of the matrix |
 

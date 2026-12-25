@@ -24,6 +24,7 @@ from bernstein.cli.commands.worktrees_cmd import (
     run_gc,
     worktrees_group,
 )
+from bernstein.core.git.salvage import mark_as_ours
 from bernstein.core.security.audit import AuditLog
 from bernstein.core.worktrees.classifier import (
     GC_LOCK_RELPATH,
@@ -590,6 +591,7 @@ def _add_real_worktree(repo_root: Path, session_id: str, *, dirty: bool = False)
         ["git", "-C", str(repo_root), "worktree", "add", "-q", "--detach", str(wt)],
         check=True,
     )
+    mark_as_ours(wt)
     if dirty:
         (wt / "scratch.txt").write_text("uncommitted change")
     return wt
@@ -741,9 +743,11 @@ def test_run_gc_writes_event_without_hook_registry(
 
 
 def test_run_gc_corrupt_worktree_records_unknown_head(repo_root: Path) -> None:
-    """A corrupt worktree (no .git) is reaped with head_sha=null, no crash."""
+    """An empty corrupt worktree (no .git) is reaped with head_sha=null, no crash."""
     sid = "corrupt-audited"
     wt = _make_worktree_dir(repo_root, sid, with_git=False)
+    for file in wt.iterdir():  # With files in it, it stays: nobody can tell whose they are.
+        file.unlink()
     row = _orphan_row(repo_root, sid)
     assert row.state is WorktreeState.CORRUPT
     log = _audit_log(repo_root)

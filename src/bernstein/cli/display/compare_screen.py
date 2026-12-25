@@ -16,6 +16,8 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Footer, Header, Static
 
+from bernstein.core.git.agent_worktree import agent_git
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -28,17 +30,19 @@ if TYPE_CHECKING:
 
 def _run_git(args: list[str], cwd: Path) -> str:
     try:
+        git_args, git_env = agent_git(args, cwd)
         result = subprocess.run(
-            ["git", *args],
+            ["git", *git_args],
             cwd=cwd,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=30,
+            **git_env,
         )
         return result.stdout.strip()
-    except (subprocess.TimeoutExpired, OSError):
+    except (subprocess.TimeoutExpired, OSError, ValueError):
         return ""
 
 

@@ -13,6 +13,7 @@ import logging
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import time
 import uuid
@@ -176,6 +177,7 @@ class TaskRecord(TypedDict):
     risk_level: str
     slack_context: dict[str, Any] | None
     version: int
+    created_at: NotRequired[float]  # Absent in older journals.
     claimed_at: float | None
     completed_at: float | None
     closed_at: float | None
@@ -316,6 +318,19 @@ class TaskCreateRequest(Protocol):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _normalize_replay_times(row: dict[str, Any]) -> None:
+    """Treat malformed times as missing, preserving explicit resets of nullable fields."""
+    for key in ("created_at", "claimed_at", "completed_at", "closed_at"):
+        if key not in row:
+            continue
+        value = row[key]
+        if value is None and key != "created_at":
+            continue
+        # Reject bool, non-finite numbers and integers too large for a float.
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= sys.float_info.max:
+            del row[key]
 
 
 def _parse_upgrade_dict(raw: Mapping[str, Any] | None) -> UpgradeProposalDetails | None:
@@ -879,6 +894,8 @@ class TaskStore:
         if self.count_subtasks(task.id) > 0:
             return False
         started_at = task.claimed_at if task.claimed_at is not None else task.created_at
+        if started_at <= 0:
+            return True  # Without an attempt boundary only an explicit child proves planning yield.
         return not any(other.id != task.id and other.created_at > started_at for other in self._tasks.values())
 
     # -- persistence --------------------------------------------------------
@@ -917,6 +934,7 @@ class TaskStore:
                 task_id: str = record.get("id", "")
                 if not task_id:
                     continue
+                _normalize_replay_times(cast("dict[str, Any]", record))
                 if task_id in self._tasks:
                     task = self._tasks[task_id]
                     self._index_remove(task)
@@ -961,7 +979,15 @@ class TaskStore:
                                 type(raw_spec).__name__,
                             )
                     task.assigned_agent = record.get("assigned_agent", task.assigned_agent)
+                    # Sparse updates retain prior values. Reopen explicitly clears completion.
+                    task.created_at = record.get("created_at") or task.created_at
                     task.claimed_at = record.get("claimed_at", task.claimed_at)
+                    task.completed_at = record.get("completed_at", task.completed_at)
+                    task.closed_at = record.get("closed_at", task.closed_at)
+                    # Reopen resets priority to zero before the task goes back on the heap.
+                    priority = record.get("priority")
+                    if isinstance(priority, int) and not isinstance(priority, bool):
+                        task.priority = priority
                     task.claimed_by_session = record.get("claimed_by_session", task.claimed_by_session)
                     task.result_summary = record.get("result_summary", task.result_summary)
                     task.subtask_wait_started_at = record.get("subtask_wait_started_at", task.subtask_wait_started_at)
@@ -1001,6 +1027,9 @@ class TaskStore:
                                 type(raw_spec).__name__,
                             )
                             continue
+                    # Task.created_at is numeric. Zero denotes unknown for pre-field rows.
+                    # Never substitute replay time or derive creation from a claim.
+                    record.setdefault("created_at", 0.0)
                     task = Task.from_dict(cast("dict[str, Any]", record))
                     self._tasks[task_id] = task
                     self._index_add(task)
@@ -1252,7 +1281,8 @@ class TaskStore:
             "status": task.status.value,
             "created_at": task.created_at,
             "completed_at": completed_at,
-            "duration_seconds": round(completed_at - task.created_at, 3),
+            # Keep the numeric archive contract. Zero creation means no measured duration.
+            "duration_seconds": round(completed_at - task.created_at, 3) if task.created_at else 0.0,
             "result_summary": task.result_summary,
             "cost_usd": None,
             "assigned_agent": task.assigned_agent,
@@ -1441,6 +1471,7 @@ class TaskStore:
             "risk_level": task.risk_level,
             "slack_context": task.slack_context,
             "version": task.version,
+            "created_at": task.created_at,
             "claimed_at": task.claimed_at,
             "completed_at": task.completed_at,
             "closed_at": task.closed_at,
@@ -3709,7 +3740,7 @@ class TaskStore:
             waiting = list(self._by_status.get(TaskStatus.WAITING_FOR_SUBTASKS, {}).values())
             for task in waiting:
                 wait_start = task.subtask_wait_started_at or task.created_at
-                if now - wait_start < threshold:
+                if wait_start <= 0 or now - wait_start < threshold:
                     continue
                 self._index_remove(task)
                 transition_task(

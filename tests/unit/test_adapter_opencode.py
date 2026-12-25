@@ -51,7 +51,7 @@ def test_spawn_builds_run_command(tmp_path: Path) -> None:
 
     cmd = popen.call_args.args[0]
     assert cmd[0] == sys.executable
-    assert cmd[1:3] == ["-m", "bernstein.core.orchestration.worker"]
+    assert cmd[1:4] == ["-P", "-m", "bernstein.core.orchestration.worker"]
     inner = _inner_cmd(cmd)
     assert inner[:5] == ["opencode", "run", "-m", "openai/gpt-5.4-mini", "--format"]
     assert inner[5] == "json"

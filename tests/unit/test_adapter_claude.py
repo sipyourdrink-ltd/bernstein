@@ -246,7 +246,7 @@ class TestSpawnCommandArgs:
         cmd, _, __ = self._spawn(tmp_path, mcp_config=None)
         parsed = json.loads(cmd[cmd.index("--mcp-config") + 1])
         bridge = parsed["mcpServers"]["bernstein"]
-        assert bridge["args"] == ["-m", "bernstein.mcp"]
+        assert bridge["args"] == ["-P", "-m", "bernstein.mcp"]
 
     def test_bernstein_bridge_spec_answers_initialize_over_stdio(self, tmp_path: Path) -> None:
         """Regression for #4313: subprocess round-trip, no orchestrator involved.
@@ -411,7 +411,7 @@ class TestSpawnPipeline:
 
         wrapper_cmd = popen.call_args_list[1].args[0]
         assert wrapper_cmd[0] == sys.executable
-        assert wrapper_cmd[1] == "-c"
+        assert wrapper_cmd[1:3] == ["-P", "-c"]
 
 
 # ---------------------------------------------------------------------------

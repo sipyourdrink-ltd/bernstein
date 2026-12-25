@@ -22,11 +22,16 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path  # noqa: TC003 (runtime use in Path.iterdir / Path.rglob call sites)
+from typing import TYPE_CHECKING
 
 from bernstein.core.defaults import JANITOR
+
+if TYPE_CHECKING:
+    from bernstein.core.git.git_basic import TrackedFiles
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +79,7 @@ def prune_old_runs(
     keep = retention_count if retention_count is not None else JANITOR.run_retention_count
     # Always keep the active run, even if it is the oldest.
     protected: set[str] = {active_run_id} if active_run_id else set()
-    return _prune_oldest_dirs(sdd_dir / "runs", keep, protected)
+    return _prune_oldest_dirs(sdd_dir, "runs", keep, protected)
 
 
 def prune_old_agent_logs(
@@ -93,17 +98,22 @@ def prune_old_agent_logs(
         Tuple of (scanned, deleted_session_ids, errors).
     """
     keep = retention_count if retention_count is not None else JANITOR.agent_log_retention_count
-    return _prune_oldest_dirs(sdd_dir / "runtime" / "agent_logs", keep, set())
+    return _prune_oldest_dirs(sdd_dir, "runtime/agent_logs", keep, set())
 
 
-def _prune_oldest_dirs(parent: Path, keep: int, protected: set[str]) -> tuple[int, list[str], list[str]]:
-    """Delete all but the newest *keep* directories in *parent*, sparing *protected* names."""
+def _prune_oldest_dirs(sdd_dir: Path, subdir: str, keep: int, protected: set[str]) -> tuple[int, list[str], list[str]]:
+    """Delete all but the newest *keep* directories in *subdir*.
+
+    *protected* names stay, and so does a directory with a file that the
+    repository tracks.
+    """
+    parent = sdd_dir / subdir
     deleted: list[str] = []
     errors: list[str] = []
     if not parent.is_dir():
         return 0, deleted, errors
 
-    entries = [p for p in parent.iterdir() if p.is_dir()]
+    entries = [p for p in parent.iterdir() if os.path.isdir(p)]
     scanned = len(entries)
     # Sort by mtime descending - newest first.
     entries.sort(key=lambda p: p.stat().st_mtime, reverse=True)
@@ -116,7 +126,14 @@ def _prune_oldest_dirs(parent: Path, keep: int, protected: set[str]) -> tuple[in
         else:
             victims.append(entry)
 
+    if not victims:
+        return scanned, deleted, errors
+    tracked = _tracked(sdd_dir)
+    if tracked is None:
+        return scanned, deleted, [f"git could not list the tracked files in {parent}; nothing deleted"]
     for victim in victims:
+        if tracked.overlaps(victim):
+            continue
         try:
             shutil.rmtree(victim)
             deleted.append(victim.name)
@@ -125,6 +142,13 @@ def _prune_oldest_dirs(parent: Path, keep: int, protected: set[str]) -> tuple[in
             logger.warning("disk_retention: failed to delete %s: %s", victim, exc)
 
     return scanned, deleted, errors
+
+
+def _tracked(sdd_dir: Path) -> TrackedFiles | None:
+    """Return the tracked files of the repository around *sdd_dir*, or ``None`` when git could not answer."""
+    from bernstein.core.git.git_basic import tracked_files
+
+    return tracked_files(sdd_dir.parent)
 
 
 def prune_old_wal_files(
@@ -189,7 +213,14 @@ def prune_old_wal_files(
             continue
         victims.extend(groups[stem])
 
+    if not victims:
+        return scanned, deleted, errors
+    tracked = _tracked(sdd_dir)
+    if tracked is None:
+        return scanned, deleted, [f"git could not list the tracked files in {wal_dir}; nothing deleted"]
     for victim in victims:
+        if tracked.overlaps(victim):
+            continue
         try:
             victim.unlink()
             deleted.append(victim.name)
