@@ -6,6 +6,7 @@ work of the unfinished task ahead of the gates and approval of the finished one.
 
 from __future__ import annotations
 
+import json
 import logging
 import subprocess
 import time
@@ -99,6 +100,21 @@ def _time_out(orch: Orchestrator, session: AgentSession, adapter: MagicMock) -> 
     session.heartbeat_ts = time.time() - 1_000
 
 
+def _kill_request(orch: Orchestrator, session: AgentSession, _adapter: MagicMock) -> None:
+    kill_file = orch._workdir / ".sdd" / "runtime" / f"{session.id}.kill"
+    kill_file.write_text("1", encoding="utf-8")
+    # Called here because the tick does not read these files itself.
+    orch._check_kill_signals(TickResult())
+    assert session.status == "dead"
+
+
+def _over_token_budget(orch: Orchestrator, session: AgentSession, _adapter: MagicMock) -> None:
+    session.token_budget = 100
+    # The count is read again from this file on every tick.
+    tokens_file = orch._workdir / ".sdd" / "runtime" / f"{session.id}.tokens"
+    tokens_file.write_text(json.dumps({"ts": time.time(), "in": 600, "out": 400}) + "\n", encoding="utf-8")
+
+
 def _merged(repo: Path) -> set[str]:
     return set(_git(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
 
@@ -151,6 +167,53 @@ def test_accepted_task_merges_without_the_uncommitted_files(tmp_path: Path, stop
     assert gates.call_args.args[2] is session
     assert {"one.txt", "two-committed.txt"} <= _merged(repo)
     assert "two-uncommitted.txt" not in _merged(repo)
+    assert _kept(repo, "two-uncommitted.txt")
+    assert orch._spawner.get_worktree_path(_SID) is None
+    assert len(_retries(server)) == 1
+
+
+_STOPS = pytest.mark.parametrize("stop", [_kill_request, _over_token_budget], ids=["kill-request", "token-budget"])
+
+
+@_STOPS
+def test_stopped_agent_has_its_done_task_checked_and_merged(tmp_path: Path, stop) -> None:  # type: ignore[no-untyped-def]
+    orch, session, adapter, repo, server = _setup(tmp_path)
+    assert orch._held_done_tasks == {"T-1"}
+    real_gates = task_lifecycle._run_verification_gates
+    merged_at_check: list[set[str]] = []
+
+    def check(*args: object, **kwargs: object) -> object:
+        merged_at_check.append(_merged(repo))
+        return real_gates(*args, **kwargs)  # type: ignore[arg-type]
+
+    stop(orch, session, adapter)
+    with patch.object(task_lifecycle, "_run_verification_gates", side_effect=check) as gates:
+        verified = _tick(orch)
+
+    assert session.status == "dead"
+    assert verified == ["T-1"]
+    assert [call.args[1].id for call in gates.call_args_list] == ["T-1"]
+    assert merged_at_check == [{".gitignore"}]
+    assert {"one.txt", "two-committed.txt"} <= _merged(repo)
+    assert "two-uncommitted.txt" not in _merged(repo)
+    assert _kept(repo, "two-uncommitted.txt")
+    assert orch._spawner.get_worktree_path(_SID) is None
+    assert not orch._held_done_tasks
+    assert len(_retries(server)) == 1
+
+
+@_STOPS
+def test_stopped_agent_whose_done_task_is_refused_merges_nothing(tmp_path: Path, stop) -> None:  # type: ignore[no-untyped-def]
+    orch, session, adapter, repo, server = _setup(tmp_path)
+    stop(orch, session, adapter)
+
+    with patch.object(task_lifecycle, "_run_verification_gates", return_value=(False, None)) as gates:
+        assert _tick(orch) == []
+
+    assert gates.call_count == 1
+    assert server.statuses["T-1"] == "open"
+    assert _merged(repo) == {".gitignore"}
+    assert _kept(repo, "one.txt")
     assert _kept(repo, "two-uncommitted.txt")
     assert orch._spawner.get_worktree_path(_SID) is None
     assert len(_retries(server)) == 1
