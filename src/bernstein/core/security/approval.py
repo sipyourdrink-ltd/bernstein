@@ -399,6 +399,7 @@ class ApprovalGate:
         test_summary: str = "",
         commit: str = "",
         also: list[Task] | None = None,
+        other_task_ids: list[str] | None = None,
     ) -> str:
         """Push the agent branch and open a GitHub PR.
 
@@ -431,7 +432,10 @@ class ApprovalGate:
             test_summary: One-line test result summary (e.g. ``"12 passed, 0 failed"``).
             commit: The commit to publish. Without one, the worktree's HEAD.
             also: Further tasks whose work is on the same branch. With any,
-                the body lists every task of the branch.
+                the body lists every task the pull request is for.
+            other_task_ids: Tasks of the same agent that the pull request is
+                not for. The body names them, as the branch may hold commits
+                for them.
 
         Returns:
             PR URL on success, empty string on failure (failure -- including
@@ -451,6 +455,7 @@ class ApprovalGate:
                 test_summary=test_summary,
                 commit=commit,
                 also=also,
+                other_task_ids=other_task_ids,
             )
         except Exception:
             logger.error(
@@ -482,6 +487,7 @@ class ApprovalGate:
         test_summary: str,
         commit: str = "",
         also: list[Task] | None = None,
+        other_task_ids: list[str] | None = None,
     ) -> str:
         """Do the actual push+PR-creation work. Exceptions propagate to create_pr()."""
         _ = session_id  # Part of interface (logging/metadata parity)
@@ -518,7 +524,13 @@ class ApprovalGate:
         pr_result: PullRequestResult = create_fn(
             cwd=self._workdir,
             title=task.title,
-            body=self._pr_body(task, test_summary=test_summary, diff_stats=diff_stats, also=also),
+            body=self._pr_body(
+                task,
+                test_summary=test_summary,
+                diff_stats=diff_stats,
+                also=also,
+                other_task_ids=other_task_ids,
+            ),
             head=pr_branch,
             base=base_branch,
             labels=effective_labels,
@@ -870,6 +882,7 @@ class ApprovalGate:
         test_summary: str = "",
         diff_stats: dict[str, Any] | None = None,
         also: list[Task] | None = None,
+        other_task_ids: list[str] | None = None,
     ) -> str:
         """Build a clean PR body with Summary and Changes sections."""
         lines = ["## Summary", ""]
@@ -884,6 +897,11 @@ class ApprovalGate:
         if also:
             lines.extend(("## Tasks", ""))
             lines.extend(f"- `{t.id}`: {t.title}" for t in (task, *also))
+            lines.append("")
+
+        if other_task_ids:
+            named = ", ".join(f"`{task_id}`" for task_id in other_task_ids)
+            lines.append(f"The same agent also had {named}. This branch may hold unfinished commits for that work.")
             lines.append("")
 
         # Changes section with file stats

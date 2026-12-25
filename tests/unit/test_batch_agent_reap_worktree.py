@@ -359,8 +359,22 @@ def test_two_passing_tasks_open_one_pull_request(tmp_path: Path, caplog: pytest.
     for task_id in ("T-1", "T-2"):
         assert f"- `{task_id}`: Implement feature X\n" in body
         assert f"PR created for task {task_id}: https://example.com/pr/1" in caplog.text
+    assert "The same agent also had" not in body
     assert _merged(repo) == {".gitignore"}
     assert not _closed(server)
+
+
+def test_the_pull_request_names_a_failed_task_of_the_same_agent(tmp_path: Path) -> None:
+    orch, _session, _adapter, repo, server = _setup(tmp_path)
+    server.statuses["T-2"] = "failed"
+    orch._approval_gate, create = _pr_gate(repo)
+
+    orch.tick()
+
+    create.assert_called_once()
+    body = create.call_args.kwargs["body"]
+    assert "The same agent also had `T-2`. This branch may hold unfinished commits for that work." in body
+    assert "- `T-2`" not in body
 
 
 def test_no_pull_request_when_a_later_task_is_rejected(tmp_path: Path) -> None:

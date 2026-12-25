@@ -4134,6 +4134,7 @@ def _create_approval_pr(
         test_summary=test_summary,
         commit=commit,
         also=also,
+        other_task_ids=[task_id for task_id in session.task_ids if task_id not in {t.id for t in tasks}],
     )
     for waiting in tasks:
         if pr_url:
