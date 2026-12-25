@@ -197,7 +197,7 @@ They get a filtered environment, not a copy of the orchestrator's
 
 | Group | Reaches the command? |
 | ----- | -------------------- |
-| The [agent base allowlist](../operations/env-isolation.md), except `SSH_AUTH_SOCK` | yes |
+| The [agent base allowlist](../operations/env-isolation.md), except `SSH_AUTH_SOCK`, `BERNSTEIN_HOOK_SECRET` and `CF_ACCESS_*` | yes |
 | Cache and toolchain locations of uv, pip, pyenv, npm, pnpm, yarn, Cargo, Go and Java | yes |
 | Proxy variables, including a password inside a proxy URL | yes |
 | Certificate variables, `LD_LIBRARY_PATH`, Windows system variables, `CI`, `GITHUB_ACTIONS`, `NO_COLOR`, `FORCE_COLOR`, `TZ` | yes |
