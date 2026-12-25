@@ -191,6 +191,12 @@ def _is_git_repo(workdir: Path) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "true"
 
 
+def _has_git_directory(workdir: Path) -> bool:
+    """True when *workdir* is in a repository, also in one that git cannot open."""
+    path = workdir.resolve()
+    return any(os.path.lexists(folder / ".git") for folder in (path, *path.parents))
+
+
 def _diff_of_commits(commits: list[str], workdir: Path, *options: str) -> bytes:
     """Return the diffs of *commits*, which HEAD contains, one after the other.
 
@@ -1147,6 +1153,7 @@ async def run_janitor(
     # workdirs (unit tests, dry runs) skip the empty-diff guard entirely --
     # signals-only judgment there is unchanged behavior.
     _attribution_possible = _is_git_repo(workdir)
+    _repository_unreadable = not _attribution_possible and _has_git_directory(workdir)
     lineage_gate_result = None
     if lineage_audit_chain is not None:
         lineage_gate_result = verify_lineage_tool_call_gate(
@@ -1163,7 +1170,8 @@ async def run_janitor(
         # and produced no JanitorResult at all -- neither accepted nor
         # rejected (#4562). Skip only when nothing whatsoever can be checked:
         # no signals, no lineage gate, and no git repo to attribute work in.
-        if not task.completion_signals and lineage_gate_result is None and not _attribution_possible:
+        checkable = _attribution_possible or _repository_unreadable or lineage_gate_result is not None
+        if not task.completion_signals and not checkable:
             continue
 
         judge_verdict: JudgeVerdict | None = None
@@ -1260,7 +1268,9 @@ async def run_janitor(
                     )
 
         # Without a git repo there is nothing to compare, as in the guard above.
-        diff = _read_git_diff(task, workdir, attributed_commits=attributed_commits) if _attribution_possible else ""
+        diff = None if _repository_unreadable else ""
+        if _attribution_possible:
+            diff = _read_git_diff(task, workdir, attributed_commits=attributed_commits)
         guardrail_results: list[GuardrailResult]
         if diff is None:
             guardrail_results = [

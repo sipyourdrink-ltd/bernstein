@@ -1002,3 +1002,28 @@ def test_the_janitor_rejects_work_when_it_cannot_read_a_merge(tmp_path: Path) ->
     (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
 
     assert "guardrail:readable_diff" in [name for name, _, _ in _judged(repo).signal_results]
+
+
+@pytest.mark.parametrize("config", ["repositoryformatversion", "broken"])
+def test_the_janitor_rejects_work_when_git_cannot_open_the_repository(tmp_path: Path, config: str) -> None:
+    repo = _repository(tmp_path)
+    (repo / "app.py").write_text(f"key = '{_SECRET}'\n", "utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", f"work {_TASK.id}")
+    if config == "broken":
+        (repo / ".git" / "config").write_text("[core\n", "utf-8")
+    else:
+        _git(repo, "config", "core.repositoryformatversion", "99")
+
+    result = _judged(repo)
+
+    assert not result.passed
+    assert "guardrail:readable_diff" in [name for name, _, _ in result.signal_results]
+    # Without signals either, the task is not left out of the results.
+    assert [result.passed for result in asyncio.run(janitor.run_janitor([_TASK], repo))] == [False]
+
+
+def test_the_janitor_judges_by_signals_alone_where_there_is_no_repository(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("x = 1\n", "utf-8")
+
+    assert _judged(tmp_path).passed

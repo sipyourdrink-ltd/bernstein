@@ -38,5 +38,6 @@ with a length limit read such files last.
 If git cannot produce the diff, for example because of a file above 1 GB or a
 broken setting, a `forbidden_pattern` rule now counts as violated,
 `bernstein policy check` fails with the reason and the janitor rejects the task.
+The janitor also rejects it when git cannot open the repository at all.
 For rules and policies, this includes a directory that is no git repository. A
 secret scan of a running agent that could not run is logged.
