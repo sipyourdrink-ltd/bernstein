@@ -295,3 +295,16 @@ def test_register_keeps_what_the_operator_added_to_the_entry(tmp_path) -> None:
     assert written == {**bernstein_server_entry(), "env": {"EXAMPLE_SETTING": "kept"}}
     assert is_stale(host, path=cfg) is False
     assert register_host(host, path=cfg).action == "already_registered"
+
+
+def test_register_replaces_a_url_entry_instead_of_mixing_the_two(tmp_path) -> None:
+    cfg = tmp_path / "config.json"
+    old = {"type": "http", "url": "http://127.0.0.1:8053/mcp", "headers": {}, "env": {"EXAMPLE_SETTING": "kept"}}
+    cfg.write_text(json.dumps({"mcpServers": {SERVER_ID: old}}))
+    host = get_host("claude-desktop")
+
+    result = register_host(host, path=cfg)
+
+    written = json.loads(cfg.read_text())["mcpServers"][SERVER_ID]
+    assert written == {**bernstein_server_entry(), "env": {"EXAMPLE_SETTING": "kept"}}
+    assert result.backup_path is not None

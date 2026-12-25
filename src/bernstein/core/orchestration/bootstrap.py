@@ -242,9 +242,15 @@ def _register_mcp_discovery(workdir: Path) -> None:
         logger.debug("Bernstein MCP server already registered in %s; skipping rewrite", mcp_path)
         return
 
-    # An entry the operator has edited keeps its ``command``, ``env`` and any
-    # other key; only the ``args`` are Bernstein's to change.
-    kept: dict[str, object] = current if isinstance(current, dict) else {}
+    # An entry the operator has edited keeps its ``env`` and other keys. Its
+    # ``command`` is kept only beside the args Bernstein itself wrote before:
+    # with any other args it need not be a Python, and would not take ``-P``.
+    kept: dict[str, object] = dict(current) if isinstance(current, dict) else {}
+    if "url" in kept and "command" not in kept:
+        logger.debug("The bernstein entry in %s names a server by URL; leaving it", mcp_path)
+        return
+    if kept.get("args") != desired_args[1:]:  # what Bernstein wrote before -P
+        kept.pop("command", None)
     servers["bernstein"] = {"command": sys.executable, **kept, "args": desired_args}
     existing["mcpServers"] = servers
     mcp_path.write_text(_json.dumps(existing, indent=2) + "\n")

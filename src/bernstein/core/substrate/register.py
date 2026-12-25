@@ -131,8 +131,15 @@ def _backup(path: Path, *, now: datetime | None = None) -> Path:
 
 
 def _merged_entry(existing: object) -> dict[str, object]:
-    """Return the canonical entry, keeping any other key ``existing`` carries."""
-    kept = cast("dict[str, object]", existing) if isinstance(existing, dict) else {}
+    """Return the canonical entry, keeping any other key ``existing`` carries.
+
+    An entry that names a server by ``url`` loses the keys of that transport:
+    beside a ``command`` they would leave the host to guess which one counts.
+    """
+    kept = dict(cast("dict[str, object]", existing)) if isinstance(existing, dict) else {}
+    if "url" in kept:
+        for key in ("type", "url", "headers"):
+            kept.pop(key, None)
     return {**kept, **bernstein_server_entry()}
 
 

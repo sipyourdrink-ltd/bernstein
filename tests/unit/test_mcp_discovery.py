@@ -39,7 +39,7 @@ def test_register_merges_with_existing(tmp_path: Path) -> None:
 
 
 def test_register_overwrites_stale_bernstein_entry(tmp_path: Path) -> None:
-    """register brings the args of a stale bernstein entry up to date."""
+    """register replaces an existing (stale) bernstein entry with fresh config."""
     mcp_path = tmp_path / ".claude" / "mcp.json"
     mcp_path.parent.mkdir(parents=True)
     stale = {"mcpServers": {"bernstein": {"command": "/old/python", "args": ["-m", "old.module"]}}}
@@ -48,10 +48,7 @@ def test_register_overwrites_stale_bernstein_entry(tmp_path: Path) -> None:
     _register_mcp_discovery(tmp_path)
 
     data = json.loads(mcp_path.read_text())
-    assert data["mcpServers"]["bernstein"] == {
-        "command": "/old/python",
-        "args": ["-P", "-m", "bernstein.mcp.server"],
-    }
+    assert data["mcpServers"]["bernstein"]["command"] == sys.executable
 
 
 def test_register_tolerates_corrupt_existing_file(tmp_path: Path) -> None:
@@ -252,3 +249,31 @@ def test_an_entry_that_is_not_an_object_is_written_in_full(tmp_path: Path, entry
 
     written = json.loads(mcp_path.read_text())["mcpServers"]["bernstein"]
     assert written == {"command": sys.executable, "args": ["-P", "-m", "bernstein.mcp.server"]}
+
+
+def test_a_command_that_is_not_a_python_is_replaced_with_its_args(tmp_path: Path) -> None:
+    """``bernstein mcp`` takes no interpreter flags (docs/observability/side-channel.md)."""
+    mcp_path = tmp_path / ".claude" / "mcp.json"
+    mcp_path.parent.mkdir(parents=True)
+    old = {"command": "bernstein", "args": ["mcp"], "env": {"EXAMPLE_SETTING": "kept"}}
+    mcp_path.write_text(json.dumps({"mcpServers": {"bernstein": old}}))
+
+    _register_mcp_discovery(tmp_path)
+
+    assert json.loads(mcp_path.read_text())["mcpServers"]["bernstein"] == {
+        "command": sys.executable,
+        "args": ["-P", "-m", "bernstein.mcp.server"],
+        "env": {"EXAMPLE_SETTING": "kept"},
+    }
+
+
+def test_an_entry_that_names_a_url_is_left_alone(tmp_path: Path) -> None:
+    mcp_path = tmp_path / ".claude" / "mcp.json"
+    mcp_path.parent.mkdir(parents=True)
+    entry = {"type": "http", "url": "http://127.0.0.1:8053/mcp"}
+    original = json.dumps({"mcpServers": {"bernstein": entry}})
+    mcp_path.write_text(original)
+
+    _register_mcp_discovery(tmp_path)
+
+    assert mcp_path.read_text() == original
