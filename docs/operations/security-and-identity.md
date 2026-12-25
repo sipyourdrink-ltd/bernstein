@@ -354,7 +354,8 @@ in.
 
 ### Protected files
 
-Some files decide how later work is checked, or belong to the run itself.
+Some files decide how later work is checked, steer the agents that start
+later, or belong to the run itself.
 Agent work that changes one of them waits for a person in every approval
 mode, `auto` included:
 
@@ -363,11 +364,24 @@ mode, `auto` included:
 | `.bernstein/` | project rules, always-allow rules, run configuration |
 | `.github/` | CI workflows |
 | `bernstein.yaml`, `bernstein.yml`, `.mcp.json`, `.claude/mcp.json` | run configuration |
+| `templates/roles/`, `templates/skills/`, `templates/prompts/`, `templates/mode_profiles/` | prompts that Bernstein loads |
+| `.claude/settings.json`, `.claude/settings.local.json`, `.claude/hooks/`, and the like for Codex, Gemini CLI, Qwen Code, Cursor, OpenCode, Kilo, Kiro, Amp, Auggie, Droid, Pi and Aider | settings, hooks and plugins of the AI CLIs |
 | `.sdd/`, `.git/` | state of the run and of the repository |
 | `.bashrc`, `.bash_profile`, `.zshrc`, `.profile` | shell startup |
 
-A renamed file counts under both names, and letter case is ignored. The list
-is in `core/security/protected_paths.py`.
+A renamed file counts under both names, and letter case is ignored. The full
+list is in `core/security/protected_paths.py`. Bernstein can start other AI CLIs
+too; their settings are not on the list.
+
+Three cases to know:
+
+- If your repository already has a link in place of a protected directory, for
+  example `templates` pointing to `shared/`, changes in `shared/` do not wait.
+- `.cursor/mcp.json` is not on the list, because Bernstein writes it in the
+  worktree of a Cursor agent. Review changes to it yourself.
+- Bernstein writes `.claude/settings.local.json` in the worktree of a Claude
+  agent. Keep that file out of Git, or the work of these agents may wait for
+  you every time.
 
 `bernstein pending` names the task, the commit and its protected files. Read
 the change with `git diff HEAD...<commit>`, then answer with
