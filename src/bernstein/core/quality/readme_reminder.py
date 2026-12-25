@@ -35,14 +35,11 @@ import re
 from dataclasses import dataclass
 from typing import Final
 
-from bernstein.core.diff_paths import diff_lines
+from bernstein.core.diff_paths import classify_diff_lines
 
 # ---------------------------------------------------------------------------
 # Patterns
 # ---------------------------------------------------------------------------
-
-# Added lines in a diff start with '+' but not '++' (which is the file header)
-_ADDED_LINE: Final = re.compile(r"^\+(?!\+)")
 
 # Signals a new click command decorator
 _CLICK_COMMAND: Final = re.compile(r"@(?:click\.command|app\.command)\b")
@@ -130,13 +127,13 @@ def detect_api_changes(diff: str) -> list[APIChange]:
     changes: list[APIChange] = []
     current_file = ""
 
-    for raw_line in diff_lines(diff):
-        m_file = _FILE_HEADER.match(raw_line)
+    for kind, raw_line in classify_diff_lines(diff):
+        m_file = _FILE_HEADER.match(raw_line) if kind == "other" else None
         if m_file:
             current_file = m_file.group(1)
             continue
 
-        if not _ADDED_LINE.match(raw_line):
+        if kind != "added":
             continue
 
         change = _classify_added_line(raw_line[1:], current_file)

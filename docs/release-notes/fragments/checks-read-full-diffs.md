@@ -10,7 +10,12 @@ A carriage return, a form feed or a similar character inside a changed line no
 longer hides the rest of that line from rules, policies, guardrails and the
 dead-code check. Rules, the license check and the check for large deletions no
 longer skip a changed line that git prints like a file header, such as an added
-line that starts with `++`.
+line that starts with `++`, and such a line can no longer make the import
+boundaries or the readme reminder look at the wrong file.
+
+Rules, policies and import boundaries read a file whatever its name is. Before,
+a rule with `files` missed `my file.py` and `café.py`, and a policy saw no
+content for the second. A rule checks a renamed file under both names.
 
 The janitor's guardrails read the whole diff instead of its first 10,000
 characters, so they can find more in a long one. The limit remains for the judge's

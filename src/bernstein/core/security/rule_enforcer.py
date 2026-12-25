@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
-from bernstein.core.diff_paths import classify_diff_lines
+from bernstein.core.diff_paths import classify_diff_lines, extract_paths_from_unified_diff
 from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.git_basic import FULL_TEXT, commit_exists, decode_diff
 
@@ -314,7 +314,9 @@ def _get_git_diff(run_dir: Path) -> str | None:
 def _parse_diff_additions(diff: str, file_glob: str | None) -> dict[str, list[str]]:
     """Extract lines added in *diff*, grouped by file.
 
-    If *file_glob* is given, only files matching that glob are included.
+    If *file_glob* is given, only files matching that glob are included. A
+    renamed file counts under both names, and so does one whose header can be
+    read in more than one way.
 
     Args:
         diff: Raw ``git diff`` output.
@@ -326,32 +328,25 @@ def _parse_diff_additions(diff: str, file_glob: str | None) -> dict[str, list[st
     from fnmatch import fnmatch
 
     additions: dict[str, list[str]] = {}
-    current_file: str | None = None
+    header: list[str] = []
+    names: list[str] = []
 
     for kind, line in classify_diff_lines(diff):
         if kind == "file":
-            fpath = _extract_file_from_diff_header(line)
-            if fpath is None:
-                continue
-            current_file = fpath if file_glob is None or fnmatch(fpath, file_glob) else None
-            if current_file is not None:
-                additions.setdefault(current_file, [])
-        elif kind == "added" and current_file is not None:
-            additions[current_file].append(line[1:])  # strip leading +
+            header = [line]
+        elif kind == "other" and header:
+            header.append(line)
+        elif kind == "added":
+            if header:
+                # Only the ``diff --git`` line can be ambiguous; the lines after it name one file each.
+                paths = extract_paths_from_unified_diff("\n".join(header[1:]))
+                paths = paths or extract_paths_from_unified_diff(header[0])
+                names = [path for path in paths if file_glob is None or fnmatch(path, file_glob)]
+                header = []
+            for name in names:
+                additions.setdefault(name, []).append(line[1:])  # strip leading +
 
     return additions
-
-
-def _extract_file_from_diff_header(header: str) -> str | None:
-    """Extract the file path from a ``diff --git`` header line.
-
-    Returns:
-        The cleaned file path, or ``None`` if the header is malformed.
-    """
-    parts = header.split(" ", 3)
-    if len(parts) < 3:
-        return None
-    return parts[2].removeprefix("a/")
 
 
 # ---------------------------------------------------------------------------

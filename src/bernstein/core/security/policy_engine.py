@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import yaml
 
 from bernstein.core.git.agent_worktree import agent_git
-from bernstein.core.git.git_basic import FULL_TEXT, commit_exists, decode_diff
+from bernstein.core.git.git_basic import FULL_TEXT, commit_exists, decode_diff, run_git_z
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -278,11 +278,9 @@ def build_policy_diff(run_dir: Path, *, base_ref: str = "main") -> PolicyDiff:
         logger.warning("Policies see an empty diff: %r does not exist in %s", base_ref, run_dir)
         return PolicyDiff(diff_text="", files=())
     diff_text = _run_git(run_dir, ["diff", *FULL_TEXT, f"{base_ref}...HEAD"])
-    file_paths = [
-        line.strip()
-        for line in _run_git(run_dir, ["diff", "--name-only", f"{base_ref}...HEAD"]).splitlines()
-        if line.strip()
-    ]
+    file_paths, error = run_git_z(["diff", "--name-only", "-z", f"{base_ref}...HEAD"], run_dir)
+    if file_paths is None:
+        raise OSError(error.strip().partition("\n")[0] or "git diff --name-only failed")
     files: list[PolicyFile] = []
     for relative_path in file_paths:
         file_path = run_dir / relative_path

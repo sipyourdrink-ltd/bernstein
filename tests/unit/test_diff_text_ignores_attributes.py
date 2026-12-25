@@ -688,3 +688,96 @@ def test_the_header_of_a_file_is_not_an_added_line(tmp_path: Path) -> None:
     assert not scan_diff_for_dlp(diff).findings
     assert not scan_diff(diff)
     assert _parse_deletion_pct_per_file(diff) == {"app.py": 66, "eval(1).py": 0, "ssn-123-45-6789.txt": 0}
+
+
+# Git adds a tab after a name with a space, and quotes the others. The header of the last one can be read in two ways.
+_NAMES = ["my app.py", " app.py", "été.py", "été app.py", 'say "hi".py', "a\tb.py", "a\rb.py", "a b/c.py"]
+
+
+def _commit_file(repo: Path, name: str, content: str) -> None:
+    (repo / name).parent.mkdir(exist_ok=True)
+    (repo / name).write_text(content, "utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "work")
+
+
+@pytest.mark.parametrize("name", _NAMES)
+def test_a_rule_for_some_files_gets_the_whole_name(tmp_path: Path, name: str) -> None:
+    repo = _repository(tmp_path)
+    _commit_file(repo, name, _ADDED + "\n")
+
+    assert _rule_hits(repo) == [[name]]
+
+
+@pytest.mark.parametrize("name", _NAMES)
+def test_a_rule_can_exclude_a_file_by_its_whole_name(tmp_path: Path, name: str) -> None:
+    repo = _repository(tmp_path)
+    _commit_file(repo, name, _ADDED + "\n")
+    rule = RuleSpec(id="no-eval", type="forbidden_pattern", pattern=r"\beval\(", exclude=[name])
+
+    assert run_rule_enforcement(_TASK, repo, repo, RulesConfig(rules=[rule])).passed
+
+
+@pytest.mark.parametrize(("old", "new"), [("notes.txt", "my notes.py"), ("my notes.py", "notes.txt")])
+def test_a_rule_reads_a_renamed_file_under_both_names(tmp_path: Path, old: str, new: str) -> None:
+    repo = _repository(tmp_path)
+    _commit_file(repo, old, "x = 1\n" * 20)
+    _git(repo, "switch", "-q", "main")
+    _git(repo, "merge", "-q", f"agent/{_SESSION}")
+    _git(repo, "switch", "-q", f"agent/{_SESSION}")
+    _git(repo, "mv", old, new)
+    _commit_file(repo, new, "x = 1\n" * 20 + _ADDED + "\n")
+    assert f"rename from {old}" in (rule_enforcer._get_git_diff(repo) or "")
+
+    assert _rule_hits(repo) == [["my notes.py"]]
+
+
+@pytest.mark.parametrize("glob", ["a", "a b/c.py", "c.py"])
+def test_a_rule_checks_every_name_that_a_header_can_mean(glob: str) -> None:
+    diff = f"diff --git a/a b/c.py b/a b/c.py\n@@ -0,0 +1 @@\n+{_ADDED}\n"
+
+    assert rule_enforcer._parse_diff_additions(diff, glob) == {glob: [_ADDED]}
+
+
+@pytest.mark.parametrize("name", [*_NAMES, "app.py ", "\u00e9.py "])
+def test_a_policy_reads_a_file_whatever_its_name_is(tmp_path: Path, name: str) -> None:
+    repo = _repository(tmp_path)
+    _commit_file(repo, name, _ADDED + "\n")
+
+    assert [(file.path, file.content) for file in build_policy_diff(repo).files] == [(name, _ADDED + "\n")]
+
+
+@pytest.mark.parametrize("name", _NAMES)
+def test_an_added_import_is_found_whatever_the_name_of_the_file_is(tmp_path: Path, name: str) -> None:
+    repo = _repository(tmp_path)
+    _commit_file(repo, name, "import bernstein.cli\n")
+
+    assert _extract_added_imports_per_file(rule_enforcer._get_git_diff(repo) or "") == {name: ["bernstein.cli"]}
+
+
+@pytest.mark.parametrize("line", ["++ b/notes.txt", "++ b/other.py", "++ /dev/null", "x\r++ b/notes.txt"])
+def test_an_added_line_cannot_move_an_import_to_another_file(tmp_path: Path, line: str) -> None:
+    diff = _committed_as_the_janitor_reads_it(_repository(tmp_path), f"{line}\nimport bernstein.cli\n")
+
+    assert _extract_added_imports_per_file(diff) == {"app.py": ["bernstein.cli"]}
+
+
+def test_a_moved_file_is_judged_by_the_imports_of_its_new_place(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    _git(repo, "mv", "app.py", "moved app.py")
+    _commit_file(repo, "moved app.py", f"{_REMOVED}\n    return 1\nimport bernstein.cli\n")
+    diff = rule_enforcer._get_git_diff(repo) or ""
+    assert "rename from app.py" in diff
+
+    assert _extract_added_imports_per_file(diff) == {"moved app.py": ["bernstein.cli"]}
+
+
+@pytest.mark.parametrize("line", ["x = 1", "++ b/notes.txt"])
+def test_an_added_line_cannot_move_a_new_command_to_another_file(tmp_path: Path, line: str) -> None:
+    repo = _repository(tmp_path)
+    (repo / "src/bernstein/cli").mkdir(parents=True)
+    _commit_file(repo, "src/bernstein/cli/app.py", f"{line}\n@click.command('purge')\n")
+
+    changes = detect_api_changes(rule_enforcer._get_git_diff(repo) or "")
+
+    assert [change.file for change in changes] == ["src/bernstein/cli/app.py"]
