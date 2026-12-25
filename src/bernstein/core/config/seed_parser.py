@@ -2641,6 +2641,18 @@ def validate_seed_syntax(path: Path) -> bool:
     return True
 
 
+def load_env_passthrough(path: Path) -> list[str]:
+    """Return ``quality_gates.env_passthrough`` from a seed file.
+
+    Other sections are not validated, so a seed without a ``goal`` is fine.
+
+    Raises:
+        SeedError: If the file cannot be read or ``quality_gates`` is invalid.
+    """
+    gates = _parse_quality_gates(_load_seed_mapping(path, validate_layers=False).get("quality_gates"))
+    return gates.env_passthrough if gates else []
+
+
 def _load_seed_mapping(path: Path, *, validate_layers: bool = True) -> dict[str, object]:
     """Read the effective seed mapping without validating unrelated sections."""
     if not path.exists():
