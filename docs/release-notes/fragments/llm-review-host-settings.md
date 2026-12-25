@@ -1,0 +1,7 @@
+## The `llm_review` check no longer loads configuration from the reviewed tree
+
+The `llm_review` completion check runs the `claude` CLI on the host, in the tree
+under review. It now loads only the operator's user settings: project settings,
+hooks, `CLAUDE.md` files and MCP servers from that tree do not apply, and the
+reviewer can only read and search files. A `claude` CLI that lacks the required
+flags, or that exits with an error, fails the check and the reason is reported.

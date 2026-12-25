@@ -2361,12 +2361,27 @@ def _check_file_contains(spec: str, workdir: Path) -> bool:
         return False
 
 
+# The review runs on the host, in a tree that holds an agent's work. Only the
+# operator's own settings apply there: no project settings, hooks, CLAUDE.md or
+# MCP servers from the tree. The reviewer can read files and nothing else. A CLI
+# that lacks one of these flags exits with an error, which fails the review.
+_LLM_REVIEW_FLAGS: tuple[str, ...] = (
+    "--setting-sources",
+    "user",
+    "--strict-mcp-config",
+    "--tools",
+    "Read,Grep,Glob",
+    "--permission-mode",
+    "dontAsk",
+)
+
+
 def _check_llm_review(spec: str, workdir: Path) -> tuple[bool, str]:
     """Spawn a claude CLI call to review files against a spec.
 
     Args:
         spec: The review instruction (e.g. "Check that the API has proper error handling").
-        workdir: Project root -- claude runs from here.
+        workdir: Tree under review -- claude runs from here, without loading its configuration.
 
     Returns:
         Tuple of (passed, detail) where detail is the one-line reason from the LLM.
@@ -2378,7 +2393,7 @@ def _check_llm_review(spec: str, workdir: Path) -> tuple[bool, str]:
     )
     try:
         result = subprocess.run(
-            ["claude", "-p", prompt, "--model", "sonnet"],
+            ["claude", "-p", prompt, "--model", "sonnet", *_LLM_REVIEW_FLAGS],
             cwd=workdir,
             capture_output=True,
             text=True,
@@ -2387,6 +2402,9 @@ def _check_llm_review(spec: str, workdir: Path) -> tuple[bool, str]:
             timeout=60,
         )
         stdout = result.stdout.strip()
+        if result.returncode != 0:
+            reason = (result.stderr.strip() or stdout)[:200]
+            return False, f"claude exited {result.returncode}: {reason}"
         if not stdout:
             return False, "llm returned empty output"
         first_line = stdout.splitlines()[0].strip()

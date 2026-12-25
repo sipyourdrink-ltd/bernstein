@@ -818,6 +818,49 @@ class TestLlmReview:
         assert call_args[1]["timeout"] == 60
         assert call_args[1]["cwd"] == tmp_path
 
+    def test_ignores_configuration_of_the_reviewed_tree(self, tmp_path: Path) -> None:
+        """The review runs on the host, so the tree under review must not configure it."""
+        mock_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="PASS: looks good\n", stderr="")
+        with patch("bernstein.core.quality.janitor.subprocess.run", return_value=mock_result) as mock_run:
+            passed, _ = evaluate_signal(CompletionSignal(type="llm_review", value="Check error handling"), tmp_path)
+
+        assert passed is True
+        cmd = mock_run.call_args[0][0]
+        assert cmd[cmd.index("--setting-sources") + 1] == "user"
+        assert "--strict-mcp-config" in cmd
+        assert "--mcp-config" not in cmd
+
+    def test_review_tools_are_read_only(self, tmp_path: Path) -> None:
+        """The reviewer can find and read files; nothing it may call writes or runs a command."""
+        mock_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="PASS: looks good\n", stderr="")
+        with patch("bernstein.core.quality.janitor.subprocess.run", return_value=mock_result) as mock_run:
+            evaluate_signal(CompletionSignal(type="llm_review", value="Check error handling"), tmp_path)
+
+        cmd = mock_run.call_args[0][0]
+        assert set(cmd[cmd.index("--tools") + 1].split(",")) == {"Read", "Grep", "Glob"}
+        assert cmd[cmd.index("--permission-mode") + 1] == "dontAsk"
+
+    def test_fails_when_cli_lacks_a_flag(self, tmp_path: Path) -> None:
+        """An older CLI rejects the call; the review fails with that reason and is not retried without the flag."""
+        mock_result = subprocess.CompletedProcess(
+            args=[],
+            returncode=1,
+            stdout="",
+            stderr="error: unknown option '--setting-sources'\n",
+        )
+        with patch("bernstein.core.quality.janitor.subprocess.run", return_value=mock_result) as mock_run:
+            passed, detail = evaluate_signal(CompletionSignal(type="llm_review", value="Check something"), tmp_path)
+        assert passed is False
+        assert "unknown option '--setting-sources'" in detail
+        mock_run.assert_called_once()
+
+    def test_fails_on_nonzero_exit_despite_pass_output(self, tmp_path: Path) -> None:
+        mock_result = subprocess.CompletedProcess(args=[], returncode=1, stdout="PASS: looks good\n", stderr="")
+        with patch("bernstein.core.quality.janitor.subprocess.run", return_value=mock_result):
+            passed, detail = evaluate_signal(CompletionSignal(type="llm_review", value="Check something"), tmp_path)
+        assert passed is False
+        assert "exited 1" in detail
+
 
 # --- verify_task ---
 
