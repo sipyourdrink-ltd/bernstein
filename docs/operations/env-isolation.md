@@ -110,6 +110,20 @@ explicit `env=` parameter - the agent CLI inherits the already-filtered
 env via OS-level process inheritance. This is the intended design,
 not a leak.
 
+### Quality-gate commands
+
+Gate commands (lint, tests, builds) run code the agent wrote, so they are
+filtered too. They start from the same base allowlist without `SSH_AUTH_SOCK`,
+add tool caches, proxy and certificate variables, and never receive
+`BERNSTEIN_AUTH_TOKEN`, `BERNSTEIN_AGENT_TOKEN`, `BERNSTEIN_HOOK_SECRET` or
+`CF_ACCESS_*`. Operators add names with `quality_gates.env_passthrough`; see
+[environment of gate commands](../architecture/quality-pipeline.md#environment-of-gate-commands).
+The tests `bernstein evolve run` starts for a proposal get the same environment,
+and so do the tests and the linter an orchestrator in evolve mode starts.
+
+Filtering the environment is not a sandbox. Agents and gate commands that run on
+the host run as your user and can read the files your user can read.
+
 ---
 
 ## Configuration
@@ -217,6 +231,7 @@ fails loudly when a new adapter forgets the filter.
 | File                                                       | What it does |
 |------------------------------------------------------------|--------------|
 | `src/bernstein/adapters/env_isolation.py`                  | `build_filtered_env()`, `_BASE_ALLOWLIST` |
+| `src/bernstein/core/quality/gate_env.py`                   | `build_gate_env()`, the additions for gate commands |
 | `src/bernstein/adapters/claude.py` (and siblings)          | Per-adapter `extra_keys` list and Popen call site |
 | `src/bernstein/core/agents/spawner.py`                     | Calls `adapter.spawn()` (Step 1 of the workflow) |
 | `src/bernstein/core/orchestration/worker.py`               | The wrapper that inherits the filtered env (Step 4) |

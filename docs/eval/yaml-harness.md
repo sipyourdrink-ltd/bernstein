@@ -42,7 +42,7 @@ prompts:                              # inline prompt list, merged with dataset
     expected_output_regex: "^hello world\\s*$"
     tags: [smoke]
 judge:                                # optional - omit to skip judge scoring
-  model: anthropic/claude-sonnet-4
+  model: anthropic/claude-sonnet-4.5
   provider: openrouter_free
   rubric: |
     Score correctness (0-1). The output should match the assertion exactly.
@@ -131,7 +131,7 @@ adapters:
   - codex
 dataset: prompts.jsonl                # 20-prompt fixture
 judge:
-  model: anthropic/claude-sonnet-4
+  model: anthropic/claude-sonnet-4.5
   rubric: "Score correctness (0-1)."
   weight: 0.4
 thresholds:

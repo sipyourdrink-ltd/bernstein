@@ -12,9 +12,11 @@ from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from bernstein.core.approval.models import (
     ApprovalDecision,
+    ApprovalNonceExpired,
     PendingApproval,
     local_shell_principal,
 )
@@ -59,6 +61,37 @@ def _render(approval: PendingApproval) -> str:
         f"session=[dim]{approval.session_id}[/]\n"
         f"  args: {args_preview or '[dim](none)[/]'}"
     )
+
+
+def _resolve_or_exit(queue: ApprovalQueue, approval: PendingApproval, decision: ApprovalDecision) -> None:
+    """Record *decision*, or say why it was not recorded and exit with status 1.
+
+    The CLI is a human-channel surface: it reads the on-disk record which
+    carries the nonce, and threads it back so the gate enforces the single-use
+    binding uniformly across TUI, HTTP, and CLI paths.
+    """
+    try:
+        queue.resolve(
+            approval.id,
+            decision,
+            principal=local_shell_principal(),
+            reason="cli",
+            nonce=approval.nonce,
+        )
+        return
+    except ApprovalNonceExpired:
+        earlier = queue.get_resolution(approval.id)
+        if earlier is None:
+            problem = f"Approval {approval.id} has expired."
+        else:
+            problem = (
+                f"Approval {approval.id} was already decided: "
+                f"{earlier.decision.value} by {earlier.principal.identifier}."
+            )
+    except (OSError, RuntimeError, ValueError) as exc:
+        problem = f"Could not record the decision on {approval.id}: {exc}"
+    console.print(f"[red]{escape(problem)}[/]", soft_wrap=True)
+    raise click.exceptions.Exit(1)
 
 
 @click.command("approve-tool")
@@ -122,16 +155,7 @@ def approve_tool(
 
     console.print(_render(approval))
     decision = ApprovalDecision.ALWAYS if always else ApprovalDecision.ALLOW
-    # The CLI is a human-channel surface: it reads the on-disk record
-    # which carries the nonce, and threads it back so the gate enforces
-    # the single-use binding uniformly across TUI, HTTP, and CLI paths.
-    queue.resolve(
-        approval.id,
-        decision,
-        principal=local_shell_principal(),
-        reason="cli",
-        nonce=approval.nonce,
-    )
+    _resolve_or_exit(queue, approval, decision)
     if always:
         try:
             target = promote_to_always_allow(approval, workdir=Path(workdir))
@@ -191,13 +215,7 @@ def reject_tool(
         return
 
     console.print(_render(approval))
-    queue.resolve(
-        approval.id,
-        ApprovalDecision.REJECT,
-        principal=local_shell_principal(),
-        reason="cli",
-        nonce=approval.nonce,
-    )
+    _resolve_or_exit(queue, approval, ApprovalDecision.REJECT)
     console.print(f"[red]Rejected {approval.id}[/]")
 
 

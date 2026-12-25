@@ -11,17 +11,22 @@ from __future__ import annotations
 
 import collections
 import importlib
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from bernstein.core.cross_model_verifier import CrossModelVerifierConfig
+from bernstein.core.cross_model_verifier import CrossModelVerdict, CrossModelVerifierConfig
 from bernstein.core.formal_verification import FormalProperty, FormalVerificationConfig
 from bernstein.core.models import AgentSession, ModelConfig, TaskStatus
 from bernstein.core.orchestrator import TickResult
-from bernstein.core.task_lifecycle import collect_completion_data, process_completed_tasks
+from bernstein.core.task_lifecycle import (
+    _run_cross_model_check,
+    collect_completion_data,
+    process_completed_tasks,
+)
 
 
 def _session_for(task_id: str) -> AgentSession:
@@ -184,6 +189,109 @@ def test_process_completed_tasks_creates_fix_task_for_cross_model_review(tmp_pat
     assert fix_task_payloads[0]["title"].startswith("[REVIEW-FIX] Refine prompt")
     # Failed janitor verdict must also reopen the task (bounded).
     assert any(url.endswith("/tasks/T-review/reopen") for url in posted_urls)
+
+
+def _down(reason: str = "runner-died-before-output") -> CrossModelVerdict:
+    return CrossModelVerdict(
+        verdict="inconclusive",
+        feedback="Reviewer call failed: provider down",
+        reviewer_model="opus",
+        writer_model="sonnet",
+        inconclusive_reason=reason,
+    )
+
+
+def test_review_outage_blocks_without_a_fix_task(tmp_path: Path, make_task: Any) -> None:
+    """A review that did not take place holds the merge; there is no issue to fix."""
+    task = make_task(id="T-outage", title="Refine prompt", status=TaskStatus.DONE)
+    task.result_summary = "Refined prompt."
+    session = _session_for(task.id)
+    orch = _orch(tmp_path, session)
+    orch._config.cross_model_verify = CrossModelVerifierConfig(enabled=True, block_on_issues=True)
+    orch._spawner.get_worktree_path.return_value = tmp_path / "worktree"
+    orch._spawner.reap_completed_agent.return_value = SimpleNamespace(success=True, conflicting_files=[])
+
+    with (
+        patch("bernstein.core.tasks.task_lifecycle.get_collector", return_value=_collector_for(task.id, session.id)),
+        patch("bernstein.core.tasks.task_lifecycle.load_rules_config", return_value=None),
+        patch("bernstein.core.tasks.task_lifecycle.run_cross_model_verification_sync", return_value=_down()),
+        patch("bernstein.core.tasks.task_lifecycle.append_decision"),
+    ):
+        result = TickResult()
+        process_completed_tasks(orch, [task], result)
+
+    assert result.verification_failures == [
+        ("T-outage", ["cross_model_review:inconclusive (runner-died-before-output): no review took place"])
+    ]
+    assert "T-outage" not in result.verified
+    posted_urls = [call.args[0] for call in orch._client.post.call_args_list if call.args]
+    assert not [url for url in posted_urls if url.endswith("/tasks")]
+
+
+def _check(
+    tmp_path: Path, make_task: Any, verdict: CrossModelVerdict, *, block_on_issues: bool
+) -> tuple[bool, Any, TickResult]:
+    task = make_task(id="T-check", title="Refine prompt", status=TaskStatus.DONE)
+    session = _session_for(task.id)
+    orch = _orch(tmp_path, session)
+    orch._config.cross_model_verify = CrossModelVerifierConfig(enabled=True, block_on_issues=block_on_issues)
+    orch._spawner.get_worktree_path.return_value = tmp_path
+    orch._context_degradation = MagicMock()
+    result = TickResult()
+    result.verified.append(task.id)
+    with patch("bernstein.core.tasks.task_lifecycle.run_cross_model_verification_sync", return_value=verdict):
+        passed = _run_cross_model_check(orch, task, session, result)
+    return passed, orch, result
+
+
+def test_review_outage_continues_in_advisory_mode_and_says_so(
+    tmp_path: Path, make_task: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With ``block_on_issues`` off the task continues, and no log line calls it approved."""
+    with caplog.at_level(logging.INFO):
+        passed, orch, result = _check(tmp_path, make_task, _down(), block_on_issues=False)
+
+    assert passed is True
+    assert result.verified == ["T-check"]
+    assert result.verification_failures == []
+    orch._client.post.assert_not_called()
+    assert "no review took place" in caplog.text
+    assert "approved" not in caplog.text
+
+
+def test_review_outage_blocks_only_while_the_policy_constant_is_set(tmp_path: Path, make_task: Any) -> None:
+    """``REVIEW_OUTAGE_HOLDS_MERGE`` is the one switch for holding a merge."""
+    with patch("bernstein.core.tasks.task_lifecycle.REVIEW_OUTAGE_HOLDS_MERGE", False):
+        passed, _, result = _check(tmp_path, make_task, _down(), block_on_issues=True)
+
+    assert passed is True
+    assert result.verification_failures == []
+
+
+@pytest.mark.parametrize("block_on_issues", [True, False])
+def test_review_outage_is_not_a_verdict_for_the_degradation_detector(
+    tmp_path: Path, make_task: Any, block_on_issues: bool
+) -> None:
+    """Neither a reject nor an approval that would reset the reject streak."""
+    _, orch, _ = _check(tmp_path, make_task, _down(), block_on_issues=block_on_issues)
+
+    orch._context_degradation.record_verdict.assert_not_called()
+
+
+def test_advisory_change_request_is_not_logged_as_approved(
+    tmp_path: Path, make_task: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A change request that does not block is logged as what it is."""
+    verdict = CrossModelVerdict(verdict="request_changes", feedback="Coverage is missing.", issues=["Add a test"])
+    with caplog.at_level(logging.INFO):
+        passed, orch, result = _check(tmp_path, make_task, verdict, block_on_issues=False)
+
+    assert passed is True
+    assert result.verification_failures == []
+    orch._client.post.assert_not_called()
+    orch._context_degradation.record_verdict.assert_called_once()
+    assert "Add a test" in caplog.text
+    assert "approved" not in caplog.text
 
 
 def test_process_completed_tasks_blocks_on_formal_verification_violation(tmp_path: Path, make_task: Any) -> None:

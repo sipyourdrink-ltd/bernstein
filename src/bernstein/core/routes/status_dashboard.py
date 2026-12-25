@@ -334,6 +334,9 @@ def _blocked_reason(task: Task) -> str:
         return f"{len(task.depends_on)} dependency pending"
     if task.terminal_reason:
         return task.terminal_reason
+    if task.status.value == "failed":
+        # ``POST /tasks/{id}/fail`` keeps its reason here.
+        return task.result_summary or ""
     return ""
 
 

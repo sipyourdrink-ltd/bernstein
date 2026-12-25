@@ -23,6 +23,7 @@ import click
 from rich.table import Table
 
 from bernstein.cli.helpers import console
+from bernstein.core.defaults import REVIEWER_MODEL_CLAUDE
 from bernstein.core.hook_templates import list_hook_templates, scaffold_hook_template
 
 if TYPE_CHECKING:
@@ -239,7 +240,7 @@ def templates_hooks_use(template_name: str, workdir: str, force: bool) -> None:
 # Role template compression (issue #2249)
 # ---------------------------------------------------------------------------
 
-_DEFAULT_COMPRESS_MODEL = "anthropic/claude-haiku-4-5"
+_DEFAULT_COMPRESS_MODEL = REVIEWER_MODEL_CLAUDE
 _DEFAULT_COMPRESS_PROVIDER = "openrouter"
 
 _ROLE_WORKDIR_OPTION = click.option(

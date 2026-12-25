@@ -12,7 +12,8 @@ This relies on how the installed git behaves, so a container gets a worktree
 only after a check, once per process, that git does behave that way.
 
 Which worktrees those are is noted in their git directory, which no container
-gets. Every other directory is left exactly as it was.
+gets. In every other directory the only change is that git ignores replacement
+refs and the old grafts file.
 
 ``.gitattributes`` in the worktree can select the filter, diff and merge
 programs that the host's git settings define, so a container also gets no
@@ -363,15 +364,19 @@ def agent_git(
 
     Returns:
         The arguments to use, and the keyword arguments to add to the
-        subprocess call. Outside a contained worktree both are what was passed
-        in: no ``env`` keyword appears unless *env* was given.
+        subprocess call. Git then ignores ``refs/replace`` and the grafts file
+        everywhere: both show other content or another history than the commits
+        have, so a check could read something else than what a merge brings in.
+        The rest changes only in a contained worktree.
     """
+    child = dict(os.environ if env is None else env)
+    # Empty, because git prints a hint for any grafts file that it can open.
+    child.update(GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE="")
     entry = contained_worktree(cwd)
     if entry is None:
-        return list(args), {} if env is None else {"env": dict(env)}
+        return list(args), {"env": child}
     root, git_dir = entry
 
-    child = dict(os.environ if env is None else env)
     # ``GIT_CONFIG_PARAMETERS`` wins over the numbered settings below.
     dropped = ("GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CONFIG_PARAMETERS")
     for name in dropped + (("GIT_INDEX_FILE",) if env is None else ()):

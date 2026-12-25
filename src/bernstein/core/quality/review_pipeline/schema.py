@@ -20,7 +20,7 @@ Schema:
           pass_threshold: 0.5         # optional per-stage override
         agents:
           - role: lint
-            model: google/gemini-flash-1.5
+            model: google/gemini-3.5-flash-lite
             adapter: gemini
             prompt_template: lint.md
             effort: low
@@ -28,7 +28,7 @@ Schema:
         parallelism: 1
         agents:
           - role: senior_reviewer
-            model: anthropic/claude-opus-4-5-20250514
+            model: anthropic/claude-opus-4.5
             adapter: claude
             prompt_template: senior_synthesis.md
             effort: high

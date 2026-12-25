@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -249,19 +249,20 @@ def _compute_model_savings(
     Returns:
         Net savings in USD (can be negative if cache writes cost more).
     """
-    model_lower = model.lower()
-    pricing = None
-    for key, costs in pricing_table.items():
-        if key in model_lower:
-            pricing = costs
-            break
+    from bernstein.core.cost.model_prices import _pricing_for_model  # pyright: ignore[reportPrivateUsage]
 
+    pricing = _pricing_for_model(model, pricing_table)
     if not pricing:
         return 0.0
 
     input_price = pricing.get("input", 0.0)
-    cache_read_price = cast("float", pricing.get("cache_read", input_price))
-    cache_write_price = cast("float", pricing.get("cache_write", input_price))
+    # A missing or null cache price means the provider quotes none: no discount, no surcharge.
+    cache_read_price = pricing.get("cache_read")
+    if cache_read_price is None:
+        cache_read_price = input_price
+    cache_write_price = pricing.get("cache_write")
+    if cache_write_price is None:
+        cache_write_price = input_price
 
     # Savings from reading cached tokens at a discount
     read_savings = (input_price - cache_read_price) * (cache_read_tokens / 1_000_000.0)

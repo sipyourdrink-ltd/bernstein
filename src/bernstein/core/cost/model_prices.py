@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -56,8 +59,10 @@ MODEL_COSTS_PER_1M_TOKENS: dict[str, ModelUsdPer1MTokens] = {
     "o3": {"input": 2.0, "output": 8.0},
     "o4-mini": {"input": 1.1, "output": 4.4},
     "gemini-3": {"input": 3.0, "output": 15.0, "cache_read": 0.1},
-    MODEL_GEMINI_3_1_PRO: {"input": 0.50, "output": 3.00, "cache_read": 0.02},
-    "gemini-3-flash": {"input": 0.15, "output": 1.00, "cache_read": 0.005},
+    # Standard paid tier on 2026-12-25; 3.1 Pro costs more above 200k prompt tokens.
+    # https://ai.google.dev/gemini-api/docs/pricing
+    MODEL_GEMINI_3_1_PRO: {"input": 2.00, "output": 12.00, "cache_read": 0.20},
+    "gemini-3-flash": {"input": 0.50, "output": 3.00, "cache_read": 0.05},
     "qwen3-coder": {"input": 0.22, "output": 0.9},
     # DeepSeek V4 family (FEAT deepseek-v4-flash-eu, added 2026-05-07).
     # Hosted prices from deepseek.com release pages; the structural
@@ -145,12 +150,22 @@ def _reset_unpriced_model_warnings() -> None:
     _UNPRICED_MODELS_WARNED.clear()
 
 
+def _longest_matching_key(model: str, keys: Iterable[str]) -> str | None:
+    """Return the longest key contained in *model*, keeping key order for ties."""
+    name = model.lower()
+    return max((key for key in keys if key in name), key=len, default=None)
+
+
+def blended_rate_per_1k(model: str, rates: Mapping[str, float]) -> float | None:
+    """Return the blended per-1k rate of the longest key in *model*, or ``None`` when no key matches."""
+    key = _longest_matching_key(model, rates)
+    return rates[key] if key is not None else None
+
+
 def _pricing_for_model(model: str, prices: dict[str, ModelUsdPer1MTokens] | None = None) -> ModelUsdPer1MTokens | None:
     """Select the longest matching key, keeping table order for ties."""
     table = MODEL_COSTS_PER_1M_TOKENS if prices is None else prices
-    name = model.lower()
-    matches = (key for key in table if key in name)
-    key = max(matches, key=len, default=None)
+    key = _longest_matching_key(model, table)
     return table[key] if key is not None else None
 
 

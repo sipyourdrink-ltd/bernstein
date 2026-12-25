@@ -307,9 +307,8 @@ detection modes (`behavior_anomaly.py:1-20`):
 2. **Real-time** - `RealtimeBehaviorMonitor` tracks in-flight session
    state on every progress update and fires immediately on suspicious
    activity. On `KILL_AGENT` severity it writes a structured kill-signal
-   file (`.sdd/runtime/{session_id}.kill`) so the orchestrator
-   terminates the agent on the next tick - the same mechanism the
-   circuit breaker uses.
+   file. The orchestrator does not act on that file today, so the agent
+   keeps running (see [Circuit breakers](#circuit-breakers)).
 
 Real-time detection dimensions (`behavior_anomaly.py:11-19`):
 
@@ -331,11 +330,9 @@ How to interpret alerts:
   many files at once.
 - **`WARN`** - investigate the agent log; the agent is misbehaving but
   not necessarily compromised.
-- **`KILL_AGENT`** - the runtime has already written a kill signal. The
-  orchestrator will terminate the agent on its next tick and the
-  agent's branch is preserved for human review under
-  `.sdd/quarantine/{session_id}.json` (see [Circuit breakers](#circuit-breakers)
-  below).
+- **`KILL_AGENT`** - the monitor recommends a stop but does not carry it
+  out. Look at the agent and stop it yourself if needed, for example with
+  `POST /agents/{id}/kill`.
 
 To export anomaly events to your stack, watch
 `/observability/incidents` and `/observability/incident-timeline/{id}`,
@@ -348,12 +345,16 @@ Two distinct breakers, both producing structured signals.
 
 **Agent-level circuit breaker** (`core/observability/circuit_breaker.py`):
 
-Real-time breaker that auto-terminates misbehaving agents
-(`circuit_breaker.py:1-15`). Triggers:
+Runs once per tick and stops an agent on:
 
-- **Scope violation** - agent edited files outside the task's
-  `owned_files`.
-- **Budget violation** - agent exceeded a per-session token limit.
+- **Budget violation** - agent used more than twice its per-task token
+  budget. No run sets this budget yet: `max_tokens_per_task` does not reach
+  the agent spawner.
+
+The module also has live checks for edits outside the task's
+`owned_files` and for secrets in the worktree, but no run calls them.
+Both rules are applied when a finished task is verified, not while the
+agent works.
 
 On trigger:
 
@@ -363,8 +364,12 @@ On trigger:
 3. Writes `.sdd/quarantine/{session_id}.json` so the agent's git branch
    is preserved for review (`:75-...`).
 
-The orchestrator picks up `.kill` files via `check_kill_signals()` in
-the `agent_lifecycle` module on the next tick.
+The orchestrator reads `.kill` files via `check_kill_signals()` in the
+`agent_recycling` module on the next tick. It acts on a file named after an
+agent session, as `POST /agents/{id}/kill` writes it. The monitor's file is
+named after the orchestrator's run, so it is dropped: the monitor records and
+logs, and its stop is not carried out. The token budget check stops the agent
+itself; its file is a record and is dropped on the next tick.
 
 **Service-level cascading-failure circuit breaker**
 (`core/observability/cascading_failure_circuit_breaker.py`):

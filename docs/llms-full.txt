@@ -94,7 +94,7 @@ bernstein stop                          # graceful shutdown
 
 ## Core Documentation
 
-- [Getting Started](https://docs.bernstein.run/en/latest/getting-started/GETTING_STARTED/) - Install, configure, run first orchestration in 60 seconds
+- [Getting Started](https://docs.bernstein.run/en/latest/getting-started/install/) - Install, configure, run first orchestration in 60 seconds
 - [Architecture](https://docs.bernstein.run/en/latest/architecture/ARCHITECTURE/) - Task server, agent spawner, janitor verification, worktree isolation
 - [Why deterministic](https://docs.bernstein.run/en/latest/architecture/WHY_DETERMINISTIC/) - Design rationale for zero-LLM scheduling
 - [Lifecycle FSM](https://docs.bernstein.run/en/latest/architecture/LIFECYCLE/) - Task and agent state machines with transition tables
@@ -104,6 +104,7 @@ bernstein stop                          # graceful shutdown
 - [Skills](https://docs.bernstein.run/en/latest/architecture/skills/) - Progressive-disclosure skill packs (OpenAI Agents SDK pattern)
 - [Configuration](https://docs.bernstein.run/en/latest/operations/CONFIG/) - `bernstein.yaml` reference
 - [API Reference](https://docs.bernstein.run/en/latest/reference/openapi-reference/) - Task server REST API on `:8052`
+- [OpenAPI document](https://docs.bernstein.run/en/latest/reference/openapi.json) - Complete machine-readable task-server API; wins where the reference page differs
 
 ## Capabilities
 

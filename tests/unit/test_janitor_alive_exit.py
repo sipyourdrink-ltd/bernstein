@@ -197,6 +197,7 @@ def test_process_completed_tasks_invokes_helper_for_alive_exits(
         # Stub the post-enqueue hooks so the test focuses only on the
         # helper routing through `process_completed_tasks`.
         _find_session_for_task=lambda _: None,
+        _agents={},
         _wal_writer=None,
         _spawner=SimpleNamespace(
             get_worktree_path=lambda _: None,

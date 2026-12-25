@@ -224,12 +224,8 @@ def test_build_policy_diff_reads_present_files_and_blanks_the_rest(
     (tmp_path / "present.py").write_text("body", encoding="utf-8")
     (tmp_path / "adir").mkdir()
 
-    def fake_git(_run_dir: Path, args: list[str]) -> str:
-        if "--name-only" in args:
-            return "present.py\n\n  gone.py  \nadir\n"
-        return "DIFF"
-
-    monkeypatch.setattr(pe, "_run_git", fake_git)
+    monkeypatch.setattr(pe, "_run_git", lambda _run_dir, _args: "DIFF")
+    monkeypatch.setattr(pe, "run_git_z", lambda _args, _run_dir: (["present.py", "gone.py", "adir"], ""))
     diff = pe.build_policy_diff(tmp_path)
     assert diff.diff_text == "DIFF"
     assert diff.files == (

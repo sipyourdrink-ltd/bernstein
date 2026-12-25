@@ -70,6 +70,11 @@ leaves the prefixes on.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 __all__ = ["extract_paths_from_unified_diff", "git_diff_paths"]
 
 #: Header prefixes that announce a file pair, mapped to how many sides they
@@ -102,6 +107,47 @@ _C_ESCAPES = {
 }
 
 
+def diff_lines(diff: str) -> list[str]:
+    """Return the lines of a git diff, which end only at a newline.
+
+    ``str.splitlines()`` also ends a line at a form feed and at eight other
+    characters. What follows one would no longer start with ``+`` or ``-``, and
+    a file name that holds one would be cut short.
+    """
+    return diff.replace("\r\n", "\n").split("\n")
+
+
+def classify_diff_lines(diff: str) -> Iterator[tuple[Literal["file", "added", "removed", "other"], str]]:
+    """Yield every line of a git diff with what it is, judged by its place.
+
+    An added ``++x`` prints as ``+++x`` and a removed ``-- x`` as ``--- x``, so
+    such a line is a header only before the first ``@@`` of a file. After that,
+    git puts a marker in front of all content, so a line that itself begins
+    with ``diff --`` or ``@@`` cannot be content.
+
+    The line counts in ``@@`` are of no use here: ``decode_diff`` turns what
+    follows a carriage return into a line that git did not count.
+
+    ``"file"`` is the ``diff --git`` line that opens a file.
+    """
+    in_header = True
+    for line in diff_lines(diff):
+        if line.startswith("diff --"):
+            in_header = True
+            yield "file" if line.startswith(_DIFF_GIT_PREFIX) else "other", line
+        elif line.startswith("@@"):
+            in_header = False
+            yield "other", line
+        elif in_header and line.startswith((_OLD_SIDE_PREFIX, _NEW_SIDE_PREFIX)):
+            yield "other", line
+        elif line.startswith("+"):
+            yield "added", line
+        elif line.startswith("-"):
+            yield "removed", line
+        else:
+            yield "other", line
+
+
 def extract_paths_from_unified_diff(diff: str) -> tuple[str, ...]:
     """Return every repository path the diff could touch, in first-seen order.
 
@@ -132,7 +178,7 @@ def extract_paths_from_unified_diff(diff: str) -> tuple[str, ...]:
         seen.add(path)
         collected.append(path)
 
-    for line in diff.splitlines():
+    for line in diff_lines(diff):
         if line.startswith(_DIFF_GIT_PREFIX):
             for path in _header_pair_paths(line[len(_DIFF_GIT_PREFIX) :]):
                 add(path)
@@ -163,8 +209,7 @@ def git_diff_paths(diff: str) -> list[str]:
     """
     headers: list[str] = []
     in_header = False
-    # Not splitlines(): it also breaks lines at characters a file name may hold.
-    for line in diff.split("\n"):
+    for line in diff_lines(diff):
         if line.startswith(_DIFF_GIT_PREFIX):
             in_header = True
         elif line.startswith("@@"):
