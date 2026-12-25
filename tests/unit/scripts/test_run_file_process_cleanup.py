@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -29,11 +32,30 @@ def test_spawn():
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     processes = [psutil.Process(), psutil.Process(child.pid)]
-    Path(__file__).with_suffix(".json").write_text(
-        json.dumps([(p.pid, p.create_time()) for p in processes]), encoding="utf-8"
-    )
+    record = Path(__file__).with_suffix(".json")
+    partial = record.with_suffix(".tmp")
+    partial.write_text(json.dumps([(p.pid, p.create_time()) for p in processes]), encoding="utf-8")
+    partial.replace(record)
     time.sleep({delay})
 """
+
+#: How long a loaded host may take to start pytest and the sleeper.
+_STARTUP_LIMIT_S = 60
+
+
+def _clock_expiring_once_recorded(record: Path) -> SimpleNamespace:
+    """Stand in for ``run_tests.time`` so the deadline cannot beat the child's start.
+
+    The clock stands still until the child is recorded, then jumps past any
+    deadline. It also jumps after ``_STARTUP_LIMIT_S``, so a child that never
+    starts fails the test instead of hanging it.
+    """
+    give_up = time.monotonic() + _STARTUP_LIMIT_S
+
+    def monotonic() -> float:
+        return math.inf if record.exists() or time.monotonic() >= give_up else 0.0
+
+    return SimpleNamespace(monotonic=monotonic, sleep=time.sleep)
 
 
 def _live_processes(record: Path) -> list[psutil.Process]:
@@ -54,8 +76,13 @@ def test_run_file_cleans_up_descendants(tmp_path: Path, monkeypatch: pytest.Monk
     record = path.with_suffix(".json")
     path.write_text(_SPAWNER.format(delay=30 if timeout else 0), encoding="utf-8")
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    monkeypatch.setenv(run_tests.TEST_FILE_TIMEOUT_ENV, "3" if timeout else "15")
-    args = ["-c", os.devnull, "--noconftest"]
+    # Windows waits on the process handle, so there the 3s limit is wall time.
+    monkeypatch.setenv(run_tests.TEST_FILE_TIMEOUT_ENV, "3" if timeout else str(_STARTUP_LIMIT_S))
+    if timeout:
+        monkeypatch.setattr(run_tests, "time", _clock_expiring_once_recorded(record))
+    # -c makes /dev the confcutdir. Unless it is overridden, pytest then lists
+    # every parent of the test file, the system temp directory included.
+    args = ["-c", os.devnull, "--noconftest", "--confcutdir", str(tmp_path)]
     try:
         if timeout:
             with pytest.raises(subprocess.TimeoutExpired):
