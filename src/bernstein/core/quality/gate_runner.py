@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT, gate_base_revision, run_git_z
 from bernstein.core.quality.gate_commands import (
     GateRunnerCommandsMixin,
     _module_name_from_path,
@@ -102,11 +103,15 @@ def _effective_base_ref(workdir: Path, base_ref: str) -> str:
     ``main`` where the trunk is ``master``, or a run on a branch of its own) made
     every diff against it fail; changed files went unresolved and the PII/DLP gates
     read the whole tree, so text already on the branch blocked every merge.
+
+    The default ``main`` means the branch: a tag of that name does not count.
+    The name itself is returned, because stored baselines are found by it.
     """
     from bernstein.core.git.git_basic import current_branch
 
     try:
-        git_args, git_env = agent_git(["rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"], workdir)
+        revision = gate_base_revision(base_ref, workdir)
+        git_args, git_env = agent_git(["rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}"], workdir)
         probe = subprocess.run(["git", *git_args], cwd=workdir, capture_output=True, timeout=10, **git_env)
     except (OSError, subprocess.TimeoutExpired):
         return base_ref
@@ -1400,7 +1405,7 @@ class GateRunner:
         if not branch or branch == "HEAD":
             return self._skipped(step, "Detached HEAD; merge conflict prediction skipped.")
 
-        result = detect_merge_conflicts(branch, self._base_ref, run_dir)
+        result = detect_merge_conflicts(branch, gate_base_revision(self._base_ref, run_dir), run_dir)
         if result.has_conflicts:
             return GateResult(
                 name=step.name,
@@ -1508,9 +1513,8 @@ class GateRunner:
         temp_parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="complexity-base-", dir=temp_parent) as temp_dir:
             temp_path = Path(temp_dir)
-            git_args, git_env = agent_git(
-                ["worktree", "add", "--detach", str(temp_path), self._base_ref], self._workdir
-            )
+            base = gate_base_revision(self._base_ref, self._workdir)
+            git_args, git_env = agent_git(["worktree", "add", "--detach", str(temp_path), base], self._workdir)
             add_proc = subprocess.run(
                 ["git", *git_args],
                 cwd=self._workdir,
@@ -1872,23 +1876,13 @@ class GateRunner:
 
     def _git_diff_changed_files(self, run_dir: Path) -> list[str] | None:
         try:
-            git_args, git_env = agent_git(["diff", "--name-only", f"{self._base_ref}..HEAD"], run_dir)
-            proc = subprocess.run(
-                ["git", *git_args],
-                cwd=run_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                **git_env,
-            )
-        except (OSError, subprocess.TimeoutExpired, ValueError):
+            base = gate_base_revision(self._base_ref, run_dir)
+        except (OSError, subprocess.SubprocessError, ValueError):
             return None
-        if proc.returncode not in (0, 1):
-            return None
-        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-        return self._existing_relative_paths(run_dir, lines)
+        # Without ``-z`` git quotes some names. Such a file seems not to exist, and
+        # a gate that runs only for changed files is then skipped.
+        names, _ = run_git_z(["diff", "--name-only", "-z", *FULL_TEXT, f"{base}..HEAD"], run_dir)
+        return None if names is None else self._existing_relative_paths(run_dir, names)
 
     def _hash_changed_files(self, run_dir: Path, changed_files: list[str]) -> list[dict[str, str]] | None:
         """Hash changed files for cache key. Returns None on read error."""

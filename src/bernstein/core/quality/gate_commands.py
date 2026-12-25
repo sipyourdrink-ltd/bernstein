@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import gate_base_revision
 from bernstein.core.quality.gate_pipeline import (
     NO_PYTHON_FILES,
     TIMED_OUT_PREFIX,
@@ -961,7 +962,7 @@ class GateRunnerCommandsMixin:
         if not branch or branch == "HEAD":
             return self._skipped(step, "Detached HEAD; merge conflict prediction skipped.")
 
-        result = detect_merge_conflicts(branch, self._base_ref, run_dir)
+        result = detect_merge_conflicts(branch, gate_base_revision(self._base_ref, run_dir), run_dir)
         if result.has_conflicts:
             return GateResult(
                 name=step.name,
@@ -1020,9 +1021,8 @@ class GateRunnerCommandsMixin:
         temp_parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="complexity-base-", dir=temp_parent) as temp_dir:
             temp_path = Path(temp_dir)
-            git_args, git_env = agent_git(
-                ["worktree", "add", "--detach", str(temp_path), self._base_ref], self._workdir
-            )
+            base = gate_base_revision(self._base_ref, self._workdir)
+            git_args, git_env = agent_git(["worktree", "add", "--detach", str(temp_path), base], self._workdir)
             add_proc = subprocess.run(
                 ["git", *git_args],
                 cwd=self._workdir,
