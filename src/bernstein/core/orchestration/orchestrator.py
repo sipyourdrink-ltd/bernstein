@@ -37,6 +37,7 @@ import httpx
 from bernstein.core.agent_lifecycle import (
     reap_dead_agents,
     refresh_agent_states,
+    release_moved_holds,
 )
 from bernstein.core.agent_recycling import (
     check_kill_signals,
@@ -494,6 +495,8 @@ class Orchestrator:
         self.session_id: str = _uuid.uuid4().hex[:16]  # Unique ID for this orchestrator session
         self._task_to_session: dict[str, str] = {}  # task_id -> agent_id (reverse index)
         self._batch_sessions: dict[str, AgentSession] = {}
+        # Done tasks waiting for their agent to finish its other tasks.
+        self._held_done_tasks: set[str] = set()
         self._processed_done_tasks: collections.OrderedDict[str, None] = collections.OrderedDict()  # FIFO eviction
         self._retried_task_ids: set[str] = set()  # tasks that already have a retry queued
         self._decomposed_task_ids: set[str] = set()  # large tasks queued for decomposition
@@ -2202,6 +2205,7 @@ class Orchestrator:
 
         # 4. Check done tasks, run janitor, record evolution metrics
         process_completed_tasks(self, done_tasks, result)
+        release_moved_holds(self, done_tasks)
 
         # 4x. Periodic git hygiene
         # Gated behind _run_slow - git operations are IO-heavy.
@@ -4446,6 +4450,7 @@ class Orchestrator:
         failed and retried under a new id.
         """
         live = {s.id for s in self._agents.values() if s.status != "dead"}
+        live |= {self._task_to_session[tid] for tid in self._held_done_tasks if tid in self._task_to_session}
         finished = {t.id for status in LANE_FINISHED_STATUSES for t in tasks_by_status.get(status.value, [])}
         return live | {
             worktree.name for task_id, worktree in self._preserved_worktrees.items() if task_id not in finished
@@ -4791,10 +4796,12 @@ class Orchestrator:
 
         transition_agent(session, "dead", actor="orchestrator", reason="max_cost_per_agent exceeded")
         self._release_file_ownership(session.id)
-        self._release_task_to_session(session.task_ids)
+        held = not self._held_done_tasks.isdisjoint(session.task_ids)
+        if not held:
+            self._release_task_to_session(session.task_ids)
         self._record_provider_health(session, success=False)
 
-        for task_id in list(session.task_ids):
+        for task_id in [] if held else list(session.task_ids):
             with contextlib.suppress(Exception):
                 retry_or_fail_task(
                     task_id,

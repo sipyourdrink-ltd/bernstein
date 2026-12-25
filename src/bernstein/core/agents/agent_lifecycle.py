@@ -574,6 +574,57 @@ def _record_salvage(orch: Any, session: AgentSession, repo_root: Path, *, reason
     _post_progress(orch, session, f"unmerged work kept on {ref} at {sha}")
 
 
+def _has_held_tasks(orch: Any, session: AgentSession) -> bool:
+    """True while a done task of *session* still waits to be processed.
+
+    Such a session keeps its task mapping and worktree, and nothing is merged
+    here: ``process_completed_tasks`` handles the dead session in its usual
+    place, where the gates and approval decide the merge. A task the agent left
+    claimed is retried or failed by ``_release_stale_claims``.
+    """
+    held = getattr(orch, "_held_done_tasks", None)
+    return isinstance(held, set) and not held.isdisjoint(session.task_ids)
+
+
+def _may_still_be_done(orch: Any, task_id: str) -> bool:
+    """False only when the task server says *task_id* is no longer ``done``."""
+    try:
+        resp = orch._client.get(f"{orch._config.server_url}/tasks/{task_id}")
+        if resp.status_code == 404:
+            return False
+        resp.raise_for_status()
+        return Task.from_dict(resp.json()).status == TaskStatus.DONE
+    except Exception as exc:
+        logger.warning("Could not read held task %s (%s); it stays held", task_id, exc)
+        return True
+
+
+def release_moved_holds(orch: Any, done_tasks: list[Task]) -> None:
+    """Stop holding a task that was closed, reopened or failed while it waited.
+
+    A dead session kept only for such a task is disposed of here: the reapers
+    act once, at death. Each missing task is read again, because a list read
+    page by page can skip one. A session with a ``done`` task is left alone:
+    ``process_completed_tasks`` decides that merge.
+    """
+    held: set[str] = orch._held_done_tasks
+    missing = held - {task.id for task in done_tasks}
+    moved = {task_id for task_id in missing if not _may_still_be_done(orch, task_id)}
+    if not moved:
+        return
+    held -= moved
+    for session in list(orch._agents.values()):
+        if session.status != "dead" or moved.isdisjoint(session.task_ids) or _has_held_tasks(orch, session):
+            continue
+        if _has_accepted_task(orch, session):
+            continue
+        _dispose_dead_worktree(orch, session, reason="held_task_released")
+        # A task claimed again since then keeps its new agent's mapping.
+        _release_task_to_session(
+            orch, [tid for tid in session.task_ids if orch._task_to_session.get(tid) == session.id]
+        )
+
+
 def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> None:
     """Reap a dead, timed-out or recycled agent; merge its work only when accepted (#6539).
 
@@ -589,6 +640,8 @@ def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> 
         session: The agent session being disposed of.
         reason: Why the agent is reaped, written on the merge or salvage row.
     """
+    if _has_held_tasks(orch, session):
+        return
     spawner = orch._spawner
     try:
         worktree_path = spawner.get_worktree_path(session.id)
@@ -678,7 +731,9 @@ def _handle_dead_agent(orch: Any, session: AgentSession, tasks_snapshot: dict[st
         orch._agent_failure_timestamps[adapter_name] = time.time()
 
     _release_file_ownership(orch, session.id)
-    _release_task_to_session(orch, session.task_ids)
+    held = _has_held_tasks(orch, session)
+    if not held:
+        _release_task_to_session(orch, session.task_ids)
     _rl_tracker = getattr(orch, "_rate_limit_tracker", None)
     if _rl_tracker is not None and session.provider:
         _rl_tracker.decrement_active(session.provider)
@@ -694,8 +749,11 @@ def _handle_dead_agent(orch: Any, session: AgentSession, tasks_snapshot: dict[st
     _write_retry_checkpoint(orch, session, detector="crash")
     for task_id in session.task_ids:
         orch._crash_counts[task_id] = orch._crash_counts.get(task_id, 0) + 1
-        _maybe_preserve_worktree(orch, session, task_id)
-        _handle_orphaned_task_guarded(orch, task_id, session, tasks_snapshot)
+        # Orphan handling would take the held task's commits for this one's
+        # work and complete it.
+        if not held:
+            _maybe_preserve_worktree(orch, session, task_id)
+            _handle_orphaned_task_guarded(orch, task_id, session, tasks_snapshot)
     _dispose_dead_worktree(orch, session, reason="dead_agent")
     with contextlib.suppress(OSError):
         orch._signal_mgr.clear_signals(session.id)
@@ -772,7 +830,7 @@ def purge_dead_agents(orch: Any) -> None:
     Args:
         orch: Orchestrator instance.
     """
-    dead = [(sid, s) for sid, s in orch._agents.items() if s.status == "dead"]
+    dead = [(sid, s) for sid, s in orch._agents.items() if s.status == "dead" and not _has_held_tasks(orch, s)]
     if len(dead) <= orch._MAX_DEAD_AGENTS_KEPT:
         return
     # Sort by heartbeat_ts (oldest first), remove excess
@@ -3542,7 +3600,9 @@ def _reap_wall_clock_timeout(
     _propagate_abort_to_children(orch, session.id)
     result.reaped.append(session.id)
     _release_file_ownership(orch, session.id)
-    _release_task_to_session(orch, session.task_ids)
+    held = _has_held_tasks(orch, session)
+    if not held:
+        _release_task_to_session(orch, session.task_ids)
     collector.end_agent(session.id)
     if orch._evolution is not None:
         try:
@@ -3568,7 +3628,7 @@ def _reap_wall_clock_timeout(
     # issue #5844: same ordering guarantee as the crash path in _handle_dead_agent,
     # before any retry decision and before _dispose_dead_worktree touches the worktree.
     _write_retry_checkpoint(orch, session, detector="wall_clock_timeout")
-    for task_id in session.task_ids:
+    for task_id in [] if held else session.task_ids:
         _handle_orphaned_task_guarded(orch, task_id, session, tasks_snapshot)
     _dispose_dead_worktree(orch, session, reason="orphan_no_signals")
 
@@ -3588,7 +3648,9 @@ def _reap_heartbeat_timeout(
     _propagate_abort_to_children(orch, session.id)
     result.reaped.append(session.id)
     _release_file_ownership(orch, session.id)
-    _release_task_to_session(orch, session.task_ids)
+    held = _has_held_tasks(orch, session)
+    if not held:
+        _release_task_to_session(orch, session.task_ids)
     collector.end_agent(session.id)
     if orch._evolution is not None:
         try:
@@ -3615,7 +3677,7 @@ def _reap_heartbeat_timeout(
     # issue #5844: same ordering guarantee as the other two reap paths, before
     # the retry_or_fail_task call below reaches its checkpoint-retry decision.
     _write_retry_checkpoint(orch, session, detector="heartbeat_timeout")
-    for task_id in session.task_ids:
+    for task_id in [] if held else session.task_ids:
         _wal_r = getattr(orch, "_wal_writer", None)
         if _wal_r is not None:
             try:
