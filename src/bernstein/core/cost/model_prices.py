@@ -55,6 +55,10 @@ MODEL_COSTS_PER_1M_TOKENS: dict[str, ModelUsdPer1MTokens] = {
     "o4": {"input": 3.0, "output": 12.0},
     "o3": {"input": 2.0, "output": 8.0},
     "o4-mini": {"input": 1.1, "output": 4.4},
+    # OpenAI Standard, up to 272,000 input tokens, 30-minute writes (2026-12-19).
+    # Aggregated usage lacks per-request context length, retention and service tier.
+    # https://developers.openai.com/api/docs/models/gpt-6.2-astra
+    "gpt-6.2-astra": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0},
     "gemini-3": {"input": 3.0, "output": 15.0, "cache_read": 0.1},
     MODEL_GEMINI_3_1_PRO: {"input": 0.50, "output": 3.00, "cache_read": 0.02},
     "gemini-3-flash": {"input": 0.15, "output": 1.00, "cache_read": 0.005},
