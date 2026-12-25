@@ -54,7 +54,8 @@ class _Server:
             task_id, _, action = path.removeprefix("/tasks/").partition("/")
             if task_id in self.statuses and action in ("fail", "reopen"):
                 self.statuses[task_id] = "failed" if action == "fail" else "open"
-            return httpx.Response(200, json={})
+            # A created task needs an id: gate repair and conflict resolution read it.
+            return httpx.Response(200, json={"id": "NEW-1"} if path == "/tasks" else {})
         if path == "/status":
             # A normal tick stops early when this fails, before stale claims are released.
             return httpx.Response(200, json={})

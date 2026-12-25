@@ -6,6 +6,7 @@ work of the unfinished task ahead of the gates and approval of the finished one.
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import time
 from typing import TYPE_CHECKING
@@ -13,9 +14,12 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
-from bernstein.core.models import AgentSession, OrchestratorConfig
+from bernstein.core.git_ops import PullRequestResult
+from bernstein.core.models import AgentSession, OrchestratorConfig, Task
 
 from bernstein.core.approval import ApprovalGate, ApprovalMode
+from bernstein.core.orchestration.orchestrator import TickResult
+from bernstein.core.quality.quality_gates import QualityGateCheckResult, QualityGatesResult
 from bernstein.core.tasks import task_lifecycle
 from tests.unit.test_batch_agent_reap import _Server
 from tests.unit.test_orchestrator import _build_orchestrator, _mock_adapter
@@ -291,6 +295,144 @@ def test_no_pull_request_keeps_the_commits(tmp_path: Path, both: bool) -> None:
     assert _kept(repo, "one.txt")
     assert _kept(repo, "two-committed.txt")
     assert _kept(repo, "two-uncommitted.txt")
+
+
+def _created(server: _Server) -> list[str]:
+    return [w for w in server.writes if w.startswith("/tasks {")]
+
+
+def _closed(server: _Server) -> list[str]:
+    return [w for w in server.writes if w.endswith("/close {}")]
+
+
+@pytest.mark.parametrize("bad", ["T-1", "T-2"], ids=["failing-first", "passing-first"])
+def test_shared_branch_gets_no_gate_repair(tmp_path: Path, bad: str) -> None:
+    orch, _session, _adapter, repo, server = _setup(tmp_path)
+    _finish_both(orch, server)
+    health = MagicMock(wraps=orch._record_provider_health)
+    orch._record_provider_health = health  # type: ignore[method-assign]
+
+    def gates(o, task, session, result):  # type: ignore[no-untyped-def]
+        passed = task.id != bad
+        check = QualityGateCheckResult(gate="tests", passed=passed, blocked=not passed, detail="1 failed")
+        return passed, QualityGatesResult(task_id=task.id, passed=passed, gate_results=[check])
+
+    with patch.object(task_lifecycle, "_run_quality_gates", side_effect=gates):
+        assert orch.tick().verified == []
+
+    assert not _created(server)
+    assert orch._preserved_worktrees == {}
+    assert [server.statuses[tid] for tid in ("T-1", "T-2")] == ["open", "open"]
+    assert _merged(repo) == {".gitignore"}
+    assert orch._spawner.get_worktree_path(_SID) is None
+    assert _kept(repo, "one.txt")
+    assert _kept(repo, "two-uncommitted.txt")
+    # The passing task is refused with its sibling, so it is not counted a success.
+    assert [call.kwargs["success"] for call in health.call_args_list] == [False]
+
+
+def _pr_gate(repo: Path) -> tuple[ApprovalGate, MagicMock]:
+    create = MagicMock(return_value=PullRequestResult(success=True, pr_url="https://example.com/pr/1"))
+    gate = ApprovalGate(
+        mode=ApprovalMode.PR,
+        workdir=repo,
+        auto_merge=False,
+        _push_branch_fn=MagicMock(return_value=MagicMock(ok=True)),
+        _create_pr_fn=create,
+    )
+    return gate, create
+
+
+def test_two_passing_tasks_open_one_pull_request(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    orch, _session, _adapter, repo, server = _setup(tmp_path)
+    _finish_both(orch, server)
+    orch._approval_gate, create = _pr_gate(repo)
+
+    with caplog.at_level(logging.INFO, logger=task_lifecycle.__name__):
+        orch.tick()
+
+    create.assert_called_once()
+    for task_id in ("T-1", "T-2"):
+        assert f"PR created for task {task_id}: https://example.com/pr/1" in caplog.text
+    assert _merged(repo) == {".gitignore"}
+    assert not _closed(server)
+
+
+def test_no_pull_request_when_a_later_task_is_rejected(tmp_path: Path) -> None:
+    orch, _session, _adapter, repo, server = _setup(tmp_path)
+    _finish_both(orch, server)
+    # Mixed risk: the first task goes by pull request, a person rejects the second.
+    gate = MagicMock()
+    gate.evaluate.side_effect = lambda task, **_kw: MagicMock(approved=False, rejected=task.id == "T-2")
+    orch._approval_gate = gate
+
+    orch.tick()
+
+    assert gate.evaluate.call_count == 2
+    gate.create_pr.assert_not_called()
+    assert _merged(repo) == {".gitignore"}
+    assert _kept(repo, "one.txt")
+
+
+def test_merge_conflict_closes_neither_task(tmp_path: Path) -> None:
+    orch, _session, _adapter, repo, server = _setup(tmp_path)
+    _finish_both(orch, server)
+    (repo / "one.txt").write_text("2\n", encoding="utf-8")
+    _git(repo, "add", "one.txt")
+    _git(repo, "commit", "-q", "-m", "other work")
+    reap = MagicMock(wraps=orch._spawner.reap_completed_agent)
+    orch._spawner.reap_completed_agent = reap  # type: ignore[method-assign]
+
+    orch.tick()
+
+    assert reap.call_count == 1
+    assert len(_created(server)) == 1
+    assert "[CONFLICT]" in _created(server)[0]
+    assert not _closed(server)
+    assert (repo / "one.txt").read_text(encoding="utf-8") == "2\n"
+    assert "two-committed.txt" not in _merged(repo)
+    assert _kept(repo, "two-committed.txt")
+
+
+def test_interrupted_check_of_one_task_merges_neither(tmp_path: Path) -> None:
+    orch, _session, _adapter, repo, server = _setup(tmp_path)
+    _finish_both(orch, server)
+
+    def gates(o, task, session, result, passed):  # type: ignore[no-untyped-def]
+        if task.id == "T-2":
+            raise RuntimeError("gate crashed")
+        return True, None
+
+    reap = MagicMock(wraps=orch._spawner.reap_completed_agent)
+    orch._spawner.reap_completed_agent = reap  # type: ignore[method-assign]
+    with patch.object(task_lifecycle, "_run_verification_gates", side_effect=gates):
+        assert orch.tick().verified == []
+
+    assert [call.kwargs["skip_merge"] for call in reap.call_args_list] == [True]
+    assert [server.statuses[tid] for tid in ("T-1", "T-2")] == ["open", "open"]
+    assert _merged(repo) == {".gitignore"}
+    # The worktree stays for inspection.
+    assert orch._spawner.get_worktree_path(_SID) is not None
+    assert "one.txt" in _git(repo, "ls-tree", "-r", "--name-only", f"agent/{_SID}")
+
+
+def test_error_on_a_shared_branch_leaves_earlier_tasks_settled(tmp_path: Path) -> None:
+    orch, _session, _adapter, _repo, server = _setup(tmp_path)
+    _finish_both(orch, server)
+    server.statuses["T-3"] = "done"
+    tasks = [Task.from_dict(server._task(tid)) for tid in ("T-3", "T-1", "T-2")]
+    real = task_lifecycle._check_completed_task
+
+    def check(o, task, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if task.id == "T-2":
+            raise RuntimeError("boom")
+        return real(o, task, *args, **kwargs)
+
+    result = TickResult()
+    with patch.object(task_lifecycle, "_check_completed_task", side_effect=check), pytest.raises(RuntimeError):
+        task_lifecycle.process_completed_tasks(orch, tasks, result)
+
+    assert result.verified == ["T-3"]
 
 
 def test_held_task_waits_out_an_unreadable_server(tmp_path: Path) -> None:

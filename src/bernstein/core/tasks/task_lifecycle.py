@@ -3921,21 +3921,19 @@ def evict_degraded_sessions(orch: Any) -> list[str]:
     return evicted
 
 
-def _evaluate_approval_gate(
-    orch: Any,
-    task: Task,
-    session: AgentSession,
-    completion_data: CompletionData | None,
-    janitor_passed: bool,
-) -> bool:
-    """Evaluate the approval gate and return whether to skip merge."""
+def _ask_approval_gate(orch: Any, task: Task, session: AgentSession, janitor_passed: bool) -> str:
+    """What may happen to the branch: ``"merge"``, ``"hold"`` or ``"pr"``.
+
+    Only asks. The caller opens the pull request, so that for a branch with
+    several tasks none is opened before every one of them has an answer.
+    """
     if not janitor_passed:
         logger.warning(
             "approval_decision: task=%s session=%s decision=held -- required quality gate failed, skipping merge",
             task.id,
             session.id,
         )
-        return True
+        return "hold"
     gate = orch._approval_gate
     try:
         override_mode, timeout_s = (None, None) if gate is None else _resolve_approval_workflow(orch, task)
@@ -3949,9 +3947,9 @@ def _evaluate_approval_gate(
                 task.id,
                 session.id,
             )
-            return True
+            return "hold"
         if gate is None or (answer is True and mode == "review"):
-            return False
+            return "merge"
         approval_result = gate.evaluate(
             task,
             session_id=session.id,
@@ -3972,11 +3970,9 @@ def _evaluate_approval_gate(
                     task.id,
                     session.id,
                 )
-            return True
+            return "hold"
         if not approval_result.approved:
-            commit = orch._spawner.commit_to_push(session.id)
-            _create_approval_pr(orch, task, session, completion_data, commit=commit)
-            return True
+            return "pr"
     except Exception:
         logger.exception(
             "approval_decision: task=%s session=%s decision=held FAIL-CLOSED (outer exception) -- "
@@ -3985,8 +3981,40 @@ def _evaluate_approval_gate(
             task.id,
             session.id,
         )
-        return True
-    return False
+        return "hold"
+    return "merge"
+
+
+def _open_approval_pr(
+    orch: Any,
+    tasks: list[Task],
+    session: AgentSession,
+    completion_data: CompletionData | None,
+) -> None:
+    """Open one pull request for the branch and record it for each of *tasks*."""
+    try:
+        commit = orch._spawner.commit_to_push(session.id)
+        _create_approval_pr(orch, tasks[0], session, completion_data, commit=commit, also=tasks[1:])
+    except Exception:
+        logger.exception(
+            "approval_decision: task=%s session=%s decision=held -- the pull request could not be opened",
+            tasks[0].id,
+            session.id,
+        )
+
+
+def _evaluate_approval_gate(
+    orch: Any,
+    task: Task,
+    session: AgentSession,
+    completion_data: CompletionData | None,
+    janitor_passed: bool,
+) -> bool:
+    """Evaluate the approval gate and return whether to skip merge."""
+    answer = _ask_approval_gate(orch, task, session, janitor_passed)
+    if answer == "pr":
+        _open_approval_pr(orch, [task], session, completion_data)
+    return answer != "merge"
 
 
 def ask_about_protected_change(orch: Any, change: ProtectedChange) -> bool:
@@ -4069,8 +4097,11 @@ def _create_approval_pr(
     completion_data: CompletionData | None,
     *,
     commit: str = "",
+    also: list[Task] | None = None,
 ) -> None:
     """Create a PR for approval-gate PR mode.
+
+    *also* are further tasks whose work is on the same branch.
 
     The caller has already decided to hold the merge; this PR is the surface
     the operator approves on. If it cannot be created, the hold stands but the
@@ -4079,10 +4110,12 @@ def _create_approval_pr(
     silently waiting on a PR that does not exist looks exactly like a task
     waiting on a reviewer.
     """
+    tasks = [task, *(also or [])]
     worktree_path = orch._spawner.get_worktree_path(session.id)
     if worktree_path is None:
         logger.error("Approval gate PR mode: no worktree for agent %s -- cannot create PR", session.id)
-        _notify_approval_pr_failed(orch, task, reason=f"no worktree for agent {session.id}")
+        for waiting in tasks:
+            _notify_approval_pr_failed(orch, waiting, reason=f"no worktree for agent {session.id}")
         return
 
     task_m = get_collector(orch._workdir / ".sdd" / "metrics").task_metrics.get(task.id)
@@ -4101,11 +4134,12 @@ def _create_approval_pr(
         test_summary=test_summary,
         commit=commit,
     )
-    if pr_url:
-        logger.info("Approval gate: PR created for task %s: %s", task.id, pr_url)
-    else:
-        logger.error("Approval gate PR mode: create_pr returned nothing for task %s", task.id)
-        _notify_approval_pr_failed(orch, task, reason="create_pr returned no URL")
+    for waiting in tasks:
+        if pr_url:
+            logger.info("Approval gate: PR created for task %s: %s", waiting.id, pr_url)
+        else:
+            logger.error("Approval gate PR mode: create_pr returned nothing for task %s", waiting.id)
+            _notify_approval_pr_failed(orch, waiting, reason="create_pr returned no URL")
 
 
 def _notify_approval_pr_failed(orch: Any, task: Task, *, reason: str) -> None:
@@ -5587,10 +5621,15 @@ def process_completed_tasks(
             verify_futures[task.id] = future
 
     # Fan-in: collect results then run sequential post-verification steps.
-    checked = _check_shared_branches(orch, new_tasks, verify_futures, result)
+    branches = _shared_branches(orch, new_tasks)
+    checked: dict[str, _Checked] = {}
     reaped: dict[str, MergeResult | None] = {}
     for task in new_tasks:
-        if task.id in checked:
+        if task.id in branches:
+            # Checked when its first task's turn comes, so that an error here
+            # leaves the tasks before it settled.
+            if task.id not in checked:
+                checked.update(_check_shared_branch(orch, branches[task.id], verify_futures, result))
             _process_single_completed_task(orch, task, verify_futures, result, checked=checked[task.id], reaped=reaped)
         else:
             _process_single_completed_task(orch, task, verify_futures, result)
@@ -5632,13 +5671,36 @@ class _Checked:
     skip_merge: bool | None = None  # None: the approval gate has not been asked yet
 
 
+def _record_verdict(orch: Any, task: Task, janitor_passed: bool) -> None:
+    """Write the completion or failure decision to the write-ahead log."""
+    # WAL: record task completion/failure decision
+    _wal_c: WALWriter | None = getattr(orch, "_wal_writer", None)
+    if _wal_c is not None:
+        wal_dtype = "task_completed" if janitor_passed else "task_failed"
+        try:
+            _wal_c.write_entry(
+                decision_type=wal_dtype,
+                inputs={"task_id": task.id, "title": task.title, "role": task.role},
+                output={"janitor_passed": janitor_passed},
+                actor="task_lifecycle",
+            )
+        except OSError:
+            logger.debug("WAL write failed for %s %s", wal_dtype, task.id)
+
+
 def _check_completed_task(
     orch: Any,
     task: Task,
     verify_futures: dict[str, Any],
     result: Any,
+    *,
+    record: bool = True,
 ) -> _Checked:
-    """Run the janitor verdict and the verification gates for one done task."""
+    """Run the janitor verdict and the verification gates for one done task.
+
+    ``record=False`` leaves the verdict records to the caller, who may still
+    refuse the task because of another one on its branch.
+    """
     cache_diff_lines = 0
     qg_result: Any = None
     gate_interrupted = False
@@ -5667,19 +5729,8 @@ def _check_completed_task(
 
     janitor_passed = _resolve_janitor_result(task, verify_futures, result)
 
-    # WAL: record task completion/failure decision
-    _wal_c: WALWriter | None = getattr(orch, "_wal_writer", None)
-    if _wal_c is not None:
-        wal_dtype = "task_completed" if janitor_passed else "task_failed"
-        try:
-            _wal_c.write_entry(
-                decision_type=wal_dtype,
-                inputs={"task_id": task.id, "title": task.title, "role": task.role},
-                output={"janitor_passed": janitor_passed},
-                actor="task_lifecycle",
-            )
-        except OSError:
-            logger.debug("WAL write failed for %s %s", wal_dtype, task.id)
+    if record:
+        _record_verdict(orch, task, janitor_passed)
 
     session = orch._find_session_for_task(task.id)
     agent_just_reaped = session is not None and session.status != "dead"
@@ -5700,8 +5751,9 @@ def _check_completed_task(
             janitor_passed = False
             if not any(tid == task.id for tid, _ in result.verification_failures):
                 _fail_verification(result, task.id, ["verification_gate_exception"])
-        orch._record_provider_health(session, success=janitor_passed)
-        _record_bandit_outcome(orch, task, session, janitor_passed)
+        if record:
+            orch._record_provider_health(session, success=janitor_passed)
+            _record_bandit_outcome(orch, task, session, janitor_passed)
 
         # issue #4463: a quality-gate failure (as opposed to a later
         # verification-gate failure such as cross-model review) gets one
@@ -5709,9 +5761,11 @@ def _check_completed_task(
         # to the normal reopen/permanent-fail handling below. `qg_result`
         # reflects the quality-gate outcome specifically, so this never
         # fires for a task that failed for some other reason.
+        # Nor for an agent with several tasks: their commits share the branch a
+        # repair would continue, and passing it would merge refused work.
         gate_repair_task_id = (
             _maybe_schedule_gate_repair(orch, task, qg_result, worktree)
-            if qg_result is not None and not qg_result.passed
+            if qg_result is not None and not qg_result.passed and len(session.task_ids) < 2
             else None
         )
     return _Checked(
@@ -5726,18 +5780,8 @@ def _check_completed_task(
     )
 
 
-def _check_shared_branches(
-    orch: Any,
-    tasks: list[Task],
-    verify_futures: dict[str, Any],
-    result: Any,
-) -> dict[str, _Checked]:
-    """Check all the tasks one agent finished before any of them lands.
-
-    They share a branch and a worktree, so there is one merge: it happens only
-    if every task passes and none is held by the approval gate. Tasks that are
-    alone on their branch are left to the per-task pipeline.
-    """
+def _shared_branches(orch: Any, tasks: list[Task]) -> dict[str, list[Task]]:
+    """Map each task id to the tasks of the same agent, where it has several."""
     find_session = getattr(orch, "_find_session_for_task", None)
     if len(tasks) < 2 or not callable(find_session):
         return {}
@@ -5746,27 +5790,49 @@ def _check_shared_branches(
         session = find_session(task.id)
         if session is not None:
             branches.setdefault(session.id, []).append(task)
+    return {task.id: shared for shared in branches.values() if len(shared) > 1 for task in shared}
+
+
+def _check_shared_branch(
+    orch: Any,
+    shared: list[Task],
+    verify_futures: dict[str, Any],
+    result: Any,
+) -> dict[str, _Checked]:
+    """Check all the tasks one agent finished before any of them lands.
+
+    They share a branch and a worktree, so there is one merge or one pull
+    request: only if every task passes and none is held by the approval gate.
+    """
+    found = [(task, _check_completed_task(orch, task, verify_futures, result, record=False)) for task in shared]
+    refused = not all(check.janitor_passed for _task, check in found)
+    interrupted = any(check.gate_interrupted for _task, check in found)
+    for task, check in found:
+        refused_for_sibling = refused and check.janitor_passed
+        if refused_for_sibling:
+            check.janitor_passed = False
+            _fail_verification(result, task.id, ["shares_branch_with_refused_task"])
+        _record_verdict(orch, task, check.janitor_passed)
+        if check.session is not None and not refused_for_sibling:
+            orch._record_provider_health(check.session, success=check.janitor_passed)
+            _record_bandit_outcome(orch, task, check.session, check.janitor_passed)
+
+    session = found[0][1].session
+    answers = (
+        []
+        if refused
+        else [_ask_approval_gate(orch, task, check.session, True) for task, check in found if check.session is not None]
+    )
+    if session is not None and "pr" in answers and "hold" not in answers:
+        _open_approval_pr(orch, shared, session, found[0][1].completion_data)
+    held = refused or any(answer != "merge" for answer in answers)
 
     checked: dict[str, _Checked] = {}
-    for shared in branches.values():
-        if len(shared) < 2:
-            continue
-        found = [(task, _check_completed_task(orch, task, verify_futures, result)) for task in shared]
-        refused = not all(check.janitor_passed for _task, check in found)
-        interrupted = any(check.gate_interrupted for _task, check in found)
-        held = refused
-        for task, check in found:
-            if refused and check.janitor_passed:
-                check.janitor_passed = False
-                _fail_verification(result, task.id, ["shares_branch_with_refused_task"])
-            elif not refused and check.session is not None:
-                skip = _evaluate_approval_gate(orch, task, check.session, check.completion_data, True)
-                held = held or skip
-        for index, (task, check) in enumerate(found):
-            check.gate_interrupted = interrupted
-            check.skip_merge = held
-            check.agent_just_reaped = check.agent_just_reaped and index == 0
-            checked[task.id] = check
+    for index, (task, check) in enumerate(found):
+        check.gate_interrupted = interrupted
+        check.skip_merge = held
+        check.agent_just_reaped = check.agent_just_reaped and index == 0
+        checked[task.id] = check
     return checked
 
 
