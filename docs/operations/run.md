@@ -12,6 +12,29 @@ flags. Other run-related docs:
 * [`run-bom.md`](run-bom.md) -- inspect the bill of materials projected from a
   run's recorded lineage.
 
+## Quiet agent logs
+
+The log-growth check requests shutdown after 180 seconds of observed
+inactivity by default. Its first nonempty log sample establishes a baseline.
+A change in line count or detected Git activity restarts the interval. An
+empty log alone cannot trigger this check. The check runs periodically, so
+it can report a longer interval when the next observation comes late.
+
+Git activity is a new commit or a file change since the previous sample in
+the agent's own worktree, leaving out ignored files and `.sdd/`. Uncommitted
+files that stay as they are do not count. An agent without a worktree is
+judged by the main checkout, where changes made by others count as well.
+
+The first shutdown request starts the grace period. Additional quiet
+samples leave that timestamp alone. Heartbeat, completion and other
+recycling checks still run independently.
+
+When the agent becomes active again, the request is withdrawn: its signal
+file is removed and the agent counts as running. The file stays if it had
+replaced a signal sent for another reason. A later reason to stop the agent
+starts a new grace period. An agent that has already read the signal may
+still exit.
+
 ## Selected policy during server recovery
 
 Use `--seed` to choose a file explicitly. The next choices are
