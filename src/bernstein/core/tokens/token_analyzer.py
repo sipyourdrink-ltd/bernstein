@@ -13,7 +13,7 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from bernstein.core.cost import MODEL_COSTS_PER_1M_TOKENS
+from bernstein.core.cost.model_prices import _pricing_for_model  # pyright: ignore[reportPrivateUsage]
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -95,13 +95,12 @@ def _cost_for_model(model: str, tokens_prompt: int, tokens_completion: int) -> f
 
     Falls back to 0 when the model is not in the pricing table.
     """
-    model_lower = model.lower()
-    for key, prices in MODEL_COSTS_PER_1M_TOKENS.items():
-        if key in model_lower:
-            input_price = prices.get("input", 0.0) or 0.0
-            output_price = prices.get("output", 0.0) or 0.0
-            return (tokens_prompt / 1_000_000 * input_price) + (tokens_completion / 1_000_000 * output_price)
-    return 0.0
+    prices = _pricing_for_model(model)
+    if prices is None:
+        return 0.0
+    input_price = prices.get("input", 0.0) or 0.0
+    output_price = prices.get("output", 0.0) or 0.0
+    return (tokens_prompt / 1_000_000 * input_price) + (tokens_completion / 1_000_000 * output_price)
 
 
 def _io_ratio(tokens_prompt: int, tokens_completion: int) -> float:
