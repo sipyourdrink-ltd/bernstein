@@ -63,15 +63,15 @@ def test_explicit_model_used() -> None:
         ("gpt-5.4-mini", 0.1125),
         ("gpt-5-mini", 0.065),
         ("o4-mini", 0.121),
-        ("gemini-3.1-pro", 0.075),
-        ("gemini-3-flash", 0.0245),
+        ("gemini-3.1-pro", 0.30),
+        ("gemini-3-flash", 0.075),
     ],
 )
 def test_spawn_estimate_uses_variant_rate(model: str, expected_usd: float) -> None:
     # A medium task predicts 30k input and 20k output. Each parent rate exceeds this budget.
     estimate = estimate_spawn_cost(_make_task(model=model))
     assert estimate.estimated_cost_usd == pytest.approx(expected_usd)
-    assert estimate_fits_budget(estimate, 0.125)
+    assert estimate_fits_budget(estimate, 0.31)
     assert not estimate_fits_budget(estimate, 0.02)
 
 

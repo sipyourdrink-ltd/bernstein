@@ -75,10 +75,8 @@ def _verify_hook_signature(request: Request, body: bytes) -> JSONResponse | None
 
     When no secret is configured the endpoint is *disabled* (returns 401) -
     hooks cannot be authenticated and must not be trusted by default.
-    Operators who deliberately run without auth set
-    ``BERNSTEIN_AUTH_DISABLED=1`` at the app level; in that mode the SSO
-    middleware is bypassed and this helper is not invoked because the
-    caller never reaches it.
+    ``BERNSTEIN_AUTH_DISABLED=1`` bypasses the SSO middleware but not this
+    check: without a hook secret or operator token, hook events still get 401.
     """
     secrets = _accepted_hook_secrets()
     if not secrets:

@@ -132,10 +132,10 @@ class TestPriceModelUsage:
         assert o4_mini.cost_usd == pytest.approx(1.1 + 4.4)
         assert o4_mini.cost_usd != pytest.approx(3.0 + 12.0)
 
-        # gemini-3-flash: own rate $0.15/$1.0, NOT parent gemini-3 $3.0/$15.
+        # gemini-3-flash: own rate $0.5/$3.0, NOT parent gemini-3 $3.0/$15.
         gemini_flash = price_model_usage("gemini-3-flash", input_tokens=1_000_000, output_tokens=1_000_000)
         assert gemini_flash.priced is True
-        assert gemini_flash.cost_usd == pytest.approx(0.15 + 1.0)
+        assert gemini_flash.cost_usd == pytest.approx(0.5 + 3.0)
         assert gemini_flash.cost_usd != pytest.approx(3.0 + 15.0)
 
     def test_every_pricing_table_entry_is_self_priceable(self) -> None:

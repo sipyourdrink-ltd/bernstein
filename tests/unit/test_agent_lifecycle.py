@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from bernstein.core.agent_reaping import _has_git_commits_on_branch, handle_orphaned_task
 from bernstein.core.cascade import CascadeDecision, CascadeExhausted
@@ -172,6 +172,7 @@ def test_has_git_commits_on_branch_returns_true_when_commits_exist(tmp_path: Pat
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            env=ANY,
         )
 
 

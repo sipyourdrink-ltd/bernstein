@@ -15,7 +15,9 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from bernstein.core.diff_paths import diff_lines
 from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT, decode_diff
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -118,34 +120,28 @@ class DeadCodeReport:
 def _get_diff(workdir: Path, changed_files: list[str]) -> str:
     """Return the git diff for *changed_files* relative to HEAD~1."""
     try:
-        cmd = ["git", "diff", "HEAD~1", "--"]
+        cmd = ["git", "diff", *FULL_TEXT, "HEAD~1", "--"]
         cmd.extend(changed_files)
         git_args, git_env = agent_git(cmd[1:], workdir)
         result = subprocess.run(
             ["git", *git_args],
             cwd=workdir,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=30,
             **git_env,
         )
-        diff = result.stdout.strip()
+        diff = decode_diff(result.stdout).strip()
         if not diff:
             # Fall back to staged diff
-            git_args, git_env = agent_git(["diff", "--cached", "--"], workdir)
+            git_args, git_env = agent_git(["diff", *FULL_TEXT, "--cached", "--"], workdir)
             result = subprocess.run(
                 ["git", *git_args],
                 cwd=workdir,
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=30,
                 **git_env,
             )
-            diff = result.stdout.strip()
+            diff = decode_diff(result.stdout).strip()
         return diff
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.warning("Failed to get git diff: %s", exc)
@@ -160,7 +156,7 @@ def _extract_removed_names(diff: str) -> set[str]:
     renamed, the old name is still removed and will be checked for callers.
     """
     names: set[str] = set()
-    for line in diff.splitlines():
+    for line in diff_lines(diff):
         m = _FUNC_DEF_RE.match(line)
         if m:
             names.add(m.group(1))
@@ -174,7 +170,7 @@ def _extract_removed_names(diff: str) -> set[str]:
 def _extract_added_names(diff: str) -> set[str]:
     """Parse *diff* and return names of new functions/classes added in the diff."""
     names: set[str] = set()
-    for line in diff.splitlines():
+    for line in diff_lines(diff):
         m = _ADDED_FUNC_RE.match(line)
         if m:
             names.add(m.group(1))

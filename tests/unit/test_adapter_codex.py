@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from typing import TYPE_CHECKING
@@ -12,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from bernstein.core.models import ApiTier, ModelConfig, ProviderType
 
+import bernstein
 from bernstein.adapters._contract import STRATEGY_MATRIX, AdapterStrategy, ContractSpec, DangerousModeStrategy
 from bernstein.adapters.capability_profile import SandboxTier
 from bernstein.adapters.codex import (
@@ -121,12 +123,19 @@ class TestCodexAdapterSpawn:
         task_model: str | None,
         role_model: str | None,
         expected: str,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         from bernstein.core.models import Complexity, Scope, Task
         from bernstein.core.spawner import AgentSpawner
 
         from bernstein.core.cost.model_call_ledger import ModelCallLedger
 
+        # Spawn admission probes an installed codex with subprocess.run, which
+        # would hit the mocked Popen below (one shared module object).
+        real_which = shutil.which
+        monkeypatch.setattr(
+            shutil, "which", lambda cmd, *a, **kw: None if cmd == "codex" else real_which(cmd, *a, **kw)
+        )
         templates = tmp_path / "templates"
         (templates / "backend").mkdir(parents=True)
         (templates / "backend" / "config.yaml").write_text("default_model: sonnet\ndefault_effort: max\n")
@@ -633,9 +642,10 @@ class TestCodexEffort:
         )
         stub.chmod(0o755)
         # Isolate credentials and ensure only the local stub can resolve as codex.
-        with patch.dict(
-            os.environ, {"PATH": str(tmp_path) + os.pathsep + os.defpath, "HOME": str(tmp_path)}, clear=True
-        ):
+        # The worker starts in tmp_path, so hand it the tree under test explicitly.
+        source_root = os.path.dirname(os.path.dirname(os.path.abspath(bernstein.__file__)))
+        env = {"PATH": str(tmp_path) + os.pathsep + os.defpath, "HOME": str(tmp_path), "PYTHONPATH": source_root}
+        with patch.dict(os.environ, env, clear=True):
             monkeypatch.setattr("bernstein.adapters.codex._CODEX_AUTH_FILE", tmp_path / "missing-auth")
             result = CodexAdapter().spawn(
                 prompt="hello",

@@ -63,6 +63,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core.canonicalization import canonical_bytes as _canonical_bytes
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.lineage.identity import generate_keypair
 from bernstein.core.lineage.spine import LineageSpine, content_hash_of
 from bernstein.core.skills.catalog.signature import sign_payload, verify_payload
@@ -853,14 +854,16 @@ def read_autofix_receipt(workdir: Path, finding_hash: str) -> AutofixReceipt | N
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    git_args, git_env = agent_git(["-C", str(repo), *args], repo)
     return subprocess.run(  # nosec B603 - args fully constructed by caller
-        ["git", "-C", str(repo), *args],
+        ["git", *git_args],
         check=True,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=120,
+        **git_env,
     )
 
 

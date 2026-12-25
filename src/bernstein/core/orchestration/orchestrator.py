@@ -1728,6 +1728,13 @@ class Orchestrator:
 
         # Record tick start for deterministic replay
         self._recorder.record("tick_start", tick=self._tick_count)
+
+        # Requests to stop an agent need no task server, so they come before
+        # every early return below.
+        try:
+            self._check_kill_signals(result)
+        except Exception:
+            logger.exception("Processing kill signals failed")
         if self._quota_poller is not None:
             self._quota_poller.maybe_poll()
 
@@ -4939,7 +4946,7 @@ class Orchestrator:
         check_stale_agents(self)
 
     def _check_kill_signals(self, result: TickResult) -> None:
-        """Delegate to agent_lifecycle.check_kill_signals."""
+        """Delegate to agent_recycling.check_kill_signals."""
         check_kill_signals(self, result)
 
     def _send_shutdown_signals(self, reason: str) -> None:

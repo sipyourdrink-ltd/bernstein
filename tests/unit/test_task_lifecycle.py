@@ -123,6 +123,7 @@ def _process_orch(tmp_path: Path, session: AgentSession) -> Any:
         _processed_done_tasks=collections.OrderedDict(),
         _executor=MagicMock(),
         _find_session_for_task=_find_session_for_task,
+        _agents={session.id: session},
         _spawner=MagicMock(),
         _record_provider_health=MagicMock(),
         _approval_gate=None,

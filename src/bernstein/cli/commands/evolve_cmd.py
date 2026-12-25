@@ -90,6 +90,24 @@ def _load_evolve_config_from_seed(
     return github_sync, github_repo
 
 
+def _load_env_passthrough_from_seed(root: Path) -> list[str]:
+    """Return the environment variables the operator lets sandbox tests see."""
+    from bernstein.core.config.seed_parser import SeedError, load_env_passthrough
+
+    seed_path = next((path for name in ("bernstein.yaml", "bernstein.yml") if (path := root / name).exists()), None)
+    if seed_path is None:
+        return []
+    try:
+        return load_env_passthrough(seed_path)
+    except SeedError:
+        # The parser's message can quote a line of the file, so it is not shown.
+        console.print(
+            f"[yellow]Warning:[/yellow] cannot read quality_gates from {seed_path.name}; "
+            "sandbox tests get no extra environment variables."
+        )
+        return []
+
+
 def _generate_failure_drafts(state_dir: Path) -> list[FailurePatternDraft]:
     """Build failure-pattern drafts from the run ledgers under ``state_dir``.
 
@@ -344,6 +362,7 @@ def evolve_run(
         max_proposals=max_proposals,
         window_seconds=window_seconds,
         github_sync=github_sync,
+        env_passthrough=_load_env_passthrough_from_seed(root),
     )
     if github_sync and github_repo:
         # Pass the explicit repo slug to the lazily-created GitHubClient.

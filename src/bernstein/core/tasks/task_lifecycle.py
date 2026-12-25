@@ -30,6 +30,7 @@ from bernstein.core.completion_budget import CompletionBudget
 from bernstein.core.context import append_decision
 from bernstein.core.context_recommendations import RecommendationEngine
 from bernstein.core.cross_model_verifier import (
+    REVIEW_OUTAGE_HOLDS_MERGE,
     CrossModelVerifierConfig,
     run_cross_model_verification_sync,
 )
@@ -73,6 +74,14 @@ from bernstein.core.tasks.models import (
     TaskStatus,
 )
 from bernstein.core.tasks.swarm_migration import mark_chunk_complete, mark_chunk_failed, maybe_reduce_swarm
+from bernstein.core.tasks.unchanged_work import (
+    EMPTY_DIFF_SIGNAL,
+    agent_of,
+    changed_nothing,
+    fork_point,
+    no_change_reason,
+    note_worktree_change,
+)
 from bernstein.core.team_state import TeamStateStore
 from bernstein.core.tick_pipeline import (
     CompletionData,
@@ -1724,6 +1733,9 @@ def retry_or_fail_task(
             # auto-computation in compute_max_turns().
             "max_turns": task.max_turns,
         }
+        # A dropped artifact contract silently becomes code_diff.
+        if is_artifact_mode(task):
+            task_body["artifact_spec"] = task.artifact_spec.to_dict()
         logger.info(
             "retry_or_fail_task: carrying max_turns=%r forward from task %s to retry %d",
             task.max_turns,
@@ -3181,7 +3193,9 @@ def claim_and_spawn_batches(
             # of two models using a 50/50 hash split so results can be compared later.
             # Only single-task batches are eligible (multi-task batches are excluded
             # because cost and quality attribution is ambiguous across tasks).
-            if getattr(orch._config, "ab_test", False) and len(batch) == 1:
+            # A resumed agent continues the work in its preserved worktree, which a
+            # second agent with another model would not have.
+            if getattr(orch._config, "ab_test", False) and len(batch) == 1 and resume_worktree is None:
                 from bernstein.core.ab_test_results import model_for_task
 
                 ab_task = batch[0]
@@ -3195,24 +3209,16 @@ def claim_and_spawn_batches(
                 # 50/50 deterministic split: some tasks go to primary, others to alt
                 routed_model = model_for_task(ab_task.id, primary_model, alt_model)
                 if routed_model != primary_model:
-                    # Re-spawn this task with the alt model (the primary session is
-                    # discarded - spawn a new one with the correct model override).
-                    try:
-                        logger.info(
-                            "A/B TEST: routing task %s to model %s (hash split)",
-                            ab_task.id,
-                            routed_model,
-                        )
-                        # Record the A/B assignment so reports can track the split
-                        _ab_split_tracker = getattr(orch, "_ab_split_tracker", None)
-                        if isinstance(_ab_split_tracker, dict):
-                            _ab_split_tracker[ab_task.id] = routed_model
-                        alt_session = orch._spawner.spawn_for_tasks(batch, model_override=routed_model)
-                        # Replace the primary session with the routed alt session
-                        del orch._agents[session.id]
-                        session = alt_session
-                    except Exception as ab_exc:
-                        logger.warning("A/B TEST: alt-model spawn failed, keeping primary: %s", ab_exc)
+                    logger.info(
+                        "A/B TEST: routing task %s to model %s (hash split)",
+                        ab_task.id,
+                        routed_model,
+                    )
+                    session = _replace_with_ab_session(orch, batch, session, routed_model, batch_timeout_s)
+                    # Record the model that runs, so reports can track the split
+                    _ab_split_tracker = getattr(orch, "_ab_split_tracker", None)
+                    if isinstance(_ab_split_tracker, dict):
+                        _ab_split_tracker[ab_task.id] = session.model_config.model
                 else:
                     # This task is assigned to the primary model - record it
                     _ab_split_tracker = getattr(orch, "_ab_split_tracker", None)
@@ -3584,11 +3590,17 @@ def _maybe_schedule_gate_repair(
     branch from main.
 
     Returns the new task's id, or ``None`` when no repair was scheduled
-    (switch off, already attempted, no worktree to resume, no server, or the
-    create call failed) -- callers treat ``None`` as "handle this exactly as
-    before".
+    (switch off, already attempted, no worktree to resume, no server, nothing
+    to repair because only an unanswered intent check blocked, or the create
+    call failed) -- callers treat ``None`` as "handle this exactly as before".
     """
     if qg_result is None or qg_result.passed:
+        return None
+    blocking = [r for r in qg_result.gate_results if r.blocked and not r.passed]
+    if blocking and all(
+        r.gate == "intent_verification" and getattr(r, "status", None) == "inconclusive" for r in blocking
+    ):
+        logger.info("gate_repair: task=%s action=skip reason=intent_check_unanswered", task.id)
         return None
     if not _gate_repair_enabled(orch):
         return None
@@ -3787,7 +3799,11 @@ def _run_cross_model_check(
     session: AgentSession,
     result: Any,
 ) -> bool:
-    """Run cross-model verification and queue fix task if blocked.
+    """Run cross-model verification and queue fix task if changes are requested.
+
+    A review that did not take place blocks like a requested change while
+    ``REVIEW_OUTAGE_HOLDS_MERGE`` is set, but queues no fix task: there is no
+    issue to fix.
 
     Returns False if blocked, True otherwise.
     """
@@ -3802,6 +3818,24 @@ def _run_cross_model_check(
     cmv_path = worktree if worktree is not None else orch._workdir
     verdict = run_cross_model_verification_sync(task, cmv_path, session.model_config.model, cmv_config)
 
+    if verdict.verdict == "inconclusive":
+        # Not a verdict on the agent's work, so the degradation detector does
+        # not see it: it is no reject and must not reset the reject streak.
+        blocks = cmv_config.block_on_issues and REVIEW_OUTAGE_HOLDS_MERGE
+        logger.warning(
+            "Cross-model review of task %s: no review took place (%s, reviewer=%s), %s: %s",
+            task.id,
+            verdict.inconclusive_reason,
+            verdict.reviewer_model,
+            "merge held" if blocks else "continuing without one",
+            verdict.feedback,
+        )
+        if not blocks:
+            return True
+        failure = f"cross_model_review:inconclusive ({verdict.inconclusive_reason}): no review took place"
+        _fail_verification(result, task.id, [failure])
+        return False
+
     # Feed the verdict into the context-degradation detector so consecutive
     # rejects can trigger a SHUTDOWN-and-restart in the next tick.
     detector = getattr(orch, "_context_degradation", None)
@@ -3811,11 +3845,20 @@ def _run_cross_model_check(
         except Exception as exc:
             logger.debug("context_degradation: record_verdict failed: %s", exc)
 
-    if verdict.verdict != "request_changes" or not cmv_config.block_on_issues:
+    if verdict.verdict != "request_changes":
         logger.info("Cross-model review approved task %s (reviewer=%s)", task.id, verdict.reviewer_model)
         return True
 
     issues_str = "; ".join(verdict.issues) if verdict.issues else verdict.feedback
+    if not cmv_config.block_on_issues:
+        logger.info(
+            "Cross-model review requested changes in task %s (non-blocking, reviewer=%s): %s",
+            task.id,
+            verdict.reviewer_model,
+            issues_str,
+        )
+        return True
+
     with contextlib.suppress(ValueError):
         result.verified.remove(task.id)
     result.verification_failures.append((task.id, [f"cross_model_review:{issues_str}"]))
@@ -4241,6 +4284,7 @@ def _reap_and_cleanup_session(
     *,
     preserve_worktree: bool = False,
     reaped: dict[str, MergeResult | None] | None = None,
+    nothing_to_merge: bool = False,
 ) -> tuple[bool, int, bool]:
     """Reap agent, handle merge, cleanup worktree.
 
@@ -4257,6 +4301,9 @@ def _reap_and_cleanup_session(
     ``reaped`` is shared by the tasks of one agent that land together: the
     first call stops the agent, merges its branch and removes the worktree, and
     the later ones settle their task against that same merge result.
+
+    ``nothing_to_merge`` settles the task as merged without merging: the branch
+    was empty when it was judged, and what it holds by now was not checked.
     """
     first = reaped is None or session.id not in reaped
     # issue #2365: capture the task diff as a content-addressed review artifact
@@ -4273,7 +4320,7 @@ def _reap_and_cleanup_session(
     if first:
         merge_result = orch._spawner.reap_completed_agent(
             session,
-            skip_merge=skip_merge,
+            skip_merge=skip_merge or nothing_to_merge,
             defer_cleanup=True,
         )
         if reaped is not None:
@@ -4516,6 +4563,43 @@ def _session_files_changed(orch: Any, session: AgentSession) -> int:
         return 0
     heartbeat = signal_mgr.read_heartbeat(session.id)
     return int(heartbeat.files_changed) if heartbeat is not None else 0
+
+
+def _replace_with_ab_session(
+    orch: Any,
+    batch: list[Task],
+    primary: AgentSession,
+    model: str,
+    timeout_s: int,
+) -> AgentSession:
+    """Start the batch again on *model* and stop the agent that was started first.
+
+    Returns the session that now owns the batch: the new one, or *primary* when
+    the new one could not be started.  A *primary* that cannot be stopped stays
+    in ``orch._agents`` with no tasks, so the run keeps watching it while it has
+    no say over the batch and none of its work is merged.
+    """
+    try:
+        replacement = orch._spawner.spawn_for_tasks(batch, model_override=model)
+    except Exception as exc:
+        logger.warning("A/B TEST: alt-model spawn failed, keeping primary: %s", exc)
+        return primary
+
+    try:
+        orch._spawner.kill(primary)
+    except Exception:
+        logger.warning("A/B TEST: could not stop agent %s, leaving it tracked", primary.id, exc_info=True)
+        primary.task_ids = []
+        if primary.timeout_s is None:
+            primary.timeout_s = timeout_s
+        orch._agents[primary.id] = primary
+        return replacement
+
+    try:
+        orch._spawner.cleanup_worktree(primary.id)
+    except Exception:
+        logger.warning("A/B TEST: could not remove the worktree of agent %s", primary.id, exc_info=True)
+    return replacement
 
 
 def _record_ab_test_outcome(
@@ -5609,6 +5693,12 @@ def process_completed_tasks(
     if not new_tasks:
         return
 
+    # Before the first merge below: two of these tasks can share a worktree, and
+    # processing one of them removes it.
+    for task in new_tasks:
+        if (agent := agent_of(orch, task.id)) is not None:
+            note_worktree_change(orch._spawner, agent)
+
     # Fan-out: submit verification calls in parallel. llm_judge signals need
     # the async run_janitor pipeline; everything else uses
     # verify_task_completion.
@@ -5677,6 +5767,8 @@ class _Checked:
     gate_interrupted: bool
     agent_just_reaped: bool
     skip_merge: bool | None = None  # None: the approval gate has not been asked yet
+    idle_agent: AgentSession | None = None  # set when the task had to change files and did not
+    nothing_to_merge: bool = False  # the branch is empty; see _only_idle_tasks_refused
 
 
 def _record_verdict(orch: Any, task: Task, janitor_passed: bool) -> None:
@@ -5737,6 +5829,14 @@ def _check_completed_task(
 
     janitor_passed = _resolve_janitor_result(task, verify_futures, result)
 
+    # A task without signals passed on its agent's word alone (#8472).
+    idle_agent = agent_of(orch, task.id) if janitor_passed else None
+    if not changed_nothing(orch, task, idle_agent):
+        idle_agent = None
+    if idle_agent is not None:
+        janitor_passed = False
+        _fail_verification(result, task.id, [EMPTY_DIFF_SIGNAL])
+
     if record:
         _record_verdict(orch, task, janitor_passed)
 
@@ -5785,6 +5885,7 @@ def _check_completed_task(
         gate_repair_task_id=gate_repair_task_id,
         gate_interrupted=gate_interrupted,
         agent_just_reaped=agent_just_reaped,
+        idle_agent=idle_agent,
     )
 
 
@@ -5801,6 +5902,30 @@ def _shared_branches(orch: Any, tasks: list[Task]) -> dict[str, list[Task]]:
     return {task.id: shared for shared in branches.values() if len(shared) > 1 for task in shared}
 
 
+def _only_idle_tasks_refused(orch: Any, found: list[tuple[Task, _Checked]]) -> bool:
+    """Return whether tasks passed next to siblings refused only for changing nothing.
+
+    The branch is then empty, so the passed tasks can keep their verdict. The
+    worktree is read again for that: a commit made while the checks ran belongs
+    to nobody's verdict, and a task that had to change files cannot have passed
+    on an empty branch. If git gives no answer now, the earlier one is not
+    enough, and all the tasks go back.
+    """
+    if len({check.janitor_passed for _task, check in found}) < 2:
+        return False
+    session = found[0][1].session
+    if session is None or note_worktree_change(orch._spawner, session) is not False:
+        return False
+    return all(
+        not changed_nothing(orch, task, check.session)
+        if check.janitor_passed
+        else check.idle_agent is not None
+        and not check.gate_interrupted
+        and changed_nothing(orch, task, check.idle_agent)
+        for task, check in found
+    )
+
+
 def _check_shared_branch(
     orch: Any,
     shared: list[Task],
@@ -5811,9 +5936,13 @@ def _check_shared_branch(
 
     They share a branch and a worktree, so there is one merge or one pull
     request: only if every task passes and none is held by the approval gate.
+    A task refused for changing nothing does not count against the others while
+    the branch is empty. They are settled then, and nothing is merged. Nor is a
+    pull request opened: it would be empty, or show commits of other tasks.
     """
     found = [(task, _check_completed_task(orch, task, verify_futures, result, record=False)) for task in shared]
-    refused = not all(check.janitor_passed for _task, check in found)
+    nothing_to_merge = _only_idle_tasks_refused(orch, found)
+    refused = not nothing_to_merge and not all(check.janitor_passed for _task, check in found)
     interrupted = any(check.gate_interrupted for _task, check in found)
     for task, check in found:
         refused_for_sibling = refused and check.janitor_passed
@@ -5826,19 +5955,19 @@ def _check_shared_branch(
             _record_bandit_outcome(orch, task, check.session, check.janitor_passed)
 
     session = found[0][1].session
-    answers = (
-        []
-        if refused
-        else [_ask_approval_gate(orch, task, check.session, True) for task, check in found if check.session is not None]
-    )
+    passed = [task for task, check in found if check.janitor_passed]
+    answers = [_ask_approval_gate(orch, task, session, True) for task in passed] if session is not None else []
+    if nothing_to_merge:
+        answers = ["merge" if answer == "pr" else answer for answer in answers]
     if session is not None and "pr" in answers and "hold" not in answers:
-        _open_approval_pr(orch, shared, session, found[0][1].completion_data)
+        _open_approval_pr(orch, passed, session, found[0][1].completion_data)
     held = refused or any(answer != "merge" for answer in answers)
 
     checked: dict[str, _Checked] = {}
     for index, (task, check) in enumerate(found):
         check.gate_interrupted = interrupted
         check.skip_merge = held
+        check.nothing_to_merge = nothing_to_merge
         check.agent_just_reaped = check.agent_just_reaped and index == 0
         checked[task.id] = check
     return checked
@@ -5864,6 +5993,7 @@ def _process_single_completed_task(
     gate_repair_task_id = checked.gate_repair_task_id
     gate_interrupted = checked.gate_interrupted
     agent_just_reaped = checked.agent_just_reaped
+    idle_agent = checked.idle_agent
     cache_verified = False
     merge_failed = False
     shared_reap: dict[str, Any] = {} if reaped is None else {"reaped": reaped}
@@ -5899,6 +6029,7 @@ def _process_single_completed_task(
                 completion_data,
                 cache_diff_lines,
                 preserve_worktree=gate_repair_task_id is not None,
+                nothing_to_merge=checked.nothing_to_merge,
                 **shared_reap,
             )
 
@@ -5971,12 +6102,39 @@ def _process_single_completed_task(
     elif janitor_passed and merge_failed:
         _fail_verification(result, task.id, ["merge_back_failed"])
         _apply_merge_failure_action(orch, task)
+    elif idle_agent is not None:
+        _retry_unchanged_task(orch, task, idle_agent)
     else:
         _apply_janitor_verdict_action(orch, task, janitor_passed)
         # Commit one verdict at a time. A later interrupted completion must
         # neither publish its provisional pass nor erase prior successes.
         if janitor_passed:
             result.verified.append(task.id)
+
+
+def _retry_unchanged_task(orch: Any, task: Task, agent: AgentSession) -> None:
+    """Retry *task*, whose *agent* changed nothing, or fail it once the retries are spent.
+
+    A reopen would give the next agent the same task without a word about what
+    went wrong, and clears the reason from the task. A retry tells the agent and
+    leaves the reason where the run status shows it (#8472).
+    """
+    # Lazy: agent_lifecycle imports this module.
+    from bernstein.core.agents.agent_lifecycle import _retry_escalation_context  # pyright: ignore[reportPrivateUsage]
+
+    try:
+        retry_or_fail_task(
+            task.id,
+            no_change_reason(orch, task, agent),
+            client=orch._client,
+            server_url=orch._config.server_url,
+            max_task_retries=orch._config.max_task_retries,
+            retried_task_ids=orch._retried_task_ids,
+            workdir=orch._workdir,
+            **_retry_escalation_context(orch),
+        )
+    except httpx.HTTPError as exc:
+        logger.error("Failed to retry/fail unchanged task %s: %s", task.id, exc)
 
 
 _JANITOR_REOPEN_MAX_DEFAULT = 2
@@ -6345,39 +6503,11 @@ def _get_git_diff_line_count_in_worktree(worktree_path: Path) -> int:
 def _worktree_fork_point(worktree_path: Path) -> str:
     """Return where a task worktree forked from the main checkout, or ``"HEAD"``.
 
-    The first entry of ``git worktree list --porcelain`` is always the main
-    working tree, whose HEAD is the branch task work merges back into. Its
-    merge-base with the worktree's HEAD is the task's fork point, so a diff
-    against it covers work the agent already committed as well as anything
-    left uncommitted. Falls back to ``HEAD`` (uncommitted changes only) when
-    the fork point cannot be resolved.
+    A diff against the fork point covers work the agent already committed as
+    well as anything left uncommitted. Falls back to ``HEAD`` (uncommitted
+    changes only) when the fork point cannot be resolved.
     """
-    import subprocess
-
-    def _git(*args: str) -> str:
-        git_args, git_env = agent_git(args, worktree_path)
-        result = subprocess.run(
-            ["git", *git_args],
-            cwd=worktree_path,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-            **git_env,
-        )
-        return result.stdout.strip() if result.returncode == 0 else ""
-
-    try:
-        listing = _git("worktree", "list", "--porcelain")
-        main_head = next((line[5:] for line in listing.splitlines() if line.startswith("HEAD ")), "")
-        if main_head:
-            fork_point = _git("merge-base", "HEAD", main_head)
-            if fork_point:
-                return fork_point
-    except Exception as exc:
-        logger.debug("_worktree_fork_point failed for %s: %s", worktree_path, exc)
-    return "HEAD"
+    return fork_point(worktree_path) or "HEAD"
 
 
 def _get_git_diff_text_in_worktree(worktree_path: Path) -> str:

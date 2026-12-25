@@ -46,6 +46,7 @@ from bernstein.core.task_lifecycle import (
     retry_or_fail_task,
 )
 from bernstein.core.tasks.artifact_completion import is_artifact_mode, verify_task_completion
+from bernstein.core.tasks.unchanged_work import changed_nothing, no_change_reason, note_worktree_change
 from bernstein.core.tick_pipeline import (
     block_task,
     complete_task,
@@ -369,6 +370,8 @@ def _save_partial_work(
     try:
         project = project_of(Path(wt))
         saved = save_before_commit(project, Path(wt), session.id) if project is not None else None
+        # After the copy, which takes a while: what the agent writes meanwhile is its work.
+        reading = note_worktree_change(spawner, session)
         if saved is not None and saved.salvaged:
             git_args, git_env = agent_git(["add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS, *saved.leave_out], wt)
             added = subprocess.run(
@@ -405,6 +408,9 @@ def _save_partial_work(
             )
             if rev_r.returncode == 0:
                 salvaged_commit = rev_r.stdout.strip()
+                if reading is False:
+                    # Later readings must not count this commit as the agent's.
+                    session.wip_commit = salvaged_commit
         left = left_out_of_the_branch(Path(wt), session.id)
     except Exception:
         logger.exception(
@@ -2473,15 +2479,18 @@ def _handle_orphan_no_signals(
     if worktree_path is not None:
         has_commits = _has_git_commits_on_branch(worktree_path, start_ts)
     clean_exit = session.exit_code == 0
+    # Outweighs both counts above: the files are read from the agent's own log,
+    # and commits can cancel each other out (#8472).
+    no_change = changed_nothing(orch, task, session)
 
-    if files_changed > 0:
+    if files_changed > 0 and not no_change:
         summary = f"Auto-completed: agent {session.id} modified {files_changed} files (no signals to verify)"
         log_msg = (
             f"Orphaned task {task_id} auto-completed "
             f"({files_changed} files modified, no signals) after agent {session.id} died"
         )
         return _try_auto_complete(orch, task_id, base, summary, log_msg, session=session, start_ts=start_ts)
-    if has_commits:
+    if has_commits and not no_change:
         summary = f"Auto-completed: agent {session.id} made git commits on branch (no signals to verify)"
         log_msg = (
             f"Orphaned task {task_id} auto-completed (git commits detected, no signals) after agent {session.id} died"
@@ -2537,6 +2546,26 @@ def _handle_orphan_no_signals(
         # suspicious fast clean exit instead of auto-completing it, so the run
         # surfaces UNHEALTHY and the lineage can retry or reach the DLQ.
         _probe_result = _probe_fast_exit(orch, session, task_id)
+        if not _probe_result.get("suspicious") and no_change:
+            # Time to do the work is not the work: this task had to change
+            # files, and git is sure that none changed (#8472).
+            logger.warning(
+                "NOT auto-completing task %s: agent %s exited cleanly and changed nothing", task_id, session.id
+            )
+            try:
+                retry_or_fail_task(
+                    task_id,
+                    no_change_reason(orch, task, session),
+                    client=orch._client,
+                    server_url=base,
+                    max_task_retries=orch._config.max_task_retries,
+                    retried_task_ids=orch._retried_task_ids,
+                    workdir=getattr(orch, "_workdir", None),
+                    **_retry_escalation_context(orch),
+                )
+            except httpx.HTTPError as exc:
+                logger.error("Failed to retry/fail unchanged clean-exit task %s: %s", task_id, exc)
+            return False, "clean_exit_no_changes"
         if not _probe_result.get("suspicious"):
             # Long-lived clean exit: the agent had time to do real work and
             # decided nothing needed changing. Record that as a completion.
@@ -3802,33 +3831,6 @@ def reap_dead_agents(
 # ---------------------------------------------------------------------------
 
 
-def check_kill_signals(orch: Any, result: Any) -> None:
-    """Process ``.kill`` signal files from the runtime directory.
-
-    For each ``<session_id>.kill`` file found, terminates the matching
-    agent (if alive) and removes the signal file.
-
-    Args:
-        orch: Orchestrator instance.
-        result: Current tick result to record reaped agents.
-    """
-    runtime_dir = orch._workdir / ".sdd" / "runtime"
-    if not runtime_dir.is_dir():
-        return
-    for kill_file in runtime_dir.glob("*.kill"):
-        session_id = kill_file.stem
-        # Remove the signal file first (idempotent)
-        with contextlib.suppress(OSError):
-            kill_file.unlink()
-        session = orch._agents.get(session_id)
-        if session is None or session.status == "dead":
-            continue
-        logger.info("Kill signal received for %s, terminating", session_id)
-        orch._spawner.kill(session)
-        _propagate_abort_to_children(orch, session_id)
-        result.reaped.append(session_id)
-
-
 def send_shutdown_signals(orch: Any, reason: str, stagger_delay_s: float = 0.0) -> None:
     """Write SHUTDOWN signal files to all currently active agents.
 
@@ -3920,5 +3922,6 @@ from bernstein.core.agents.agent_recycling import (  # noqa: E402, F401 - re-exp
     _detect_idle_reason,
     _reap_completed_agent,
     _recycle_or_kill,
+    check_kill_signals,
     recycle_idle_agents,
 )
