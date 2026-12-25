@@ -71,7 +71,7 @@ from bernstein.core.security.approval_decision import (
 from bernstein.core.security.sanitize import sanitize_log
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator
 
 if sys.platform == "win32":
     import msvcrt
@@ -190,7 +190,7 @@ def _unlock_fd(fd: int) -> None:
 
 
 @contextlib.contextmanager
-def _exclusive(lock_path: Path) -> Iterator[None]:
+def _exclusive(lock_path: Path) -> Generator[None]:
     """Hold *lock_path* against every other process and queue instance.
 
     Raises:
@@ -424,7 +424,7 @@ class ApprovalQueue:
             logger.warning("Treating %d unverified resolution file(s) as rejections", unverified)
 
     @contextlib.contextmanager
-    def _decision_lock(self, approval_id: str) -> Iterator[bool]:
+    def _decision_lock(self, approval_id: str) -> Generator[bool]:
         """Exclude resolvers in other processes while *approval_id* is decided.
 
         Call with ``self._resolving`` held. An id that is not pending here has
