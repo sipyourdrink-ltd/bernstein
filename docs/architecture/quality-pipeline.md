@@ -184,6 +184,23 @@ in the receipt with a reason code (`missing-annotation`,
 `behavior_probe_per_callable_timeout_s`, `behavior_probe_gate_timeout_s` and
 the two probe caps.
 
+`agent_test_mutation` checks new and changed mock calls before running
+mutmut (#6150). A bare mock accepts attributes that the real object lacks.
+Give `Mock`, `MagicMock`, `AsyncMock`, `NonCallableMock` and
+`NonCallableMagicMock` a positional spec, `spec=` or `spec_set=`. You can
+also use `create_autospec(...)`. For `patch("first_party.symbol")`, use
+`autospec=True`, `spec=`, `spec_set=`, a replacement in `new=` or the
+second positional argument, or `new_callable=`. Values such as `spec=None`,
+`autospec=False` and `new=DEFAULT` leave the mock unrestricted.
+
+The gate compares call expressions with Git, so an unrelated assertion edit
+leaves a legacy mock alone. Removing the only spec from a multiline call
+counts as a change. Each violation produces a
+`path:line: mock without a spec: ...` finding and stops the mutation run.
+If Git evidence or test source is unavailable, the verdict is
+`inconclusive`. A required step blocks until the evidence is available.
+See the [comparison rules and exclusions](../sdd/agent-test-mutation.md).
+
 Gate conditions (`VALID_GATE_CONDITIONS` in `gate_pipeline.py`) gate execution by what changed:
 `always`, `python_changed`, `tests_changed`, `any_changed`, `deps_changed`.
 The legacy condition string `changed_files.any('.py')` is normalised to

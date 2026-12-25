@@ -374,7 +374,7 @@ class GateRunner:
         step: GatePipelineStep,
         task: Task,
         run_dir: Path,
-        _changed_files: list[str],
+        changed_files: list[str],
     ) -> GateResult:
         from bernstein.core.quality import quality_gates as qg
 
@@ -384,6 +384,8 @@ class GateRunner:
                 self._config,
                 task,
                 run_dir,
+                changed_files,
+                self._base_ref,
             )
         else:
             ok, detail, score, evidence_status = await asyncio.to_thread(
@@ -1960,7 +1962,14 @@ class GateRunner:
     ) -> str | None:
         if step.name not in VALID_GATE_NAMES:
             return None
-        if step.name in {"coverage_delta", "complexity_check", "merge_conflict", "test_expansion"}:
+        # Identical test bytes can be new or legacy depending on the task base.
+        if step.name in {
+            "coverage_delta",
+            "complexity_check",
+            "merge_conflict",
+            "test_expansion",
+            "agent_test_mutation",
+        }:
             return None
         if step.name == "tests" and self._config.flaky_detection:
             return None

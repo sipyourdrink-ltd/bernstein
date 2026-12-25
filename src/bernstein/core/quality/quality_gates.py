@@ -758,6 +758,8 @@ def run_agent_test_mutation_gate_sync(
     config: QualityGatesConfig,
     task: Task,
     run_dir: Path,
+    changed_files: list[str] | None = None,
+    base_ref: str | None = None,
 ) -> tuple[bool, str, float | None, str | None]:
     """Verify that agent-written tests actually catch bugs via targeted mutation testing.
 
@@ -770,16 +772,33 @@ def run_agent_test_mutation_gate_sync(
     which runs full mutation testing on Bernstein's own test suite.  This gate
     runs *per agent task*, focused only on the tests the agent produced.
 
+    The mock-spec check compares new and changed calls with Git before the
+    first mutant runs (#6150). Missing evidence produces an inconclusive
+    result. The mutation target still follows the existing owned-file diff.
+
     Args:
         config: Quality gates configuration.
-        task: The completed agent task (used to get owned files for diff).
+        task: The completed agent task.
         run_dir: Repository root for running commands.
+        changed_files: Paths supplied by the caller, including untracked tests.
+        base_ref: Runner's base for the task diff, including earlier commits.
 
     Returns:
         Tuple of (passed, detail_message, score_or_None, evidence_status).
-        ``evidence_status`` is None when evidence exists, or a reason string
-        like ``evidence-missing`` when the gate cannot run.
     """
+    from bernstein.core.quality.mock_spec import scan_test_files
+
+    try:
+        unspecced = scan_test_files(run_dir, changed_files or [], base_ref)
+    except (OSError, ValueError, RuntimeError, SyntaxError, StopIteration, subprocess.SubprocessError) as exc:
+        detail = f"Mock spec check unavailable. Could not establish the changed test calls: {exc}"
+        logger.debug("%s", detail)
+        return False, detail, None, "evidence-missing"
+    if unspecced:
+        lines = "\n".join(finding.render() for finding in unspecced)
+        detail = f"{len(unspecced)} new or changed mock call(s) require a spec.\n{lines}"
+        return False, detail, None, None
+
     diff = _get_intent_diff(run_dir, task.owned_files or [])
     test_files = _extract_agent_test_files(diff)
     if not test_files:
