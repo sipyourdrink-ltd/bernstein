@@ -16,8 +16,9 @@ gets. Every other directory is left exactly as it was.
 
 ``.gitattributes`` in the worktree can select the filter, diff and merge
 programs that the host's git settings define, so a container also gets no
-worktree while those settings define one other than git-lfs's own. The check
-does not cover programs that other host settings name.
+worktree while those settings define one other than git-lfs's own and the
+``astextplain`` text converter that Git for Windows ships. The check does not
+cover programs that other host settings name.
 """
 
 from __future__ import annotations
@@ -57,9 +58,10 @@ _OPTIONS_WITH_VALUE = frozenset({"-c", "-C", "--git-dir", "--work-tree", "--name
 _DRIVER_SETTINGS = (
     r"^(filter\..*\.(clean|smudge|process)|diff\..*\.(command|textconv)|diff\.external|merge\..*\.driver)$"
 )
-# What ``git lfs install`` writes.
-_LFS_DRIVERS = frozenset(
+# What ``git lfs install`` writes, and what Git for Windows has in its system settings.
+_ACCEPTED_DRIVERS = frozenset(
     {
+        ("diff.astextplain.textconv", "astextplain"),
         ("filter.lfs.clean", "git-lfs clean -- %f"),
         ("filter.lfs.smudge", "git-lfs smudge -- %f"),
         ("filter.lfs.smudge", "git-lfs smudge --skip -- %f"),
@@ -246,26 +248,38 @@ def _check_drivers(worktree: Path, git_dir: Path) -> None:
     Raises:
         OSError: When they do, or when they could not be read.
     """
-    env = {name: value for name, value in os.environ.items() if name != "GIT_CONFIG_PARAMETERS"}
+    # Variables that would make ``git config`` read other settings than the
+    # commands on the worktree do.
+    ignored = {"GIT_CONFIG", "GIT_COMMON_DIR", "GIT_NAMESPACE"}
+    env = {name: value for name, value in os.environ.items() if name not in ignored}
     env.update(GIT_DIR=str(git_dir), GIT_WORK_TREE=str(worktree))
-    command = ["git", "config", "--null", "--get-regexp", _DRIVER_SETTINGS]
-    try:
-        listing = subprocess.run(command, cwd=worktree, env=env, capture_output=True, check=False, timeout=30)
-    except subprocess.SubprocessError as exc:
-        raise OSError(f"could not read the git settings: {exc}") from exc
-    # 1: no setting matches.
-    if listing.returncode not in (0, 1):
-        raise OSError(f"could not read the git settings: {listing.stderr.decode(errors='replace').strip()}")
+    # ``agent_git`` drops ``GIT_CONFIG_PARAMETERS`` and other host calls inherit
+    # it. It can add a driver for those, or hide one from these, so look both ways.
+    views = [env]
+    if "GIT_CONFIG_PARAMETERS" in env:
+        views.append({name: value for name, value in env.items() if name != "GIT_CONFIG_PARAMETERS"})
 
-    # The last value of a setting is the one git uses.
-    settings = dict(os.fsdecode(record).partition("\n")[::2] for record in listing.stdout.split(b"\0") if record)
-    found = sorted(key for key, value in settings.items() if value and (key, value) not in _LFS_DRIVERS)
+    command = ["git", "config", "--null", "--get-regexp", _DRIVER_SETTINGS]
+    refused: set[str] = set()
+    for view in views:
+        try:
+            listing = subprocess.run(command, cwd=worktree, env=view, capture_output=True, check=False, timeout=30)
+        except subprocess.SubprocessError as exc:
+            raise OSError(f"could not read the git settings: {exc}") from exc
+        # 1: no setting matches.
+        if listing.returncode not in (0, 1):
+            raise OSError(f"could not read the git settings: {listing.stderr.decode(errors='replace').strip()}")
+        # The last value of a setting is the one git uses.
+        settings = dict(os.fsdecode(record).partition("\n")[::2] for record in listing.stdout.split(b"\0") if record)
+        refused.update(key for key, value in settings.items() if value and (key, value) not in _ACCEPTED_DRIVERS)
+
+    found = sorted(refused)
     if env.get("GIT_EXTERNAL_DIFF"):
         found.append("GIT_EXTERNAL_DIFF")
     if found:
         raise OSError(
             "the host's git settings define programs that .gitattributes in a worktree can select "
-            f"({', '.join(found)}); only git-lfs's own are accepted"
+            f"({', '.join(found)}); only git-lfs's own and Git for Windows' astextplain are accepted"
         )
 
 

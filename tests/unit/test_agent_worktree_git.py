@@ -22,6 +22,7 @@ from bernstein.core.git.git_basic import run_git, run_git_z
 from bernstein.core.orchestration import drain
 from bernstein.core.sandbox import DockerSandbox
 from bernstein.core.tasks import task_lifecycle
+from tests.unit.test_spawner_explicit_container_runtime import FakeAdapter
 from tests.unit.test_task_lifecycle import _claim_orch
 
 if TYPE_CHECKING:
@@ -615,6 +616,96 @@ def test_the_git_lfs_filter_still_stores_what_it_returns(tmp_path: Path, monkeyp
         assert done.returncode == 0, done.stderr
 
     assert _git(at.repo, "show", "agent/s1:data.big") == "pointer"
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("diff.astextplain.textconv", "astextplain"),
+        ("filter.lfs.process", "git-lfs filter-process"),
+        ("filter.lfs.process", "git-lfs filter-process --skip"),
+        ("filter.lfs.smudge", "git-lfs smudge --skip -- %f"),
+    ],
+)
+def test_an_accepted_host_driver_leaves_the_container_allowed(tmp_path: Path, setting: str, value: str) -> None:
+    at = Layout(tmp_path)
+    _git(at.repo, "config", setting, value)
+
+    at.give_to_container()
+
+    assert (at.repo / ".git" / "worktrees" / "s1" / "bernstein-contained").exists()
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [("diff.astextplain.textconv", "astextplain --all"), ("diff.other.textconv", "astextplain")],
+)
+def test_only_the_exact_text_converter_is_accepted(tmp_path: Path, setting: str, value: str) -> None:
+    at = Layout(tmp_path)
+    _git(at.repo, "config", setting, value)
+
+    with pytest.raises(container.WorkspaceProtectionError, match=setting.replace(".", r"\.")):
+        at.give_to_container()
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("GIT_CONFIG", "{tmp}/empty"),
+        ("GIT_COMMON_DIR", "{tmp}/elsewhere"),
+        ("GIT_NAMESPACE", "other"),
+        ("GIT_CONFIG_PARAMETERS", "'filter.x.clean'=''"),
+    ],
+)
+def test_an_inherited_variable_does_not_hide_a_host_driver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    at = Layout(tmp_path)
+    _git(at.repo, "config", "filter.x.clean", "tools/driver.sh")
+    (tmp_path / "empty").write_text("")
+    monkeypatch.setenv(variable, value.format(tmp=tmp_path))
+
+    with pytest.raises(container.WorkspaceProtectionError, match=r"filter\.x\.clean"):
+        at.give_to_container()
+
+
+def test_a_driver_that_only_other_host_calls_would_see_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    at = Layout(tmp_path)
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'filter.x.clean'='tools/driver.sh'")
+
+    with pytest.raises(container.WorkspaceProtectionError, match=r"filter\.x\.clean"):
+        at.give_to_container()
+
+
+def test_a_refusal_in_the_spawn_attempt_reaches_the_caller_as_itself(
+    tmp_path: Path, make_task: Callable[..., Task]
+) -> None:
+    at = Layout(tmp_path)
+    adapter = FakeAdapter("claude")
+    with (
+        patch.object(container, "_resolve_runtime_cmd", return_value="docker"),
+        patch.object(spawner_core, "get_registry", return_value=MagicMock()),
+    ):
+        spawner = AgentSpawner(
+            adapter=adapter,
+            templates_dir=tmp_path,
+            workdir=at.repo,
+            use_worktrees=False,
+            container_config=container.ContainerConfig(),
+        )
+        refusal = container.WorkspaceProtectionError("refused here")
+        task = make_task(id="T-refused")
+        task.model = "sonnet"
+        with (
+            patch.object(spawner, "_spawn_in_container", side_effect=refusal) as attempted,
+            pytest.raises(container.WorkspaceProtectionError, match="refused here"),
+        ):
+            spawner.spawn_for_tasks([task])
+
+    attempted.assert_called_once()
+    assert adapter.spawn_calls == []
 
 
 def _mounts(args: list[str]) -> list[str]:

@@ -13,11 +13,14 @@ Container isolation now needs a git that passes a check of this protection,
 which Bernstein runs when it first gives a worktree to a container (git older
 than 2.31 does not pass). If the check fails, the worktree is not registered
 with a repository above it, or the protection cannot be written, the agent does
-not start: its task fails with the reason and is not retried. Bernstein does not
-run that agent without a container instead. Install git 2.31 or later, or turn
-container isolation off on purpose.
+not start and its task fails with the reason. A single-cell run does not queue
+the task again while the orchestrator keeps running; a run with several cells,
+or a restarted orchestrator, can try it again and is refused again. Bernstein
+does not run that agent without a container instead. Install git 2.31 or later,
+or turn container isolation off on purpose.
 
 The same happens while the host's git settings define a filter, diff or merge
 driver, `diff.external` or `GIT_EXTERNAL_DIFF`, since `.gitattributes` in the
 worktree could select it. The drivers that `git lfs install` writes are
-accepted and work as before. The reason names the settings to remove.
+accepted and work as before, and so is the `astextplain` text converter that
+Git for Windows ships. The reason names the settings to remove.
