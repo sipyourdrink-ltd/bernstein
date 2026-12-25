@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -104,13 +105,24 @@ def _file_hooks(worktree: Path) -> list[tuple[str, str]]:
     return [(entry["matcher"], hook["command"]) for entry in entries for hook in entry["hooks"]]
 
 
+def _git_bash() -> str:
+    """Return the bash of Git for Windows; a plain ``bash`` there can be the one of WSL."""
+    git = shutil.which("git")
+    for parent in Path(git).resolve().parents if git else ():
+        if (parent / "bin" / "bash.exe").is_file():
+            return str(parent / "bin" / "bash.exe")
+    pytest.skip("Git Bash is not installed")
+
+
 def _run(command: str, cwd: Path, payload: str, **extra_env: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = SRC
     env.update(extra_env)
     env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env['PATH']}"
+    # Claude Code runs a hook command in Git Bash on Windows and in sh elsewhere, never in cmd.
+    shell = _git_bash() if sys.platform == "win32" else "/bin/sh"
     return subprocess.run(
-        command, shell=True, cwd=cwd, input=payload, capture_output=True, text=True, env=env, timeout=120
+        [shell, "-c", command], cwd=cwd, input=payload, capture_output=True, text=True, env=env, timeout=120
     )
 
 
