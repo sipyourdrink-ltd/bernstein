@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from bernstein.core.defaults import REVIEWER_MODEL_CLAUDE, REVIEWER_MODEL_GEMINI
 from bernstein.core.knowledge.conventions import (
     file_review_finding,
     get_active_conventions,
@@ -73,8 +74,8 @@ def _memoized_review_call(workdir: Path) -> Any:
 _MAX_DIFF_CHARS = 12_000
 _MAX_TOKENS = 512
 _PROVIDER = "openrouter"
-_REVIEWER_GEMINI_FLASH = "google/gemini-flash-1.5"
-_REVIEWER_CLAUDE_HAIKU = "anthropic/claude-haiku-4-5-20251001"
+_REVIEWER_GEMINI_FLASH = REVIEWER_MODEL_GEMINI
+_REVIEWER_CLAUDE_HAIKU = REVIEWER_MODEL_CLAUDE
 _DEFAULT_REVIEWER = _REVIEWER_GEMINI_FLASH
 
 # Model family -> cheap reviewer from a different provider

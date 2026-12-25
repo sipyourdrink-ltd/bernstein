@@ -17,12 +17,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from bernstein.core.defaults import REVIEWER_MODEL_GEMINI
+
 if TYPE_CHECKING:
     from bernstein.core.models import Task
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_MODEL = "google/gemini-flash-1.5"
+_DEFAULT_MODEL = REVIEWER_MODEL_GEMINI
 _DEFAULT_PROVIDER = "openrouter"
 _MAX_DIFF_CHARS = 12_000
 _MAX_TOKENS = 2_048
