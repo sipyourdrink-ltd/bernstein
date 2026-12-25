@@ -559,6 +559,22 @@ class GateRunner:
 
         return await self._execute_plugin_gate(step, task, run_dir, changed_files)
 
+    async def _run_command_with_timeout_rerun(
+        self,
+        command: str,
+        run_dir: Path,
+        timeout_s: int,
+    ) -> tuple[bool, str, int, bool]:
+        """Run a gate command, rerunning it once if the first attempt times out."""
+        from bernstein.core.quality import quality_gates as qg
+
+        ok, detail, exit_code = await asyncio.to_thread(qg.run_command_sync, command, run_dir, timeout_s)
+        rerun_after_timeout = False
+        if detail.startswith(_TIMED_OUT_PREFIX):
+            rerun_after_timeout = True
+            ok, detail, exit_code = await asyncio.to_thread(qg.run_command_sync, command, run_dir, timeout_s)
+        return ok, detail, exit_code, rerun_after_timeout
+
     async def _run_command_gate(
         self,
         step: GatePipelineStep,
@@ -568,10 +584,9 @@ class GateRunner:
         *,
         pass_detail: str | None = None,
     ) -> GateResult:
-        from bernstein.core.quality import quality_gates as qg
-
-        result = await asyncio.to_thread(qg.run_command_sync, command, run_dir, timeout_s)
-        ok, detail, exit_code = result
+        ok, detail, exit_code, rerun_after_timeout = await self._run_command_with_timeout_rerun(
+            command, run_dir, timeout_s
+        )
         status: GateStatus
         blocked = False
         normalized_detail = detail
@@ -588,6 +603,9 @@ class GateRunner:
         else:
             status = "fail"
             blocked = step.required
+        metadata: dict[str, Any] = {"command": command}
+        if rerun_after_timeout:
+            metadata["rerun_after_timeout"] = True
         return GateResult(
             name=step.name,
             status=status,
@@ -596,7 +614,7 @@ class GateRunner:
             cached=False,
             duration_ms=0,
             details=normalized_detail,
-            metadata={"command": command},
+            metadata=metadata,
         )
 
     async def _run_tests_gate(
@@ -607,15 +625,18 @@ class GateRunner:
         changed_files: list[str],
     ) -> GateResult:
         """Run the tests gate, optionally recording flaky-test telemetry."""
-        from bernstein.core.quality import quality_gates as qg
         from bernstein.core.quality.flaky_detector import FlakyDetector, parse_pytest_output
 
         command = self._tests_command(step, run_dir, changed_files)
         if command is None:
             return self._skipped(step, "No impacted tests detected.")
 
-        ok, detail, _exit_code = await asyncio.to_thread(qg.run_command_sync, command, run_dir, self._config.timeout_s)
+        ok, detail, _exit_code, rerun_after_timeout = await self._run_command_with_timeout_rerun(
+            command, run_dir, self._config.timeout_s
+        )
         metadata: dict[str, Any] = {"command": command}
+        if rerun_after_timeout:
+            metadata["rerun_after_timeout"] = True
         if detail.startswith(_TIMED_OUT_PREFIX):
             return GateResult(
                 name=step.name,

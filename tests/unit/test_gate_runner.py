@@ -117,6 +117,83 @@ def test_timeout_blocks_required_gate(tmp_path: Path) -> None:
     assert not report.overall_pass
     assert report.results[0].status == "timeout"
     assert report.results[0].blocked
+    assert report.results[0].metadata.get("rerun_after_timeout") is True
+
+
+def test_timeout_reruns_once_and_passes(tmp_path: Path) -> None:
+    config = QualityGatesConfig(
+        pipeline=[GatePipelineStep(name="lint", required=True, condition="always")],
+        cache_enabled=False,
+    )
+    runner = GateRunner(config, tmp_path)
+    task = _make_task()
+    calls = 0
+
+    def fake_run(_command: str, _cwd: Path, _timeout_s: int) -> tuple[bool, str, int]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return False, "Timed out after 30s", -1
+        return True, "ok", 0
+
+    with patch("bernstein.core.quality.quality_gates._run_command", side_effect=fake_run):
+        report = asyncio.run(runner.run_all(task, tmp_path))
+
+    assert calls == 2
+    assert report.overall_pass
+    assert report.results[0].status == "pass"
+    assert not report.results[0].blocked
+    assert report.results[0].metadata.get("rerun_after_timeout") is True
+
+
+def test_real_failure_is_not_rerun(tmp_path: Path) -> None:
+    config = QualityGatesConfig(
+        pipeline=[GatePipelineStep(name="lint", required=True, condition="always")],
+        cache_enabled=False,
+    )
+    runner = GateRunner(config, tmp_path)
+    task = _make_task()
+    calls = 0
+
+    def fake_run(_command: str, _cwd: Path, _timeout_s: int) -> tuple[bool, str, int]:
+        nonlocal calls
+        calls += 1
+        return False, "lint error", 1
+
+    with patch("bernstein.core.quality.quality_gates._run_command", side_effect=fake_run):
+        report = asyncio.run(runner.run_all(task, tmp_path))
+
+    assert calls == 1
+    assert not report.overall_pass
+    assert report.results[0].status == "fail"
+    assert "rerun_after_timeout" not in report.results[0].metadata
+
+
+def test_tests_gate_timeout_reruns_once_and_passes(tmp_path: Path) -> None:
+    config = QualityGatesConfig(
+        pipeline=[GatePipelineStep(name="tests", required=True, condition="always")],
+        cache_enabled=False,
+        test_command="pytest",
+    )
+    runner = GateRunner(config, tmp_path)
+    task = _make_task()
+    calls = 0
+
+    def fake_run(_command: str, _cwd: Path, _timeout_s: int) -> tuple[bool, str, int]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return False, "Timed out after 30s", -1
+        return True, "1 passed", 0
+
+    with patch("bernstein.core.quality.quality_gates._run_command", side_effect=fake_run):
+        report = asyncio.run(runner.run_all(task, tmp_path))
+
+    assert calls == 2
+    assert report.overall_pass
+    assert report.results[0].status == "pass"
+    assert not report.results[0].blocked
+    assert report.results[0].metadata.get("rerun_after_timeout") is True
 
 
 def test_timeout_does_not_block_optional_gate(tmp_path: Path) -> None:
@@ -416,7 +493,8 @@ def test_timeout_and_bypass_are_not_cached(tmp_path: Path) -> None:
         asyncio.run(GateRunner(config, tmp_path).run_all(task, tmp_path))
         asyncio.run(GateRunner(config, tmp_path).run_all(task, tmp_path))
 
-    assert timeout_count == 2
+    # Each run retries a timed-out gate once, and timeouts are not cached.
+    assert timeout_count == 4
 
     command_count = 0
 
