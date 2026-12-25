@@ -160,9 +160,9 @@ class TestParseResponse:
         verdict = _parse_response(raw, "g/m")
         assert verdict.verdict == "approve"
 
-    def test_defaults_to_approve_on_invalid_json(self) -> None:
+    def test_invalid_json_is_inconclusive(self) -> None:
         verdict = _parse_response("not json at all", "g/m")
-        assert verdict.verdict == "approve"
+        assert verdict.verdict == "inconclusive"
         assert "unparseable" in verdict.feedback.lower()
 
     def test_reviewer_model_propagated(self) -> None:
@@ -170,10 +170,10 @@ class TestParseResponse:
         verdict = _parse_response(raw, "my/model")
         assert verdict.reviewer_model == "my/model"
 
-    def test_unknown_verdict_defaults_to_approve(self) -> None:
+    def test_unknown_verdict_is_inconclusive(self) -> None:
         raw = json.dumps({"verdict": "UNKNOWN", "feedback": "Hmm", "issues": []})
         verdict = _parse_response(raw, "g/m")
-        assert verdict.verdict == "approve"
+        assert verdict.verdict == "inconclusive"
 
 
 # ---------------------------------------------------------------------------

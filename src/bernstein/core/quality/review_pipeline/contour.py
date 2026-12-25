@@ -17,6 +17,11 @@ This module owns that loop:
 5. stop at ``max_passes`` with an explicit ``needs-operator`` outcome -- never
    an approval -- and a non-zero exit code.
 
+A pass whose review did not take place (no reviewer could be reached, or none
+gave a readable reply) is ``inconclusive``. It is not an approval, and unless
+there are reported issues or gating red checks it leaves nothing to fix, so the
+loop stops with ``needs-operator`` instead of starting a fix pass.
+
 Every pass emits a review receipt binding the reviewed diff hash, the ruleset
 digest, the pass index and the verdict, each one carrying the previous pass's
 spine anchor.  The artefact the operator ends up with *is* the proof: strip
@@ -479,9 +484,16 @@ class ContourResult:
         return 0 if self.outcome == "approved" else 1
 
 
+def _outage_reason(verdict: PipelineVerdict) -> str:
+    detail = "; ".join(verdict.missing_reviews)
+    return f"the review did not take place ({detail})" if detail else "the review did not take place"
+
+
 def _exhausted_reason(verdict: PipelineVerdict, rollup: CheckRollup, max_passes: int) -> str:
     parts: list[str] = []
-    if verdict.verdict != "approve":
+    if verdict.verdict == "inconclusive":
+        parts.append(_outage_reason(verdict))
+    elif verdict.verdict != "approve":
         parts.append("the review still requests changes")
     if rollup.state != "green":
         parts.append(f"the checks are {rollup.state}")
@@ -591,6 +603,15 @@ def run_review_contour(
         if verdict.verdict == "approve" and (rollup.state == "green" or not until_checks_green):
             records.append(record)
             return ContourResult(outcome="approved", reason="", passes=tuple(records))
+
+        gating_failures = rollup.failing if until_checks_green else ()
+        if verdict.verdict == "inconclusive" and not verdict.issues and not gating_failures:
+            # Nothing was reviewed and nothing is red: a fix pass would have no
+            # finding to answer, and another review can only come from the
+            # operator restoring the reviewer.
+            records.append(record)
+            reason = f"{_outage_reason(verdict)}; nothing to fix"
+            break
 
         if index == max_passes:
             records.append(record)

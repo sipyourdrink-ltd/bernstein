@@ -69,6 +69,18 @@ def _memoized_review_call(workdir: Path) -> Any:
     return cached
 
 
+#: Whether a review that did not take place (the reviewer could not be reached,
+#: or its reply could not be read) holds a merge wherever a requested change
+#: would. This is the single place that decides it: the review pipeline, the
+#: ``intent_verification`` gate and the cross-model check all read it. Either
+#: way the outcome is recorded as ``inconclusive``, never as an approval.
+REVIEW_OUTAGE_HOLDS_MERGE: bool = True
+
+# Reason codes for an ``inconclusive`` review, from ``INCONCLUSIVE_REASONS`` in
+# ``gate_pipeline``.
+REVIEW_CALL_FAILED = "runner-died-before-output"
+REVIEW_REPLY_UNREADABLE = "evidence-unreadable"
+
 # Cost-control constants
 _MAX_DIFF_CHARS = 12_000
 _MAX_TOKENS = 512
@@ -155,18 +167,22 @@ class CrossModelVerdict:
     """Result of a cross-model code review.
 
     Attributes:
-        verdict: "approve" or "request_changes".
+        verdict: "approve", "request_changes", or "inconclusive" when no
+            review took place.
         feedback: One-line summary from the reviewer.
-        issues: Specific issues found (empty when approved).
+        issues: Specific issues found (empty when approved or inconclusive).
         reviewer_model: Model that performed the review.
         writer_model: Model that wrote the code being reviewed.
+        inconclusive_reason: Why there is no review, as a reason code from
+            ``INCONCLUSIVE_REASONS``; empty for the other verdicts.
     """
 
-    verdict: Literal["approve", "request_changes"]
+    verdict: Literal["approve", "request_changes", "inconclusive"]
     feedback: str
     issues: list[str] = field(default_factory=list[str])
     reviewer_model: str = ""
     writer_model: str = ""
+    inconclusive_reason: str = ""
 
 
 def select_reviewer_model(writer_model: str, override: str | None = None) -> str:
@@ -236,41 +252,43 @@ def _build_prompt(task: Task, diff: str, conventions_block: str = "") -> str:
 def _parse_response(raw: str, reviewer_model: str, writer_model: str = "") -> CrossModelVerdict:
     """Parse the reviewer LLM response into a CrossModelVerdict.
 
-    Defaults to "approve" when the response cannot be parsed, so a reviewer
-    outage never blocks work permanently.
+    A reply that is not a JSON object, or that carries no known verdict, is
+    not a review: the result is "inconclusive", never "approve".
     """
     text = raw.strip()
     # Strip markdown code fences
     if text.startswith("```"):
         text = "\n".join(line for line in text.splitlines() if not line.strip().startswith("```")).strip()
 
-    data: dict[str, object] = {}
+    parsed: object = None
     try:
-        data = json.loads(text)
+        parsed = json.loads(text)
     except json.JSONDecodeError:
         start = text.find("{")
         end = text.rfind("}") + 1
         if start >= 0 and end > start:
             with contextlib.suppress(json.JSONDecodeError):
-                data = json.loads(text[start:end])
+                parsed = json.loads(text[start:end])
 
-    if not data:
-        logger.warning(
-            "cross_model_verifier: unparseable response - defaulting to approve: %.200s",
-            text,
-        )
+    data = cast("dict[str, object]", parsed) if isinstance(parsed, dict) else {}
+    raw_verdict = str(data.get("verdict", "")).strip().lower()
+    verdict: Literal["approve", "request_changes"]
+    if raw_verdict == "request_changes":
+        verdict = "request_changes"
+    elif raw_verdict == "approve":
+        verdict = "approve"
+    else:
+        problem = "unknown or missing verdict" if data else "unparseable response"
+        logger.warning("cross_model_verifier: %s - no review took place: %.200s", problem, text)
         return CrossModelVerdict(
-            verdict="approve",
-            feedback="Reviewer returned unparseable response - defaulting to approve",
+            verdict="inconclusive",
+            feedback=f"Reviewer reply could not be used ({problem}) - no review took place",
             issues=[],
             reviewer_model=reviewer_model,
             writer_model=writer_model,
+            inconclusive_reason=REVIEW_REPLY_UNREADABLE,
         )
 
-    raw_verdict = str(data.get("verdict", "approve")).lower()
-    verdict: Literal["approve", "request_changes"] = (
-        "request_changes" if raw_verdict == "request_changes" else "approve"
-    )
     issues_raw: object = data.get("issues", [])
     issues: list[str] = []
     if isinstance(issues_raw, list):

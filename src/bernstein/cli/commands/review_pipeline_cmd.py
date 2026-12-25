@@ -46,7 +46,7 @@ from bernstein.core.quality.review_pipeline import (
 if TYPE_CHECKING:
     from bernstein.core.quality.review_pipeline.contour import ContourResult
     from bernstein.core.quality.review_pipeline.ruleset import ReviewRuleset
-    from bernstein.core.quality.review_pipeline.verdict import StageVerdict
+    from bernstein.core.quality.review_pipeline.verdict import FinalVerdict, StageVerdict
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +82,7 @@ def run_review_pipeline_cli(
 
     Returns:
         The process exit code (0 on approve, 1 on request_changes,
-        ``needs-operator``, or error; 2 on a usage mistake).
+        inconclusive, ``needs-operator``, or error; 2 on a usage mistake).
     """
     if pipeline_path is None:
         console.print("[red]--pipeline is required when using --validate-only / --dry-run / --pr.[/red]")
@@ -158,6 +158,12 @@ def run_review_pipeline_cli(
     verdict = run_pipeline_sync(pipeline, diff_src, ruleset=ruleset)
     _print_verdict_table(pipeline, verdict, diff_src)
     return 0 if verdict.verdict == "approve" else 1
+
+
+def _verdict_marker(verdict: FinalVerdict) -> str:
+    """Render one verdict as a coloured table cell."""
+    colour = {"approve": "green", "request_changes": "red", "inconclusive": "yellow"}[verdict]
+    return f"[{colour}]{verdict}[/{colour}]"
 
 
 def _repo_slug(pr_url: str) -> str:
@@ -249,7 +255,7 @@ def _print_contour_table(result: ContourResult, *, pr_number: int, ruleset: Revi
     table.add_column("Receipt")
     table.add_column("Fix pushed")
     for record in result.passes:
-        marker = "[green]approve[/green]" if record.verdict == "approve" else "[red]request_changes[/red]"
+        marker = _verdict_marker(record.verdict)
         table.add_row(
             str(record.index),
             marker,
@@ -295,13 +301,16 @@ def _print_verdict_table(
     """Render a Rich table summarising every stage's verdict."""
     pr_label = f"PR #{diff_src.pr_number}" if diff_src.pr_number else diff_src.title
     pipeline_name = pipeline.name or "<unnamed>"
-    overall = (
-        "[bold green]APPROVE[/bold green]" if verdict.verdict == "approve" else "[bold red]REQUEST CHANGES[/bold red]"
-    )
+    headline, colour = {
+        "approve": ("APPROVE", "green"),
+        "request_changes": ("REQUEST CHANGES", "red"),
+        "inconclusive": ("INCONCLUSIVE", "yellow"),
+    }[verdict.verdict]
     console.print(
         Panel(
-            f"{overall}  pipeline=[bold]{pipeline_name}[/bold]  target=[bold]{pr_label}[/bold]",
-            border_style="green" if verdict.verdict == "approve" else "red",
+            f"[bold {colour}]{headline}[/bold {colour}]  pipeline=[bold]{pipeline_name}[/bold]  "
+            f"target=[bold]{pr_label}[/bold]",
+            border_style=colour,
             expand=False,
         )
     )
@@ -315,7 +324,7 @@ def _print_verdict_table(
     table.add_column("Feedback")
     for idx, sv in enumerate(verdict.stages, start=1):
         sv_v: StageVerdict = sv
-        marker = "[green]approve[/green]" if sv_v.verdict == "approve" else "[red]request_changes[/red]"
+        marker = _verdict_marker(sv_v.verdict)
         table.add_row(
             str(idx),
             sv_v.stage,
@@ -331,6 +340,12 @@ def _print_verdict_table(
         console.print("[bold]Issues:[/bold]")
         for issue in verdict.issues:
             console.print(f"  [red]-[/red] {issue}")
+
+    if verdict.missing_reviews:
+        console.print()
+        console.print("[bold]Reviews that did not take place:[/bold]")
+        for missing in verdict.missing_reviews:
+            console.print(f"  [yellow]-[/yellow] {missing}")
 
     console.print()
     console.print(f"[dim]{verdict.feedback}[/dim]")
