@@ -225,9 +225,9 @@ def _reap_completed_agent(orch: Any, session: AgentSession, completion_file: Pat
         if isinstance(call_id, str) and call_id
         else None
     )
-    from bernstein.core.agents.agent_lifecycle import _has_held_tasks
+    from bernstein.core.agents.agent_lifecycle import has_held_tasks
 
-    held = _has_held_tasks(orch, session)
+    held = has_held_tasks(orch, session)
     if not held:
         _save_partial_work(
             orch._spawner,

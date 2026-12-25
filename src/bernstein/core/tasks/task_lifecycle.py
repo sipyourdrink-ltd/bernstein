@@ -83,7 +83,7 @@ from bernstein.core.tick_pipeline import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from pathlib import Path
 
     from bernstein.core.git.protected_changes import ProtectedChange
@@ -4139,6 +4139,7 @@ def _create_approval_pr(
         test_summary=test_summary,
         commit=commit,
         also=also,
+        other_task_ids=[task_id for task_id in session.task_ids if task_id not in {t.id for t in tasks}],
     )
     for waiting in tasks:
         if pr_url:
@@ -5423,7 +5424,7 @@ def _enqueue_alive_exit_janitor_pass(
 
     session_id = None
     try:
-        _find_session = getattr(orch, "_find_session_for_task", None)
+        _find_session: Callable[[str], AgentSession | None] | None = getattr(orch, "_find_session_for_task", None)
         if callable(_find_session):
             sess = _find_session(task.id)
             if sess is not None:
@@ -5530,8 +5531,9 @@ def _sibling_still_held(orch: Any, session: AgentSession, task_id: str) -> bool:
         logger.warning("Could not read task %s of agent %s (%s); waiting for it", task_id, session.id, exc)
         return True
     # DONE here means it finished after this tick's snapshot: look again on the
-    # next tick, when both are in the list.
-    return status in (TaskStatus.CLAIMED, TaskStatus.IN_PROGRESS, TaskStatus.DONE)
+    # next tick, when both are in the list. SUSPENDED with a live agent is a wait
+    # for a message, after which the agent goes on with the task.
+    return status in (TaskStatus.CLAIMED, TaskStatus.IN_PROGRESS, TaskStatus.SUSPENDED, TaskStatus.DONE)
 
 
 def _waits_for_sibling_tasks(orch: Any, task_id: str, done_ids: set[str]) -> bool:
@@ -5541,7 +5543,7 @@ def _waits_for_sibling_tasks(orch: Any, task_id: str, done_ids: set[str]) -> boo
     so it has to wait until the agent has finished all of its tasks. A dead
     agent holds nothing back.
     """
-    find_session = getattr(orch, "_find_session_for_task", None)
+    find_session: Callable[[str], AgentSession | None] | None = getattr(orch, "_find_session_for_task", None)
     session = find_session(task_id) if callable(find_session) else None
     if session is None or session.status == "dead":
         return False
@@ -5718,7 +5720,7 @@ def _check_completed_task(
     # log lines because the tick exited before this ever ran).
     _proc_session = None
     try:
-        _find_session = getattr(orch, "_find_session_for_task", None)
+        _find_session: Callable[[str], AgentSession | None] | None = getattr(orch, "_find_session_for_task", None)
         if callable(_find_session):
             _proc_session = _find_session(task.id)
     except Exception:
@@ -5788,7 +5790,7 @@ def _check_completed_task(
 
 def _shared_branches(orch: Any, tasks: list[Task]) -> dict[str, list[Task]]:
     """Map each task id to the tasks of the same agent, where it has several."""
-    find_session = getattr(orch, "_find_session_for_task", None)
+    find_session: Callable[[str], AgentSession | None] | None = getattr(orch, "_find_session_for_task", None)
     if len(tasks) < 2 or not callable(find_session):
         return {}
     branches: dict[str, list[Task]] = {}

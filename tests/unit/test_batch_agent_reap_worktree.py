@@ -6,6 +6,7 @@ work of the unfinished task ahead of the gates and approval of the finished one.
 
 from __future__ import annotations
 
+import json
 import logging
 import subprocess
 import time
@@ -99,6 +100,21 @@ def _time_out(orch: Orchestrator, session: AgentSession, adapter: MagicMock) -> 
     session.heartbeat_ts = time.time() - 1_000
 
 
+def _kill_request(orch: Orchestrator, session: AgentSession, _adapter: MagicMock) -> None:
+    kill_file = orch._workdir / ".sdd" / "runtime" / f"{session.id}.kill"
+    kill_file.write_text("1", encoding="utf-8")
+    # Called here because the tick does not read these files itself.
+    orch._check_kill_signals(TickResult())
+    assert session.status == "dead"
+
+
+def _over_token_budget(orch: Orchestrator, session: AgentSession, _adapter: MagicMock) -> None:
+    session.token_budget = 100
+    # The count is read again from this file on every tick.
+    tokens_file = orch._workdir / ".sdd" / "runtime" / f"{session.id}.tokens"
+    tokens_file.write_text(json.dumps({"ts": time.time(), "in": 600, "out": 400}) + "\n", encoding="utf-8")
+
+
 def _merged(repo: Path) -> set[str]:
     return set(_git(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
 
@@ -156,6 +172,53 @@ def test_accepted_task_merges_without_the_uncommitted_files(tmp_path: Path, stop
     assert len(_retries(server)) == 1
 
 
+_STOPS = pytest.mark.parametrize("stop", [_kill_request, _over_token_budget], ids=["kill-request", "token-budget"])
+
+
+@_STOPS
+def test_stopped_agent_has_its_done_task_checked_and_merged(tmp_path: Path, stop) -> None:  # type: ignore[no-untyped-def]
+    orch, session, adapter, repo, server = _setup(tmp_path)
+    assert orch._held_done_tasks == {"T-1"}
+    real_gates = task_lifecycle._run_verification_gates
+    merged_at_check: list[set[str]] = []
+
+    def check(*args: object, **kwargs: object) -> object:
+        merged_at_check.append(_merged(repo))
+        return real_gates(*args, **kwargs)  # type: ignore[arg-type]
+
+    stop(orch, session, adapter)
+    with patch.object(task_lifecycle, "_run_verification_gates", side_effect=check) as gates:
+        verified = _tick(orch)
+
+    assert session.status == "dead"
+    assert verified == ["T-1"]
+    assert [call.args[1].id for call in gates.call_args_list] == ["T-1"]
+    assert merged_at_check == [{".gitignore"}]
+    assert {"one.txt", "two-committed.txt"} <= _merged(repo)
+    assert "two-uncommitted.txt" not in _merged(repo)
+    assert _kept(repo, "two-uncommitted.txt")
+    assert orch._spawner.get_worktree_path(_SID) is None
+    assert not orch._held_done_tasks
+    assert len(_retries(server)) == 1
+
+
+@_STOPS
+def test_stopped_agent_whose_done_task_is_refused_merges_nothing(tmp_path: Path, stop) -> None:  # type: ignore[no-untyped-def]
+    orch, session, adapter, repo, server = _setup(tmp_path)
+    stop(orch, session, adapter)
+
+    with patch.object(task_lifecycle, "_run_verification_gates", return_value=(False, None)) as gates:
+        assert _tick(orch) == []
+
+    assert gates.call_count == 1
+    assert server.statuses["T-1"] == "open"
+    assert _merged(repo) == {".gitignore"}
+    assert _kept(repo, "one.txt")
+    assert _kept(repo, "two-uncommitted.txt")
+    assert orch._spawner.get_worktree_path(_SID) is None
+    assert len(_retries(server)) == 1
+
+
 def test_refused_task_is_checked_once_and_its_redo_is_checked_and_merged(tmp_path: Path) -> None:
     orch, session, adapter, repo, server = _setup(tmp_path)
     _exit(orch, session, adapter)
@@ -190,23 +253,26 @@ def test_rejected_approval_merges_nothing(tmp_path: Path) -> None:
     assert orch._spawner.get_worktree_path(_SID) is None
 
 
-def test_closing_a_held_task_disposes_of_its_dead_agent(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unfinished", ["claimed", "in_progress"])
+def test_closing_a_held_task_disposes_of_its_dead_agent(tmp_path: Path, unfinished: str) -> None:
     orch, session, adapter, repo, server = _setup(tmp_path)
     assert "T-1" in orch._held_done_tasks
     _exit(orch, session, adapter)
-    server.statuses["T-1"] = "closed"
+    server.statuses.update({"T-1": "closed", "T-2": unfinished})
 
     assert orch.tick().verified == []
 
     assert session.status == "dead"
     assert not orch._held_done_tasks
     assert "T-1" not in orch._task_to_session
-    assert "T-2" not in orch._task_to_session
     assert orch._spawner.get_worktree_path(_SID) is None
     assert _SID not in orch._worktree_holders({})
     assert _merged(repo) == {".gitignore"}
     assert _kept(repo, "one.txt")
     assert _kept(repo, "two-uncommitted.txt")
+
+    _tick(orch)
+    assert len(_retries(server)) == 1
 
 
 def test_reopened_held_task_runs_again(tmp_path: Path) -> None:
@@ -356,8 +422,22 @@ def test_two_passing_tasks_open_one_pull_request(tmp_path: Path, caplog: pytest.
     for task_id in ("T-1", "T-2"):
         assert f"- `{task_id}`: Implement feature X\n" in body
         assert f"PR created for task {task_id}: https://example.com/pr/1" in caplog.text
+    assert "The same agent also had" not in body
     assert _merged(repo) == {".gitignore"}
     assert not _closed(server)
+
+
+def test_the_pull_request_names_a_failed_task_of_the_same_agent(tmp_path: Path) -> None:
+    orch, _session, _adapter, repo, server = _setup(tmp_path)
+    server.statuses["T-2"] = "failed"
+    orch._approval_gate, create = _pr_gate(repo)
+
+    orch.tick()
+
+    create.assert_called_once()
+    body = create.call_args.kwargs["body"]
+    assert "The same agent also had `T-2`. This branch may hold unfinished commits for that work." in body
+    assert "- `T-2`" not in body
 
 
 def test_no_pull_request_when_a_later_task_is_rejected(tmp_path: Path) -> None:

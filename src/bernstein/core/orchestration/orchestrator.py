@@ -1901,7 +1901,10 @@ class Orchestrator:
         # 1b-i.5. Release claimed tasks stuck without a live agent (every normal tick)
         if _run_normal:
             try:
-                self._release_stale_claims(tasks_by_status.get("claimed", []))
+                self._release_stale_claims(
+                    tasks_by_status.get("claimed", [])
+                    + [t for t in tasks_by_status.get("in_progress", []) if self._holder_died(t.id)]
+                )
             except Exception as exc:
                 logger.warning("Stale claim release failed: %s", exc)
 
@@ -5130,6 +5133,14 @@ class Orchestrator:
             )
         return unclaimed
 
+    def _holder_died(self, task_id: str) -> bool:
+        """True when the agent this orchestrator tracks for *task_id* is dead.
+
+        An untracked holder is not dead here: it may be a remote worker.
+        """
+        agent = self._agents.get(self._task_to_session.get(task_id, ""))
+        return agent is not None and agent.status == "dead"
+
     def _release_stale_claims(self, claimed_tasks: list[Task]) -> int:
         """Release claimed tasks whose agent is dead or whose claim is stale.
 
@@ -5142,7 +5153,8 @@ class Orchestrator:
           ``stale_claim_timeout_s`` has passed after that budget ran out.
 
         Args:
-            claimed_tasks: Tasks with status "claimed" from the current tick.
+            claimed_tasks: Tasks with status "claimed" from the current tick, and
+                those "in_progress" whose agent is known to be dead.
 
         Returns:
             Number of tasks released.

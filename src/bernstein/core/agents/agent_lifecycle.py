@@ -586,13 +586,13 @@ def _record_salvage(orch: Any, session: AgentSession, repo_root: Path, *, reason
     _post_progress(orch, session, f"unmerged work kept on {ref} at {sha}")
 
 
-def _has_held_tasks(orch: Any, session: AgentSession) -> bool:
+def has_held_tasks(orch: Any, session: AgentSession) -> bool:
     """True while a done task of *session* still waits to be processed.
 
     Such a session keeps its task mapping and worktree, and nothing is merged
     here: ``process_completed_tasks`` handles the dead session in its usual
     place, where the gates and approval decide the merge. A task the agent left
-    claimed is retried or failed by ``_release_stale_claims``.
+    unfinished is retried or failed by ``_release_stale_claims``.
     """
     held = getattr(orch, "_held_done_tasks", None)
     return isinstance(held, set) and not held.isdisjoint(session.task_ids)
@@ -626,15 +626,14 @@ def release_moved_holds(orch: Any, done_tasks: list[Task]) -> None:
         return
     held -= moved
     for session in list(orch._agents.values()):
-        if session.status != "dead" or moved.isdisjoint(session.task_ids) or _has_held_tasks(orch, session):
+        if session.status != "dead" or moved.isdisjoint(session.task_ids) or has_held_tasks(orch, session):
             continue
         if _has_accepted_task(orch, session):
             continue
         _dispose_dead_worktree(orch, session, reason="held_task_released")
-        # A task claimed again since then keeps its new agent's mapping.
-        _release_task_to_session(
-            orch, [tid for tid in session.task_ids if orch._task_to_session.get(tid) == session.id]
-        )
+        # A task claimed again since then keeps its new agent's mapping, and an
+        # unfinished one keeps this session's: it shows that its agent died.
+        _release_task_to_session(orch, [tid for tid in moved if orch._task_to_session.get(tid) == session.id])
 
 
 def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> None:
@@ -652,7 +651,7 @@ def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> 
         session: The agent session being disposed of.
         reason: Why the agent is reaped, written on the merge or salvage row.
     """
-    if _has_held_tasks(orch, session):
+    if has_held_tasks(orch, session):
         return
     spawner = orch._spawner
     try:
@@ -743,7 +742,7 @@ def _handle_dead_agent(orch: Any, session: AgentSession, tasks_snapshot: dict[st
         orch._agent_failure_timestamps[adapter_name] = time.time()
 
     _release_file_ownership(orch, session.id)
-    held = _has_held_tasks(orch, session)
+    held = has_held_tasks(orch, session)
     if not held:
         _release_task_to_session(orch, session.task_ids)
     _rl_tracker = getattr(orch, "_rate_limit_tracker", None)
@@ -842,7 +841,7 @@ def purge_dead_agents(orch: Any) -> None:
     Args:
         orch: Orchestrator instance.
     """
-    dead = [(sid, s) for sid, s in orch._agents.items() if s.status == "dead" and not _has_held_tasks(orch, s)]
+    dead = [(sid, s) for sid, s in orch._agents.items() if s.status == "dead" and not has_held_tasks(orch, s)]
     if len(dead) <= orch._MAX_DEAD_AGENTS_KEPT:
         return
     # Sort by heartbeat_ts (oldest first), remove excess
@@ -3600,7 +3599,7 @@ def _reap_wall_clock_timeout(
     _propagate_abort_to_children(orch, session.id)
     result.reaped.append(session.id)
     _release_file_ownership(orch, session.id)
-    held = _has_held_tasks(orch, session)
+    held = has_held_tasks(orch, session)
     if not held:
         _release_task_to_session(orch, session.task_ids)
     collector.end_agent(session.id)
@@ -3648,7 +3647,7 @@ def _reap_heartbeat_timeout(
     _propagate_abort_to_children(orch, session.id)
     result.reaped.append(session.id)
     _release_file_ownership(orch, session.id)
-    held = _has_held_tasks(orch, session)
+    held = has_held_tasks(orch, session)
     if not held:
         _release_task_to_session(orch, session.task_ids)
     collector.end_agent(session.id)
