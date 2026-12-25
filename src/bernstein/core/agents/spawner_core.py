@@ -54,7 +54,12 @@ from bernstein.core.agents.attachment_dispatch import (
     rebuild_context_for_resume,
     stamp_dispatch,
 )
-from bernstein.core.agents.container import ContainerConfig, ContainerError, ContainerManager
+from bernstein.core.agents.container import (
+    ContainerConfig,
+    ContainerError,
+    ContainerManager,
+    WorkspaceProtectionError,
+)
 from bernstein.core.agents.context_attachments import (
     collect_declared_context_files,
     resolve_context_attachments,
@@ -2486,6 +2491,17 @@ class AgentSpawner:
             warm_pool_entries=self._warm_pool_entries,
             warm_pool=self._warm_pool,
         )
+
+    def _finalize_failed_spawn_call(self, record: Any, session: Any, exc: Exception) -> None:
+        """Close the model-call record of a spawn that started nothing."""
+        from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
+
+        if record is not None and isinstance(getattr(self, "_workdir", None), Path):
+            finalize_session_model_call_on_cleanup(
+                self._workdir / ".sdd",
+                session,
+                error=f"{type(exc).__name__}: {exc}",
+            )
 
     # -- Merge and reap (delegated to spawner_merge) ---------------------------
 
@@ -6140,8 +6156,6 @@ class AgentSpawner:
 
                         # Policy refusal is outside every adapter retry handler:
                         # failure to authorize or audit B cannot select C instead.
-                        from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
-
                         spawned_in_process = self._in_process is not None and self._backend == AgentBackend.IN_PROCESS
                         direct_spawn = not (
                             spawned_in_process
@@ -6342,12 +6356,7 @@ class AgentSpawner:
                                 session.endpoint_base_url = openclaw_endpoint
                             break
                         except RateLimitError as exc:
-                            if _spawn_call_record is not None and isinstance(getattr(self, "_workdir", None), Path):
-                                finalize_session_model_call_on_cleanup(
-                                    self._workdir / ".sdd",
-                                    session,
-                                    error=f"{type(exc).__name__}: {exc}",
-                                )
+                            self._finalize_failed_spawn_call(_spawn_call_record, session, exc)
                             attempt_errors.append(f"{adapter_name}: {exc}")
                             self._adapter_health.record_failure(adapter_name)
                             logger.warning(
@@ -6369,16 +6378,15 @@ class AgentSpawner:
                                 model_config = decision.model_config
                             except RouterError:
                                 provider_name = None
-                        except RoleAdapterDenied:
+                        except (RoleAdapterDenied, WorkspaceProtectionError) as exc:
+                            # Nothing was started, so this is no failure of the
+                            # adapter or provider, and another one would not help.
+                            if isinstance(exc, WorkspaceProtectionError):
+                                self._finalize_failed_spawn_call(_spawn_call_record, session, exc)
                             self._release_warm_pool_slot(session_id)
                             raise
                         except Exception as exc:
-                            if _spawn_call_record is not None and isinstance(getattr(self, "_workdir", None), Path):
-                                finalize_session_model_call_on_cleanup(
-                                    self._workdir / ".sdd",
-                                    session,
-                                    error=f"{type(exc).__name__}: {exc}",
-                                )
+                            self._finalize_failed_spawn_call(_spawn_call_record, session, exc)
                             categorized = classify_spawn_error(exc, provider=provider_name)
                             # Re-derive the failure reason from the runner's own
                             # per-session log instead of trusting str(exc), which
@@ -7066,7 +7074,8 @@ class AgentSpawner:
 
         Builds the adapter command, then runs it inside a container
         managed by the ContainerManager.  Falls back to direct subprocess
-        spawn if container creation fails.
+        spawn if container creation fails, but not when the workspace must not
+        be given to a container: :class:`WorkspaceProtectionError` passes on.
 
         Args:
             session_id: Agent session ID.

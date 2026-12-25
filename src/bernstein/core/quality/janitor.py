@@ -23,6 +23,7 @@ import httpx
 
 from bernstein import _BUNDLED_TEMPLATES_DIR  # type: ignore[reportPrivateUsage]
 from bernstein.core.completion_budget import CompletionBudget
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.guardrails import GuardrailsConfig, run_guardrails
 from bernstein.core.llm import call_llm
 from bernstein.core.models import (
@@ -1805,12 +1806,14 @@ def _gitignore_exclusion(path_str: str, workdir: Path) -> str | None:
         except ValueError:
             return None
     try:
+        git_args, git_env = agent_git(["check-ignore", "--verbose", "--", str(candidate)], workdir)
         result = subprocess.run(
-            ["git", "check-ignore", "--verbose", "--", str(candidate)],
+            ["git", *git_args],
             cwd=workdir,
             capture_output=True,
             text=True,
             timeout=10,
+            **git_env,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.debug("janitor: git check-ignore failed for %r in %s: %s", path_str, workdir, exc)

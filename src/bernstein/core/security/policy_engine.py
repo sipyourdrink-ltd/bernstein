@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import yaml
 
+from bernstein.core.git.agent_worktree import agent_git
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -556,8 +558,9 @@ def _run_opa_eval(policy_path: Path, payload: dict[str, Any]) -> object:
 def _run_git(run_dir: Path, args: list[str]) -> str:
     """Run a git command and return stdout, or an empty string on failure."""
 
+    git_args, git_env = agent_git(args, run_dir)
     completed = subprocess.run(
-        ["git", *args],
+        ["git", *git_args],
         cwd=run_dir,
         check=False,
         capture_output=True,
@@ -565,6 +568,7 @@ def _run_git(run_dir: Path, args: list[str]) -> str:
         encoding="utf-8",
         errors="replace",
         timeout=30,
+        **git_env,
     )
     if completed.returncode != 0:
         return ""

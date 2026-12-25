@@ -21,6 +21,7 @@ import re
 import subprocess
 from typing import TYPE_CHECKING, Literal
 
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.git_basic import run_git_z
 
 if TYPE_CHECKING:
@@ -418,8 +419,9 @@ def restore_claude_md(worktree_path: Path) -> bool:
             ["update-index", "--no-assume-unchanged", "CLAUDE.md"],
             ["checkout", "--", "CLAUDE.md"],
         ):
+            git_args, git_env = agent_git(command, worktree_path)
             result = subprocess.run(
-                ["git", *command],
+                ["git", *git_args],
                 cwd=worktree_path,
                 capture_output=True,
                 text=True,
@@ -427,6 +429,7 @@ def restore_claude_md(worktree_path: Path) -> bool:
                 errors="replace",
                 timeout=_GIT_COMMAND_TIMEOUT_S,
                 check=False,
+                **git_env,
             )
             if result.returncode != 0:
                 raise OSError(result.stderr.strip())
