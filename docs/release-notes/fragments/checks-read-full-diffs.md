@@ -26,6 +26,11 @@ The janitor's guardrails read the whole diff instead of its first 10,000
 characters, so they can find more in a long one. The limit remains for the judge's
 prompt.
 
+The janitor also reads a merge commit that names the task; before, one without
+conflicts looked empty. It reads what the branch had at that point and the main
+line had not, so an agent that merges the main line into its branch is not judged
+by the work of others.
+
 Files that really are binary are therefore read too, and a pattern can match in
 one: limit a rule with `files` or `exclude` where that is not wanted. Reviews
 with a length limit read such files last.

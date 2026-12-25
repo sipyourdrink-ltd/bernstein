@@ -884,3 +884,121 @@ def test_the_merge_gate_and_the_scope_check_see_a_submodule_that_the_settings_ig
 
     _git(repo, "update-index", "--cacheinfo", f"160000,{'2' * 40},dep")
     assert "dep" in (_get_worktree_changed_files(repo) or [])
+
+
+_AGENT = f"agent/{_SESSION}"
+
+
+def _land(repo: Path, branch: str = _AGENT) -> None:
+    """Merge *branch* into main as the merge preview and the merge gate do."""
+    _git(repo, "switch", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "--no-edit", branch)
+
+
+def _merge(repo: Path, branch: str, *options: str) -> None:
+    _git(repo, "merge", "-q", "--no-ff", *options, "-m", f"merge for {_TASK.id}", branch)
+
+
+def _side_branch_with_a_secret(repo: Path) -> None:
+    """Commit a secret on a branch of its own, without the task's id in the message."""
+    _git(repo, "switch", "-q", "-c", "side")
+    _commit_file(repo, "side.py", f"key = '{_SECRET}'\n")
+
+
+@pytest.mark.parametrize("landed", [True, False])
+def test_the_janitor_reads_what_a_merge_brings_in(tmp_path: Path, landed: bool) -> None:
+    repo = _repository(tmp_path)
+    _side_branch_with_a_secret(repo)
+    _git(repo, "switch", "-q", _AGENT)
+    _merge(repo, "side")
+    if landed:
+        _land(repo)
+        _commit_file(repo, "later.py", "x = 1\n")
+
+    result = _judged(repo)
+
+    assert janitor._attribute_task_work(_TASK, repo)[1] == ["side.py"]
+    assert "guardrail:secret_detection" in [name for name, _, _ in result.signal_results]
+
+
+def test_the_janitor_reads_the_merge_that_lands_the_work(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    _side_branch_with_a_secret(repo)
+    _git(repo, "switch", "-q", "main")
+    _commit_file(repo, "other.py", "x = 1\n")
+    _merge(repo, "side")
+
+    assert janitor._attribute_task_work(_TASK, repo)[1] == ["side.py"]
+    assert not _judged(repo).passed
+
+
+@pytest.mark.parametrize("trunk", ["commits", "merges", "side"])
+def test_a_task_is_not_charged_with_the_main_line_that_it_merged(tmp_path: Path, trunk: str) -> None:
+    """Whether main got the work of others as commits or as merges, or the agent merged that branch itself."""
+    repo = _repository(tmp_path)
+    _git(repo, "switch", "-q", "main")
+    if trunk == "commits":
+        _commit_file(repo, "side.py", f"key = '{_SECRET}'\n")
+    else:
+        _side_branch_with_a_secret(repo)
+        _land(repo, "side")
+    _git(repo, "switch", "-q", _AGENT)
+    _commit_file(repo, "mine.py", "x = 1\n")
+    _merge(repo, "side" if trunk == "side" else "main")
+    _git(repo, "switch", "-q", "main")
+    _commit_file(repo, "after.py", "x = 1\n")
+    _land(repo)
+
+    assert janitor._attribute_task_work(_TASK, repo)[1] == ["mine.py"]
+    assert _judged(repo).passed
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_the_janitor_reads_what_was_added_in_the_merge_itself(tmp_path: Path, conflict: bool) -> None:
+    repo = _repository(tmp_path)
+    _commit_file(repo, "mine.py", "x = 1\n")
+    _git(repo, "switch", "-q", "main")
+    _commit_file(repo, "mine.py" if conflict else "other.py", "x = 2\n")
+    _git(repo, "switch", "-q", _AGENT)
+    merged = subprocess.run(["git", "merge", "-q", "--no-commit", "main"], cwd=repo, check=False, capture_output=True)
+    assert bool(merged.returncode) is conflict
+    _commit_file(repo, "mine.py", f"x = 1\nkey = '{_SECRET}'\n")
+    _git(repo, "commit", "-q", "--amend", "-m", f"merge for {_TASK.id}")
+    _land(repo)
+
+    diff = janitor._read_git_diff(_TASK, repo, attributed_commits=[_git(repo, "rev-parse", "HEAD^2")]) or ""
+
+    assert rule_enforcer._parse_diff_additions(diff, "mine.py")["mine.py"][-1] == f"key = '{_SECRET}'"
+    assert "other.py" not in diff
+    assert not _judged(repo).passed
+
+
+def test_the_janitor_reads_commits_and_merges_together(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    _side_branch_with_a_secret(repo)
+    _git(repo, "switch", "-q", _AGENT)
+    _commit_app(repo, _ADDED + "\n")
+    _git(repo, "commit", "-q", "--amend", "-m", f"work {_TASK.id}")
+    _merge(repo, "side")
+    _land(repo)
+    commits, files, _reason = janitor._attribute_task_work(_TASK, repo)
+
+    diff = janitor._read_git_diff(_TASK, repo, attributed_commits=commits) or ""
+
+    assert files == ["app.py", "side.py"]
+    assert f"+{_ADDED}" in diff
+    assert _SECRET in diff
+
+
+def test_the_janitor_rejects_work_when_it_cannot_read_a_merge(tmp_path: Path) -> None:
+    repo = _repository(tmp_path)
+    _git(repo, "switch", "-q", "-c", "side")
+    _commit_file(repo, "side.py", "x = 1\n")
+    _git(repo, "switch", "-q", _AGENT)
+    _merge(repo, "side")
+    _land(repo)
+    assert _judged(repo).passed
+    blob = _git(repo, "rev-parse", "HEAD:side.py")
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+
+    assert "guardrail:readable_diff" in [name for name, _, _ in _judged(repo).signal_results]

@@ -15,6 +15,7 @@ import re
 import shlex
 import subprocess
 import uuid
+from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -190,6 +191,41 @@ def _is_git_repo(workdir: Path) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "true"
 
 
+def _diff_of_commits(commits: list[str], workdir: Path, *options: str) -> bytes:
+    """Return the diffs of *commits*, which HEAD contains, one after the other.
+
+    ``git show`` prints nothing for a merge without conflicts. The diff of a
+    merge is what its branch had by then and the main line had not, before that
+    branch landed. So a task is charged with what it merged, but not with the
+    main line when it merged that into its branch. The main line is the chain of
+    first parents from HEAD, because work lands there with ``--no-ff``.
+
+    Raises:
+        subprocess.SubprocessError: Git failed or took too long.
+        OSError: Git could not start.
+    """
+
+    def git(*args: str) -> bytes:
+        return subprocess.run(["git", *args], cwd=workdir, capture_output=True, timeout=30, check=True).stdout
+
+    def revisions(*args: str) -> list[str]:
+        return git("rev-list", *args).decode().split()
+
+    def lands(merge: str, commit: str) -> bool:
+        return not revisions("--max-count=1", merge, f"^{commit}")
+
+    merges = revisions("--no-walk=unsorted", "--merges", *commits)
+    ordinary = revisions("--no-walk=unsorted", "--no-merges", *commits)
+    diffs = [git("show", *FULL_TEXT, "--root", *options, "--format=", *ordinary)] if ordinary else []
+    for merge in merges:
+        landing = merge
+        if merge not in revisions("--first-parent", "HEAD"):
+            later = revisions("--first-parent", "--reverse", "HEAD", f"^{merge}")
+            landing = later[bisect_left(later, True, key=lambda commit: lands(merge, commit))]
+        diffs.append(git("diff", *FULL_TEXT, *options, f"{landing}^1...{merge}"))
+    return b"".join(diffs)
+
+
 def _attribute_task_work(task: Task, workdir: Path) -> tuple[list[str], list[str], str]:
     """Attribute concrete repo work to *the task being judged*.
 
@@ -232,20 +268,11 @@ def _attribute_task_work(task: Task, workdir: Path) -> tuple[list[str], list[str
         commits = [line.strip() for line in log_result.stdout.splitlines() if line.strip()]
         if commits:
             files: list[str] = []
-            for sha in commits:
-                try:
-                    show = subprocess.run(
-                        ["git", "show", *FULL_TEXT, "--root", "--name-only", "--format=", sha],
-                        cwd=workdir,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                except (subprocess.TimeoutExpired, OSError) as exc:
-                    logger.warning("janitor attribution: git show %s failed: %s", sha, exc)
-                    continue
-                if show.returncode == 0:
-                    files.extend(line.strip() for line in show.stdout.splitlines() if line.strip())
+            try:
+                shown = _diff_of_commits(commits, workdir, "--name-only").decode("utf-8", errors="replace")
+                files.extend(line.strip() for line in shown.splitlines() if line.strip())
+            except (subprocess.SubprocessError, OSError) as exc:
+                logger.warning("janitor attribution: no file names for task=%s: %s", task.id, exc)
             unique_files = sorted(set(files))
             reason = (
                 f"commit-message match: {len(commits)} commit(s) reference task id {task.id!r} "
@@ -1464,11 +1491,10 @@ def _read_git_diff(task: Task, workdir: Path, *, attributed_commits: list[str] |
         if attributed_commits:
             # The commits themselves are already attributed to this task --
             # no owned_files path filter, their full content IS the work.
-            cmd = ["git", "show", *FULL_TEXT, "--root", "--format=", *attributed_commits]
-        else:
-            cmd = ["git", "diff", *FULL_TEXT, "HEAD~1", "--"]
-            if task.owned_files:
-                cmd.extend(task.owned_files)
+            return binary_files_last(decode_diff(_diff_of_commits(attributed_commits, workdir)).strip())
+        cmd = ["git", "diff", *FULL_TEXT, "HEAD~1", "--"]
+        if task.owned_files:
+            cmd.extend(task.owned_files)
         result = subprocess.run(
             cmd,
             cwd=workdir,
@@ -1476,10 +1502,10 @@ def _read_git_diff(task: Task, workdir: Path, *, attributed_commits: list[str] |
             timeout=30,
         )
         # A first commit has no HEAD~1; that is an empty diff, not a failed one.
-        if result.returncode != 0 and (attributed_commits or commit_exists("HEAD~1", workdir)):
+        if result.returncode != 0 and commit_exists("HEAD~1", workdir):
             logger.warning("Failed to get git diff: %s", result.stderr.decode("utf-8", errors="replace").strip())
             return None
-    except (subprocess.TimeoutExpired, OSError) as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         logger.warning("Failed to get git diff: %s", exc)
         return None
     return binary_files_last(decode_diff(result.stdout).strip())
