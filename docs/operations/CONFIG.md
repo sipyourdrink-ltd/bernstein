@@ -251,6 +251,7 @@ into `QualityGatesConfig`. The defaults apply when a
 | `large_file_threshold` | Integer (lines) | `500` |
 | `migration_reversibility_check` | Boolean | `false` |
 | `test_expansion` | Boolean | `false` |
+| `env_passthrough` | List of environment variable names | `[]` |
 
 For example, this seed enables the large-file and mutation gates, warns on
 changed files longer than 400 lines, and sets the minimum mutation score to 75%.
@@ -263,6 +264,10 @@ quality_gates:
   mutation_testing: true
   mutation_threshold: 0.75
 ```
+
+Gate commands run with a filtered environment. `env_passthrough` names the
+extra variables they receive; Bernstein's own credentials are withheld even when
+listed. See [environment of gate commands](../architecture/quality-pipeline.md#environment-of-gate-commands).
 
 `intent_verification` is a nested mapping. Its defaults are shown below.
 Set `enabled: true` inside this mapping to enable the intent check.

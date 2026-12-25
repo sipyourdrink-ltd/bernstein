@@ -26,6 +26,7 @@ from bernstein.core.quality.cross_model_verifier import (
     REVIEW_OUTAGE_HOLDS_MERGE,
     REVIEW_REPLY_UNREADABLE,
 )
+from bernstein.core.quality.gate_env import current_gate_env
 from bernstein.core.telemetry import start_span
 
 if TYPE_CHECKING:
@@ -202,6 +203,9 @@ class QualityGatesConfig:
         behavior_probe_max_callables: Cap on probed callables per run; the rest
             are recorded ``cap-exceeded`` in the receipt.
         behavior_probe_max_probes_per_callable: Cap on probes per callable.
+        env_passthrough: Names of environment variables gate commands receive
+            on top of the default list in ``gate_env``. Bernstein's own
+            credentials are withheld even when listed.
     """
 
     enabled: bool = True
@@ -297,6 +301,7 @@ class QualityGatesConfig:
     behavior_probe_gate_timeout_s: int = 300
     behavior_probe_max_callables: int = 12
     behavior_probe_max_probes_per_callable: int = 6
+    env_passthrough: list[str] = field(default_factory=list[str])
 
     def to_dict(self) -> dict[str, Any]:
         """Return this configuration as a plain JSON-able dict.
@@ -555,6 +560,9 @@ def run_intent_gate_sync(
 def _run_command(command: str, cwd: Path, timeout_s: int) -> tuple[bool, str, int]:
     """Run a shell command and return (success, output, exit_code).
 
+    The command gets the filtered environment of the current gate run, see
+    :func:`~bernstein.core.quality.gate_env.current_gate_env`.
+
     Args:
         command: Shell command to run.
         cwd: Working directory for the subprocess.
@@ -579,6 +587,7 @@ def _run_command(command: str, cwd: Path, timeout_s: int) -> tuple[bool, str, in
             encoding="utf-8",
             errors="replace",
             timeout=timeout_s,
+            env=current_gate_env(),
         )
         output = (proc.stdout + proc.stderr).strip()
         if len(output) > 2000:

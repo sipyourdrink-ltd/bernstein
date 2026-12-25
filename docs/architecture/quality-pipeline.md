@@ -196,6 +196,62 @@ Gate conditions (`VALID_GATE_CONDITIONS` in `gate_pipeline.py`) gate execution b
 The legacy condition string `changed_files.any('.py')` is normalised to
 `python_changed` (`normalize_gate_condition()`).
 
+### Environment of gate commands
+
+Gate commands run code the agent wrote, such as its tests and build scripts.
+They get a filtered environment, not a copy of the orchestrator's
+(`core/quality/gate_env.py`):
+
+| Group | Reaches the command? |
+| ----- | -------------------- |
+| The [agent base allowlist](../operations/env-isolation.md), except `SSH_AUTH_SOCK`, `BERNSTEIN_HOOK_SECRET` and `CF_ACCESS_*` | yes |
+| Cache and toolchain locations of uv, pip, pyenv, npm, pnpm, yarn, Cargo, Go and Java | yes |
+| Proxy variables, including a password inside a proxy URL | yes |
+| Certificate variables, `LD_LIBRARY_PATH`, Windows system variables, `CI`, `GITHUB_ACTIONS`, `NO_COLOR`, `FORCE_COLOR`, `TZ` | yes |
+| Switches that restrict a tool: offline and lock switches of uv, `UV_PYTHON_DOWNLOADS`, `PIP_NO_INDEX`, `npm_config_offline`, `CARGO_NET_OFFLINE`, `GOTOOLCHAIN`, `GIT_TERMINAL_PROMPT`, `GIT_ALLOW_PROTOCOL`; Bernstein's network posture | yes |
+| Names listed in `quality_gates.env_passthrough` | yes |
+| `BERNSTEIN_AUTH_TOKEN`, `BERNSTEIN_AGENT_TOKEN`, `BERNSTEIN_HOOK_SECRET`, `CF_ACCESS_*` | never, even when listed |
+| Package index, registry and mirror settings, for example `PIP_INDEX_URL`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX`, `npm_config_registry`, `NPM_CONFIG_USERCONFIG`, `GOPROXY` | no, with a warning |
+| Everything else, for example `DATABASE_URL`, provider keys and private index credentials | no |
+
+A suite that needs one of the withheld variables names it:
+
+```yaml
+quality_gates:
+  tests: true
+  env_passthrough: [DATABASE_URL, UV_INDEX_PRIVATE_PASSWORD]
+```
+
+List names only: a value or a wildcard is rejected when the seed is parsed.
+Agent-written code can read every variable you list, so prefer credentials made
+for testing.
+
+**Private index or mirror.** A token can sit in any part of an index URL, so
+these variables are withheld. Without them a tool uses its configuration files
+or the public registry. There an install can fail, or fetch a public package
+with the same name as a private one. If you set your index in the environment,
+list the variable:
+
+```yaml
+quality_gates:
+  env_passthrough: [UV_DEFAULT_INDEX]
+```
+
+Each gate run that starts a command logs once what it withheld, names only:
+index and mirror settings as a `WARNING`, the rest at `INFO`. The details of a
+failed gate end with a line that names up to six withheld variables, first those
+its output mentions. An agent that repairs the failure sees that line too.
+
+Changing `env_passthrough`, or setting or unsetting a listed variable, changes
+the gate cache key, so the gate runs again. Changing only the value of a listed
+variable does not: remove `.sdd/caching/gate_cache.json` to run the gate again.
+
+**This is not a sandbox.** A gate command still runs as the same user on the
+same host. It can read the files that user can read, including credential files,
+and it can use the network. Gate plugins run inside the Bernstein process and
+are not filtered at all. Commands from `.bernstein/rules.yaml` are not filtered
+yet either.
+
 ### Adding a custom gate
 
 Custom gates plug in through the `bernstein.gates` entry-point group
@@ -369,6 +425,7 @@ quality_gates:
                                  # repo, the branch checked out in the workdir is used
   cache_enabled: true            # DLP cache also keys on dlp_* policy settings
   allow_bypass: false            # whether the CLI can skip gates
+  env_passthrough: []            # extra environment variables for gate commands, by name
 
   pii_scan: true
   dlp_scan: true
@@ -456,6 +513,7 @@ how these signals integrate with Prometheus, Grafana, and SLOs.
 | Gate pipeline structure          | `src/bernstein/core/quality/gate_pipeline.py`              |
 | QualityGatesConfig (yaml schema) | `src/bernstein/core/quality/quality_gates.py`              |
 | Gate execution                   | `src/bernstein/core/quality/gate_runner.py`                |
+| Environment of gate commands     | `src/bernstein/core/quality/gate_env.py`                   |
 | Custom gate plugin discovery     | `src/bernstein/core/quality/gate_plugins.py`               |
 | Cross-model verifier             | `src/bernstein/core/quality/cross_model_verifier.py`       |
 | Quality score scoring            | `src/bernstein/core/quality/quality_score.py`              |
