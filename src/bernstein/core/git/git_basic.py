@@ -291,6 +291,18 @@ def diff_head(cwd: Path, files: list[str] | None = None, refs: str = "HEAD~1") -
     return r.stdout.strip()
 
 
+def decode_diff(output: bytes) -> str:
+    """Return the output of ``git diff`` as text in which only a newline ends a line.
+
+    ``text=True`` would also end a line at a carriage return, and the rest of
+    the line would no longer look changed. Many languages do end a line there,
+    so the rest becomes a line of its own, with the same ``+`` or ``-``. A
+    ``\\r\\n`` becomes a plain newline.
+    """
+    lines = output.decode("utf-8", errors="replace").replace("\r\n", "\n").split("\n")
+    return "\n".join(line.replace("\r", "\n" + line[0]) if "\r" in line else line for line in lines)
+
+
 def binary_files_last(diff: str) -> str:
     """Return a :data:`FULL_TEXT` *diff* for a reader that only takes its beginning.
 

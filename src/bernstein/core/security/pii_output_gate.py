@@ -28,6 +28,7 @@ import re
 from dataclasses import dataclass
 from fnmatch import fnmatch
 
+from bernstein.core.diff_paths import diff_lines
 from bernstein.core.security.luhn import luhn_check
 
 logger = logging.getLogger(__name__)
@@ -437,7 +438,7 @@ def scan_diff(
     seen_matches: set[tuple[str, int, int, int]] = set()
     diff_line_num = 0
 
-    for raw_line in diff_text.splitlines():
+    for raw_line in diff_lines(diff_text):
         diff_line_num += 1
 
         # Only scan added lines (skip diff headers, context, removals)

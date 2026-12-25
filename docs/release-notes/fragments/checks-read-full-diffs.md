@@ -6,6 +6,10 @@ judge, the model reviews, the dead-code check, the blast-radius ceiling and
 `.gitattributes` marks as binary, or gives a converter, git leaves the changed
 lines out, so these checks did not see them. They now read every file as text.
 
+A carriage return, a form feed or a similar character inside a changed line no
+longer hides the rest of that line from rules, policies, guardrails and the
+dead-code check.
+
 Files that really are binary are therefore read too, and a pattern can match in
 one: limit a rule with `files` or `exclude` where that is not wanted. Reviews
 with a length limit read such files last.

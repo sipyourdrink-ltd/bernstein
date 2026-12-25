@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import yaml
 
 from bernstein.core.git.agent_worktree import agent_git
-from bernstein.core.git.git_basic import FULL_TEXT
+from bernstein.core.git.git_basic import FULL_TEXT, decode_diff
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -569,17 +569,15 @@ def _run_git(run_dir: Path, args: list[str]) -> str:
         cwd=run_dir,
         check=False,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=30,
         **git_env,
     )
     if completed.returncode != 0:
         if completed.stdout:
-            raise OSError(completed.stderr.strip() or f"git {args[0]} stopped before the end")
+            detail = completed.stderr.decode("utf-8", errors="replace").strip()
+            raise OSError(detail or f"git {args[0]} stopped before the end")
         return ""
-    return completed.stdout
+    return decode_diff(completed.stdout)
 
 
 def _record_policy_violation(workdir: Path, task_id: str, violation: PolicyViolation) -> None:

@@ -33,6 +33,8 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Literal
 
+from bernstein.core.diff_paths import diff_lines
+
 __all__ = [
     "DLPCategory",
     "DLPConfig",
@@ -546,7 +548,7 @@ class DLPScanner:
         if not self._config.enabled:
             return DLPScanResult.empty()
 
-        lines = diff_text.splitlines()
+        lines = diff_lines(diff_text)
         findings = self._scan_lines(lines, diff_mode=True)
         return _make_result(findings)
 

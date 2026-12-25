@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from bernstein.core.diff_paths import diff_lines
 from bernstein.core.security.policy_engine import DecisionType, PermissionDecision
 
 # ---------------------------------------------------------------------------
@@ -186,7 +187,7 @@ def _scan_diff_for_licenses(diff: str) -> list[_LicenseHit]:
     current_file = ""
     seen: set[str] = set()  # dedup key: "{file}:{license_id}"
 
-    for line in diff.splitlines():
+    for line in diff_lines(diff):
         file_match = _DIFF_FILE_RE.match(line)
         if file_match:
             current_file = file_match.group(1)

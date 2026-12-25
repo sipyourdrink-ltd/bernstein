@@ -35,6 +35,8 @@ import re
 from dataclasses import dataclass
 from typing import Final
 
+from bernstein.core.diff_paths import diff_lines
+
 # ---------------------------------------------------------------------------
 # Patterns
 # ---------------------------------------------------------------------------
@@ -128,7 +130,7 @@ def detect_api_changes(diff: str) -> list[APIChange]:
     changes: list[APIChange] = []
     current_file = ""
 
-    for raw_line in diff.splitlines():
+    for raw_line in diff_lines(diff):
         m_file = _FILE_HEADER.match(raw_line)
         if m_file:
             current_file = m_file.group(1)

@@ -102,6 +102,16 @@ _C_ESCAPES = {
 }
 
 
+def diff_lines(diff: str) -> list[str]:
+    """Return the lines of a git diff, which end only at a newline.
+
+    ``str.splitlines()`` also ends a line at a form feed and at eight other
+    characters. What follows one would no longer start with ``+`` or ``-``, and
+    a file name that holds one would be cut short.
+    """
+    return diff.replace("\r\n", "\n").split("\n")
+
+
 def extract_paths_from_unified_diff(diff: str) -> tuple[str, ...]:
     """Return every repository path the diff could touch, in first-seen order.
 
@@ -132,7 +142,7 @@ def extract_paths_from_unified_diff(diff: str) -> tuple[str, ...]:
         seen.add(path)
         collected.append(path)
 
-    for line in diff.splitlines():
+    for line in diff_lines(diff):
         if line.startswith(_DIFF_GIT_PREFIX):
             for path in _header_pair_paths(line[len(_DIFF_GIT_PREFIX) :]):
                 add(path)
@@ -163,8 +173,7 @@ def git_diff_paths(diff: str) -> list[str]:
     """
     headers: list[str] = []
     in_header = False
-    # Not splitlines(): it also breaks lines at characters a file name may hold.
-    for line in diff.split("\n"):
+    for line in diff_lines(diff):
         if line.startswith(_DIFF_GIT_PREFIX):
             in_header = True
         elif line.startswith("@@"):

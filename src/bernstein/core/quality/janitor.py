@@ -24,7 +24,7 @@ import httpx
 from bernstein import _BUNDLED_TEMPLATES_DIR  # type: ignore[reportPrivateUsage]
 from bernstein.core.completion_budget import CompletionBudget
 from bernstein.core.git.agent_worktree import agent_git
-from bernstein.core.git.git_basic import FULL_TEXT, binary_files_last
+from bernstein.core.git.git_basic import FULL_TEXT, binary_files_last, decode_diff
 from bernstein.core.guardrails import GuardrailsConfig, run_guardrails
 from bernstein.core.llm import call_llm
 from bernstein.core.models import (
@@ -1460,12 +1460,9 @@ def _get_git_diff(task: Task, workdir: Path, *, attributed_commits: list[str] | 
             cmd,
             cwd=workdir,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=30,
         )
-        diff = binary_files_last(result.stdout.strip())
+        diff = binary_files_last(decode_diff(result.stdout).strip())
         if len(diff) > JUDGE_MAX_DIFF_CHARS:
             diff = diff[:JUDGE_MAX_DIFF_CHARS] + "\n... (truncated for cost cap)"
         return diff or "(no diff available)"

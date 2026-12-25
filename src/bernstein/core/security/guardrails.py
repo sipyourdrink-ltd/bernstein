@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core.arch_conformance import ArchConformanceConfig, check_arch_conformance
+from bernstein.core.diff_paths import diff_lines
 from bernstein.core.models import GuardrailResult, Task
 from bernstein.core.security.always_allow import (
     AlwaysAllowEngine,
@@ -373,7 +374,7 @@ def _parse_new_files(diff: str) -> list[str]:
     """
     new_files: list[str] = []
     current_file: str | None = None
-    for line in diff.splitlines():
+    for line in diff_lines(diff):
         if line.startswith(_DIFF_GIT_PREFIX):
             parts = line.split(" ", 3)
             current_file = parts[2].removeprefix("a/") if len(parts) >= 3 else None
@@ -386,7 +387,7 @@ def _is_file_deleted(diff: str, filepath: str) -> bool:
     """Return True if *filepath* was deleted in the diff."""
     header_prefix = f"diff --git a/{filepath}"
     in_file = False
-    for line in diff.splitlines():
+    for line in diff_lines(diff):
         if line.startswith(_DIFF_GIT_PREFIX):
             in_file = line.startswith(header_prefix)
         elif in_file and line.startswith("deleted file mode"):
@@ -421,7 +422,7 @@ def _parse_deletion_pct_per_file(diff: str) -> dict[str, int]:
     current_file: str | None = None
     added = removed = 0
 
-    for line in diff.splitlines():
+    for line in diff_lines(diff):
         if line.startswith(_DIFF_GIT_PREFIX):
             if current_file is not None and (added + removed) > 0:
                 pct[current_file] = _calc_deletion_pct(added, removed)

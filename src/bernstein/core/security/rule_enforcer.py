@@ -20,8 +20,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
+from bernstein.core.diff_paths import diff_lines
 from bernstein.core.git.agent_worktree import agent_git
-from bernstein.core.git.git_basic import FULL_TEXT
+from bernstein.core.git.git_basic import FULL_TEXT, decode_diff
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -294,14 +295,11 @@ def _get_git_diff(run_dir: Path) -> str | None:
                 ["git", *git_args],
                 cwd=run_dir,
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=30,
                 **git_env,
             )
             if result.stdout:
-                return result.stdout if result.returncode == 0 else None
+                return decode_diff(result.stdout) if result.returncode == 0 else None
         except subprocess.TimeoutExpired:
             return None
         except (OSError, ValueError):
@@ -327,7 +325,7 @@ def _parse_diff_additions(diff: str, file_glob: str | None) -> dict[str, list[st
     additions: dict[str, list[str]] = {}
     current_file: str | None = None
 
-    for line in diff.splitlines():
+    for line in diff_lines(diff):
         current_file = _process_diff_line(line, current_file, additions, file_glob, fnmatch)
 
     return additions
