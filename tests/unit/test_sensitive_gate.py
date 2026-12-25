@@ -13,6 +13,8 @@ Covers the acceptance criteria for the deny gate over compaction input:
 from __future__ import annotations
 
 import hashlib
+import time
+from collections.abc import Callable
 
 import pytest
 
@@ -40,6 +42,8 @@ PEM_BLOCK = (
     "Zx9YpH3mN6cRqLtE5uWvGf8kAoJdSyXbCePiMnrTz4hQjV2wKgUmBaN7lDxOsF1e\n"
     "-----END RSA PRIVATE KEY-----"
 )
+
+_RSA_HEADER = "-----BEGIN RSA PRIVATE KEY-----\n"
 
 ID_RSA_CONTENT = (
     "-----BEGIN OPENSSH PRIVATE KEY-----\n"
@@ -205,6 +209,41 @@ class TestRefusal:
     def test_public_key_path_not_refused(self) -> None:
         decision = scan_for_sensitive_content("copy id_rsa.pub to the server")
         assert decision.action == "allow"
+
+    @pytest.mark.parametrize(
+        "text_of",
+        [
+            lambda count: _RSA_HEADER * count,
+            lambda count: (_RSA_HEADER + "-----END CERTIFICATE-----\n") * count,
+            lambda count: _RSA_HEADER + _RSA_HEADER.replace("BEGIN", "END") + _RSA_HEADER * count,
+            lambda count: (
+                "".join(f"-----BEGIN L{number} PRIVATE KEY-----\n" for number in range(2 * count))
+                + "-----BEGIN EC PRIVATE KEY-----\n-----END EC PRIVATE KEY-----\n" * (2 * count)
+            ),
+        ],
+        ids=["bare", "other-footers", "below-a-block", "labels-above-blocks"],
+    )
+    def test_headers_without_footer_take_linear_time(self, text_of: Callable[[int], str]) -> None:
+        def seconds(count: int) -> float:
+            text = text_of(count)
+            times = []
+            for _ in range(3):
+                started = time.process_time()
+                decision = scan_for_sensitive_content(text, config=GateConfig())
+                times.append(time.process_time() - started)
+            assert decision.action == "refused"
+            return min(times)
+
+        # Eight times the input: about 8 times the time when linear, 40 or more when quadratic.
+        # The CPU clock of Windows moves in steps of about 16 ms, so the short time can read as 0.
+        assert seconds(4000) < 24 * max(seconds(500), 0.02)
+
+    def test_footer_that_shares_dashes_with_another_is_found(self) -> None:
+        # The first footer starts inside the header, so only the second one closes the block.
+        text = "-----BEGIN RSA PRIVATE KEY-----END EC PRIVATE KEY-----END RSA PRIVATE KEY-----"
+        decision = scan_for_sensitive_content(text, config=GateConfig())
+        assert decision.action == "redacted"
+        assert [(hit.start, hit.end) for hit in decision.findings] == [(0, len(text))]
 
 
 # ---------------------------------------------------------------------------
