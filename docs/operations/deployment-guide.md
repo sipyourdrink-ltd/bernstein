@@ -499,6 +499,19 @@ cannot be provided never silently becomes worktree isolation:
 > `--sandbox` choices (`worktree` and the cloud backends) are unaffected: they
 > keep their own selection and fallback semantics.
 
+**How the agent's commits come back.** A sandboxed agent commits in a clone
+inside its container. When its command ends, or its task completes, the commits
+are fetched into `refs/remotes/sandbox/<session-id>/*`, moved onto the agent's
+host branch `agent/<session-id>`, and then checked and merged like the work of a
+worktree agent. Only committed work comes back. When the agent left several
+branches, the one that contains all the new commits is merged; if the branches
+have diverged, none is merged and the task is not done.
+
+The task is not recorded as done when the commits could not be retrieved, moved
+or merged. The log line `Work of agent ... is not merged` gives the reason.
+Commits that were fetched stay in `refs/remotes/sandbox/<session-id>/`, where
+`git log refs/remotes/sandbox/<session-id>/<branch>` shows them.
+
 A downgrade is no longer a log-only event. It is recorded in the end-of-run
 summary (`summary.json` → `isolation_downgrades`, plus an "Isolation downgrade"
 row on the summary card) and as a `sandbox.isolation_downgrade` entry in the

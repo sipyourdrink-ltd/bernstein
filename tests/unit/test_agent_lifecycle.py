@@ -57,6 +57,7 @@ def _make_orch(tmp_path, cascade_result) -> SimpleNamespace:  # type: ignore[no-
     orch._record_provider_health = MagicMock()
     orch._evolution = None
     orch._wal_writer = None
+    orch._spawner = SimpleNamespace(settle_sandbox_work=MagicMock(return_value=""))
     return orch
 
 

@@ -20,6 +20,7 @@ from bernstein.core.agents.agent_reaping import (
     _propagate_abort_to_children,
     _save_partial_work,
 )
+from bernstein.core.agents.idle_detection import withdraw_if_resumed
 from bernstein.core.metrics import get_collector
 
 if TYPE_CHECKING:
@@ -293,6 +294,10 @@ def _recycle_or_kill(orch: Any, session: AgentSession, now: float, reason: str) 
         reason: Human-readable reason for recycling (used in log and signal).
     """
     shutdown_sent_ts: float = orch._idle_shutdown_ts.get(session.id, 0.0)
+    # The quiet-log check samples only every few ticks, so its request may
+    # predate work it has not seen yet. Then this reason needs its own grace.
+    if shutdown_sent_ts and now - shutdown_sent_ts >= _IDLE_GRACE_S and withdraw_if_resumed(orch, session):
+        shutdown_sent_ts = 0.0
 
     if shutdown_sent_ts == 0:
         # First detection - send SHUTDOWN and record timestamp

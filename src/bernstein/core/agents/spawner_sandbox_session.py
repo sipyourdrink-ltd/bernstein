@@ -38,6 +38,8 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from bernstein.core.security.path_containment import PathContainmentError, contained_path
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
@@ -45,6 +47,13 @@ if TYPE_CHECKING:
     from bernstein.core.sandbox.backend import ExecResult, SandboxSession
 
 logger = logging.getLogger(__name__)
+
+#: Signal files the agent instructions tell an agent to read.
+_RELAYED_SIGNALS = ("WAKEUP", "SHUTDOWN")
+
+#: Seconds between checks for new signals. Small against the 30 s an agent
+#: gets to save its work after a SHUTDOWN.
+_SIGNAL_RELAY_INTERVAL_S = 2.0
 
 
 @dataclass
@@ -71,6 +80,9 @@ class SandboxExecHandle:
             :attr:`future` for the canonical lifecycle signal.
         started_at: ``time.monotonic()`` snapshot when scheduling
             began. Used to surface duration metrics on completion.
+        teardown_claim: Taken, and never released, by whichever of the
+            exec-done callback and the kill path retrieves the agent's
+            commits and destroys its session. The other does neither.
     """
 
     session_id: str
@@ -80,6 +92,7 @@ class SandboxExecHandle:
     loop: asyncio.AbstractEventLoop
     task: asyncio.Task[ExecResult] | None = None
     started_at: float = field(default_factory=time.monotonic)
+    teardown_claim: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 def _run_session_loop(
@@ -183,6 +196,73 @@ def _start_heartbeat_proxy(
     return stop_event
 
 
+def _start_signal_relay(
+    session: SandboxSession,
+    session_id: str,
+    future: Future[ExecResult],
+    workdir: Path,
+) -> threading.Event:
+    """Copy an agent's signal files into its sandbox until its future resolves.
+
+    The orchestrator writes signals under the run's checkout, which a sandbox
+    does not mount. The agent is told to read them relative to its own
+    workspace, so the relay writes them there. Only the files of *session_id*
+    are read, and nothing is copied back to the host.
+
+    A signal that is withdrawn on the host (a cancelled drain, for example) is
+    replaced by an empty file, because sessions have no delete primitive and an
+    empty file reads like no signal.
+
+    Args:
+        session: The sandbox session the agent runs in.
+        session_id: Agent session identifier (signal directory name).
+        future: The :class:`Future` tracking the sandbox exec. The relay
+            stops when the future is done.
+        workdir: Host-side project root the orchestrator writes signals under.
+
+    Returns:
+        A :class:`threading.Event` that stops the relay when set.
+    """
+    stop_event = threading.Event()
+    signals_dir = workdir / ".sdd" / "runtime" / "signals"
+
+    def _relay_loop() -> None:
+        delivered = dict.fromkeys(_RELAYED_SIGNALS, b"")
+        failed: set[str] = set()
+        while not stop_event.is_set() and not future.done():
+            for name in _RELAYED_SIGNALS:
+                try:
+                    content = contained_path(signals_dir, session_id, name, label="signal file").read_bytes()
+                except FileNotFoundError:
+                    content = b""
+                except PathContainmentError as exc:
+                    logger.warning("Not relaying signals to sandbox agent %s: %s", session_id, exc)
+                    return
+                except OSError as exc:
+                    logger.debug("Could not read %s for sandbox agent %s: %s", name, session_id, exc)
+                    continue
+                if content == delivered[name]:
+                    continue
+                try:
+                    asyncio.run(session.write(f".sdd/runtime/signals/{session_id}/{name}", content))
+                except Exception as exc:  # any backend error; retried on the next check
+                    if not future.done():
+                        level = logging.DEBUG if name in failed else logging.WARNING
+                        logger.log(level, "Could not relay %s to sandbox agent %s: %s", name, session_id, exc)
+                        failed.add(name)
+                    continue
+                delivered[name] = content
+                failed.discard(name)
+            stop_event.wait(_SIGNAL_RELAY_INTERVAL_S)
+
+    threading.Thread(
+        target=_relay_loop,
+        name=f"signal-relay-{session_id}",
+        daemon=True,
+    ).start()
+    return stop_event
+
+
 def submit_session_exec(
     *,
     session: SandboxSession,
@@ -219,7 +299,9 @@ def submit_session_exec(
             backend pick its default.
         workdir: Host-side project root.  When provided, a heartbeat
             proxy thread writes periodic heartbeat files so the
-            orchestrator does not reap the sandbox agent as stale.
+            orchestrator does not reap the sandbox agent as stale, and
+            a relay thread copies the agent's WAKEUP and SHUTDOWN
+            files into the sandbox.
 
     Returns:
         A :class:`SandboxExecHandle` whose :attr:`SandboxExecHandle.future`
@@ -252,9 +334,11 @@ def submit_session_exec(
     # Start heartbeat proxy so the orchestrator sees the sandbox agent
     # as alive. The proxy writes heartbeat files on the host every 15s
     # and stops when the exec future resolves or is cancelled.
-    hb_stop_event: threading.Event | None = None
+    # The signal relay works the other way round, from host to sandbox.
+    stop_events: list[threading.Event] = []
     if workdir is not None:
-        hb_stop_event = _start_heartbeat_proxy(session_id, fut, workdir)
+        stop_events.append(_start_heartbeat_proxy(session_id, fut, workdir))
+        stop_events.append(_start_signal_relay(session, session_id, fut, workdir))
 
     # Mirror logs once the future resolves so consumers can tail
     # log_path even though session.exec captures bytes in memory.
@@ -285,9 +369,9 @@ def submit_session_exec(
 
     fut.add_done_callback(_persist_log)
 
-    # Stop the heartbeat proxy once the exec finishes.
-    if hb_stop_event is not None:
-        fut.add_done_callback(lambda _f: hb_stop_event.set())
+    # Stop the heartbeat proxy and the signal relay once the exec finishes.
+    for stop_event in stop_events:
+        fut.add_done_callback(lambda _f, event=stop_event: event.set())
 
     return handle
 
@@ -309,7 +393,9 @@ def cancel_session_exec(handle: SandboxExecHandle) -> None:
         # Loop hasn't scheduled the task yet; mark the future cancelled.
         handle.future.cancel()
         return
-    handle.loop.call_soon_threadsafe(task.cancel)
+    # The loop closes when the exec ends on its own in the meantime.
+    with contextlib.suppress(RuntimeError):
+        handle.loop.call_soon_threadsafe(task.cancel)
 
 
 def write_prompt_to_session(

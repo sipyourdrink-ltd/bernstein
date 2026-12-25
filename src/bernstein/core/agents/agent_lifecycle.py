@@ -28,6 +28,7 @@ import httpx
 
 from bernstein.core import defaults as _defaults
 from bernstein.core import heartbeat as heartbeat_protocol  # type: ignore[attr-defined]  # meta-path redirect
+from bernstein.core.agents.sandbox_landing import sandbox_problem
 from bernstein.core.cost import price_model_usage
 from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.salvage import (
@@ -361,6 +362,8 @@ def _save_partial_work(
     worktree_path = spawner.get_worktree_path(session.id)
     if worktree_path is None or not Path(worktree_path).is_dir():
         return False
+    # Before the salvage commit, which would keep a sandbox's commits off the branch.
+    sandbox_problem(spawner, session)
 
     wt = str(worktree_path)
     committed = False
@@ -2876,6 +2879,22 @@ def handle_orphaned_task(
         emit_orphan_metrics(orch._workdir, task_id, session, start_ts, success=False, error_type="escalated")
         return
 
+    # Neither signals nor the log can stand for commits that cannot be merged.
+    if left := sandbox_problem(orch._spawner, session):
+        retry_or_fail_task(
+            task_id,
+            f"Agent {session.id} died and its work is not merged: {left}",
+            client=orch._client,
+            server_url=base,
+            max_task_retries=orch._config.max_task_retries,
+            retried_task_ids=orch._retried_task_ids,
+            tasks_snapshot=tasks_snapshot,
+            workdir=getattr(orch, "_workdir", None),
+            **_retry_escalation_context(orch),
+        )
+        emit_orphan_metrics(orch._workdir, task_id, session, start_ts, success=False, error_type="sandbox_work")
+        return
+
     # Artifact-mode tasks run the pass even with no declared signals: the
     # signed receipt it records is their completion identity (issue #2608).
     verification_evidence: dict[str, Any] = {}
@@ -3733,6 +3752,13 @@ def _reap_heartbeat_timeout(
             logger.error("Failed to retry/fail task %s: %s", task_id, exc)
 
 
+#: While an agent keeps heartbeating, its wall-clock budget is extended one
+#: step at a time up to this cap. A budget that starts above it is not extended.
+RUNTIME_HARD_CAP_S = 5400
+#: Size of one such step.
+RUNTIME_EXTENSION_S = 600
+
+
 def reap_dead_agents(
     orch: Any,
     result: Any,  # TickResult
@@ -3755,9 +3781,8 @@ def reap_dead_agents(
         timeout_s = session.timeout_s if session.timeout_s is not None else orch._config.max_agent_runtime_s
         runtime = now - session.spawn_ts
         _time_since_heartbeat = now - session.heartbeat_ts if session.heartbeat_ts > 0 else runtime
-        _hard_cap_s = 5400  # 90 minutes absolute maximum
-        if runtime > timeout_s and _time_since_heartbeat < 120 and timeout_s < _hard_cap_s:
-            session.timeout_s = min(timeout_s + 600, _hard_cap_s)
+        if runtime > timeout_s and _time_since_heartbeat < 120 and timeout_s < RUNTIME_HARD_CAP_S:
+            session.timeout_s = min(timeout_s + RUNTIME_EXTENSION_S, RUNTIME_HARD_CAP_S)
             # #4571: the extension must reach the process watchdog, which was
             # armed once at spawn with the original scalar. Re-arm it with the
             # REMAINING budget (timeout_s counts from spawn_ts, but the timer

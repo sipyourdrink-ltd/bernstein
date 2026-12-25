@@ -40,12 +40,13 @@ from bernstein.adapters.plugin_sdk import (
     ensure_sampling_params_supported,
 )
 from bernstein.adapters.registry import adapter_name_for_provider, get_adapter, registry_name_for
-from bernstein.adapters.skills_injector import inject_skills
+from bernstein.adapters.skills_injector import inject_skills, refresh_protocol_skills
 from bernstein.agents.registry import AgentRegistry, get_registry
 from bernstein.bridges.base import AgentState, AgentStatus, BridgeError, RuntimeBridge, SpawnRequest
 from bernstein.core import defaults as _defaults
 from bernstein.core.agents import project_context as _project_context
 from bernstein.core.agents.adapter_health import AdapterHealthMonitor
+from bernstein.core.agents.agent_signals import agent_signal_file
 from bernstein.core.agents.attachment_dispatch import (
     AttachmentDispatchError,
     DispatchedAttachments,
@@ -58,6 +59,7 @@ from bernstein.core.agents.container import (
     ContainerConfig,
     ContainerError,
     ContainerManager,
+    MountSpec,
     WorkspaceProtectionError,
 )
 from bernstein.core.agents.context_attachments import (
@@ -74,6 +76,7 @@ from bernstein.core.agents.response_style import (
     render_style_addendum,
     resolve_response_style,
 )
+from bernstein.core.agents.sandbox_landing import DETACHED_BRANCH, SandboxWork, land_sandbox_work
 from bernstein.core.agents.spawn_errors import (
     AdapterNotConfiguredError,
     ModelNotConfiguredError,
@@ -159,6 +162,7 @@ from bernstein.core.security.executor_admission import (
     AdmissionSubject,
 )
 from bernstein.core.security.external_policy_hook import HookRequest, HookVerdict, PolicyHookRegistry
+from bernstein.core.security.path_containment import PathContainmentError, contained_path
 from bernstein.core.security.permission_rules import (
     PermissionRulesError,
     blocking_rule_ids,
@@ -169,7 +173,7 @@ from bernstein.core.tasks.artifact_completion import needs_git_worktree
 from bernstein.core.team_state import TeamStateStore
 from bernstein.core.traces import AgentTrace, TraceStore, new_trace
 from bernstein.core.worktree import WorktreeError, WorktreeManager, WorktreeSetupConfig
-from bernstein.core.worktree_claude_md import write_claude_md
+from bernstein.core.worktree_claude_md import claude_md_origin, write_claude_md
 from bernstein.plugins.manager import get_plugin_manager
 from bernstein.templates.renderer import TemplateError, render_role_prompt
 
@@ -220,6 +224,14 @@ _read_cached = _project_context.read_cached
 # instances in one process share the same critical section.
 _SANDBOX_AUDIT_LOCK = threading.Lock()
 _POST_EXIT_TIMEOUT_S = 1.0
+# How long a kill may wait for a sandboxed agent's commits.
+_KILL_SYNC_BACK_LIMIT_S = 3
+# How long a sandboxed agent whose task is complete gets to exit by itself
+# before its exec is stopped. The same wind-down an idle agent is given.
+_COMPLETION_EXIT_GRACE_S = 30.0
+
+#: How long settling waits for a sync-back under way: a bundle and a fetch.
+_SANDBOX_RETRIEVAL_LIMIT_S = 300.0
 _STOP_FINISH_REASONS = ("kill_requested", "kill_requested_after_abort")
 
 
@@ -701,28 +713,32 @@ def _diagnose_spawn_failure(
     return reason
 
 
-def _render_signal_check(session_id: str) -> str:
+def _render_signal_check(session_id: str, workdir: Path | None = None) -> str:
     """Return signal-check instructions to append to every agent's system prompt.
 
     Args:
         session_id: The session ID assigned to this agent.
+        workdir: Root the orchestrator writes signals under, see
+            :func:`~bernstein.core.agents.agent_signals.agent_signal_file`.
 
     Returns:
         Markdown block instructing the agent to poll signal files.
     """
+    wakeup, shutdown = (agent_signal_file(session_id, name, workdir) for name in ("WAKEUP", "SHUTDOWN"))
     return (
         "\n## Signal files (check periodically)\n"
         "Every 60 seconds, check for orchestrator signals:\n"
         "```bash\n"
-        f"cat .sdd/runtime/signals/{session_id}/WAKEUP 2>/dev/null\n"
-        f"cat .sdd/runtime/signals/{session_id}/SHUTDOWN 2>/dev/null\n"
+        f"cat {wakeup} 2>/dev/null\n"
+        f"cat {shutdown} 2>/dev/null\n"
         "```\n"
-        "If **SHUTDOWN** exists:\n"
+        "An empty or missing file means no signal.\n"
+        "If **SHUTDOWN** has content:\n"
         "```bash\n"
         'git add -A && git commit -m "[WIP] <task title>" 2>/dev/null || true\n'
         "exit 0\n"
         "```\n"
-        "If **WAKEUP** exists: read it, address the concern, then continue working.\n"
+        "If **WAKEUP** has content: read it, address the concern, then continue working.\n"
     )
 
 
@@ -1247,6 +1263,7 @@ def _render_prompt_with_receipt(
     file_ownership: dict[str, str] | None = None,
     model: str = "",
     context_policy: Any = None,
+    agent_sees_host_paths: bool = True,
 ) -> tuple[str, ContextReceipt]:
     """Build the full agent prompt from role template + tasks + context.
 
@@ -1262,6 +1279,8 @@ def _render_prompt_with_receipt(
         tasks: Batch of 1-3 tasks (all same role).
         templates_dir: Root of templates/roles/ directory.
         workdir: Project working directory.
+        agent_sees_host_paths: False when the agent runs on another filesystem
+            view (container, sandbox, runtime bridge).
         agency_catalog: Optional Agency agent catalog for extended roles.
         spawner_config: Optional spawner config used for prompt-side limits.
         catalog_system_prompt: Optional system prompt from a catalog agent.
@@ -1541,7 +1560,8 @@ def _render_prompt_with_receipt(
         except Exception as exc:
             logger.debug("Heartbeat instructions unavailable: %s", exc)
     if session_id:
-        named_sections.append(("signal_check", deduplicate_section(_render_signal_check(session_id))))
+        signals_workdir = workdir if agent_sees_host_paths else None
+        named_sections.append(("signal_check", deduplicate_section(_render_signal_check(session_id, signals_workdir))))
 
     if meta_messages:
         nudges_block = "\n## Operational nudges\n" + "\n".join(f"- {m}" for m in meta_messages) + "\n"
@@ -1949,6 +1969,8 @@ class AgentSpawner:
         # current tuning-backed orchestrator value. Orchestrator owners wire
         # their concrete config after construction via set_max_agent_runtime_s.
         self._max_agent_runtime_s = int(_defaults.ORCHESTRATOR.max_agent_runtime_s)
+        # Off unless a driver that enforces runtime budgets opts in.
+        self._runtime_budget_enforced = False
         self._adapter_cache: dict[str, CLIAdapter] = {}
         self._templates_dir = templates_dir
         self._workdir = workdir
@@ -2108,6 +2130,9 @@ class AgentSpawner:
         # by this spawner.  Popped exactly once by _destroy_sandbox_session
         # so the exec-done callback and kill() cannot double-destroy.
         self._sandbox_owned_sessions: dict[str, SandboxSession] = {}
+        # session_id -> exec limit of the manifest its session was built from,
+        # held from provisioning until the agent command is submitted.
+        self._sandbox_manifest_limits: dict[str, int] = {}
         # One reachability probe per spawner instance is enough - the
         # answer is a property of the Docker daemon, not of the session.
         self._sandbox_reachability_checked = False
@@ -2116,6 +2141,8 @@ class AgentSpawner:
         # so the orchestrator's lifecycle paths keep working without a
         # local subprocess PID.
         self._sandbox_exec_handles: dict[str, SandboxExecHandle] = {}
+        # session_id -> what its own sandbox holds, until it is settled (#8550).
+        self._sandbox_work: dict[str, SandboxWork] = {}
         # Container isolation
         self._container_mgr: ContainerManager | None = None
         if container_config is not None:
@@ -2460,6 +2487,49 @@ class AgentSpawner:
             return getattr(self._sandbox_session, "backend_name", "worktree") != "worktree"
         return self._sandbox_backend is not None and self._sandbox_manifest_factory is not None
 
+    def _agent_sees_host_paths(self) -> bool:
+        """Return False when a new agent will not share the host filesystem view."""
+        if self._runtime_bridge is not None:
+            return False
+        if self._in_process is not None and self._backend == AgentBackend.IN_PROCESS:
+            return True
+        return self._sandbox is None and self._container_mgr is None and not self._sandbox_session_routing_active()
+
+    def _signal_mounts(self, session_id: str, spawn_cwd: Path) -> tuple[MountSpec, ...]:
+        """Return the mount that lets a containerized agent read its signals.
+
+        Signals are written under the run's checkout, while the container
+        mounts the agent's own directory at ``/workspace`` and reads them
+        relative to it. Only this session's directory is mounted, read-only,
+        so the agent can neither see other sessions' signals nor plant a link
+        where the orchestrator writes.
+
+        Args:
+            session_id: Agent session identifier.
+            spawn_cwd: Host directory mounted at ``/workspace``.
+
+        Returns:
+            One read-only mount, or nothing when the run's checkout itself is
+            the workspace or the directory cannot be prepared.
+        """
+        if spawn_cwd.resolve() == self._workdir.resolve():
+            return ()
+        relative = PurePosixPath(".sdd", "runtime", "signals")
+        try:
+            source = contained_path(self._workdir / relative, session_id, label="session id")
+            source.mkdir(parents=True, exist_ok=True)
+            # Create the mount point too: a runtime running as root would
+            # otherwise leave root-owned directories in the workspace. The
+            # containment check keeps a link in the workspace from moving it.
+            contained_path(spawn_cwd, *relative.parts, session_id, label="signal mount point").mkdir(
+                parents=True, exist_ok=True
+            )
+        except (PathContainmentError, OSError) as exc:
+            logger.warning("Agent %s will not receive signals in its container: %s", session_id, exc)
+            return ()
+        target = PurePosixPath("/workspace") / relative / session_id
+        return (MountSpec(host_path=str(source), container_path=str(target), read_only=True),)
+
     def cleanup_worktree(self, session_id: str) -> None:
         """Remove the worktree and branch for a dead agent session.
 
@@ -2535,6 +2605,14 @@ class AgentSpawner:
     def set_max_agent_runtime_s(self, max_agent_runtime_s: int) -> None:
         """Wire in the orchestrator's upward-only runtime floor."""
         self._max_agent_runtime_s = int(max_agent_runtime_s)
+
+    def set_runtime_budget_enforced(self) -> None:
+        """Say that the driver of this spawner reaps agents past their budget.
+
+        Only then may a sandboxed agent command be given a longer exec limit
+        than its sandbox manifest's default.
+        """
+        self._runtime_budget_enforced = True
 
     def set_run_id(self, run_id: str) -> None:
         """Wire in the orchestrator's run id.
@@ -2847,6 +2925,9 @@ class AgentSpawner:
         defer_cleanup: bool = False,
     ) -> MergeResult | None:
         """Terminate and wait on the subprocess for a completed agent."""
+        # Before anything reads the branch: a sandbox's commits arrive on it here.
+        sandbox_left = self.settle_sandbox_work(session)
+        self._stop_completed_sandbox_exec(session.id)
         # Recycled and dead agents are merged from here without an approval step.
         refused = not skip_merge and self.review_protected_change(session) is False
         retain_output = isinstance(session.model_call_id, str) and bool(session.model_call_id)
@@ -2856,7 +2937,7 @@ class AgentSpawner:
         outcome = self.completion_marker_outcome(session, marker) if marker is not None and marker_present else None
         result = _reap_completed_agent(
             session,
-            skip_merge=skip_merge or refused,
+            skip_merge=skip_merge or refused or bool(sandbox_left),
             defer_cleanup=defer_cleanup or retain_output,
             runtime_bridge=self._runtime_bridge,
             run_bridge_call_fn=self._run_bridge_call,
@@ -2920,6 +3001,10 @@ class AgentSpawner:
             return MergeResult(
                 success=False, conflicting_files=[], error="a change to protected files was not approved"
             )
+        if sandbox_left and not skip_merge:
+            return MergeResult(success=False, conflicting_files=[], error=sandbox_left)
+        if result is not None and not result.success:
+            self._note_sandbox_merge_failure(session.id, result)
         return result
 
     def set_protected_change_reviewer(self, ask: Callable[[ProtectedChange], bool]) -> None:
@@ -5483,6 +5568,7 @@ class AgentSpawner:
                 file_ownership=file_ownership,
                 model=model_config.model,
                 context_policy=self._context_policy,
+                agent_sees_host_paths=self._agent_sees_host_paths(),
             )
 
         agent_source = catalog_agent.source if catalog_agent else "built-in"
@@ -5891,6 +5977,7 @@ class AgentSpawner:
                 tasks=tasks,
                 session_id=session_id,
                 templates_dir=self._templates_dir,
+                signals_workdir=self._workdir if self._agent_sees_host_paths() else None,
             )
             audit_snapshot: list[dict[str, str]] = injected_skills_audit or []
             session.injected_skills = copy.deepcopy(audit_snapshot)
@@ -6569,10 +6656,8 @@ class AgentSpawner:
         entries are what ``_record_spawned_events`` journals as the
         ``context.files_attached`` event next to ``agent_spawned``.
 
-        Returns the declared list so the fresh-spawn path can hand it to
-        ``write_claude_md``. The resume path ignores the return value: it
-        never rewrites the preserved worktree's CLAUDE.md, which still
-        carries the context section the original spawn wrote.
+        Returns the declared list so both paths can hand it to
+        ``write_claude_md``.
         """
         declared = collect_declared_context_files(tasks)
         if declared:
@@ -6707,7 +6792,8 @@ class AgentSpawner:
         """Carry the injected-skill audit set forward on resume (issue #3382).
 
         inject_skills() is never called again on resume - the preserved
-        worktree already has .claude/skills/ written by the original spawn.
+        worktree already has .claude/skills/ written by the original spawn
+        (only the protocol skills are re-rendered, after this call).
         The audit trail is therefore carried from the crashed session's
         task metadata (stamped there by _spawn_for_tasks_internal, see
         :4173) rather than recomputed.
@@ -6749,6 +6835,53 @@ class AgentSpawner:
         for t in tasks:
             if isinstance(t.metadata, dict):
                 t.metadata["injected_skills"] = copy.deepcopy(carried)
+
+    def _refresh_resumed_skills(self, session: AgentSession, tasks: list[Task], worktree_path: Path) -> None:
+        """Point the inherited protocol skills at the resuming session and tasks.
+
+        The earlier session's signal files are left alone: its process may
+        still be reading them.
+        """
+        records = refresh_protocol_skills(
+            workdir=worktree_path,
+            session_id=session.id,
+            tasks=tasks,
+            templates_dir=self._templates_dir,
+            # A resumed agent is always started on the host.
+            signals_workdir=self._workdir,
+        )
+        if not records:
+            return
+        rewritten = {r["template_name"] for r in records}
+        session.injected_skills = [
+            r for r in session.injected_skills if r.get("template_name") not in rewritten
+        ] + records
+        for t in tasks:
+            if isinstance(t.metadata, dict):
+                t.metadata["injected_skills"] = copy.deepcopy(session.injected_skills)
+
+    def _refresh_resumed_claude_md(
+        self, session: AgentSession, tasks: list[Task], worktree_path: Path, context_files: list[str]
+    ) -> None:
+        """Rewrite an inherited task CLAUDE.md for the resuming session.
+
+        It names the session's tasks and the only branch to work on, and the
+        hand-over renames that branch. Only a file that is still exactly what
+        ``write_claude_md`` made is replaced. Best-effort: never stops a resume.
+        """
+        try:
+            if claude_md_origin(worktree_path / "CLAUDE.md") != "generated":
+                return
+            write_claude_md(
+                worktree_path,
+                tasks,
+                session_id=session.id,
+                role=session.role,
+                workdir=self._workdir,
+                context_files=context_files or None,
+            )
+        except Exception as exc:
+            logger.warning("Failed to rewrite task-specific CLAUDE.md for %s: %s", session.id, exc)
 
     @agent_token_scope()
     def spawn_for_resume(
@@ -6939,12 +7072,10 @@ class AgentSpawner:
 
         # Record declared context on resume exactly like a fresh spawn
         # (#3375): the resumed worker reads its context from the preserved
-        # worktree - the task-specific CLAUDE.md the original spawn wrote
-        # survives the crash, so nothing is rewritten here - but the
-        # attachment set must be re-resolved against that worktree so the
-        # run journal pins the bytes this session actually sees, including
-        # any edits the crashed agent made to the declared files.
-        self._resolve_and_stamp_context_files(session, tasks, worktree_path)
+        # worktree, so the attachment set must be re-resolved against it for
+        # the run journal to pin the bytes this session actually sees,
+        # including any edits the crashed agent made to the declared files.
+        context_files = self._resolve_and_stamp_context_files(session, tasks, worktree_path)
         self._resolve_and_stamp_injected_skills(session, tasks)
         # Issue #1797: rebuild the attachment context from CAS rather than
         # re-reading the operator's files. The crashed agent may have edited
@@ -7034,6 +7165,8 @@ class AgentSpawner:
                 raise SpawnError(
                     f"Cannot hand preserved worktree {preserved_path} to resume session {session_id}: {exc}"
                 ) from exc
+        self._refresh_resumed_skills(session, tasks, worktree_path)
+        self._refresh_resumed_claude_md(session, tasks, worktree_path, context_files)
         from bernstein.core.cost.model_call_ledger import begin_adapter_call, finalize_session_model_call_on_cleanup
 
         try:
@@ -7217,6 +7350,7 @@ class AgentSpawner:
                 workspace_override=spawn_cwd,
                 log_path=log_path,
                 network_mode_override=phase2_network_override,
+                extra_mounts=self._signal_mounts(session_id, spawn_cwd),
             )
             session.container_id = handle.container_id
             session.isolation = IsolationMode.CONTAINER.value
@@ -7322,6 +7456,7 @@ class AgentSpawner:
                 env=sandbox_env,
                 workdir=spawn_cwd,
                 log_path=log_path,
+                extra_mounts=self._signal_mounts(session_id, spawn_cwd),
             )
         except ContainerError as exc:
             explicit_runtime = self._explicit_container_runtime()
@@ -7494,6 +7629,7 @@ class AgentSpawner:
                 )
             owned = True
             self._sandbox_owned_sessions[session_id] = sbx_session
+            self._sandbox_work[session_id] = SandboxWork()
 
         log_dir = spawn_cwd / ".sdd" / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -7565,6 +7701,7 @@ class AgentSpawner:
             log_path=log_path,
             env=sandbox_env,
             workdir=self._workdir,
+            timeout=self._sandbox_exec_limit(sbx_session, session),
         )
         self._sandbox_exec_handles[session_id] = handle
 
@@ -7594,13 +7731,23 @@ class AgentSpawner:
                     "agent_session_id": session_id,
                 },
             )
+            if _owned and not _h.teardown_claim.acquire(blocking=False):
+                return  # the kill path retrieves the work and destroys
             # Retrieve committed work from the sandbox-local clone
             # before the session goes away. Skipped for cancelled or
-            # crashed execs where the container state is undefined.
-            if code not in ("cancelled", "error"):
-                self._sync_back_sandbox_work(sbx_session, session_id)
-            if _owned:
-                self._destroy_sandbox_session(session_id)
+            # crashed execs where the container state is undefined. A
+            # timeout is not one of those for a per-spawn session, which can
+            # be restarted because it is destroyed right afterwards. A shared
+            # session stays stopped.
+            try:
+                timed_out = _owned and getattr(sbx_session, "stopped_by_timeout", False) is True
+                if timed_out or code not in ("cancelled", "error"):
+                    self._sync_back_sandbox_work(sbx_session, session_id)
+                elif (work := self._sandbox_work.get(session_id)) is not None:
+                    work.failure = "the sandbox command did not end normally"
+            finally:
+                if _owned:
+                    self._destroy_sandbox_session(session_id)
 
         handle.future.add_done_callback(lambda _f: _record_exit())
 
@@ -7674,6 +7821,7 @@ class AgentSpawner:
         assert self._sandbox_manifest_factory is not None
         manifest = self._sandbox_manifest_factory()
         sbx_session = asyncio.run(self._sandbox_backend.create(manifest, options=self._sandbox_options.copy()))
+        self._sandbox_manifest_limits[session_id] = manifest.timeout_seconds
         backend_name = getattr(sbx_session, "backend_name", "unknown")
         sandbox_session_created_total.labels(backend=backend_name).inc()
         logger.info(
@@ -7715,6 +7863,39 @@ class AgentSpawner:
         self._check_task_server_reachability(sbx_session)
         return sbx_session
 
+    def _sandbox_exec_limit(self, sbx_session: SandboxSession, session: AgentSession) -> int | None:
+        """Exec limit for the agent command in a per-spawn Docker sandbox.
+
+        The orchestrator stops an agent that outlives its runtime budget, and
+        may extend that budget while the agent runs, which an exec already
+        under way cannot follow. The exec limit is therefore set one extension
+        step past the most the orchestrator can grant, so it only ends a
+        command that nothing else stopped.
+
+        ``None`` keeps the session's own default: when the driver of this
+        spawner has not said that it enforces runtime budgets, for a shared
+        session, for a manifest that sets its own limit, and for other
+        backends, some of which also bound the sandbox's lifetime by the
+        manifest.
+
+        Args:
+            sbx_session: The session the command will run in.
+            session: The agent session, carrying its runtime budget.
+
+        Returns:
+            The limit in seconds, or ``None``.
+        """
+        from bernstein.core.agents.agent_lifecycle import RUNTIME_EXTENSION_S, RUNTIME_HARD_CAP_S
+        from bernstein.core.sandbox.manifest import WorkspaceManifest
+
+        manifest_limit = self._sandbox_manifest_limits.pop(session.id, None)
+        if not self._runtime_budget_enforced:
+            return None
+        if manifest_limit != WorkspaceManifest().timeout_seconds or sbx_session.backend_name != "docker":
+            return None
+        budget_s = session.timeout_s if session.timeout_s is not None else self._max_agent_runtime_s
+        return max(budget_s, RUNTIME_HARD_CAP_S) + RUNTIME_EXTENSION_S
+
     def _destroy_sandbox_session(self, session_id: str) -> None:
         """Destroy the per-spawn sandbox session owned by *session_id*.
 
@@ -7728,6 +7909,9 @@ class AgentSpawner:
         sbx_session = self._sandbox_owned_sessions.pop(session_id, None)
         if sbx_session is None:
             return
+        # Every path retrieves before it destroys, so this is all there will be.
+        if (work := self._sandbox_work.get(session_id)) is not None:
+            work.retrieval_over.set()
         try:
             if self._sandbox_backend is not None:
                 asyncio.run(self._sandbox_backend.destroy(sbx_session))
@@ -7750,7 +7934,112 @@ class AgentSpawner:
             details={"session_id": sbx_session.session_id, "agent_session_id": session_id},
         )
 
-    def _sync_back_sandbox_work(self, sbx_session: SandboxSession, session_id: str) -> None:
+    def settle_sandbox_work(self, session: AgentSession) -> str:
+        """Put the commits of *session*'s own sandbox on its host branch.
+
+        Call it once the agent's work is over and before anything judges it. A
+        sandbox command that is still running is stopped, as for any completed
+        agent. Repeated calls give the first answer.
+
+        Args:
+            session: The agent session.
+
+        Returns:
+            Why the commits cannot be merged, or ``""``: also for an agent that
+            ran in no sandbox of its own.
+        """
+        work = self._sandbox_work.get(session.id)
+        if work is None:
+            return ""
+        if work.problem is None:
+            self._stop_completed_sandbox_exec(session.id)
+            if work.retrieval_over.wait(_SANDBOX_RETRIEVAL_LIMIT_S):
+                work.problem = land_sandbox_work(
+                    session, work, workdir=self._workdir, worktree=self.get_worktree_path(session.id)
+                )
+            else:
+                work.problem = "the commits of its sandbox are still being retrieved"
+            if work.problem:
+                logger.error("Work of agent %s is not merged: %s", session.id, work.problem)
+        return work.problem
+
+    def _note_sandbox_merge_failure(self, session_id: str, result: MergeResult) -> None:
+        """Keep the task of a sandboxed agent from counting while its commits are not merged.
+
+        An agent whose command has ended is merged before its task is judged,
+        and the judgement only sees the worktree, which the cleanup removes.
+        """
+        work = self._sandbox_work.get(session_id)
+        if work is None:
+            return
+        why = result.error or f"conflicts in {', '.join(result.conflicting_files)}"
+        work.problem = f"merging them failed ({why}); they wait in refs/remotes/sandbox/{session_id}/"
+
+    def _stop_completed_sandbox_exec(self, session_id: str) -> None:
+        """Stop the per-spawn sandbox of a completed agent that has not exited.
+
+        An agent that exits within the grace is left to the exec-done
+        callback, which keeps its log and all of its commits. One that does
+        not is stopped like a killed agent, since nothing would watch it once
+        its session is marked dead. A shared session is not touched.
+
+        Args:
+            session_id: Agent session identifier.
+        """
+        handle = self._sandbox_exec_handles.get(session_id)
+        sbx_session = self._sandbox_owned_sessions.get(session_id)
+        if handle is None or sbx_session is None:
+            return
+        concurrent.futures.wait([handle.future], timeout=_COMPLETION_EXIT_GRACE_S)
+        if handle.future.done() or not handle.teardown_claim.acquire(blocking=False):
+            return
+        logger.warning(
+            "Sandbox agent %s is still running %d s after its task completed; stopping it",
+            session_id,
+            _COMPLETION_EXIT_GRACE_S,
+        )
+        try:
+            cancel_session_exec(handle)
+            self._sync_back_killed_sandbox(sbx_session, session_id)
+        finally:
+            self._destroy_sandbox_session(session_id)
+
+    def _sync_back_killed_sandbox(self, sbx_session: SandboxSession, session_id: str) -> None:
+        """Retrieve a killed agent's new commits, waiting only a short time.
+
+        Cancelling the exec leaves the sandbox itself running, so its clone
+        is readable until the session is destroyed. The work runs on its own
+        thread because a backend call may ignore its timeout; the kill goes
+        ahead when the limit is reached.
+
+        Args:
+            sbx_session: The session about to be destroyed.
+            session_id: Agent session identifier.
+        """
+        worker = threading.Thread(
+            target=self._sync_back_sandbox_work,
+            args=(sbx_session, session_id),
+            kwargs={"timeout_s": _KILL_SYNC_BACK_LIMIT_S, "new_commits_only": True},
+            name=f"sandbox-sync-back-{session_id}",
+            daemon=True,
+        )
+        worker.start()
+        worker.join(_KILL_SYNC_BACK_LIMIT_S)
+        if worker.is_alive():
+            logger.warning(
+                "Sandbox sync-back for %s did not finish within %d s; destroying the sandbox anyway",
+                session_id,
+                _KILL_SYNC_BACK_LIMIT_S,
+            )
+
+    def _sync_back_sandbox_work(
+        self,
+        sbx_session: SandboxSession,
+        session_id: str,
+        *,
+        timeout_s: int = 120,
+        new_commits_only: bool = False,
+    ) -> None:
         """Best-effort sync of sandbox-local commits back to the host.
 
         Agent commits land in the sandbox's own clone (e.g.
@@ -7758,7 +8047,7 @@ class AgentSpawner:
         the session. Bundle every ref inside the sandbox, copy the
         bundle to ``.sdd/runtime/sandbox/<session_id>.bundle`` on the
         host, then fetch it into ``refs/remotes/sandbox/<session_id>/*``
-        so the work stays inspectable after the run (issue #2162).
+        (issue #2162). :meth:`settle_sandbox_work` takes it from there.
 
         Failures log a warning and never crash the run.
 
@@ -7766,14 +8055,31 @@ class AgentSpawner:
             sbx_session: The session holding the agent's clone.
             session_id: Agent session identifier; used as the bundle
                 basename and the remote-ref namespace.
+            timeout_s: Limit for each of the bundle and fetch commands.
+            new_commits_only: Leave out history the clone got from the
+                host, which keeps the bundle small in a large repository.
         """
         import subprocess as _subprocess
 
+        work = self._sandbox_work.get(session_id)
         bundle_in_sandbox = f"/tmp/{session_id}.bundle"
+        revisions = ["--branches", "--not", "--remotes"] if new_commits_only else ["--all"]
         try:
+            owned = session_id in self._sandbox_owned_sessions
+            if owned and getattr(sbx_session, "stopped_by_timeout", False) is True:
+                # Only sessions that can be restarted set this flag. A shared
+                # one is not destroyed here, so it is not started either.
+                asyncio.run(sbx_session.restart_after_timeout())  # pyright: ignore[reportAttributeAccessIssue,reportUnknownArgumentType,reportUnknownMemberType]
+            if work is not None:
+                self._name_detached_head(sbx_session, timeout_s)
             bundle_result = asyncio.run(
-                sbx_session.exec(["git", "bundle", "create", bundle_in_sandbox, "--all"], timeout=120)
+                sbx_session.exec(["git", "bundle", "create", bundle_in_sandbox, *revisions], timeout=timeout_s)
             )
+            if new_commits_only and b"empty bundle" in bundle_result.stderr:
+                logger.debug("Sandbox sync-back for %s: no new commits", session_id)
+                if work is not None:
+                    work.retrieved = True
+                return
             if bundle_result.exit_code != 0:
                 logger.warning(
                     "Sandbox sync-back for %s: git bundle create failed (exit %d): %s",
@@ -7781,6 +8087,8 @@ class AgentSpawner:
                     bundle_result.exit_code,
                     bundle_result.stderr[:500].decode("utf-8", errors="replace"),
                 )
+                if work is not None:
+                    work.failure = "git bundle create failed in the sandbox"
                 return
             bundle_bytes = asyncio.run(sbx_session.read(bundle_in_sandbox))
             bundle_dir = self._workdir / ".sdd" / "runtime" / "sandbox"
@@ -7794,7 +8102,7 @@ class AgentSpawner:
                 cwd=self._workdir,
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=timeout_s,
                 check=False,
             )
             if fetch.returncode != 0:
@@ -7803,7 +8111,11 @@ class AgentSpawner:
                     session_id,
                     fetch.stderr.strip()[:500],
                 )
+                if work is not None:
+                    work.failure = f"git fetch from {bundle_path} failed"
                 return
+            if work is not None:
+                work.retrieved = True
             refs_result = _subprocess.run(
                 ["git", "for-each-ref", "--format=%(refname)", f"refs/remotes/sandbox/{session_id}/"],
                 cwd=self._workdir,
@@ -7821,6 +8133,14 @@ class AgentSpawner:
             )
         except Exception as exc:
             logger.warning("Sandbox sync-back for %s failed: %s", session_id, exc)
+            if work is not None and not work.retrieved:
+                work.failure = str(exc)
+
+    def _name_detached_head(self, sbx_session: SandboxSession, timeout_s: int) -> None:
+        """Make a branch for a detached HEAD, so the bundle and fetch take its commits."""
+        head = asyncio.run(sbx_session.exec(["git", "symbolic-ref", "--quiet", "HEAD"], timeout=timeout_s))
+        if head.exit_code != 0:
+            asyncio.run(sbx_session.exec(["git", "branch", "-f", DETACHED_BRANCH, "HEAD"], timeout=timeout_s))
 
     def _check_task_server_reachability(self, sbx_session: SandboxSession) -> None:
         """Warn once when the sandbox cannot reach the host task server.
@@ -8393,12 +8713,22 @@ class AgentSpawner:
         # future on its owning loop instead.
         sbx_handle = self._sandbox_exec_handles.get(session.id)
         if sbx_handle is not None:
-            cancel_session_exec(sbx_handle)
             self._sandbox_exec_handles.pop(session.id, None)
+            owned_session = self._sandbox_owned_sessions.get(session.id)
+            if owned_session is None:
+                cancel_session_exec(sbx_handle)
             # Issue #2162: per-spawn sessions are destroyed on kill so a
-            # cancelled agent never leaves its container behind. No-op
-            # when the exec-done callback already destroyed it.
-            self._destroy_sandbox_session(session.id)
+            # cancelled agent never leaves its container behind. Claimed
+            # before the cancel, which sets off the exec-done callback.
+            elif sbx_handle.teardown_claim.acquire(blocking=False):
+                try:
+                    cancel_session_exec(sbx_handle)
+                    self._sync_back_killed_sandbox(owned_session, session.id)
+                finally:
+                    self._destroy_sandbox_session(session.id)
+            # Otherwise the agent has exited and the callback is still
+            # retrieving its commits. It destroys the session when done;
+            # doing so here would lose them.
             return self._transition_to_dead(
                 session,
                 "kill requested",
