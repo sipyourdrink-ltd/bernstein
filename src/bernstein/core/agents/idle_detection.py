@@ -43,6 +43,8 @@ def detect_idle_agent(
     aggregator: AgentLogAggregator,
     idle_timeout_seconds: int = DEFAULT_IDLE_TIMEOUT_SECONDS,
     last_known_log_lines: dict[str, int] | None = None,
+    *,
+    quiet_since: dict[str, float] | None = None,
 ) -> IdleDetectionResult:
     """Detect if an agent is idle based on log file growth and git activity.
 
@@ -55,7 +57,10 @@ def detect_idle_agent(
         workdir: Project working directory.
         aggregator: AgentLogAggregator instance for log parsing.
         idle_timeout_seconds: Seconds of inactivity before considering idle.
-        last_known_log_lines: Dict mapping session_id to last known line count.
+        last_known_log_lines: Previous log line counts by session.
+        quiet_since: Monotonic starts of the observed quiet intervals. Pass both
+            dictionaries to track samples across calls. Without a timing baseline
+            the elapsed interval is unknown and cannot trigger shutdown.
 
     Returns:
         IdleDetectionResult with detection status and reason.
@@ -64,33 +69,37 @@ def detect_idle_agent(
     log_summary = aggregator.parse_log(session_id)
     current_lines = log_summary.total_lines
 
-    log_unchanged = False
-    idle_seconds = 0.0
-
-    if last_known_log_lines is not None:
-        last_lines = last_known_log_lines.get(session_id, 0)
-        if current_lines == last_lines and current_lines > 0:
-            # Log hasn't grown - check how long
-            log_unchanged = True
-            # Estimate idle time based on last activity line
-            if log_summary.last_activity_line > 0:
-                # Assume log lines are roughly chronological
-                # This is a heuristic - actual time would require timestamps
-                idle_seconds = idle_timeout_seconds  # Conservative estimate
-    # No baseline - cannot determine idle yet (first tick)
-    # Will establish baseline and check on next tick
-
-    # Check git changes in worktree
+    log_unchanged = (
+        current_lines > 0 and last_known_log_lines is not None and current_lines == last_known_log_lines.get(session_id)
+    )
     git_changes = _check_git_changes(workdir, session_id)
+    idle_seconds = 0.0
+    if quiet_since is not None and last_known_log_lines is not None:
+        # A tick can run long or back off. Measure elapsed time from the last
+        # observed activity, using the same log sample for both baselines.
+        now = time.monotonic()
+        if log_summary.last_activity_line <= 0:
+            quiet_since.pop(session_id, None)
+        elif not log_unchanged or git_changes:
+            quiet_since[session_id] = now
+        else:
+            idle_seconds = now - quiet_since.setdefault(session_id, now)
+        last_known_log_lines[session_id] = current_lines
 
-    # Determine if idle
-    is_idle = log_unchanged and not git_changes and idle_seconds >= idle_timeout_seconds
+    is_idle = (
+        log_unchanged
+        and not git_changes
+        and quiet_since is not None
+        and log_summary.last_activity_line > 0
+        and idle_seconds >= idle_timeout_seconds
+    )
 
-    reason = ""
     if is_idle:
         reason = f"log_unchanged_{idle_seconds:.0f}s_no_git_changes"
-    elif log_unchanged:
+    elif log_unchanged and git_changes:
         reason = "log_unchanged_but_git_activity"
+    elif log_unchanged:
+        reason = "log_unchanged_waiting_for_timeout"
     elif not git_changes:
         reason = "git_quiet_but_log_growing"
     else:
@@ -177,6 +186,16 @@ def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
     # Initialize tracking dicts on orchestrator if not present
     if not hasattr(orch, "_last_known_log_lines"):
         orch._last_known_log_lines = {}  # type: ignore[attr-defined]
+    if not hasattr(orch, "_log_quiet_since"):
+        orch._log_quiet_since = {}
+    if not hasattr(orch, "_idle_shutdown_ts"):
+        orch._idle_shutdown_ts = {}
+
+    # Forget ended sessions so their timestamps cannot age a new baseline.
+    live_ids = {session.id for session in orch._agents.values() if session.status != "dead"}
+    for sid in set(orch._last_known_log_lines) - live_ids:
+        orch._log_quiet_since.pop(sid, None)
+        orch._last_known_log_lines.pop(sid, None)
 
     aggregator = AgentLogAggregator(orch._workdir)
     idle_sessions: list[tuple[Any, IdleDetectionResult]] = []
@@ -191,15 +210,13 @@ def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
             aggregator=aggregator,
             idle_timeout_seconds=idle_timeout,
             last_known_log_lines=orch._last_known_log_lines,  # type: ignore[attr-defined]
+            quiet_since=orch._log_quiet_since,
         )
 
-        # Update tracking
-        orch._last_known_log_lines[session.id] = aggregator.parse_log(session.id).total_lines  # type: ignore[attr-defined]
-
-        if result.is_idle:
+        if result.is_idle and session.id not in orch._idle_shutdown_ts:
             idle_sessions.append((session, result))
             logger.info(
-                "Agent %s was idle for %.0fs - killing to save cost (reason: %s)",
+                "Agent %s was idle for %.0fs - requesting shutdown (reason: %s)",
                 session.id,
                 result.idle_seconds,
                 result.reason,
@@ -209,12 +226,14 @@ def integrate_idle_detection(orch: Any) -> dict[str, int] | None:
     for session, result in idle_sessions:
         # Send SHUTDOWN signal
         task_title = ", ".join(session.task_ids) if session.task_ids else "unknown task"
-        with __import__("contextlib").suppress(OSError):
+        try:
             orch._signal_mgr.write_shutdown(session.id, reason=result.reason, task_title=task_title)
+        except OSError:
+            logger.warning("Could not send idle shutdown to %s", session.id, exc_info=True)
+            continue
 
-        # Record for force-kill after grace period
-        if not hasattr(orch, "_idle_shutdown_ts"):
-            orch._idle_shutdown_ts = {}  # type: ignore[attr-defined]
-        orch._idle_shutdown_ts[session.id] = time.time()  # type: ignore[attr-defined]
+        # The recycler compares this timestamp with wall time. Preserve the
+        # original grace period across subsequent quiet ticks.
+        orch._idle_shutdown_ts[session.id] = time.time()
 
     return orch._last_known_log_lines  # type: ignore[return-value]

@@ -12,6 +12,18 @@ flags. Other run-related docs:
 * [`run-bom.md`](run-bom.md) -- inspect the bill of materials projected from a
   run's recorded lineage.
 
+## Quiet agent logs
+
+The log-growth check requests shutdown after 180 seconds of observed
+inactivity by default. Its first nonempty log sample establishes a baseline.
+A change in line count or detected Git activity restarts the interval. An
+empty log alone cannot trigger this check. The check runs periodically, so
+it can report a longer interval when the next observation comes late.
+
+The first shutdown request starts the grace period. Additional quiet
+samples leave that timestamp alone. Heartbeat, completion and other
+recycling checks still run independently.
+
 ## Selected policy during server recovery
 
 Use `--seed` to choose a file explicitly. The next choices are
