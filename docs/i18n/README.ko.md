@@ -25,6 +25,8 @@
 
 </div>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2)
+
 ---
 
 > **상태: 베타.** 한 사람이 Bernstein을 유지 관리합니다. 마이너 버전에서도 인터페이스가 바뀔 수 있으므로 사용하는 버전을 고정하세요. [회귀 문제 신고](https://github.com/sipyourdrink-ltd/bernstein/issues).

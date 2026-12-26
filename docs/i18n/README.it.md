@@ -25,6 +25,8 @@
 
 </div>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2)
+
 ---
 
 > **Stato: beta.** Una sola persona mantiene Bernstein. Le versioni minori possono cambiare le interfacce. Fissa la versione che usi. [Segnala una regressione](https://github.com/sipyourdrink-ltd/bernstein/issues).

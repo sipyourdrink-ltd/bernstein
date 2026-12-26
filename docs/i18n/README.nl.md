@@ -25,6 +25,8 @@
 
 </div>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2)
+
 ---
 
 > **Status: bèta.** Eén beheerder onderhoudt Bernstein. Kleine releases kunnen interfaces wijzigen. Zet de gebruikte versie vast. [Meld regressies](https://github.com/sipyourdrink-ltd/bernstein/issues).

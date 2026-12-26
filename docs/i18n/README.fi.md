@@ -25,6 +25,8 @@
 
 </div>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2)
+
 ---
 
 > **Tila: beta.** Bernsteinilla on yksi ylläpitäjä. Myös pienet julkaisut voivat muuttaa rajapintoja. Lukitse käyttämäsi versio. [Ilmoita regressioista](https://github.com/sipyourdrink-ltd/bernstein/issues).

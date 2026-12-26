@@ -25,6 +25,8 @@
 
 </div>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2)
+
 ---
 
 > **स्थिति: beta।** Bernstein का रखरखाव एक व्यक्ति करता है। छोटे रिलीज़ में भी इंटरफ़ेस बदल सकते हैं। इस्तेमाल किए जाने वाले संस्करण को पिन करें। [दोबारा आई समस्या की रिपोर्ट करें](https://github.com/sipyourdrink-ltd/bernstein/issues)।

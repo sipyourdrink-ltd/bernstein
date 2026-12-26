@@ -25,6 +25,8 @@
 
 </div>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2)
+
 ---
 
 > **狀態：beta。** Bernstein 由一人維護。次版本更新可能會改變介面。請固定使用的版本。[回報迴歸問題](https://github.com/sipyourdrink-ltd/bernstein/issues)。

@@ -25,6 +25,8 @@
 
 </div>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2)
+
 ---
 
 > **الحالة: تجريبي (beta).** يتولى شخص واحد صيانة Bernstein. قد تتغير الواجهات في الإصدارات الفرعية. ثبّت رقم الإصدار الذي تعتمد عليه. [أبلغ عن تراجع في الأداء أو الوظائف](https://github.com/sipyourdrink-ltd/bernstein/issues).

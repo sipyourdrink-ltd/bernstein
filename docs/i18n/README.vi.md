@@ -25,6 +25,8 @@
 
 </div>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2/badge.svg)](https://www.tensorblock.co/mcp/servers/github-sipyourdrink-ltd-bernstein-82d9a3e2)
+
 ---
 
 > **Trạng thái: beta.** Một người duy trì Bernstein. Bản phát hành nhỏ có thể thay đổi giao diện. Hãy cố định phiên bản bạn dùng. [Báo lỗi hồi quy](https://github.com/sipyourdrink-ltd/bernstein/issues).
