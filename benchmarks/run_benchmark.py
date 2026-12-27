@@ -45,9 +45,11 @@ import json
 import math
 import random
 import subprocess
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 import yaml
@@ -479,6 +481,7 @@ def load_task(path: Path) -> BenchmarkTask:
         for st in raw.get("subtasks", [])
     ]
 
+    _check_task_graph(str(raw["id"]), subtasks)
     return BenchmarkTask(
         id=str(raw["id"]),
         name=str(raw["name"]),
@@ -487,6 +490,27 @@ def load_task(path: Path) -> BenchmarkTask:
         parallelizable=bool(raw.get("parallelizable", True)),
         subtasks=subtasks,
     )
+
+
+class TaskGraphError(ValueError):
+    """Invalid dependency structure in a benchmark task."""
+
+
+def _check_task_graph(task_id: str, subtasks: list[SubTask]) -> None:
+    """Refuse an unknown dependency or a cycle before the scheduler runs."""
+    dependencies = {step.id: step.depends_on for step in subtasks}
+    for step in subtasks:
+        for dependency in step.depends_on:
+            if dependency not in dependencies:
+                raise TaskGraphError(
+                    f"task {task_id!r}: subtask {step.id!r} depends on unknown subtask {dependency!r}"
+                )
+
+    try:
+        TopologicalSorter(dependencies).prepare()
+    except CycleError as exc:
+        cycle = " -> ".join(exc.args[1])
+        raise TaskGraphError(f"task {task_id!r}: dependency cycle {cycle}") from exc
 
 
 def load_all_tasks(tasks_dir: Path = TASKS_DIR) -> list[BenchmarkTask]:
@@ -1707,7 +1731,12 @@ def main() -> None:
 
     # --- YAML-task benchmark mode ---
     tasks_dir = Path(args.tasks_dir)
-    tasks = load_all_tasks(tasks_dir)
+    try:
+        tasks = load_all_tasks(tasks_dir)
+    except TaskGraphError as exc:
+        # Before any result is written: a graph that cannot finish has no result to report (#7941).
+        print(f"Invalid benchmark task graph: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
 
     if not tasks:
         print(f"No task YAML files found in {tasks_dir}")
