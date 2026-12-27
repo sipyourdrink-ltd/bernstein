@@ -293,3 +293,18 @@ async def test_candidate_rollback_while_waiting_for_lock_is_skipped(
     entry = await claiming
     assert store.get_task("vanishing-gate") is None
     assert (entry.id if entry else None) == (next_task.id if next_task else None)
+
+
+async def test_capability_filter_matches_task_requires(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path / "tasks.jsonl")
+    task = await store.create(
+        TaskCreate(title="Capability-gated", description="Needs python", role="docs", requires=["python"])
+    )
+
+    assert await claim_store_entry(store, "default", ClaimFilter(capability="rust"), "worker-1") is None
+
+    granted = await claim_store_entry(store, "default", ClaimFilter(capability="python"), "worker-2")
+
+    assert granted is not None
+    assert granted.id == task.id
+    assert granted.capabilities == ["python"]

@@ -7,6 +7,12 @@ is read-only; creation, claiming and completion never mirror these rows into
 `task-backlog.json`. Legacy backlog rows remain owned by their existing atomic
 claim primitive.
 
+The projection carries the row's declared capabilities: `Task.requires` is
+projected into `BacklogEntry.capabilities`, so a `ClaimFilter(capability=...)`
+evaluates the task's declared capabilities rather than an empty list. The same
+projection feeds the signed receipt's hash-bound `backlogSnapshot`, so an
+offline verifier reprojects the capabilities the claim was granted against.
+
 The receipt route chooses one source, hashes its post-claim snapshot, and signs
 the existing claim receipt. TaskStore snapshots are tenant- and task-scoped;
 `task_claim_snapshot` is the deterministic offline reprojection function.

@@ -222,6 +222,32 @@ async def test_store_claim_filters_dependencies_and_verifies_snapshot(app, clien
     assert not app.state.claim_backlog_path.exists()
 
 
+async def test_capability_scoped_store_claim_is_granted_and_verifiable(app, client: AsyncClient) -> None:
+    created = await client.post(
+        "/tasks",
+        json={
+            "title": "Capability-gated",
+            "description": "Needs a python worker",
+            "role": "docs",
+            "requires": ["python"],
+        },
+    )
+    task_id = created.json()["id"]
+    for capability, granted in (("rust", False), ("python", True)):
+        wire = (
+            await client.post(
+                "/tasks/claim-receipt",
+                json={"claimer_id": "worker", "role": "docs", "capability": capability},
+            )
+        ).json()
+        assert wire["granted"] is granted, wire
+    assert wire["taskId"] == task_id
+    assert wire["backlogSource"] == "task_store"
+    assert [row["capabilities"] for row in wire["backlogSnapshot"]] == [["python"]]
+    ok, reason = verify_claim_receipt(ClaimReceipt.from_wire(wire), wire["backlogSnapshot"], app.state.audit_chain)
+    assert ok, reason
+
+
 async def test_creation_uses_install_hmac_chain(app, client: AsyncClient, tmp_path: Path) -> None:
     response = await client.post(
         "/api/v1/tasks",
