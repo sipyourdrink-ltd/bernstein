@@ -502,9 +502,7 @@ def _check_task_graph(task_id: str, subtasks: list[SubTask]) -> None:
     for step in subtasks:
         for dependency in step.depends_on:
             if dependency not in dependencies:
-                raise TaskGraphError(
-                    f"task {task_id!r}: subtask {step.id!r} depends on unknown subtask {dependency!r}"
-                )
+                raise TaskGraphError(f"task {task_id!r}: subtask {step.id!r} depends on unknown subtask {dependency!r}")
 
     try:
         TopologicalSorter(dependencies).prepare()
