@@ -272,7 +272,11 @@ def load_session_breakdown(
     )
 
 
-def load_all_session_breakdowns(sdd_dir: Path) -> list[AgentSessionTokenBreakdown]:
+def load_all_session_breakdowns(
+    sdd_dir: Path,
+    *,
+    tenant_id: str | None = None,
+) -> list[AgentSessionTokenBreakdown]:
     """Load breakdowns for all sessions found in cost tracker data.
 
     Scans ``.sdd/runtime/costs/`` for cost files, enumerates each usage
@@ -281,6 +285,7 @@ def load_all_session_breakdowns(sdd_dir: Path) -> list[AgentSessionTokenBreakdow
 
     Args:
         sdd_dir: Path to the ``.sdd/`` directory.
+        tenant_id: When provided, restrict loaded usage rows to that tenant.
 
     Returns:
         List of breakdowns, one per agent_id x task_id combination, newest first.
@@ -301,7 +306,7 @@ def load_all_session_breakdowns(sdd_dir: Path) -> list[AgentSessionTokenBreakdow
     seen: set[str] = set()
 
     for cost_file in cost_files:
-        tracker = CostTracker.load(sdd_dir, cost_file.stem)
+        tracker = CostTracker.load(sdd_dir, cost_file.stem, tenant_id=tenant_id)
         if tracker is None:
             continue
         for usage in tracker.usages:

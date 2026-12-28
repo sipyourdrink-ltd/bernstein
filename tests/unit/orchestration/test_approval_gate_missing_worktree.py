@@ -30,7 +30,7 @@ def _task():
 
 
 def _session():
-    return SimpleNamespace(id="S-456", role="backend", model_config=SimpleNamespace(model="sonnet"))
+    return SimpleNamespace(id="S-456", role="backend", task_ids=["T-123"], model_config=SimpleNamespace(model="sonnet"))
 
 
 def test_missing_worktree_notifies_instead_of_swallowing(tmp_path):

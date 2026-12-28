@@ -99,7 +99,7 @@ strict lint, so any ERROR finding refuses the install:
 | `unsafe-reference-path` / `missing-reference` | Declared bucket paths that escape the skill root or do not exist |
 | `sensitive-pattern`  | Invisible Unicode codepoints (a likely prompt-injection payload)                 |
 
-The gate runs against the staging copy, before the atomic swap into
+The gate runs against the staging copy, before promotion into
 `.bernstein/skills/<name>/`. A refused entry therefore leaves nothing on
 disk: no skill directory, no `skills.lock` row, no install receipt. An
 already-installed clean version of the same skill is untouched.
@@ -113,6 +113,18 @@ when a `prompt-space-risk` finding is present or `lint_error` otherwise.
 Local installs (`bernstein skills install <path>`) keep their existing
 posture: lint is advisory unless the operator passes `--strict`. The
 strictness is tied to the content being third-party, not to the command.
+
+### Local reinstall recovery
+
+When `bernstein skills install <path>` replaces a directory, it moves the
+previous version aside until the staged version is in place. If the final
+rename fails, the command tries to restore the entire previous directory,
+including references. If restoration also fails, the error names the retained
+copy so you can recover it after resolving the filesystem problem.
+
+The two renames leave a brief gap when the installed name may be absent.
+This rollback covers a failed rename during installation. It cannot ensure
+uninterrupted access during a crash or concurrent installs.
 
 ## Audit chain integration
 
@@ -212,9 +224,10 @@ revocations cached there keep applying across the upgrade.
 
 `bernstein skills catalog sync` recomputes the on-disk content digest
 for every installed catalog skill and reports rows that do not match the
-lockfile. Drift indicates either a manual edit under
-`.bernstein/skills/<name>/` or an upstream rewrite; either is
-operator-actionable, never silently re-installed.
+lockfile. It reports changes to installed files, including manual edits under
+`.bernstein/skills/<name>/`. If a replay is refused because an upstream
+manifest changed, contact the catalog publisher to check the change. The
+sync command only compares installed files with the lockfile.
 
 ## Agent Plugins directory installs (#3772)
 

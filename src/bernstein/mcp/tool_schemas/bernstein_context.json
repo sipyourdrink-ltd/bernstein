@@ -4,10 +4,41 @@
   "description": "Deprecated alias of bernstein_task_capsule. Reads a task capsule and its local journal and audit evidence; verify=true may create the install audit key if it is absent. Host effects: reads files; writes files.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["task_id"],
+  "required": [
+    "task_id"
+  ],
   "properties": {
-    "task_id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[A-Za-z0-9_.:-]+$"},
-    "workdir": {"type": ["string", "null"], "maxLength": 4096},
-    "verify": {"type": ["boolean", "null"]}
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "not": {
+        "anyOf": [
+          {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          {
+            "pattern": "[\\x00-\\x1f]"
+          }
+        ]
+      }
+    },
+    "workdir": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 4096
+    },
+    "verify": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    }
   }
 }

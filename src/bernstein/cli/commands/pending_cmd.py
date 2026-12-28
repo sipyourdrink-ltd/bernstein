@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import click
+from rich.markup import escape
 from rich.table import Table
 
 from bernstein.cli.helpers import console, is_json, print_json
@@ -72,11 +73,14 @@ def _render_spawn_table(rows: list[dict[str, Any]]) -> Table:
     table = Table(title="Spawn-pending tasks (post-completion review)", show_header=True, header_style="bold magenta")
     table.add_column("Task ID", style="cyan")
     table.add_column("Title")
+    table.add_column("Why you are asked", overflow="fold")
     table.add_column("Tests")
     for row in rows:
         table.add_row(
             str(row.get("task_id", "?")),
             str(row.get("task_title", "")),
+            # It quotes file names that an agent chose.
+            escape(str(row.get("prompt", ""))),
             str(row.get("test_summary", "")),
         )
     return table

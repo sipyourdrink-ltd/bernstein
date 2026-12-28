@@ -228,7 +228,7 @@ def test_a2a_v1_card_fields_survive(client: TestClient) -> None:
 
     for key in ("name", "description", "protocolVersion", "url", "capabilities", "skills", "signatures"):
         assert key in payload, f"A2A v1.0 field {key!r} regressed"
-    assert payload["protocolVersion"] == "1.0"
+    assert payload["protocolVersion"] == "bernstein-service/1.0"
 
 
 def test_capability_card_is_inside_the_v1_signed_body(client: TestClient) -> None:

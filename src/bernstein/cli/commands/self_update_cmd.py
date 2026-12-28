@@ -260,7 +260,7 @@ def _verified_feed(
 def _pip(args: list[str]) -> tuple[bool, str]:
     """Run pip in a subprocess; return ``(ok, stderr)``."""
     result = subprocess.run(
-        [sys.executable, "-m", "pip", *args],
+        [sys.executable, "-P", "-m", "pip", *args],
         capture_output=True,
         text=True,
         encoding="utf-8",

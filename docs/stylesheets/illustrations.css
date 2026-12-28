@@ -1,0 +1,41 @@
+/* Editorial plates. The host owns grid placement and the artwork itself. */
+figure.syd-illustration {
+  display: block;
+  margin: 0;
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  max-inline-size: min(100%, var(--syd-illustration-width, var(--syd-plate-limit, 100%)));
+}
+.syd-illustration--hero { --syd-plate-limit: 36rem; }
+.syd-illustration--section { --syd-plate-limit: 28rem; }
+.syd-illustration--callout { --syd-plate-limit: 18rem; }
+figure.syd-illustration :where(p, picture) { display: block; margin: 0; }
+figure.syd-illustration:not([data-syd-framed]) img {
+  display: block;
+  inline-size: 100%;
+  max-inline-size: 100%;
+  block-size: auto;
+  object-fit: contain;
+}
+figure.syd-illustration figcaption {
+  margin-block-start: .5rem;
+  font-size: .875em;
+  line-height: 1.5;
+  color: var(--syd-muted, inherit);
+}
+/* Keep ink on paper. A framed asset already supplies its own background. */
+:is([data-theme="dark"], [data-md-color-scheme="slate"]) figure.syd-illustration:not([data-syd-framed]) img {
+  box-sizing: border-box;
+  padding: 3%;
+  background-color: var(--syd-illustration-paper, #e9e4d9);
+  border-radius: .25rem;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]):not(:has([data-md-color-scheme])) figure.syd-illustration:not([data-syd-framed]) img {
+    box-sizing: border-box;
+    padding: 3%;
+    background-color: var(--syd-illustration-paper, #e9e4d9);
+    border-radius: .25rem;
+  }
+}

@@ -17,13 +17,16 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from bernstein.core.config.run_overlay import RUN_CONFIG_PATHS
-from bernstein.core.git.git_basic import GitResult, run_git
+from bernstein.core.git.git_basic import GitResult, operation_in_progress, run_git
 from bernstein.core.git.read_set_admission import ReadSetAdmissionRefused, check_read_set_changed
 from bernstein.core.git.read_set_receipt import refuse_read_set
+from bernstein.core.git.salvage import prune_worktrees
 from bernstein.core.security.audit_chain import AuditChainStore
+from bernstein.core.security.protected_paths import protected_paths
 from bernstein.core.telemetry import start_span
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -130,6 +133,18 @@ def _is_forbidden_for_merge(path: str) -> bool:
     return norm in _MERGE_DENY_EXACT
 
 
+#: Lists the changed files, a renamed one under both names, whatever the user's Git settings say.
+LIST_CHANGES: tuple[str, ...] = ("diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z")
+
+#: The kinds of change :func:`forbidden_for_merge` is about. Deleting such a file is allowed.
+MERGED_KINDS = "ACMR"
+
+
+def forbidden_for_merge(paths: Iterable[str]) -> list[str]:
+    """Return those *paths* that no merge of agent work may contain."""
+    return [path for path in paths if _is_forbidden_for_merge(path)]
+
+
 def _verify_merge_staging_is_safe(
     cwd: Path,
     branch: str,
@@ -153,7 +168,7 @@ def _verify_merge_staging_is_safe(
     """
     try:
         staged_r = run_git(
-            ["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+            ["diff", "--cached", "--name-only", f"--diff-filter={MERGED_KINDS}"],
             cwd,
             timeout=15,
         )
@@ -186,7 +201,7 @@ def _verify_merge_staging_is_safe(
         return ["<staged-read-failed>"]
 
     staged_paths = [p.strip() for p in staged_r.stdout.splitlines() if p.strip()]
-    forbidden = [p for p in staged_paths if _is_forbidden_for_merge(p)]
+    forbidden = forbidden_for_merge(staged_paths)
 
     # Provenance log -- house-rule-2 corollary says every merge commit must
     # log INFO with author/reason/added; even a refused merge must be
@@ -202,6 +217,21 @@ def _verify_merge_staging_is_safe(
     )
 
     return forbidden
+
+
+def _unapproved_protected_paths(cwd: Path, approved_commit: str) -> list[str]:
+    """Return the staged protected files that nobody approved (empty = go on).
+
+    An approval counts only when it names the very commit being merged.
+    """
+    staged = run_git([*LIST_CHANGES, "--cached"], cwd, timeout=15)
+    if not staged.ok:
+        return ["<staged-read-failed>"]
+    protected = protected_paths(name for name in staged.stdout.split("\0") if name)
+    if not protected or not approved_commit:
+        return protected
+    merging = run_git(["rev-parse", "MERGE_HEAD"], cwd, timeout=10)
+    return [] if merging.ok and merging.stdout.strip() == approved_commit else protected
 
 
 # ------------------------------------------------------------------
@@ -296,6 +326,7 @@ def merge_with_conflict_detection(
     journal_path: str = "",
     worktree_root: str = "",
     audit_chain: AuditChainStore | None = None,
+    approved_commit: str = "",
 ) -> MergeResult:
     """Merge a branch with explicit conflict detection and safe abort on failure.
 
@@ -311,6 +342,8 @@ def merge_with_conflict_detection(
         journal_path: Path to the run's event journal for read-set derivation.
         worktree_root: Worktree root for git operations.
         audit_chain: Audit chain store for anchoring refusal receipts.
+        approved_commit: The commit a person approved. A merge that changes
+            protected files is refused unless it brings in exactly this one.
 
     Returns:
         MergeResult indicating success or listing conflicting files.
@@ -371,6 +404,17 @@ def merge_with_conflict_detection(
             # refuses, and names the reason instead of the drift.
             raise ReadSetAdmissionRefused(f"Read-set admission check could not run: {exc}") from exc
 
+    unfinished = operation_in_progress(cwd)
+    if unfinished is not None:
+        return MergeResult(
+            success=False,
+            conflicting_files=[],
+            error=(
+                f"someone has a {unfinished} in progress in {cwd}. Finish it, then merge {branch}, "
+                f"or refs/graveyard/{branch.removeprefix('agent/')}-<time> once a cleanup has removed that branch"
+            ),
+        )
+
     with start_span("task.merge_with_conflict_detection", {"branch": branch}):
         # 1. Attempt the merge without committing
         merge_r = run_git(
@@ -425,6 +469,16 @@ def merge_with_conflict_detection(
                     f"bernstein.yaml). First: {forbidden_str}{more}"
                 ),
                 refused_forbidden_files=forbidden.copy(),
+            )
+
+        unapproved = _unapproved_protected_paths(cwd, approved_commit)
+        if unapproved:
+            run_git(["merge", "--abort"], cwd, timeout=10)
+            logger.error("Refusing merge of %s into %s: nobody approved its change to %s", branch, cwd, unapproved)
+            return MergeResult(
+                success=False,
+                conflicting_files=[],
+                error=f"needs a person's approval: changes {', '.join(unapproved[:5])}",
             )
 
         # Clean merge - commit it
@@ -586,8 +640,8 @@ def push_branch(cwd: Path, branch: str, remote: str = "origin") -> GitResult:
     return run_git(["push", "--set-upstream", remote, branch], cwd, timeout=60)
 
 
-def push_head_as(cwd: Path, branch: str, remote: str = "origin") -> GitResult:
-    """Push the current HEAD to a named remote branch via refspec.
+def push_head_as(cwd: Path, branch: str, remote: str = "origin", *, commit: str = "HEAD") -> GitResult:
+    """Push the current HEAD, or a given commit, to a named remote branch via refspec.
 
     Use when the local branch name differs from the desired remote branch name.
     For example, push an ``agent/{session_id}`` worktree as
@@ -597,12 +651,13 @@ def push_head_as(cwd: Path, branch: str, remote: str = "origin") -> GitResult:
         cwd: Repository root (usually a worktree).
         branch: Desired remote branch name (e.g. ``"bernstein/task-abc123"``).
         remote: Remote name (default ``"origin"``).
+        commit: What to push instead of HEAD, which may move in the meantime.
 
     Returns:
-        GitResult from ``git push --set-upstream <remote> HEAD:refs/heads/<branch>``.
+        GitResult from ``git push --set-upstream <remote> <commit>:refs/heads/<branch>``.
     """
     return run_git(
-        ["push", "--set-upstream", remote, f"HEAD:refs/heads/{branch}"],
+        ["push", "--set-upstream", remote, f"{commit}:refs/heads/{branch}"],
         cwd,
         timeout=60,
     )
@@ -792,13 +847,13 @@ def _worktree_manual_delete(cwd: Path, path: Path) -> GitResult | None:
 
     try:
         shutil.rmtree(path, onerror=_onerror)
-        run_git(["worktree", "prune"], cwd, timeout=10)
+        prune_worktrees(cwd)
         logger.debug("Worktree %s removed via manual deletion fallback", path)
         return GitResult(returncode=0, stdout="", stderr="")
     except Exception as exc:
         logger.debug("Manual worktree deletion failed for %s: %s", path, exc)
         if not path.exists() or not any(path.iterdir()):
-            run_git(["worktree", "prune"], cwd, timeout=10)
+            prune_worktrees(cwd)
             return GitResult(returncode=0, stdout="", stderr="")
 
     return None

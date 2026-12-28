@@ -12,10 +12,13 @@ import contextlib
 import json
 import logging
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from bernstein.core.defaults import REVIEWER_MODEL_CLAUDE, REVIEWER_MODEL_GEMINI
+from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import FULL_TEXT, binary_files_last
 from bernstein.core.knowledge.conventions import (
     file_review_finding,
     get_active_conventions,
@@ -37,6 +40,14 @@ logger = logging.getLogger(__name__)
 _memoized_calls: dict[Path, Any] = {}
 
 
+class UnreadableReviewError(RuntimeError):
+    """The reviewer answered, but the reply holds no verdict."""
+
+    def __init__(self, verdict: CrossModelVerdict) -> None:
+        super().__init__(verdict.feedback)
+        self.verdict = verdict
+
+
 async def _raw_review_call(
     *,
     reviewer_model: str,
@@ -49,14 +60,22 @@ async def _raw_review_call(
     Wrapped by ``memoize_persistent`` on first use; a change to *this*
     function's body invalidates every cached entry - that is the whole
     point of fingerprint memoization.
+
+    Raises:
+        UnreadableReviewError: The reply holds no verdict. Raising keeps it
+            out of the cache, so the next attempt asks the reviewer again.
     """
-    return await call_llm(
+    raw = await call_llm(
         prompt=prompt,
         model=reviewer_model,
         provider=provider,
         max_tokens=max_tokens,
         temperature=0.0,
     )
+    parsed = _parse_response(raw, reviewer_model)
+    if parsed.verdict == "inconclusive":
+        raise UnreadableReviewError(parsed)
+    return raw
 
 
 def _memoized_review_call(workdir: Path) -> Any:
@@ -69,12 +88,24 @@ def _memoized_review_call(workdir: Path) -> Any:
     return cached
 
 
+#: Whether a review that did not take place (the reviewer could not be reached,
+#: or its reply could not be read) holds a merge wherever a requested change
+#: would. This is the single place that decides it: the review pipeline, the
+#: ``intent_verification`` gate and the cross-model check all read it. Either
+#: way the outcome is recorded as ``inconclusive``, never as an approval.
+REVIEW_OUTAGE_HOLDS_MERGE: bool = True
+
+# Reason codes for an ``inconclusive`` review, from ``INCONCLUSIVE_REASONS`` in
+# ``gate_pipeline``.
+REVIEW_CALL_FAILED = "runner-died-before-output"
+REVIEW_REPLY_UNREADABLE = "evidence-unreadable"
+
 # Cost-control constants
 _MAX_DIFF_CHARS = 12_000
 _MAX_TOKENS = 512
 _PROVIDER = "openrouter"
-_REVIEWER_GEMINI_FLASH = "google/gemini-flash-1.5"
-_REVIEWER_CLAUDE_HAIKU = "anthropic/claude-haiku-4-5-20251001"
+_REVIEWER_GEMINI_FLASH = REVIEWER_MODEL_GEMINI
+_REVIEWER_CLAUDE_HAIKU = REVIEWER_MODEL_CLAUDE
 _DEFAULT_REVIEWER = _REVIEWER_GEMINI_FLASH
 
 # Model family -> cheap reviewer from a different provider
@@ -135,7 +166,9 @@ class CrossModelVerifierConfig:
         max_diff_chars: Truncate diff at this length for cost control.
         max_tokens: Token cap for the reviewer response.
         block_on_issues: When True, a ``request_changes`` verdict prevents merge
-            and creates a fix task.  When False, findings are logged only.
+            and creates a fix task, and a review that did not take place
+            prevents merge without a fix task (see
+            ``REVIEW_OUTAGE_HOLDS_MERGE``).  When False, both are logged only.
         voting_config: When set, enables multi-model voting via VotingProtocol.
             voter_models must also be supplied to verify_with_cross_model.
             When None, single-reviewer QUORUM(1,1) behaviour is used.
@@ -155,18 +188,22 @@ class CrossModelVerdict:
     """Result of a cross-model code review.
 
     Attributes:
-        verdict: "approve" or "request_changes".
+        verdict: "approve", "request_changes", or "inconclusive" when no
+            review took place.
         feedback: One-line summary from the reviewer.
-        issues: Specific issues found (empty when approved).
+        issues: Specific issues found (empty when approved or inconclusive).
         reviewer_model: Model that performed the review.
         writer_model: Model that wrote the code being reviewed.
+        inconclusive_reason: Why there is no review, as a reason code from
+            ``INCONCLUSIVE_REASONS``; empty for the other verdicts.
     """
 
-    verdict: Literal["approve", "request_changes"]
+    verdict: Literal["approve", "request_changes", "inconclusive"]
     feedback: str
     issues: list[str] = field(default_factory=list[str])
     reviewer_model: str = ""
     writer_model: str = ""
+    inconclusive_reason: str = ""
 
 
 def select_reviewer_model(writer_model: str, override: str | None = None) -> str:
@@ -196,26 +233,36 @@ def select_reviewer_model(writer_model: str, override: str | None = None) -> str
 def _get_diff(worktree_path: Path, owned_files: list[str]) -> str:
     """Get the git diff from a worktree, truncation handled by caller."""
     try:
-        cmd = ["git", "diff", "HEAD~1", "--"]
+        cmd = ["git", "diff", *FULL_TEXT, "HEAD~1", "--"]
         if owned_files:
             cmd.extend(owned_files)
+        git_args, git_env = agent_git(cmd[1:], worktree_path)
         result = subprocess.run(
-            cmd, cwd=worktree_path, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
+            ["git", *git_args],
+            cwd=worktree_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            **git_env,
         )
         diff = result.stdout.strip()
         if not diff:
             # Fallback: uncommitted staged changes
+            git_args, git_env = agent_git(["diff", *FULL_TEXT, "HEAD", "--"], worktree_path)
             result = subprocess.run(
-                ["git", "diff", "HEAD", "--"],
+                ["git", *git_args],
                 cwd=worktree_path,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=30,
+                **git_env,
             )
             diff = result.stdout.strip()
-        return diff or "(no diff available)"
+        return binary_files_last(diff) or "(no diff available)"
     except (subprocess.TimeoutExpired, OSError) as exc:
         logger.warning("cross_model_verifier: git diff failed: %s", exc)
         return "(failed to get git diff)"
@@ -236,41 +283,43 @@ def _build_prompt(task: Task, diff: str, conventions_block: str = "") -> str:
 def _parse_response(raw: str, reviewer_model: str, writer_model: str = "") -> CrossModelVerdict:
     """Parse the reviewer LLM response into a CrossModelVerdict.
 
-    Defaults to "approve" when the response cannot be parsed, so a reviewer
-    outage never blocks work permanently.
+    A reply that is not a JSON object, or that carries no known verdict, is
+    not a review: the result is "inconclusive", never "approve".
     """
     text = raw.strip()
     # Strip markdown code fences
     if text.startswith("```"):
         text = "\n".join(line for line in text.splitlines() if not line.strip().startswith("```")).strip()
 
-    data: dict[str, object] = {}
+    parsed: object = None
     try:
-        data = json.loads(text)
+        parsed = json.loads(text)
     except json.JSONDecodeError:
         start = text.find("{")
         end = text.rfind("}") + 1
         if start >= 0 and end > start:
             with contextlib.suppress(json.JSONDecodeError):
-                data = json.loads(text[start:end])
+                parsed = json.loads(text[start:end])
 
-    if not data:
-        logger.warning(
-            "cross_model_verifier: unparseable response - defaulting to approve: %.200s",
-            text,
-        )
+    data = cast("dict[str, object]", parsed) if isinstance(parsed, dict) else {}
+    raw_verdict = str(data.get("verdict", "")).strip().lower()
+    verdict: Literal["approve", "request_changes"]
+    if raw_verdict == "request_changes":
+        verdict = "request_changes"
+    elif raw_verdict == "approve":
+        verdict = "approve"
+    else:
+        problem = "unknown or missing verdict" if data else "unparseable response, possibly cut off"
+        logger.warning("cross_model_verifier: %s - no review took place: %.200s", problem, text)
         return CrossModelVerdict(
-            verdict="approve",
-            feedback="Reviewer returned unparseable response - defaulting to approve",
+            verdict="inconclusive",
+            feedback=f"Reviewer reply could not be used ({problem}) - no review took place",
             issues=[],
             reviewer_model=reviewer_model,
             writer_model=writer_model,
+            inconclusive_reason=REVIEW_REPLY_UNREADABLE,
         )
 
-    raw_verdict = str(data.get("verdict", "approve")).lower()
-    verdict: Literal["approve", "request_changes"] = (
-        "request_changes" if raw_verdict == "request_changes" else "approve"
-    )
     issues_raw: object = data.get("issues", [])
     issues: list[str] = []
     if isinstance(issues_raw, list):
@@ -300,8 +349,9 @@ async def verify_with_cross_model(
     consensus.  Otherwise falls back to single-reviewer QUORUM(1, 1) behaviour
     for full backward compatibility.
 
-    On LLM failure, returns an "approve" verdict so a transient outage never
-    blocks the pipeline permanently.
+    When the reviewer cannot be reached or its reply holds no verdict, returns
+    "inconclusive": no review took place.  Nothing is cached or recorded in the
+    rework ledger then, so a later attempt asks the reviewer again.
 
     Args:
         task: The completed task.
@@ -312,7 +362,8 @@ async def verify_with_cross_model(
             voting.  Required when ``config.voting_config`` is set.
 
     Returns:
-        CrossModelVerdict with approve/request_changes decision.
+        CrossModelVerdict with an approve, request_changes or inconclusive
+        verdict.
     """
     # --- Multi-model voting path ---
     if config.voting_config is not None and voter_models:
@@ -397,18 +448,23 @@ async def verify_with_cross_model(
                 prompt=prompt,
                 max_tokens=config.max_tokens,
             )
-    except RuntimeError as exc:
+    except UnreadableReviewError as exc:
+        return replace(exc.verdict, writer_model=writer_model)
+    except (TimeoutError, RuntimeError, OSError, ValueError) as exc:
+        # ValueError is how the client reports a missing API key; a rejected
+        # key arrives as RuntimeError. Both mean the same here.
         logger.warning(
-            "cross_model_verifier: LLM call failed for task %s: %s - defaulting to approve",
+            "cross_model_verifier: LLM call failed for task %s: %s - no review took place",
             task.id,
             exc,
         )
         return CrossModelVerdict(
-            verdict="approve",
+            verdict="inconclusive",
             feedback=f"Reviewer call failed: {exc}",
             issues=[],
             reviewer_model=reviewer,
             writer_model=writer_model,
+            inconclusive_reason=REVIEW_CALL_FAILED,
         )
 
     verdict = _parse_response(raw, reviewer, writer_model=writer_model)

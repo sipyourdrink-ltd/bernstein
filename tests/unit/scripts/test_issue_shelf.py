@@ -94,6 +94,23 @@ def test_an_old_outside_comment_stops_blocking_the_shelf() -> None:
     assert d.action == "BAIT"
 
 
+@pytest.mark.parametrize("baited", [False, True])
+def test_an_issue_waiting_for_an_owner_decision_moves_nothing(baited: bool) -> None:
+    labels = {"size/s", "needs-owner"} | ({"help wanted"} if baited else set())
+    d = decide(_issue(labels=frozenset(labels)), Repo())
+    assert d.action == "UNPROVEN"
+    assert not d.add and not d.remove
+
+
+def test_a_pending_owner_decision_does_not_hide_a_proven_claim() -> None:
+    d = decide(
+        _issue(labels=frozenset({"size/s", "needs-owner", "help wanted"})),
+        Repo(claimed_by_pr=frozenset({1})),
+    )
+    assert d.action == "UNBAIT"
+    assert d.remove == ("help wanted",)
+
+
 # --- the human always wins --------------------------------------------------------------
 
 
@@ -188,6 +205,7 @@ def test_a_hold_label_the_repo_does_not_define_is_reported() -> None:
             "fleet-blocked",
             "fleet-running",
             "needs-better-brief",
+            "needs-owner",
             "no-bait",
         ]
 
@@ -195,12 +213,105 @@ def test_a_hold_label_the_repo_does_not_define_is_reported() -> None:
 def test_the_veto_label_counts_as_a_control_label() -> None:
     """Without `no-bait` a maintainer cannot say leave this one alone, and the next run
     re-advertises whatever they just took down."""
-    labels = json.dumps([{"name": name} for name in issue_shelf.HOLDS])
+    labels = json.dumps([{"name": name} for name in issue_shelf.HOLDS | {"needs-owner"}])
     with mock.patch.object(issue_shelf, "_gh", return_value=labels):
         assert issue_shelf.missing_control_labels("o/r") == [issue_shelf.VETO]
 
 
 def test_a_repo_defining_every_control_label_reports_nothing_missing() -> None:
-    labels = json.dumps([{"name": name} for name in issue_shelf.HOLDS | {issue_shelf.VETO}])
+    labels = json.dumps([{"name": name} for name in issue_shelf.HOLDS | {issue_shelf.VETO, "needs-owner"}])
     with mock.patch.object(issue_shelf, "_gh", return_value=labels):
         assert issue_shelf.missing_control_labels("o/r") == []
+
+
+def test_the_owner_decision_label_must_exist_before_applying() -> None:
+    labels = json.dumps([{"name": name} for name in issue_shelf.HOLDS | {issue_shelf.VETO}])
+    with mock.patch.object(issue_shelf, "_gh", return_value=labels):
+        assert issue_shelf.missing_control_labels("o/r") == ["needs-owner"]
+
+
+# --- PR references through the real collection and apply path -------------------------
+
+
+def _apply_with_pr_body(body: str, baited: bool = True) -> list[tuple[str, ...]]:
+    """Mock GitHub I/O only, so parser, decision and write selection run together."""
+    labels = {"size/s"} | ({"help wanted"} if baited else set())
+    issue = {
+        "number": 1,
+        "labels": [{"name": label} for label in labels],
+        "assignees": [],
+        "milestone": {"title": "v4.0.0"},
+        "body": READY_BODY,
+    }
+    writes = []
+
+    def gh(*args: str) -> str:
+        if args[:2] == ("label", "list"):
+            return json.dumps([{"name": name} for name in issue_shelf.HOLDS | {issue_shelf.VETO, "needs-owner"}])
+        if args[:2] == ("issue", "list"):
+            return json.dumps([issue])
+        if args[:2] == ("pr", "list"):
+            assert args[args.index("--state") + 1] == "open"
+            return json.dumps([{"body": body}])
+        if args[:2] == ("api", "--paginate"):
+            return "[]"
+        if args[:2] == ("issue", "edit"):
+            writes.append(args)
+            return ""
+        raise AssertionError(f"Unexpected GitHub call: {args}")
+
+    with (
+        mock.patch.object(issue_shelf, "_gh", side_effect=gh),
+        mock.patch.object(sys, "argv", ["issue_shelf.py", "--repo", "o/r", "--apply"]),
+    ):
+        assert issue_shelf.main() == 0
+    return writes
+
+
+@pytest.mark.parametrize(
+    "keyword", ["close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved"]
+)
+@pytest.mark.parametrize("reference", ["#1", "o/r#1", "O/R#1", "https://github.com/o/r/issues/1"])
+def test_each_local_closing_form_removes_the_advertisement(keyword: str, reference: str) -> None:
+    writes = _apply_with_pr_body(f"{keyword} {reference}")
+    assert writes == [("issue", "edit", "1", "-R", "o/r", "--remove-label", "help wanted")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Refs #1",
+        "Refs o/r#1",
+        "Refs https://github.com/o/r/issues/1",
+        "Part of #1",
+        "Towards #1",
+        "Refs #1; closes #2",
+    ],
+)
+@pytest.mark.parametrize("baited", [False, True])
+def test_a_nonclosing_open_pr_reference_neither_invites_nor_removes_labels(body: str, baited: bool, capsys) -> None:
+    assert _apply_with_pr_body(body, baited=baited) == []
+    assert "## UNPROVEN (1)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Closes other/repo#1",
+        "Refs other/repo#1",
+        "Fixes https://github.com/other/repo/issues/1",
+        "Refs https://github.com/other/repo/issues/1",
+        "Closes https://example.com/o/r/issues/1",
+        "Refs https://github.com/o/r/pull/1",
+        "Refs https://example.com/path#1",
+    ],
+)
+def test_other_repository_or_non_issue_references_do_not_claim_a_local_number(body: str) -> None:
+    writes = _apply_with_pr_body(body, baited=False)
+    assert len(writes) == 1
+    assert "--add-label" in writes[0] and "--remove-label" not in writes[0]
+
+
+def test_an_ambiguous_reference_does_not_hide_an_explicit_closing_reference() -> None:
+    writes = _apply_with_pr_body("Refs #1.\nCloses https://github.com/o/r/issues/1.")
+    assert writes == [("issue", "edit", "1", "-R", "o/r", "--remove-label", "help wanted")]

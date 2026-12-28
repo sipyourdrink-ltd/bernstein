@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
+from bernstein.cli.commands import approval_cmd
 from bernstein.cli.commands.approval_cmd import approve_tool_cmd, reject_tool_cmd
 from bernstein.cli.commands.approve_cmd import approve
 from bernstein.cli.commands.reject_cmd import reject
-from bernstein.core.approval.models import PendingApproval
+from bernstein.core.approval.models import ApprovalDecision, ApprovalPrincipal, PendingApproval
 from bernstein.core.approval.queue import ApprovalQueue
 
 
@@ -125,6 +127,46 @@ def test_reject_tool_handles_empty_queue(tmp_path: Path) -> None:
     result = runner.invoke(reject_tool_cmd, ["--workdir", str(tmp_path)])
     assert result.exit_code == 0
     assert "No pending approvals" in result.output
+
+
+# --- a decision that cannot be recorded ---
+
+
+def test_a_decision_made_elsewhere_first_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    queue = _queue_at(tmp_path)
+    approval = queue.push(PendingApproval(session_id="S", tool_name="shell", tool_args={"command": "ls"}))
+    render = approval_cmd._render
+
+    def decide_elsewhere(shown: PendingApproval) -> str:
+        """Another operator answers while the CLI shows the request."""
+        principal = ApprovalPrincipal(identifier="alice@example.test", auth_method="scoped-token")
+        queue.resolve(approval.id, ApprovalDecision.REJECT, principal=principal)
+        return render(shown)
+
+    monkeypatch.setattr(approval_cmd, "_render", decide_elsewhere)
+    result = CliRunner().invoke(approve_tool_cmd, ["--workdir", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "already decided: reject by alice@example.test" in result.output
+    assert "Approved" not in result.output
+
+
+@pytest.mark.parametrize("verb", ["approve", "reject"])
+def test_an_unreadable_decision_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verb: str) -> None:
+    queue = _queue_at(tmp_path)
+    approval = queue.push(PendingApproval(session_id="S", tool_name="shell", tool_args={"command": "ls"}))
+
+    def deny(self: ApprovalQueue, pending: PendingApproval) -> None:
+        raise PermissionError("[in use]")
+
+    monkeypatch.setattr(ApprovalQueue, "_read_published", deny)
+    command = approve_tool_cmd if verb == "approve" else reject_tool_cmd
+    result = CliRunner().invoke(command, ["--workdir", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert f"Could not record the decision on {approval.id}: [in use]" in result.output
 
 
 # --- flag form: ``approve --tool <id>`` / ``reject --tool <id>`` (issue #3141) ---

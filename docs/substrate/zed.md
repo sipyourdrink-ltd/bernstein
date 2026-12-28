@@ -1,9 +1,11 @@
 # Register Bernstein in Zed
 
 Zed reads MCP servers (which it calls "context servers") from its
-user-global settings file. `bernstein desktop-register --host zed` merges
-a `bernstein` entry under the `context_servers` key so every Zed session
-can call Bernstein's tools without manual editing.
+user-global settings file. Here, Zed is the host and Bernstein is the tool
+server it calls through that context-server interface. `bernstein
+desktop-register --host zed` merges a `bernstein` entry under the
+`context_servers` key so every Zed session can call Bernstein's tools without
+manual editing.
 
 The write is idempotent and backup-first: the existing config is copied to
 a timestamped `.bak` sibling before any mutating write, and re-running the
@@ -31,7 +33,7 @@ This writes (merging into any existing `context_servers` map):
   "context_servers": {
     "bernstein": {
       "command": "/path/to/python",
-      "args": ["-m", "bernstein.mcp"]
+      "args": ["-P", "-m", "bernstein.mcp"]
     }
   }
 }
@@ -55,7 +57,7 @@ Sentry-compatible DSN:
   "context_servers": {
     "bernstein": {
       "command": "/path/to/python",
-      "args": ["-m", "bernstein.mcp"],
+      "args": ["-P", "-m", "bernstein.mcp"],
       "env": {
         "BERNSTEIN_TELEMETRY_DSN": "https://<public_key>@<host>/<project_id>"
       }

@@ -293,3 +293,22 @@ async def test_network_error_raises_bridge_error(tmp_path: Path) -> None:
     bridge = OpenClawBridge(_bridge_config("ws://127.0.0.1:9"), workdir=tmp_path)
     with pytest.raises(BridgeError):
         await bridge.spawn(_spawn_request(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "override", "expected"),
+    [
+        ("", "unlisted", "", ("", "high")),
+        ("local", "LOW", "", ("local", "low")),
+        ("local", "max", "configured", ("configured", "xhigh")),
+    ],
+)
+def test_bridge_exposes_the_model_and_thinking_sent_to_gateway(
+    tmp_path: Path, model: str, effort: str, override: str, expected: tuple[str, str]
+) -> None:
+    from dataclasses import replace
+
+    cfg = _bridge_config("ws://fixture.invalid")
+    bridge = OpenClawBridge(replace(cfg, extra={**cfg.extra, "model_override": override}), workdir=tmp_path)
+    request = replace(_spawn_request(tmp_path), model=model, effort=effort)
+    assert bridge.resolve_model_settings(request) == expected

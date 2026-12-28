@@ -196,7 +196,7 @@ def bernstein_server_entry() -> dict[str, object]:
     """
     return {
         "command": sys.executable,
-        "args": ["-m", "bernstein.mcp"],
+        "args": ["-P", "-m", "bernstein.mcp"],
     }
 
 

@@ -1,7 +1,7 @@
 // Pause / resume toggle. When paused, incoming lines accrue out-of-view and
 // the pill morphs into a "+N new lines" call to action.
 
-import { Pause, Play } from 'lucide-react';
+import { Pause, Play } from '@/components/icons';
 
 import { cn } from '@/lib/utils';
 

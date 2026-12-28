@@ -10,11 +10,15 @@ import json
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 
 from bernstein.cli.helpers import console
+from bernstein.core.git.agent_worktree import agent_git
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 _NO_CHANGES = "(no changes)"
 
@@ -107,20 +111,31 @@ def _find_agent_by_session(session_id: str, agents: list[dict[str, Any]]) -> dic
     return None
 
 
-def _run_git(args: list[str], cwd: Path) -> str:
+def _git_text(output: bytes) -> str:
+    return output.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _display_patch(diff_text: str) -> str:
+    """Apply the usual terminal text conversions to a losslessly decoded patch."""
+    return _git_text(diff_text.encode("utf-8", errors="surrogateescape"))
+
+
+def _run_git(args: list[str], cwd: Path, *, patch: bool = False) -> str:
     """Run a git command and return stdout, or empty string on error."""
     try:
+        git_args, git_env = agent_git(args, cwd)
         result = subprocess.run(
-            ["git", *args],
+            ["git", *git_args],
             cwd=cwd,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=30,
+            **git_env,
         )
-        return result.stdout.strip()
-    except (subprocess.TimeoutExpired, OSError):
+        if patch:
+            # Keep every byte until the caller chooses raw or formatted output.
+            return result.stdout.decode("utf-8", errors="surrogateescape")
+        return _git_text(result.stdout)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
         return ""
 
 
@@ -130,20 +145,20 @@ def _branch_exists(branch: str, workdir: Path) -> bool:
     return bool(out.strip())
 
 
-def _get_diff_from_worktree(worktree: Path, base: str = "main") -> str:
+def _get_diff_from_worktree(worktree: Path, base: str = "main", options: Sequence[str] = ()) -> str:
     """Get uncommitted + committed diff from a live worktree vs base branch."""
     # Committed changes since branch point
-    diff = _run_git(["diff", f"{base}...HEAD", "--"], worktree)
+    diff = _run_git(["diff", *options, f"{base}...HEAD", "--"], worktree, patch=True)
     if diff:
         return diff
     # Fallback: staged only
-    diff = _run_git(["diff", "--cached", "--"], worktree)
+    diff = _run_git(["diff", *options, "--cached", "--"], worktree, patch=True)
     return diff
 
 
-def _get_diff_from_branch(branch: str, workdir: Path, base: str = "main") -> str:
+def _get_diff_from_branch(branch: str, workdir: Path, base: str = "main", options: Sequence[str] = ()) -> str:
     """Diff a local branch vs base, run from the main workdir."""
-    return _run_git(["diff", f"{base}...{branch}", "--"], workdir)
+    return _run_git(["diff", *options, f"{base}...{branch}", "--"], workdir, patch=True)
 
 
 def _find_merge_commit(session_id: str, workdir: Path) -> str | None:
@@ -164,12 +179,12 @@ def _find_merge_commit(session_id: str, workdir: Path) -> str | None:
     return None
 
 
-def _get_diff_from_merge_commit(commit: str, workdir: Path) -> str:
+def _get_diff_from_merge_commit(commit: str, workdir: Path, options: Sequence[str] = ()) -> str:
     """Show the diff introduced by a merge commit."""
-    return _run_git(["diff", f"{commit}^..{commit}", "--"], workdir)
+    return _run_git(["diff", *options, f"{commit}^..{commit}", "--"], workdir, patch=True)
 
 
-def _search_commits_by_task_id(task_id: str, workdir: Path) -> str:
+def _search_commits_by_task_id(task_id: str, workdir: Path, options: Sequence[str] = ()) -> str:
     """Last-resort: find any commit whose message references the task_id."""
     log = _run_git(
         ["log", "--all", "--oneline", f"--grep={task_id}"],
@@ -178,7 +193,7 @@ def _search_commits_by_task_id(task_id: str, workdir: Path) -> str:
     if not log:
         return ""
     first_hash = log.splitlines()[0].split()[0]
-    return _run_git(["show", first_hash, "--", "--format="], workdir)
+    return _run_git(["show", *options, first_hash, "--", "--format="], workdir, patch=True)
 
 
 def _get_stat_from_worktree(worktree: Path, base: str = "main") -> str:
@@ -200,13 +215,14 @@ def _try_worktree_diff(
     session_id: str,
     root: Path,
     base: str,
+    options: Sequence[str] = (),
 ) -> tuple[str, str, str, list[FileDiffStat]]:
     """Try to get diff from a live worktree. Returns (diff, label, stat, file_stats)."""
     worktree_path = root / ".sdd" / "worktrees" / session_id
     has_worktree = worktree_path.exists() and (worktree_path / ".git").exists()
     if not has_worktree:
         return "", "", "", []
-    diff_text = _get_diff_from_worktree(worktree_path, base)
+    diff_text = _get_diff_from_worktree(worktree_path, base, options)
     if not diff_text:
         return "", "", "", []
     label = f"[dim]source:[/dim] worktree [cyan]{session_id}[/cyan] vs [yellow]{base}[/yellow]"
@@ -219,12 +235,13 @@ def _try_branch_diff(
     session_id: str,
     root: Path,
     base: str,
+    options: Sequence[str] = (),
 ) -> tuple[str, str, str, list[FileDiffStat]]:
     """Try to get diff from a local branch. Returns (diff, label, stat, file_stats)."""
     branch = f"agent/{session_id}"
     if not _branch_exists(branch, root):
         return "", "", "", []
-    diff_text = _get_diff_from_branch(branch, root, base)
+    diff_text = _get_diff_from_branch(branch, root, base, options)
     if not diff_text:
         return "", "", "", []
     label = f"[dim]source:[/dim] branch [cyan]{branch}[/cyan] vs [yellow]{base}[/yellow]"
@@ -236,12 +253,13 @@ def _try_branch_diff(
 def _try_merge_commit_diff(
     session_id: str,
     root: Path,
+    options: Sequence[str] = (),
 ) -> tuple[str, str, str, list[FileDiffStat]]:
     """Try to get diff from a merge commit. Returns (diff, label, stat, file_stats)."""
     merge_commit = _find_merge_commit(session_id, root)
     if not merge_commit:
         return "", "", "", []
-    diff_text = _get_diff_from_merge_commit(merge_commit, root)
+    diff_text = _get_diff_from_merge_commit(merge_commit, root, options)
     if not diff_text:
         return "", "", "", []
     label = f"[dim]source:[/dim] merge commit [cyan]{merge_commit}[/cyan] ([dim]agent/{session_id}[/dim])"
@@ -249,7 +267,13 @@ def _try_merge_commit_diff(
     return diff_text, label, "", stats
 
 
-def resolve_diff(identifier: str, root: Path, agents: list[dict[str, Any]], base: str = "main") -> ResolvedDiff:
+def resolve_diff(
+    identifier: str,
+    root: Path,
+    agents: list[dict[str, Any]],
+    base: str = "main",
+    options: Sequence[str] = (),
+) -> ResolvedDiff:
     """Resolve a diff for a task ID or agent session ID.
 
     Tries multiple strategies: live worktree, local branch, merge commit,
@@ -260,6 +284,7 @@ def resolve_diff(identifier: str, root: Path, agents: list[dict[str, Any]], base
         root: Project root directory.
         agents: List of agent session dicts from agents.json.
         base: Base branch to diff against.
+        options: Further options for the git command that prints the diff.
 
     Returns:
         ResolvedDiff with the diff text and metadata.
@@ -274,9 +299,9 @@ def resolve_diff(identifier: str, root: Path, agents: list[dict[str, Any]], base
 
     if session_id:
         for try_fn in (
-            lambda: _try_worktree_diff(session_id, root, base),
-            lambda: _try_branch_diff(session_id, root, base),
-            lambda: _try_merge_commit_diff(session_id, root),
+            lambda: _try_worktree_diff(session_id, root, base, options),
+            lambda: _try_branch_diff(session_id, root, base, options),
+            lambda: _try_merge_commit_diff(session_id, root, options),
         ):
             diff_text, source_label, stat_text, file_stats = try_fn()
             if diff_text:
@@ -284,7 +309,7 @@ def resolve_diff(identifier: str, root: Path, agents: list[dict[str, Any]], base
 
     # Last resort: search commits
     if not diff_text:
-        diff_text = _search_commits_by_task_id(identifier, root)
+        diff_text = _search_commits_by_task_id(identifier, root, options)
         if diff_text:
             source_label = f"[dim]source:[/dim] commit search for [cyan]{identifier}[/cyan]"
 
@@ -448,8 +473,8 @@ def _render_compare(left: ResolvedDiff, right: ResolvedDiff, left_name: str, rig
         console.print()
 
     # -- File-level comparison --
-    left_files = _parse_diff_files(left.diff_text) if left.diff_text else {}
-    right_files = _parse_diff_files(right.diff_text) if right.diff_text else {}
+    left_files = _parse_diff_files(_display_patch(left.diff_text))
+    right_files = _parse_diff_files(_display_patch(right.diff_text))
     all_files = sorted(set(left_files) | set(right_files))
 
     if not all_files:
@@ -602,7 +627,7 @@ def _render_stat_only(resolved: ResolvedDiff, root: Path, base: str) -> None:
     help="Project root (parent of .sdd/).",
 )
 @click.option("--stat", "stat_only", is_flag=True, default=False, help="Show diff --stat summary only.")
-@click.option("--raw", is_flag=True, default=False, help="Print raw diff without syntax highlighting.")
+@click.option("--raw", is_flag=True, default=False, help="Write the unformatted Git patch to stdout.")
 @click.option("--fold", is_flag=True, default=False, help="Collapse each hunk to a summary plus a few lines.")
 @click.option(
     "--fold-lines",
@@ -698,6 +723,10 @@ def diff_cmd(
         console.print("[dim]The task may not have made any changes yet, or the branch/worktree was cleaned up.[/dim]")
         raise SystemExit(1)
 
+    if raw and not stat_only:
+        click.echo(resolved.diff_text.encode("utf-8", errors="surrogateescape"), nl=False)
+        return
+
     # Header
     if resolved.agent:
         task_ids_str = ", ".join(resolved.agent.get("task_ids", []))
@@ -708,24 +737,18 @@ def diff_cmd(
         console.print(resolved.source_label)
     console.print()
 
-    # Show file-level summary by default
-    if not stat_only and not raw:
-        _render_enhanced_summary(resolved)
-
     if stat_only:
         _render_stat_only(resolved, root, base)
         return
 
-    if raw:
-        console.print(resolved.diff_text)
-        return
-
+    _render_enhanced_summary(resolved)
+    diff_text = _display_patch(resolved.diff_text)
     if word_diff:
-        render_word_level(resolved.diff_text)
+        render_word_level(diff_text)
         return
 
     if fold:
-        folded = render_folded(resolved.diff_text, fold_lines)
+        folded = render_folded(diff_text, fold_lines)
         if folded:
             console.print(folded)
             return
@@ -734,5 +757,5 @@ def diff_cmd(
     # Syntax-highlighted diff
     from rich.syntax import Syntax
 
-    syntax = Syntax(resolved.diff_text, "diff", theme="monokai", line_numbers=False)
+    syntax = Syntax(diff_text, "diff", theme="monokai", line_numbers=False)
     console.print(syntax)

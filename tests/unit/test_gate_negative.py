@@ -221,13 +221,13 @@ class TestIntentVerificationParsing:
         result = _parse_intent_response(raw, model="test-model")
         assert result.verdict == "partially"
 
-    def test_unparseable_defaults_to_yes(self) -> None:
+    def test_unparseable_is_inconclusive(self) -> None:
         from bernstein.core.quality_gates import _parse_intent_response
 
         raw = "This is not JSON at all"
         result = _parse_intent_response(raw, model="test-model")
-        assert result.verdict == "yes"
-        assert "unparseable" in result.reason.lower() or "defaulting" in result.reason.lower()
+        assert result.verdict == "inconclusive"
+        assert "unparseable" in result.reason.lower()
 
     def test_json_with_markdown_fences(self) -> None:
         from bernstein.core.quality_gates import _parse_intent_response

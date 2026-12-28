@@ -441,3 +441,20 @@ def resolve_seed_path(workdir: Path, explicit: Path | None = None) -> Path:
     resolved = (workdir / "bernstein.yaml").resolve()
     logger.debug("resolve_seed_path: falling back to workdir default %s", resolved)
     return resolved
+
+
+def resolve_launch_seed(workdir: Path, explicit: Path | None = None) -> Path | None:
+    """Use the CLI's discovery order. Only absence of all candidates is optional."""
+    if explicit is not None or os.environ.get("BERNSTEIN_SEED_PATH", "").strip():
+        return resolve_seed_path(workdir, explicit)
+    for root in (workdir / ".bernstein", workdir):
+        for name in ("bernstein.yaml", "bernstein.yml"):
+            path = root / name
+            try:
+                path.lstat()  # A dangling symlink is a broken selection, too.
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return path  # Surface the read failure at the validation boundary.
+            return path.resolve()
+    return None

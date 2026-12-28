@@ -381,11 +381,7 @@ def check_file_permissions(
 
 
 def _parse_diff_files(diff: str) -> list[str]:
-    """Extract modified file paths from a git diff (a/ prefix stripped)."""
-    files: list[str] = []
-    for line in diff.splitlines():
-        if line.startswith("diff --git "):
-            parts = line.split(" ", 3)
-            if len(parts) >= 3:
-                files.append(parts[2].removeprefix("a/"))
-    return files
+    """Extract the file paths a git diff changes, both names of a renamed file included."""
+    from bernstein.core.diff_paths import git_diff_paths
+
+    return git_diff_paths(diff)

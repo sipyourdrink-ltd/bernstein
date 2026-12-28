@@ -15,6 +15,7 @@ import os
 import re
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -23,11 +24,13 @@ import httpx
 from bernstein.adapters.base import AdapterCooldownError
 from bernstein.core import defaults as _defaults
 from bernstein.core.agent_log_aggregator import AgentLogAggregator
+from bernstein.core.agents.container import WorkspaceProtectionError
 from bernstein.core.agents.spawn_errors import ModelNotConfiguredError
 from bernstein.core.completion_budget import CompletionBudget
 from bernstein.core.context import append_decision
 from bernstein.core.context_recommendations import RecommendationEngine
 from bernstein.core.cross_model_verifier import (
+    REVIEW_OUTAGE_HOLDS_MERGE,
     CrossModelVerifierConfig,
     run_cross_model_verification_sync,
 )
@@ -40,6 +43,7 @@ from bernstein.core.fast_path import (
     get_l1_model_config,
     try_fast_path_batch,
 )
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.git.merge_preview import (
     MergePreviewConflict,
     MergePreviewError,
@@ -57,6 +61,7 @@ from bernstein.core.replay.review_board import (
 from bernstein.core.router import RouterError
 from bernstein.core.rule_enforcer import RulesConfig, load_rules_config, run_rule_enforcement
 from bernstein.core.security.quarantine import is_transient_host_failure
+from bernstein.core.security.sanitize import sanitize_log
 from bernstein.core.spawn_analyzer import SpawnAnalyzer, SpawnFailureAnalysis
 from bernstein.core.tasks.artifact_completion import is_artifact_mode, verify_task_completion
 from bernstein.core.tasks.auto_spawn_guard import AutoSpawnGuard, meta_task_kind
@@ -69,6 +74,14 @@ from bernstein.core.tasks.models import (
     TaskStatus,
 )
 from bernstein.core.tasks.swarm_migration import mark_chunk_complete, mark_chunk_failed, maybe_reduce_swarm
+from bernstein.core.tasks.unchanged_work import (
+    EMPTY_DIFF_SIGNAL,
+    agent_of,
+    changed_nothing,
+    fork_point,
+    no_change_reason,
+    note_worktree_change,
+)
 from bernstein.core.team_state import TeamStateStore
 from bernstein.core.tick_pipeline import (
     CompletionData,
@@ -79,10 +92,12 @@ from bernstein.core.tick_pipeline import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from pathlib import Path
 
+    from bernstein.core.git.protected_changes import ProtectedChange
     from bernstein.core.git_ops import MergeResult
+    from bernstein.core.traces import AgentTrace
     from bernstein.core.wal import WALWriter
 else:
     from pathlib import Path
@@ -448,13 +463,44 @@ def _operator_pinned_model(
     return None
 
 
+def _retry_adapter_is_claude_compatible(
+    role: str,
+    role_model_policy: dict[str, dict[str, Any]] | None,
+    default_adapter_name: str | None,
+) -> bool:
+    """Return whether the adapter that will run the retry routes Claude tier names.
+
+    The escalation ladder's rungs ("haiku"/"sonnet"/"opus") are Claude
+    routing labels. They mean something only when the adapter running the
+    retry is Claude-compatible; on any other adapter (an OpenAI-compatible
+    gateway, a provider-pinned role) a bare tier name has no route and must
+    never be stamped onto the retry (#6605).
+
+    The adapter is resolved the way spawn resolves it: the role's
+    ``role_model_policy.<role>.provider`` pin wins over the run-level
+    default adapter name. Callers that supply neither (legacy tests, ad-hoc
+    scripts) get ``True`` - the historical Claude-tier-always behaviour,
+    which is correct for Claude-only runs.
+    """
+    entry = role_model_policy.get(role) if isinstance(role_model_policy, dict) else None
+    adapter_for_role = (entry.get("provider") if isinstance(entry, dict) else None) or default_adapter_name
+    if isinstance(adapter_for_role, str) and adapter_for_role:
+        from bernstein.adapters.registry import adapter_name_for_provider
+        from bernstein.core.bandit_router import BanditRouter
+
+        resolved = adapter_name_for_provider(adapter_for_role, "") or adapter_for_role
+        return BanditRouter.router_applicable(resolved)
+    return True
+
+
 def _choose_retry_escalation(
     task: Task,
     next_retry: int,
-    current_model: str,
+    current_model: str | None,
     current_effort: str,
     pinned_model: str | None = None,
-) -> tuple[str, str]:
+    adapter_is_claude_compatible: bool = True,
+) -> tuple[str | None, str]:
     """Decide model and effort for the retry based on terminal reason and context.
 
     ``pinned_model`` is the model the operator explicitly chose for this task
@@ -463,14 +509,50 @@ def _choose_retry_escalation(
     instruction, not a default, and substituting a tier name for it hands the
     configured provider a model it does not serve (#4274).
 
+    A supplied provider-prefixed model is retained instead of a bare Claude
+    tier. With no model context, leave resolution to the adapter as on the
+    first attempt. Effort follows the existing branch policy independently.
+
+    ``adapter_is_claude_compatible`` (see
+    :func:`_retry_adapter_is_claude_compatible`) gates the ladder itself: on a
+    non-Claude adapter the tier rungs have no route, so an unpinned tier label
+    is dropped (the spawn re-resolves the adapter's configured default, the
+    same source the first attempt used) and any other unprefixed name is
+    retained rather than escalated into a tier (#6605). Callers that omit it
+    get the historical Claude-tier ladder, correct for Claude-only runs.
+
     Returns (new_model, new_effort).
     """
     from bernstein.core.tasks.models import Scope as _Scope
 
     terminal_reason = task.terminal_reason
 
-    def _model(escalated: str) -> str:
-        return pinned_model or escalated
+    def _model(escalated: str | None) -> str | None:
+        # A pinned model is an instruction; never substitute a bare tier name for it.
+        if pinned_model:
+            return pinned_model
+        # No resolved identity means there is no evidence for a Claude tier.
+        # Keeping it unset reuses the first attempt's adapter/default route.
+        if not current_model:
+            return None
+        # Retain the supplied provider/model identity; the local Claude ladder
+        # cannot establish a replacement in that provider's model catalog.
+        if "/" in current_model and escalated in _MODEL_LADDER:
+            return current_model
+        if not adapter_is_claude_compatible:
+            # The ladder's rungs are Claude routing labels with no route on
+            # this adapter (#6605). An unpinned tier label is an escalation
+            # artifact, not an operator pin - the first attempt's spawn
+            # coerced it to the adapter's configured default, so leaving the
+            # retry unset re-resolves that same default. A metadata
+            # ``pinned_model`` marker (e.g. an A/B comparison) makes the tier
+            # name a genuine pin; any other unprefixed name is a real model
+            # identity and is retained, never escalated into a tier.
+            task_metadata = task.metadata if isinstance(task.metadata, dict) else {}
+            if current_model in _MODEL_LADDER and not task_metadata.get("pinned_model"):
+                return None
+            return current_model
+        return escalated
 
     match terminal_reason:
         case "error_max_turns":
@@ -493,7 +575,7 @@ def _choose_retry_escalation(
         return _model(current_model), _bump_effort(current_effort)
 
     # Second+ retry: escalate model, reset effort to high
-    return _model(_escalate_model(current_model)), "high"
+    return _model(_escalate_model(current_model) if current_model else None), "high"
 
 
 def _stamp_checkpoint_retry_metadata_safe(
@@ -691,6 +773,7 @@ def maybe_retry_task(
     session_id: str | None = None,
     role_model_policy: dict[str, dict[str, Any]] | None = None,
     run_pinned_model: str | None = None,
+    default_adapter_name: str | None = None,
 ) -> bool:
     """Queue a retry for a failed task with model/effort escalation.
 
@@ -700,7 +783,12 @@ def maybe_retry_task(
     Model escalation applies only when the operator did not name a model. A
     per-role ``role_model_policy.<role>.model`` or a run-level ``--model``
     (threaded in as ``run_pinned_model``) is carried through every retry
-    verbatim - see :func:`_operator_pinned_model` and #4274.
+    verbatim - see :func:`_operator_pinned_model` and #4274. When the retrying
+    role's adapter is not Claude-compatible (see
+    :func:`_retry_adapter_is_claude_compatible`), the tier ladder is skipped
+    entirely: an unpinned tier label is left unset so the spawn re-resolves
+    the adapter's configured default, and no other unprefixed name is
+    escalated into a tier the adapter cannot route (#6605).
 
     Args:
         task: The failed task to potentially retry.
@@ -713,9 +801,13 @@ def maybe_retry_task(
         workdir: Optional repo root used to inspect the failed agent log.
         session_id: Optional failed session ID for failure-context extraction.
         role_model_policy: Optional ``AgentSpawner.role_model_policy`` snapshot,
-            read for its per-role ``model`` pin.
+            read for its per-role ``model`` pin and ``provider`` adapter pin.
         run_pinned_model: Optional run-level ``--model`` pin
             (``AgentSpawner.default_model``).
+        default_adapter_name: Optional ``AgentSpawner.default_adapter_name``,
+            the run-level adapter the compatibility check falls back to when
+            the role has no ``provider`` pin. Callers that omit it (legacy
+            tests, ad-hoc scripts) get the historical Claude-tier ladder.
 
     Returns:
         True if a retry task was created, False otherwise.
@@ -765,17 +857,34 @@ def maybe_retry_task(
     base_delay = task.retry_delay_s if task.retry_delay_s > 0 else 30.0
     backoff_delay = min(base_delay * (2**retry_count), 300.0)
 
-    current_model = task.model or "sonnet"
+    current_model = task.model
     current_effort = task.effort or "high"
 
     pinned_model = _operator_pinned_model(task.role, role_model_policy, run_pinned_model)
-    new_model, new_effort = _choose_retry_escalation(
+    adapter_is_claude_compatible = _retry_adapter_is_claude_compatible(
+        task.role, role_model_policy, default_adapter_name
+    )
+    logger.info(
+        "Retry escalation adapter check for task %s (role=%s): "
+        "role_model_policy_provider=%r default_adapter_name=%r claude_compatible=%s",
+        task.id,
+        task.role,
+        (role_model_policy.get(task.role, {}) if isinstance(role_model_policy, dict) else {}).get("provider"),
+        default_adapter_name,
+        adapter_is_claude_compatible,
+    )
+    new_model, escalated_effort = _choose_retry_escalation(
         task,
         next_retry,
         current_model,
         current_effort,
         pinned_model=pinned_model,
+        adapter_is_claude_compatible=adapter_is_claude_compatible,
     )
+    # An effort-only override skips role-template resolution at spawn. When
+    # the model was never resolved here, replay both original inputs instead
+    # of manufacturing an override the first attempt did not carry.
+    new_effort = task.effort if new_model is None else escalated_effort
     if pinned_model:
         logger.info(
             "maybe_retry_task: task %s retries on the operator-pinned model %r "
@@ -829,6 +938,7 @@ def maybe_retry_task(
         "role": task.role,
         "priority": task.priority,
         "scope": task.scope.value,
+        "dispatch_tier": task.dispatch_tier.value,
         "complexity": task.complexity.value,
         "estimated_minutes": progressive_minutes,
         "model": new_model,
@@ -1445,8 +1555,7 @@ def retry_or_fail_task(
         # value that has to be coerced/papered over downstream in
         # spawner_core.py. Callers that don't pass role_model_policy /
         # default_adapter_name (legacy tests, ad-hoc scripts) get
-        # ``adapter_for_role is None`` -> treated as Claude-compatible,
-        # i.e. today's historical behavior, unchanged.
+        # Claude-compatible -> today's historical behavior, unchanged.
         role_policy_entry = role_model_policy.get(task.role, {}) if isinstance(role_model_policy, dict) else {}
         pinned_model = role_policy_entry.get("model") if isinstance(role_policy_entry, dict) else None
         # The two pin routes converge here (#4274). The adapter check below
@@ -1457,29 +1566,24 @@ def retry_or_fail_task(
         # with "opus" anyway. The pin is now honoured on its own merit,
         # whatever the adapter turns out to be.
         operator_pinned_model = _operator_pinned_model(task.role, role_model_policy, run_pinned_model)
-        adapter_for_role = (
-            role_policy_entry.get("provider") if isinstance(role_policy_entry, dict) else None
-        ) or default_adapter_name
-        adapter_is_claude_compatible = True
-        if isinstance(adapter_for_role, str) and adapter_for_role:
-            from bernstein.core.bandit_router import BanditRouter
-
-            adapter_is_claude_compatible = BanditRouter.router_applicable(adapter_for_role)
+        adapter_is_claude_compatible = _retry_adapter_is_claude_compatible(
+            task.role, role_model_policy, default_adapter_name
+        )
         logger.info(
             "Retry escalation adapter check for task %s (role=%s): "
             "role_policy_provider=%r role_policy_model=%r default_adapter_name=%r "
-            "-> adapter_for_role=%r claude_compatible=%s",
+            "claude_compatible=%s",
             task_id,
             task.role,
             role_policy_entry.get("provider"),
             pinned_model,
             default_adapter_name,
-            adapter_for_role,
             adapter_is_claude_compatible,
         )
 
         # Effort escalates on its own schedule; only the model is subject to
         # the pin. ``tier_model`` is what the Claude tier ladder would pick.
+        retry_effort: str | None
         if task.scope == _Scope.LARGE or task.role in _high_stakes_roles:
             tier_model, retry_effort = "opus", "max"
         elif retry_count >= 1:
@@ -1489,10 +1593,32 @@ def retry_or_fail_task(
 
         if operator_pinned_model:
             retry_model = operator_pinned_model
+        elif not task.model:
+            # A configured endpoint alone cannot identify a model. Preserve
+            # the unset override so the adapter resolves its own default.
+            retry_model = None
+            retry_effort = task.effort
+        elif task.model and "/" in task.model:
+            # This independent retry creator must preserve the same supplied
+            # provider/model identity as _choose_retry_escalation (#6605).
+            retry_model = task.model
         elif adapter_is_claude_compatible:
             retry_model = tier_model
         else:
-            retry_model = pinned_model or task.model  # type: ignore[assignment]  # dynamic status
+            # Non-Claude adapter, no operator pin: the tier ladder's rungs
+            # have no route on the configured endpoint (#6605). An unpinned
+            # tier label is an escalation artifact, not a pin - leave the
+            # model unset so the spawn re-resolves the adapter's configured
+            # default, the same source the first attempt used (mirrors
+            # _choose_retry_escalation). A metadata ``pinned_model`` marker
+            # makes the tier name a genuine pin; any other unprefixed name
+            # is a real model identity and is retained.
+            task_metadata = task.metadata if isinstance(task.metadata, dict) else {}
+            if task.model in _MODEL_LADDER and not task_metadata.get("pinned_model"):
+                retry_model = None
+                retry_effort = task.effort
+            else:
+                retry_model = pinned_model or task.model  # type: ignore[assignment]  # dynamic status
 
         logger.info(
             "Retry model decision for task %s (role=%s, retry_count=%s, scope=%s): "
@@ -1588,6 +1714,7 @@ def retry_or_fail_task(
             "role": task.role,
             "priority": task.priority,
             "scope": task.scope.value,
+            "dispatch_tier": task.dispatch_tier.value,
             "complexity": task.complexity.value,
             "estimated_minutes": progressive_minutes,
             "depends_on": task.depends_on,
@@ -1606,6 +1733,9 @@ def retry_or_fail_task(
             # auto-computation in compute_max_turns().
             "max_turns": task.max_turns,
         }
+        # A dropped artifact contract silently becomes code_diff.
+        if is_artifact_mode(task):
+            task_body["artifact_spec"] = task.artifact_spec.to_dict()
         logger.info(
             "retry_or_fail_task: carrying max_turns=%r forward from task %s to retry %d",
             task.max_turns,
@@ -1738,7 +1868,7 @@ def should_auto_decompose(
     Args:
         task: The task to check.
         decomposed_task_ids: Set of already-decomposed task IDs.
-        _workdir: Repository root for coupling analysis (part of interface).
+        workdir: Reserved for coupling analysis.
         force_parallel: If True, enable decomposition logic.
 
     Returns:
@@ -2170,6 +2300,7 @@ def _claim_task_with_conflict_retry(
     task: Task,
     base: str,
     session_id: str | None,
+    node_id: str | None = None,
 ) -> tuple[httpx.Response | None, str | None]:
     """POST ``/tasks/{id}/claim``, recovering from stale-version 409s instead of looping forever.
 
@@ -2200,10 +2331,15 @@ def _claim_task_with_conflict_retry(
          bounded retries rather than an infinite tight loop.
     Retries within one call are capped at ``_CLAIM_CONFLICT_MAX_ATTEMPTS``.
 
-    Every attempt is logged at INFO with task_id, version sent, response
-    code, the current version/status discovered on re-fetch, and the
-    decision taken -- so a repeat of this bug shows up as readable log
-    lines instead of a silent multi-hundred-line loop.
+    ``node_id`` is the cluster-registry ID this orchestrator registered
+    under (from its heartbeat client), sent alongside the parent
+    ``session_id`` so the server's health gate can judge the registered
+    node while the parent session stays the recorded claim owner (#7853).
+    ``None`` on a single-host run with no registration; the param is then
+    omitted and the claim behaves as before.
+
+    Per-attempt status and retry preparation are logged at DEBUG. Conflict
+    outcomes are logged at INFO or WARNING.
 
     Returns:
         ``(response, None)`` on a successful (non-409) response -- caller
@@ -2218,8 +2354,10 @@ def _claim_task_with_conflict_retry(
         params: dict[str, Any] = {"expected_version": current_task.version}
         if session_id is not None:
             params["claimed_by_session"] = session_id
+        if node_id is not None:
+            params["node_id"] = node_id
         resp = orch._client.post(f"{base}/tasks/{current_task.id}/claim", params=params)
-        logger.info(
+        logger.debug(
             "claim attempt %d/%d task=%s sent_version=%s -> HTTP %d",
             attempts,
             _CLAIM_CONFLICT_MAX_ATTEMPTS,
@@ -2284,7 +2422,7 @@ def _claim_task_with_conflict_retry(
 
         # Still OPEN. Whether or not the version actually moved, retry with
         # the freshest known version rather than resubmitting stale data.
-        logger.info(
+        logger.debug(
             "claim conflict for task %s: re-fetch shows status=OPEN, version %s -> %s -- retrying (attempt %d/%d)",
             current_task.id,
             current_task.version,
@@ -2445,7 +2583,7 @@ def claim_and_spawn_batches(
         batches: Role-grouped task batches from group_by_role.
         alive_count: Current number of alive agents (used to enforce max_agents cap).
         assigned_task_ids: Task IDs already owned by active agents (mutated in-place).
-        _done_ids: IDs of already-completed tasks (part of interface).
+        done_ids: IDs of already-completed tasks (part of interface).
         result: TickResult accumulator for spawned/error lists.
     """
     _ = done_ids  # Part of interface; used for overlap detection by callers
@@ -2698,10 +2836,13 @@ def claim_and_spawn_batches(
         # Pre-flight: auto-decompose large tasks before claiming.
         # Creates a lightweight manager task that breaks the large task into
         # 3-5 atomic subtasks; the original stays open until subtasks complete.
-        # Respects auto_decompose config - disabled by default.
+        # Respects auto_decompose config - disabled by default. A task that
+        # resumes a preserved worktree continues work already on its branch,
+        # which splitting it would abandon.
         if (
             getattr(orch._config, "auto_decompose", False)
             and len(batch) == 1
+            and batch[0].id not in orch._preserved_worktrees
             and should_auto_decompose(
                 batch[0],
                 orch._decomposed_task_ids,
@@ -2778,6 +2919,11 @@ def claim_and_spawn_batches(
         claim_failed = False
         claimed_tasks: list[Task] = []
         _orch_session_id: str | None = getattr(orch, "session_id", None)
+        # The registry-assigned node ID, distinct from the parent session
+        # recorded as claim owner: the server's by-ID health gate keys on
+        # it (#7853). None until the heartbeat client has registered (and
+        # on single-host runs, where no gate applies).
+        _orch_node_id: str | None = getattr(getattr(orch, "_heartbeat_client", None), "node_id", None)
         for task in batch:
             if _claim_conflict_backoff_active(orch, task.id):
                 logger.debug(
@@ -2788,7 +2934,9 @@ def claim_and_spawn_batches(
                 claim_failed = True
                 break
             try:
-                resp, conflict_reason = _claim_task_with_conflict_retry(orch, task, base, _orch_session_id)
+                resp, conflict_reason = _claim_task_with_conflict_retry(
+                    orch, task, base, _orch_session_id, _orch_node_id
+                )
                 if conflict_reason is not None:
                     _record_claim_conflict_episode(orch, task.id)
                     result.errors.append(f"claim:{task.id}: {conflict_reason}")
@@ -3045,7 +3193,9 @@ def claim_and_spawn_batches(
             # of two models using a 50/50 hash split so results can be compared later.
             # Only single-task batches are eligible (multi-task batches are excluded
             # because cost and quality attribution is ambiguous across tasks).
-            if getattr(orch._config, "ab_test", False) and len(batch) == 1:
+            # A resumed agent continues the work in its preserved worktree, which a
+            # second agent with another model would not have.
+            if getattr(orch._config, "ab_test", False) and len(batch) == 1 and resume_worktree is None:
                 from bernstein.core.ab_test_results import model_for_task
 
                 ab_task = batch[0]
@@ -3059,25 +3209,16 @@ def claim_and_spawn_batches(
                 # 50/50 deterministic split: some tasks go to primary, others to alt
                 routed_model = model_for_task(ab_task.id, primary_model, alt_model)
                 if routed_model != primary_model:
-                    # Re-spawn this task with the alt model (the primary session is
-                    # discarded - spawn a new one with the correct model override).
-                    try:
-                        logger.info(
-                            "A/B TEST: routing task %s to model %s (hash split)",
-                            ab_task.id,
-                            routed_model,
-                        )
-                        # Record the A/B assignment so reports can track the split
-                        _ab_split_tracker = getattr(orch, "_ab_split_tracker", None)
-                        if isinstance(_ab_split_tracker, dict):
-                            _ab_split_tracker[ab_task.id] = routed_model
-                        alt_session = orch._spawner.spawn_for_tasks(batch, model_override=routed_model)
-                        alt_session.timeout_s = batch_timeout_s
-                        # Replace the primary session with the routed alt session
-                        del orch._agents[session.id]
-                        session = alt_session
-                    except Exception as ab_exc:
-                        logger.warning("A/B TEST: alt-model spawn failed, keeping primary: %s", ab_exc)
+                    logger.info(
+                        "A/B TEST: routing task %s to model %s (hash split)",
+                        ab_task.id,
+                        routed_model,
+                    )
+                    session = _replace_with_ab_session(orch, batch, session, routed_model, batch_timeout_s)
+                    # Record the model that runs, so reports can track the split
+                    _ab_split_tracker = getattr(orch, "_ab_split_tracker", None)
+                    if isinstance(_ab_split_tracker, dict):
+                        _ab_split_tracker[ab_task.id] = session.model_config.model
                 else:
                     # This task is assigned to the primary model - record it
                     _ab_split_tracker = getattr(orch, "_ab_split_tracker", None)
@@ -3089,7 +3230,9 @@ def claim_and_spawn_batches(
                         primary_model,
                     )
 
-            session.timeout_s = batch_timeout_s
+            # The selected worker's watchdog already uses its admitted timeout.
+            if session.timeout_s is None:
+                session.timeout_s = batch_timeout_s
             orch._agents[session.id] = session
             for _t in batch:
                 orch._task_to_session[_t.id] = session.id
@@ -3247,6 +3390,9 @@ def claim_and_spawn_batches(
                         )
                     except Exception as fail_exc:
                         logger.warning("Could not mark task %s as failed: %s", task.id, fail_exc)
+                if isinstance(exc, WorkspaceProtectionError):
+                    # No agent ran, and a retry would be refused the same way.
+                    orch._retried_task_ids.update(task.id for task in batch)
                 orch._spawn_failures.pop(batch_key, None)
                 spawn_failure_history.pop(batch_key, None)
                 continue
@@ -3365,6 +3511,15 @@ _GATE_REPAIR_INSTRUCTION = (
     "Make the existing tests and lint pass. Do not rewrite the feature. Keep the diff as small as possible."
 )
 
+#: Stands between the task's own description and the gate output. The repair
+#: normally resumes the finished branch, but a later attempt of the same task
+#: (or an orchestrator restart, which clears old worktrees) starts from main.
+_GATE_REPAIR_CONTEXT = (
+    "## The previous attempt failed the merge gate\n"
+    "An agent already finished the task above. Continue from its work on this branch. "
+    "If the branch does not contain that work, do the task first."
+)
+
 #: How much of the real gate output the repair goal keeps. The tail is what
 #: a human would scroll to first -- the actual assertion/error, not the
 #: framework preamble above it.
@@ -3417,22 +3572,35 @@ def _maybe_schedule_gate_repair(
     branch before the caller falls through to the existing fail/quarantine
     path (issue #4463).
 
-    Creates exactly one new task whose description is
+    Creates exactly one new task whose description ends with
     :func:`_build_gate_repair_goal` and whose metadata is pre-seeded with
     ``gate_repair_attempted=True`` -- so if *that* task's own quality gate
     also fails, this function sees the flag already set and declines a
     second repair, falling through to the caller's normal reopen/permanent-
-    fail handling exactly as it runs today. The failing worktree is
+    fail handling exactly as it runs today.
+
+    The repair is the next retry of *task*, not a task beside it. It carries
+    the same fields and lineage a retry does, so the retry pass leaves the
+    failed original alone (:func:`note_queued_retries`), the retry budget
+    keeps counting, a success releases the tasks that depend on the
+    original, and an attempt that has to start from main still knows the
+    whole task. The failing worktree is
     preserved (``orch._preserved_worktrees``) so the repair task's next
     claim resumes it via ``spawn_for_resume`` instead of starting a fresh
     branch from main.
 
     Returns the new task's id, or ``None`` when no repair was scheduled
-    (switch off, already attempted, no worktree to resume, no server, or the
-    create call failed) -- callers treat ``None`` as "handle this exactly as
-    before".
+    (switch off, already attempted, no worktree to resume, no server, nothing
+    to repair because only an unanswered intent check blocked, or the create
+    call failed) -- callers treat ``None`` as "handle this exactly as before".
     """
     if qg_result is None or qg_result.passed:
+        return None
+    blocking = [r for r in qg_result.gate_results if r.blocked and not r.passed]
+    if blocking and all(
+        r.gate == "intent_verification" and getattr(r, "status", None) == "inconclusive" for r in blocking
+    ):
+        logger.info("gate_repair: task=%s action=skip reason=intent_check_unanswered", task.id)
         return None
     if not _gate_repair_enabled(orch):
         return None
@@ -3447,16 +3615,37 @@ def _maybe_schedule_gate_repair(
         logger.warning("gate_repair: task=%s action=skip reason=no_server_url", task.id)
         return None
 
-    goal = _build_gate_repair_goal(qg_result)
     body: dict[str, Any] = {
-        "title": f"[GATE-REPAIR] {task.title[:80]}",
-        "description": goal,
+        # Unchanged, as on every retry: quarantine and the duplicate-agent
+        # check compare titles.
+        "title": task.title,
+        "description": f"{task.description}\n\n{_GATE_REPAIR_CONTEXT}\n\n{_build_gate_repair_goal(qg_result)}",
         "role": task.role,
         "priority": max(1, task.priority - 1),
-        "scope": "small",
-        "complexity": "medium",
+        "scope": task.scope.value,
+        "dispatch_tier": task.dispatch_tier.value,
+        "complexity": task.complexity.value,
+        "estimated_minutes": task.estimated_minutes,
+        "task_type": task.task_type.value,
+        "model": task.model,
+        "effort": task.effort,
+        "deadline": task.deadline,
+        "retry_count": task.retry_count + 1,
+        "max_retries": task.max_retries,
+        "retry_delay_s": task.retry_delay_s,
+        "max_output_tokens": task.max_output_tokens,
+        "max_turns": task.max_turns,
+        "meta_messages": list(task.meta_messages),
+        "depends_on": task.depends_on,
         "owned_files": task.owned_files,
-        "metadata": {"gate_repair_of": task.id, "gate_repair_attempted": True},
+        "completion_signals": [{"type": s.type, "value": s.value} for s in task.completion_signals],
+        "metadata": {
+            **task.metadata,
+            "original_task_id": _lineage_id(task),
+            "retry_of": task.id,
+            "gate_repair_of": task.id,
+            "gate_repair_attempted": True,
+        },
     }
     try:
         resp = orch._client.post(f"{server_url}/tasks", json=body)
@@ -3610,7 +3799,11 @@ def _run_cross_model_check(
     session: AgentSession,
     result: Any,
 ) -> bool:
-    """Run cross-model verification and queue fix task if blocked.
+    """Run cross-model verification and queue fix task if changes are requested.
+
+    A review that did not take place blocks like a requested change while
+    ``REVIEW_OUTAGE_HOLDS_MERGE`` is set, but queues no fix task: there is no
+    issue to fix.
 
     Returns False if blocked, True otherwise.
     """
@@ -3625,6 +3818,24 @@ def _run_cross_model_check(
     cmv_path = worktree if worktree is not None else orch._workdir
     verdict = run_cross_model_verification_sync(task, cmv_path, session.model_config.model, cmv_config)
 
+    if verdict.verdict == "inconclusive":
+        # Not a verdict on the agent's work, so the degradation detector does
+        # not see it: it is no reject and must not reset the reject streak.
+        blocks = cmv_config.block_on_issues and REVIEW_OUTAGE_HOLDS_MERGE
+        logger.warning(
+            "Cross-model review of task %s: no review took place (%s, reviewer=%s), %s: %s",
+            task.id,
+            verdict.inconclusive_reason,
+            verdict.reviewer_model,
+            "merge held" if blocks else "continuing without one",
+            verdict.feedback,
+        )
+        if not blocks:
+            return True
+        failure = f"cross_model_review:inconclusive ({verdict.inconclusive_reason}): no review took place"
+        _fail_verification(result, task.id, [failure])
+        return False
+
     # Feed the verdict into the context-degradation detector so consecutive
     # rejects can trigger a SHUTDOWN-and-restart in the next tick.
     detector = getattr(orch, "_context_degradation", None)
@@ -3634,11 +3845,20 @@ def _run_cross_model_check(
         except Exception as exc:
             logger.debug("context_degradation: record_verdict failed: %s", exc)
 
-    if verdict.verdict != "request_changes" or not cmv_config.block_on_issues:
+    if verdict.verdict != "request_changes":
         logger.info("Cross-model review approved task %s (reviewer=%s)", task.id, verdict.reviewer_model)
         return True
 
     issues_str = "; ".join(verdict.issues) if verdict.issues else verdict.feedback
+    if not cmv_config.block_on_issues:
+        logger.info(
+            "Cross-model review requested changes in task %s (non-blocking, reviewer=%s): %s",
+            task.id,
+            verdict.reviewer_model,
+            issues_str,
+        )
+        return True
+
     with contextlib.suppress(ValueError):
         result.verified.remove(task.id)
     result.verification_failures.append((task.id, [f"cross_model_review:{issues_str}"]))
@@ -3749,27 +3969,36 @@ def evict_degraded_sessions(orch: Any) -> list[str]:
     return evicted
 
 
-def _evaluate_approval_gate(
-    orch: Any,
-    task: Task,
-    session: AgentSession,
-    completion_data: CompletionData | None,
-    janitor_passed: bool,
-) -> bool:
-    """Evaluate the approval gate and return whether to skip merge."""
+def _ask_approval_gate(orch: Any, task: Task, session: AgentSession, janitor_passed: bool) -> str:
+    """What may happen to the branch: ``"merge"``, ``"hold"`` or ``"pr"``.
+
+    Only asks. The caller opens the pull request, so that for a branch with
+    several tasks none is opened before every one of them has an answer.
+    """
     if not janitor_passed:
         logger.warning(
             "approval_decision: task=%s session=%s decision=held -- required quality gate failed, skipping merge",
             task.id,
             session.id,
         )
-        return True
-    if orch._approval_gate is None:
-        return False
-
+        return "hold"
+    gate = orch._approval_gate
     try:
-        override_mode, timeout_s = _resolve_approval_workflow(orch, task)
-        approval_result = orch._approval_gate.evaluate(
+        override_mode, timeout_s = (None, None) if gate is None else _resolve_approval_workflow(orch, task)
+        mode = None if gate is None else override_mode or gate.mode
+        # Asked in every mode, and before a pull request publishes the branch.
+        answer = orch._spawner.review_protected_change(session, for_push=mode == "pr")
+        if answer is False:
+            logger.warning(
+                "approval_decision: task=%s session=%s decision=held -- a change to protected files was not approved, "
+                "skipping merge",
+                task.id,
+                session.id,
+            )
+            return "hold"
+        if gate is None or (answer is True and mode == "review"):
+            return "merge"
+        approval_result = gate.evaluate(
             task,
             session_id=session.id,
             override_mode=override_mode,
@@ -3789,10 +4018,9 @@ def _evaluate_approval_gate(
                     task.id,
                     session.id,
                 )
-            return True
+            return "hold"
         if not approval_result.approved:
-            _create_approval_pr(orch, task, session, completion_data)
-            return True
+            return "pr"
     except Exception:
         logger.exception(
             "approval_decision: task=%s session=%s decision=held FAIL-CLOSED (outer exception) -- "
@@ -3801,8 +4029,81 @@ def _evaluate_approval_gate(
             task.id,
             session.id,
         )
-        return True
-    return False
+        return "hold"
+    return "merge"
+
+
+def _open_approval_pr(
+    orch: Any,
+    tasks: list[Task],
+    session: AgentSession,
+    completion_data: CompletionData | None,
+) -> None:
+    """Open one pull request for the branch and record it for each of *tasks*."""
+    try:
+        commit = orch._spawner.commit_to_push(session.id)
+        _create_approval_pr(orch, tasks[0], session, completion_data, commit=commit, also=tasks[1:])
+    except Exception:
+        logger.exception(
+            "approval_decision: task=%s session=%s decision=held -- the pull request could not be opened",
+            tasks[0].id,
+            session.id,
+        )
+
+
+def _evaluate_approval_gate(
+    orch: Any,
+    task: Task,
+    session: AgentSession,
+    completion_data: CompletionData | None,
+    janitor_passed: bool,
+) -> bool:
+    """Evaluate the approval gate and return whether to skip merge."""
+    answer = _ask_approval_gate(orch, task, session, janitor_passed)
+    if answer == "pr":
+        _open_approval_pr(orch, [task], session, completion_data)
+    return answer != "merge"
+
+
+def ask_about_protected_change(orch: Any, change: ProtectedChange) -> bool:
+    """Put a change to protected files to a person and wait for the answer.
+
+    The question joins the review queue (``bernstein pending``, ``approve``,
+    ``reject``) whatever approval mode the run uses. No answer in time is a
+    refusal.
+    """
+    from bernstein.core.approval import ApprovalGate, ApprovalMode
+
+    task = _task_of_change(orch, change)
+    names = ", ".join(sanitize_log(name) for name in change.files)
+    question = f"Commit {change.commit[:12]} changes protected files: {names}"
+    orch._notify(
+        event="task.approval_needed",
+        title=f"Approval required: {task.title}",
+        body=f"Task {task.id} waits for a decision. {question}.",
+        task_id=task.id,
+    )
+    workflow = getattr(orch._config, "approval_workflow", None)
+    gate = orch._approval_gate or ApprovalGate(mode=ApprovalMode.REVIEW, workdir=orch._workdir)
+    result = gate.evaluate(
+        task,
+        session_id=change.session_id,
+        diff=change.diff,
+        prompt=question,
+        override_mode=ApprovalMode.REVIEW,
+        timeout_s=float(workflow.timeout_hours * 3600) if workflow is not None and workflow.enabled else None,
+    )
+    return result.approved
+
+
+def _task_of_change(orch: Any, change: ProtectedChange) -> Task:
+    try:
+        resp = orch._client.get(f"{orch._config.server_url}/tasks/{change.task_id}")
+        resp.raise_for_status()
+        return Task.from_dict(resp.json())
+    except Exception as exc:
+        logger.warning("Asking about task %s without its title: %s", change.task_id, exc)
+        return Task(id=change.task_id, title=change.task_id, description="", role="")
 
 
 def _resolve_approval_workflow(orch: Any, task: Task) -> tuple[Any, float | None]:
@@ -3842,8 +4143,13 @@ def _create_approval_pr(
     task: Task,
     session: AgentSession,
     completion_data: CompletionData | None,
+    *,
+    commit: str = "",
+    also: list[Task] | None = None,
 ) -> None:
     """Create a PR for approval-gate PR mode.
+
+    *also* are further tasks whose work is on the same branch.
 
     The caller has already decided to hold the merge; this PR is the surface
     the operator approves on. If it cannot be created, the hold stands but the
@@ -3852,10 +4158,12 @@ def _create_approval_pr(
     silently waiting on a PR that does not exist looks exactly like a task
     waiting on a reviewer.
     """
+    tasks = [task, *(also or [])]
     worktree_path = orch._spawner.get_worktree_path(session.id)
     if worktree_path is None:
         logger.error("Approval gate PR mode: no worktree for agent %s -- cannot create PR", session.id)
-        _notify_approval_pr_failed(orch, task, reason=f"no worktree for agent {session.id}")
+        for waiting in tasks:
+            _notify_approval_pr_failed(orch, waiting, reason=f"no worktree for agent {session.id}")
         return
 
     task_m = get_collector(orch._workdir / ".sdd" / "metrics").task_metrics.get(task.id)
@@ -3872,12 +4180,16 @@ def _create_approval_pr(
         model=session.model_config.model,
         cost_usd=cost_usd,
         test_summary=test_summary,
+        commit=commit,
+        also=also,
+        other_task_ids=[task_id for task_id in session.task_ids if task_id not in {t.id for t in tasks}],
     )
-    if pr_url:
-        logger.info("Approval gate: PR created for task %s: %s", task.id, pr_url)
-    else:
-        logger.error("Approval gate PR mode: create_pr returned nothing for task %s", task.id)
-        _notify_approval_pr_failed(orch, task, reason="create_pr returned no URL")
+    for waiting in tasks:
+        if pr_url:
+            logger.info("Approval gate: PR created for task %s: %s", waiting.id, pr_url)
+        else:
+            logger.error("Approval gate PR mode: create_pr returned nothing for task %s", waiting.id)
+            _notify_approval_pr_failed(orch, waiting, reason="create_pr returned no URL")
 
 
 def _notify_approval_pr_failed(orch: Any, task: Task, *, reason: str) -> None:
@@ -3971,6 +4283,8 @@ def _reap_and_cleanup_session(
     cache_diff_lines: int,
     *,
     preserve_worktree: bool = False,
+    reaped: dict[str, MergeResult | None] | None = None,
+    nothing_to_merge: bool = False,
 ) -> tuple[bool, int, bool]:
     """Reap agent, handle merge, cleanup worktree.
 
@@ -3980,30 +4294,56 @@ def _reap_and_cleanup_session(
     through the bounded reopen/permanent-fail budget instead of leaving the
     task on the open queue for uncapped retry.
 
-    ``preserve_worktree`` (issue #4463) is set by the caller when a bounded
-    gate-repair task was just scheduled on this session's branch: the
-    worktree and its ``agent/<id>`` branch must survive so the repair task's
-    resumed spawn (see ``_maybe_schedule_gate_repair``) has something to
-    resume.
+    ``preserve_worktree`` defers immediate cleanup when verification was
+    interrupted or a bounded gate-repair task needs this session's branch.
+    The existing orphan sweep may later retain the work on a salvage branch.
+
+    ``reaped`` is shared by the tasks of one agent that land together: the
+    first call stops the agent, merges its branch and removes the worktree, and
+    the later ones settle their task against that same merge result.
+
+    ``nothing_to_merge`` settles the task as merged without merging: the branch
+    was empty when it was judged, and what it holds by now was not checked.
     """
-    merge_result: MergeResult | None = orch._spawner.reap_completed_agent(
-        session,
-        skip_merge=skip_merge,
-        defer_cleanup=True,
-    )
-    if session.status != "dead":
-        transition_agent(session, "dead", actor="task_lifecycle", reason="task completed, process reaped")
-    logger.info("Agent %s finished task %s, process reaped", session.id, task.id)
+    first = reaped is None or session.id not in reaped
+    # issue #2365: capture the task diff as a content-addressed review artifact
+    # (the bytes a reviewer inspects on the board), for merged and unmerged
+    # tasks alike. It runs before the reap because the reap merges the branch
+    # back: afterwards the main checkout already contains the work and the
+    # fork point can no longer be told apart from the task's tip. Chained into
+    # the run journal so the diff identity is a journal fact and the board can
+    # serve and verify it against a detached run. Fail-open: never blocks
+    # completion.
+    _capture_review_diff(orch, task, session)
 
-    try:
-        TeamStateStore(orch._workdir / ".sdd").on_complete(session.id)
-    except Exception as exc:
-        logger.debug("Team state on_complete failed: %s", exc)
+    merge_result: MergeResult | None
+    if first:
+        merge_result = orch._spawner.reap_completed_agent(
+            session,
+            skip_merge=skip_merge or nothing_to_merge,
+            defer_cleanup=True,
+        )
+        if reaped is not None:
+            reaped[session.id] = merge_result
+        if session.status != "dead":
+            transition_agent(session, "dead", actor="task_lifecycle", reason="task completed, process reaped")
+        logger.info("Agent %s finished task %s, process reaped", session.id, task.id)
 
-    _cleanup_batch_session(orch, session)
+        try:
+            TeamStateStore(orch._workdir / ".sdd").on_complete(session.id)
+        except Exception as exc:
+            logger.debug("Team state on_complete failed: %s", exc)
+
+        _cleanup_batch_session(orch, session)
+    else:
+        assert reaped is not None
+        merge_result = reaped[session.id]
     cache_verified = janitor_passed and session.exit_code == 0 and cache_diff_lines > 0
     _record_ab_test_outcome(orch, task, session, janitor_passed)
-    merge_ok = _handle_merge_result(orch, task, result, merge_result, janitor_passed, skip_merge)
+    if not first and merge_result is not None and merge_result.conflicting_files:
+        merge_ok = False  # the first task of this branch already asked for a resolver
+    else:
+        merge_ok = _handle_merge_result(orch, task, result, merge_result, janitor_passed, skip_merge)
 
     if janitor_passed and not skip_merge and merge_ok:
         _close_completed_task(orch, task)
@@ -4031,13 +4371,6 @@ def _reap_and_cleanup_session(
     # output that is absent is a finding either way, and only the recorded outcome
     # differs. Fail-open; never blocks completion.
     _reconcile_declared_outputs(orch, task, session, delivered=bool(janitor_passed and not skip_merge and merge_ok))
-
-    # issue #2365: capture the task diff as a content-addressed review artifact
-    # (the bytes a reviewer inspects on the board) before the worktree is
-    # reclaimed, for merged and unmerged tasks alike. Chained into the run
-    # journal so the diff identity is a journal fact and the board can serve
-    # and verify it against a detached run. Fail-open: never blocks completion.
-    _capture_review_diff(orch, task, session)
 
     # issue #4603: write task resume checkpoint after successful task completion
     # (agent spawn -> task completion). This captures state so the task can be
@@ -4094,12 +4427,11 @@ def _reap_and_cleanup_session(
         )
     elif preserve_worktree:
         logger.info(
-            "gate_repair: preserving worktree and branch agent/%s for task %s so the "
-            "scheduled repair task can resume the same branch",
-            session.id,
+            "Deferring worktree cleanup for task %s (branch agent/%s)",
             task.id,
+            session.id,
         )
-    else:
+    elif first:
         orch._spawner.cleanup_worktree(session.id)
     return cache_verified, cache_diff_lines, merge_failed
 
@@ -4233,6 +4565,43 @@ def _session_files_changed(orch: Any, session: AgentSession) -> int:
     return int(heartbeat.files_changed) if heartbeat is not None else 0
 
 
+def _replace_with_ab_session(
+    orch: Any,
+    batch: list[Task],
+    primary: AgentSession,
+    model: str,
+    timeout_s: int,
+) -> AgentSession:
+    """Start the batch again on *model* and stop the agent that was started first.
+
+    Returns the session that now owns the batch: the new one, or *primary* when
+    the new one could not be started.  A *primary* that cannot be stopped stays
+    in ``orch._agents`` with no tasks, so the run keeps watching it while it has
+    no say over the batch and none of its work is merged.
+    """
+    try:
+        replacement = orch._spawner.spawn_for_tasks(batch, model_override=model)
+    except Exception as exc:
+        logger.warning("A/B TEST: alt-model spawn failed, keeping primary: %s", exc)
+        return primary
+
+    try:
+        orch._spawner.kill(primary)
+    except Exception:
+        logger.warning("A/B TEST: could not stop agent %s, leaving it tracked", primary.id, exc_info=True)
+        primary.task_ids = []
+        if primary.timeout_s is None:
+            primary.timeout_s = timeout_s
+        orch._agents[primary.id] = primary
+        return replacement
+
+    try:
+        orch._spawner.cleanup_worktree(primary.id)
+    except Exception:
+        logger.warning("A/B TEST: could not remove the worktree of agent %s", primary.id, exc_info=True)
+    return replacement
+
+
 def _record_ab_test_outcome(
     orch: Any,
     task: Task,
@@ -4354,6 +4723,9 @@ def _record_cost_and_convergence(
     cost_usd: float,
     janitor_passed: bool,
     tokens_sidecar_source: str = "",
+    *,
+    usage_task_id: str | None = None,
+    runner_sidecar: bool = False,
 ) -> None:
     """Record cost tracking, convergence, and completion budget.
 
@@ -4375,6 +4747,8 @@ def _record_cost_and_convergence(
     tokens_in = task_m.tokens_prompt if task_m else 0
     tokens_out = task_m.tokens_completion if task_m else 0
     cost_tags: dict[str, str] = {}
+    if session is not None and session.model_call_id:
+        cost_tags["model_call_id"] = session.model_call_id
     if tokens_sidecar_source:
         cost_tags["tokens_sidecar_source"] = tokens_sidecar_source
     response_profile = getattr(session, "response_profile", "") if session else ""
@@ -4387,13 +4761,14 @@ def _record_cost_and_convergence(
         cost_tags["profile_content_sha256"] = profile_sha
     orch._cost_tracker.record_cumulative(
         agent_id=agent_id,
-        task_id=task.id,
+        task_id=usage_task_id or task.id,
         model=model,
         total_input_tokens=tokens_in,
         total_output_tokens=tokens_out,
         total_cost_usd=cost_usd if cost_usd > 0 else None,
         tenant_id=task.tenant_id,
         cost_tags=cost_tags or None,
+        runner_sidecar=runner_sidecar,
     )
     try:
         orch._cost_tracker.save(orch._workdir / ".sdd")
@@ -4413,6 +4788,72 @@ def _record_cost_and_convergence(
         )
     except Exception as exc:
         logger.debug("Completion budget update failed for task %s: %s", task.id, exc)
+
+
+def _find_cost_dispatch_trace(traces_dir: Path, task_id: str, agent_id: str) -> AgentTrace | None:
+    """Recover the dispatch even when this task's trace index has been archived."""
+    import json
+    from itertools import chain
+
+    from bernstein.core.traces import AgentTrace, TraceStore
+
+    trace = TraceStore(traces_dir).read_for_dispatch(task_id, agent_id)
+    if trace is not None:
+        return trace
+
+    # TraceStore writes a direct trace and an identical copy to every task's
+    # index. Search the surviving copies only when the normal index missed.
+    # Process one record at a time and require the exact assigned session and
+    # task membership before accepting the primary task, model and call ID.
+    found = None
+    for path in chain(traces_dir.glob("trace-*.json"), traces_dir.glob("*.jsonl")):
+        if not path.is_file():
+            continue
+        try:
+            with path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        data = json.loads(line)
+                        if not isinstance(data, dict) or data.get("session_id") != agent_id:
+                            continue
+                        candidate = AgentTrace.from_dict(data)
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue
+                    if not isinstance(candidate.task_ids, list) or task_id not in candidate.task_ids:
+                        continue
+                    if found is not None and (found.task_ids[0], found.model, found.model_call_id) != (
+                        candidate.task_ids[0],
+                        candidate.model,
+                        candidate.model_call_id,
+                    ):
+                        return None
+                    found = candidate
+        except (OSError, UnicodeError) as exc:
+            logger.debug("Could not read cost recovery trace %s: %s", path, exc)
+    return found
+
+
+def _recover_cost_session(orch: Any, task: Task, agent_id: str, collector: Any) -> SimpleNamespace:
+    """Recover the pricing identity for this task's assigned dispatch after reaping."""
+    trace = _find_cost_dispatch_trace(orch._workdir / ".sdd" / "traces", task.id, agent_id)
+    agent_metrics = collector.agent_metrics.get(agent_id) if hasattr(collector, "agent_metrics") else None
+    model = (trace.model if trace else "") or getattr(agent_metrics, "model", "") or ""
+    call_id = trace.model_call_id if trace else ""
+    task_ids = trace.task_ids if trace else []
+    if not call_id:
+        # A prior live sample can survive a missing or pre-call-ID trace. Only
+        # reuse an unambiguous identity for the same assigned agent and task.
+        usage_task = task_ids[0] if task_ids else task.id
+        identities = {
+            (row.model, row.cost_tags.get("model_call_id", ""))
+            for row in orch._cost_tracker.usages
+            if row.agent_id == agent_id and row.task_id == usage_task and (not model or row.model == model)
+        }
+        if len(identities) == 1:
+            model, call_id = identities.pop()
+    return SimpleNamespace(
+        id=agent_id, model_config=SimpleNamespace(model=model or "unknown"), model_call_id=call_id, task_ids=task_ids
+    )
 
 
 def _record_completion_metrics(
@@ -4459,23 +4900,19 @@ def _record_completion_metrics(
     # row said cost_usd=0.0, model=null). The sidecar file itself survives
     # (keyed by agent id at .sdd/runtime/<agent_id>.tokens), and
     # task.assigned_agent still names the dead agent, so reconstruct a
-    # minimal session-shaped shim (id + model from the collector's
-    # AgentMetrics, recorded at spawn) and read the sidecar anyway.
+    # session identity from the accepted dispatch trace. Older traces can
+    # still supply the model, and the collector's agent metrics are a fallback.
     sidecar_session: Any = session
-    if session is None and getattr(task, "assigned_agent", None):
-        agent_id = task.assigned_agent
-        agent_m = collector.agent_metrics.get(agent_id) if hasattr(collector, "agent_metrics") else None
-        dead_model = getattr(agent_m, "model", "") or ""
-        sidecar_session = SimpleNamespace(
-            id=agent_id,
-            model_config=SimpleNamespace(model=dead_model),
-        )
+    usage_task_id = None
+    runner_sidecar = False
+    if session is None and task.assigned_agent:
+        sidecar_session = _recover_cost_session(orch, task, task.assigned_agent, collector)
         logger.info(
             "completion_cost_fallback: task_id=%s session gone (agent reaped before "
             "completion sweep) - reading sidecar via task.assigned_agent=%s model=%r",
             task.id,
-            agent_id,
-            dead_model,
+            sidecar_session.id,
+            sidecar_session.model_config.model,
         )
     if sidecar_session is not None:
         from pathlib import Path as _CliPath
@@ -4511,6 +4948,16 @@ def _record_completion_metrics(
                 task_m.tokens_prompt = sidecar_in
                 task_m.tokens_completion = sidecar_out
                 task_m.tokens_used = sidecar_in + sidecar_out
+        # The runner emits one cumulative sidecar for the whole dispatch. The live
+        # sampler charges it to the first task, including when a sibling completes first.
+        dispatch_tasks = getattr(sidecar_session, "task_ids", None)
+        runner_sidecar = (sidecar_in > 0 or sidecar_out > 0) and (sidecar_cost, sidecar_in, sidecar_out) == (
+            cost_usd,
+            tokens_prompt,
+            tokens_completion,
+        )
+        if dispatch_tasks and runner_sidecar:
+            usage_task_id = dispatch_tasks[0]
         # Attribute the model/route where the CLI log knows it but the record
         # does not (dead-session completions record model=None -> "unknown").
         if _cli_model and task_m is not None and not (task_m.model or "").strip():
@@ -4536,7 +4983,22 @@ def _record_completion_metrics(
     else:
         tokens_sidecar_source = ""
 
-    _record_cost_and_convergence(orch, task, session, task_m, cost_usd, janitor_passed, tokens_sidecar_source)
+    usage_metrics = (
+        task_m
+        if task_m is not None
+        else SimpleNamespace(tokens_prompt=tokens_prompt, tokens_completion=tokens_completion)
+    )
+    _record_cost_and_convergence(
+        orch,
+        task,
+        sidecar_session,
+        usage_metrics,
+        cost_usd,
+        janitor_passed,
+        tokens_sidecar_source,
+        usage_task_id=usage_task_id,
+        runner_sidecar=runner_sidecar,
+    )
     collector.complete_task(
         task.id,
         success=janitor_passed,
@@ -4898,7 +5360,7 @@ def _verify_against_merge_preview(
             )
             return cast("tuple[bool, list[str]]", verify_fn(task, merged_tree, *extra_args))
     except MergePreviewConflict as exc:
-        files = ", ".join(exc.conflicting_files) or "<unknown>"
+        files = exc.display_paths
         logger.warning(
             "merge_preview: task=%s session=%s branch=%s verdict=conflict files=%s -- "
             "held on a merge conflict with the run branch, not on a failing check",
@@ -5046,7 +5508,7 @@ def _enqueue_alive_exit_janitor_pass(
 
     session_id = None
     try:
-        _find_session = getattr(orch, "_find_session_for_task", None)
+        _find_session: Callable[[str], AgentSession | None] | None = getattr(orch, "_find_session_for_task", None)
         if callable(_find_session):
             sess = _find_session(task.id)
             if sess is not None:
@@ -5141,10 +5603,46 @@ class _JanitorSyncFuture:
         return True
 
 
+def _sibling_still_held(orch: Any, session: AgentSession, task_id: str) -> bool:
+    """True while *task_id* is still claimed by or running in *session*."""
+    try:
+        resp = orch._client.get(f"{orch._config.server_url}/tasks/{task_id}")
+        if resp.status_code == 404:
+            return False
+        resp.raise_for_status()
+        status = Task.from_dict(resp.json()).status
+    except Exception as exc:
+        logger.warning("Could not read task %s of agent %s (%s); waiting for it", task_id, session.id, exc)
+        return True
+    # DONE here means it finished after this tick's snapshot: look again on the
+    # next tick, when both are in the list. SUSPENDED with a live agent is a wait
+    # for a message, after which the agent goes on with the task.
+    return status in (TaskStatus.CLAIMED, TaskStatus.IN_PROGRESS, TaskStatus.SUSPENDED, TaskStatus.DONE)
+
+
+def _waits_for_sibling_tasks(orch: Any, task_id: str, done_ids: set[str]) -> bool:
+    """True while the live agent that did *task_id* still works on another task.
+
+    Processing a finished task merges the agent's branch and stops the agent,
+    so it has to wait until the agent has finished all of its tasks. A dead
+    agent holds nothing back.
+    """
+    find_session: Callable[[str], AgentSession | None] | None = getattr(orch, "_find_session_for_task", None)
+    session = find_session(task_id) if callable(find_session) else None
+    if session is None or session.status == "dead":
+        return False
+    siblings = [tid for tid in session.task_ids if tid not in done_ids and tid not in orch._processed_done_tasks]
+    if not siblings or not orch._spawner.check_alive(session):
+        return False
+    return any(_sibling_still_held(orch, session, tid) for tid in siblings)
+
+
 def process_completed_tasks(
     orch: Any,  # Orchestrator instance
     done_tasks: list[Task],
     result: Any,  # TickResult
+    *,
+    wait_for_siblings: bool = True,
 ) -> None:
     """Run janitor verification and record evolution metrics for done tasks.
 
@@ -5166,12 +5664,23 @@ def process_completed_tasks(
         orch: Orchestrator instance.
         done_tasks: Tasks with status "done" fetched from the server.
         result: TickResult accumulator for verified/verification_failures lists.
+        wait_for_siblings: Leave a done task unprocessed, for a later call, while
+            its live agent still holds another of its tasks. False at the end of
+            a run, where there is no later call.
     """
     # Filter to only new tasks and mark them all processed upfront.
     new_tasks: list[Task] = []
+    done_ids = {task.id for task in done_tasks if task.status == TaskStatus.DONE}
+    held: set[str] | None = getattr(orch, "_held_done_tasks", None)
     for task in done_tasks:
         if task.id in orch._processed_done_tasks:
             continue
+        if wait_for_siblings and task.status == TaskStatus.DONE and _waits_for_sibling_tasks(orch, task.id, done_ids):
+            if held is not None:
+                held.add(task.id)
+            continue
+        if held is not None:
+            held.discard(task.id)
         orch._processed_done_tasks[task.id] = None
         # A failed task (the quiescence pass hands those in too) is registered for
         # the drain tracker only: it has no completion to verify or merge, and the
@@ -5183,6 +5692,12 @@ def process_completed_tasks(
 
     if not new_tasks:
         return
+
+    # Before the first merge below: two of these tasks can share a worktree, and
+    # processing one of them removes it.
+    for task in new_tasks:
+        if (agent := agent_of(orch, task.id)) is not None:
+            note_worktree_change(orch._spawner, agent)
 
     # Fan-out: submit verification calls in parallel. llm_judge signals need
     # the async run_janitor pipeline; everything else uses
@@ -5204,8 +5719,18 @@ def process_completed_tasks(
             verify_futures[task.id] = future
 
     # Fan-in: collect results then run sequential post-verification steps.
+    branches = _shared_branches(orch, new_tasks)
+    checked: dict[str, _Checked] = {}
+    reaped: dict[str, MergeResult | None] = {}
     for task in new_tasks:
-        _process_single_completed_task(orch, task, verify_futures, result)
+        if task.id in branches:
+            # Checked when its first task's turn comes, so that an error here
+            # leaves the tasks before it settled.
+            if task.id not in checked:
+                checked.update(_check_shared_branch(orch, branches[task.id], verify_futures, result))
+            _process_single_completed_task(orch, task, verify_futures, result, checked=checked[task.id], reaped=reaped)
+        else:
+            _process_single_completed_task(orch, task, verify_futures, result)
 
 
 def _resolve_janitor_result(
@@ -5213,9 +5738,8 @@ def _resolve_janitor_result(
     verify_futures: dict[str, Any],
     result: Any,
 ) -> bool:
-    """Resolve janitor verification for a single task."""
+    """Record a failed check immediately. Success still depends on the remaining gates and merge."""
     if task.id not in verify_futures:
-        result.verified.append(task.id)
         return True
 
     try:
@@ -5225,24 +5749,61 @@ def _resolve_janitor_result(
         passed = False
         failed_signals = ["janitor verification exception"]
 
-    if passed:
-        result.verified.append(task.id)
-    else:
+    if not passed:
         result.verification_failures.append((task.id, failed_signals))
     return passed
 
 
-def _process_single_completed_task(
+@dataclass
+class _Checked:
+    """What the checks found for one done task, before anything lands."""
+
+    session: AgentSession | None
+    janitor_passed: bool
+    completion_data: CompletionData | None
+    cache_diff_lines: int
+    qg_result: Any
+    gate_repair_task_id: str | None
+    gate_interrupted: bool
+    agent_just_reaped: bool
+    skip_merge: bool | None = None  # None: the approval gate has not been asked yet
+    idle_agent: AgentSession | None = None  # set when the task had to change files and did not
+    nothing_to_merge: bool = False  # the branch is empty; see _only_idle_tasks_refused
+
+
+def _record_verdict(orch: Any, task: Task, janitor_passed: bool) -> None:
+    """Write the completion or failure decision to the write-ahead log."""
+    # WAL: record task completion/failure decision
+    _wal_c: WALWriter | None = getattr(orch, "_wal_writer", None)
+    if _wal_c is not None:
+        wal_dtype = "task_completed" if janitor_passed else "task_failed"
+        try:
+            _wal_c.write_entry(
+                decision_type=wal_dtype,
+                inputs={"task_id": task.id, "title": task.title, "role": task.role},
+                output={"janitor_passed": janitor_passed},
+                actor="task_lifecycle",
+            )
+        except OSError:
+            logger.debug("WAL write failed for %s %s", wal_dtype, task.id)
+
+
+def _check_completed_task(
     orch: Any,
     task: Task,
     verify_futures: dict[str, Any],
     result: Any,
-) -> None:
-    """Process a single completed task through verification and post-merge pipeline."""
-    cache_verified = False
+    *,
+    record: bool = True,
+) -> _Checked:
+    """Run the janitor verdict and the verification gates for one done task.
+
+    ``record=False`` leaves the verdict records to the caller, who may still
+    refuse the task because of another one on its branch.
+    """
     cache_diff_lines = 0
     qg_result: Any = None
-    merge_failed = False
+    gate_interrupted = False
     gate_repair_task_id: str | None = None
 
     # DEFECT 30 FIX: the alive-exit /complete path runs the janitor+verdict
@@ -5251,7 +5812,7 @@ def _process_single_completed_task(
     # log lines because the tick exited before this ever ran).
     _proc_session = None
     try:
-        _find_session = getattr(orch, "_find_session_for_task", None)
+        _find_session: Callable[[str], AgentSession | None] | None = getattr(orch, "_find_session_for_task", None)
         if callable(_find_session):
             _proc_session = _find_session(task.id)
     except Exception:
@@ -5268,19 +5829,16 @@ def _process_single_completed_task(
 
     janitor_passed = _resolve_janitor_result(task, verify_futures, result)
 
-    # WAL: record task completion/failure decision
-    _wal_c: WALWriter | None = getattr(orch, "_wal_writer", None)
-    if _wal_c is not None:
-        wal_dtype = "task_completed" if janitor_passed else "task_failed"
-        try:
-            _wal_c.write_entry(
-                decision_type=wal_dtype,
-                inputs={"task_id": task.id, "title": task.title, "role": task.role},
-                output={"janitor_passed": janitor_passed},
-                actor="task_lifecycle",
-            )
-        except OSError:
-            logger.debug("WAL write failed for %s %s", wal_dtype, task.id)
+    # A task without signals passed on its agent's word alone (#8472).
+    idle_agent = agent_of(orch, task.id) if janitor_passed else None
+    if not changed_nothing(orch, task, idle_agent):
+        idle_agent = None
+    if idle_agent is not None:
+        janitor_passed = False
+        _fail_verification(result, task.id, [EMPTY_DIFF_SIGNAL])
+
+    if record:
+        _record_verdict(orch, task, janitor_passed)
 
     session = orch._find_session_for_task(task.id)
     agent_just_reaped = session is not None and session.status != "dead"
@@ -5291,9 +5849,19 @@ def _process_single_completed_task(
         if worktree is not None:
             cache_diff_lines = _get_git_diff_line_count_in_worktree(worktree)
 
-        janitor_passed, qg_result = _run_verification_gates(orch, task, session, result, janitor_passed)
-        orch._record_provider_health(session, success=janitor_passed)
-        _record_bandit_outcome(orch, task, session, janitor_passed)
+        try:
+            janitor_passed, qg_result = _run_verification_gates(orch, task, session, result, janitor_passed)
+        except Exception:
+            # Preserve the worktree and route the interruption through the
+            # same bounded failure action as a failed verification.
+            logger.exception("Verification gates interrupted for task %s", task.id)
+            gate_interrupted = True
+            janitor_passed = False
+            if not any(tid == task.id for tid, _ in result.verification_failures):
+                _fail_verification(result, task.id, ["verification_gate_exception"])
+        if record:
+            orch._record_provider_health(session, success=janitor_passed)
+            _record_bandit_outcome(orch, task, session, janitor_passed)
 
         # issue #4463: a quality-gate failure (as opposed to a later
         # verification-gate failure such as cross-model review) gets one
@@ -5301,24 +5869,169 @@ def _process_single_completed_task(
         # to the normal reopen/permanent-fail handling below. `qg_result`
         # reflects the quality-gate outcome specifically, so this never
         # fires for a task that failed for some other reason.
+        # Nor for an agent with several tasks: their commits share the branch a
+        # repair would continue, and passing it would merge refused work.
         gate_repair_task_id = (
             _maybe_schedule_gate_repair(orch, task, qg_result, worktree)
-            if qg_result is not None and not qg_result.passed
+            if qg_result is not None and not qg_result.passed and len(session.task_ids) < 2
             else None
         )
+    return _Checked(
+        session=session,
+        janitor_passed=janitor_passed,
+        completion_data=completion_data,
+        cache_diff_lines=cache_diff_lines,
+        qg_result=qg_result,
+        gate_repair_task_id=gate_repair_task_id,
+        gate_interrupted=gate_interrupted,
+        agent_just_reaped=agent_just_reaped,
+        idle_agent=idle_agent,
+    )
 
-        skip_merge = _evaluate_approval_gate(orch, task, session, completion_data, janitor_passed)
-        cache_verified, cache_diff_lines, merge_failed = _reap_and_cleanup_session(
-            orch,
-            task,
-            session,
-            result,
-            janitor_passed,
-            skip_merge,
-            completion_data,
-            cache_diff_lines,
-            preserve_worktree=gate_repair_task_id is not None,
-        )
+
+def _shared_branches(orch: Any, tasks: list[Task]) -> dict[str, list[Task]]:
+    """Map each task id to the tasks of the same agent, where it has several."""
+    find_session: Callable[[str], AgentSession | None] | None = getattr(orch, "_find_session_for_task", None)
+    if len(tasks) < 2 or not callable(find_session):
+        return {}
+    branches: dict[str, list[Task]] = {}
+    for task in tasks:
+        session = find_session(task.id)
+        if session is not None:
+            branches.setdefault(session.id, []).append(task)
+    return {task.id: shared for shared in branches.values() if len(shared) > 1 for task in shared}
+
+
+def _only_idle_tasks_refused(orch: Any, found: list[tuple[Task, _Checked]]) -> bool:
+    """Return whether tasks passed next to siblings refused only for changing nothing.
+
+    The branch is then empty, so the passed tasks can keep their verdict. The
+    worktree is read again for that: a commit made while the checks ran belongs
+    to nobody's verdict, and a task that had to change files cannot have passed
+    on an empty branch. If git gives no answer now, the earlier one is not
+    enough, and all the tasks go back.
+    """
+    if len({check.janitor_passed for _task, check in found}) < 2:
+        return False
+    session = found[0][1].session
+    if session is None or note_worktree_change(orch._spawner, session) is not False:
+        return False
+    return all(
+        not changed_nothing(orch, task, check.session)
+        if check.janitor_passed
+        else check.idle_agent is not None
+        and not check.gate_interrupted
+        and changed_nothing(orch, task, check.idle_agent)
+        for task, check in found
+    )
+
+
+def _check_shared_branch(
+    orch: Any,
+    shared: list[Task],
+    verify_futures: dict[str, Any],
+    result: Any,
+) -> dict[str, _Checked]:
+    """Check all the tasks one agent finished before any of them lands.
+
+    They share a branch and a worktree, so there is one merge or one pull
+    request: only if every task passes and none is held by the approval gate.
+    A task refused for changing nothing does not count against the others while
+    the branch is empty. They are settled then, and nothing is merged. Nor is a
+    pull request opened: it would be empty, or show commits of other tasks.
+    """
+    found = [(task, _check_completed_task(orch, task, verify_futures, result, record=False)) for task in shared]
+    nothing_to_merge = _only_idle_tasks_refused(orch, found)
+    refused = not nothing_to_merge and not all(check.janitor_passed for _task, check in found)
+    interrupted = any(check.gate_interrupted for _task, check in found)
+    for task, check in found:
+        refused_for_sibling = refused and check.janitor_passed
+        if refused_for_sibling:
+            check.janitor_passed = False
+            _fail_verification(result, task.id, ["shares_branch_with_refused_task"])
+        _record_verdict(orch, task, check.janitor_passed)
+        if check.session is not None and not refused_for_sibling:
+            orch._record_provider_health(check.session, success=check.janitor_passed)
+            _record_bandit_outcome(orch, task, check.session, check.janitor_passed)
+
+    session = found[0][1].session
+    passed = [task for task, check in found if check.janitor_passed]
+    answers = [_ask_approval_gate(orch, task, session, True) for task in passed] if session is not None else []
+    if nothing_to_merge:
+        answers = ["merge" if answer == "pr" else answer for answer in answers]
+    if session is not None and "pr" in answers and "hold" not in answers:
+        _open_approval_pr(orch, passed, session, found[0][1].completion_data)
+    held = refused or any(answer != "merge" for answer in answers)
+
+    checked: dict[str, _Checked] = {}
+    for index, (task, check) in enumerate(found):
+        check.gate_interrupted = interrupted
+        check.skip_merge = held
+        check.nothing_to_merge = nothing_to_merge
+        check.agent_just_reaped = check.agent_just_reaped and index == 0
+        checked[task.id] = check
+    return checked
+
+
+def _process_single_completed_task(
+    orch: Any,
+    task: Task,
+    verify_futures: dict[str, Any],
+    result: Any,
+    *,
+    checked: _Checked | None = None,
+    reaped: dict[str, MergeResult | None] | None = None,
+) -> None:
+    """Process a single completed task through verification and post-merge pipeline."""
+    if checked is None:
+        checked = _check_completed_task(orch, task, verify_futures, result)
+    session = checked.session
+    janitor_passed = checked.janitor_passed
+    completion_data = checked.completion_data
+    cache_diff_lines = checked.cache_diff_lines
+    qg_result = checked.qg_result
+    gate_repair_task_id = checked.gate_repair_task_id
+    gate_interrupted = checked.gate_interrupted
+    agent_just_reaped = checked.agent_just_reaped
+    idle_agent = checked.idle_agent
+    cache_verified = False
+    merge_failed = False
+    shared_reap: dict[str, Any] = {} if reaped is None else {"reaped": reaped}
+
+    if session is not None:
+        if gate_interrupted and session.status != "dead":
+            # Stop the live session without merging, while preserving its work.
+            # Otherwise an idle recycler can later consume its completion marker
+            # without knowing that this verification was interrupted.
+            cache_verified, cache_diff_lines, merge_failed = _reap_and_cleanup_session(
+                orch,
+                task,
+                session,
+                result,
+                janitor_passed=False,
+                skip_merge=True,
+                _completion_data=completion_data,
+                cache_diff_lines=cache_diff_lines,
+                preserve_worktree=True,
+                **shared_reap,
+            )
+        elif not gate_interrupted:
+            skip_merge = checked.skip_merge
+            if skip_merge is None:
+                skip_merge = _evaluate_approval_gate(orch, task, session, completion_data, janitor_passed)
+            cache_verified, cache_diff_lines, merge_failed = _reap_and_cleanup_session(
+                orch,
+                task,
+                session,
+                result,
+                janitor_passed,
+                skip_merge,
+                completion_data,
+                cache_diff_lines,
+                preserve_worktree=gate_repair_task_id is not None,
+                nothing_to_merge=checked.nothing_to_merge,
+                **shared_reap,
+            )
 
     task_m, cost_usd = _record_completion_metrics(
         orch,
@@ -5330,7 +6043,10 @@ def _process_single_completed_task(
         agent_just_reaped,
     )
 
-    _post_completion_bulletin(orch, task, janitor_passed, cache_verified, cache_diff_lines)
+    # The merge handler already posted the alert. A failed merge must not
+    # publish a success or cache the rejected result.
+    if not merge_failed:
+        _post_completion_bulletin(orch, task, janitor_passed, cache_verified, cache_diff_lines)
 
     if task.result_summary:
         try:
@@ -5384,9 +6100,41 @@ def _process_single_completed_task(
     # takes precedence (it already reopens/fails) so the two paths never both
     # act on the same completion.
     elif janitor_passed and merge_failed:
+        _fail_verification(result, task.id, ["merge_back_failed"])
         _apply_merge_failure_action(orch, task)
+    elif idle_agent is not None:
+        _retry_unchanged_task(orch, task, idle_agent)
     else:
         _apply_janitor_verdict_action(orch, task, janitor_passed)
+        # Commit one verdict at a time. A later interrupted completion must
+        # neither publish its provisional pass nor erase prior successes.
+        if janitor_passed:
+            result.verified.append(task.id)
+
+
+def _retry_unchanged_task(orch: Any, task: Task, agent: AgentSession) -> None:
+    """Retry *task*, whose *agent* changed nothing, or fail it once the retries are spent.
+
+    A reopen would give the next agent the same task without a word about what
+    went wrong, and clears the reason from the task. A retry tells the agent and
+    leaves the reason where the run status shows it (#8472).
+    """
+    # Lazy: agent_lifecycle imports this module.
+    from bernstein.core.agents.agent_lifecycle import _retry_escalation_context  # pyright: ignore[reportPrivateUsage]
+
+    try:
+        retry_or_fail_task(
+            task.id,
+            no_change_reason(orch, task, agent),
+            client=orch._client,
+            server_url=orch._config.server_url,
+            max_task_retries=orch._config.max_task_retries,
+            retried_task_ids=orch._retried_task_ids,
+            workdir=orch._workdir,
+            **_retry_escalation_context(orch),
+        )
+    except httpx.HTTPError as exc:
+        logger.error("Failed to retry/fail unchanged task %s: %s", task.id, exc)
 
 
 _JANITOR_REOPEN_MAX_DEFAULT = 2
@@ -5693,14 +6441,16 @@ def _get_changed_files_in_worktree(worktree_path: Path) -> list[str]:
     import subprocess
 
     try:
+        git_args, git_env = agent_git(["diff", "--name-only", "HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "diff", "--name-only", "HEAD"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         if result.returncode == 0:
             return [f for f in result.stdout.splitlines() if f.strip()]
@@ -5722,14 +6472,16 @@ def _get_git_diff_line_count_in_worktree(worktree_path: Path) -> int:
     import subprocess
 
     try:
+        git_args, git_env = agent_git(["diff", "--numstat", "HEAD"], worktree_path)
         result = subprocess.run(
-            ["git", "diff", "--numstat", "HEAD"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
         if result.returncode != 0:
             return 0
@@ -5748,27 +6500,43 @@ def _get_git_diff_line_count_in_worktree(worktree_path: Path) -> int:
         return 0
 
 
+def _worktree_fork_point(worktree_path: Path) -> str:
+    """Return where a task worktree forked from the main checkout, or ``"HEAD"``.
+
+    A diff against the fork point covers work the agent already committed as
+    well as anything left uncommitted. Falls back to ``HEAD`` (uncommitted
+    changes only) when the fork point cannot be resolved.
+    """
+    return fork_point(worktree_path) or "HEAD"
+
+
 def _get_git_diff_text_in_worktree(worktree_path: Path) -> str:
-    """Return the full ``git diff HEAD`` text for a worktree.
+    """Return the task's full diff for a worktree, committed work included.
+
+    Diffs the working tree against the task's fork point (see
+    :func:`_worktree_fork_point`), so an agent that commits its own work
+    still yields a reviewable diff.
 
     Args:
         worktree_path: Path to the git worktree.
 
     Returns:
-        The unified diff of tracked changes against HEAD, or ``""`` on any
-        error or when there are no tracked changes.
+        The unified diff of tracked changes since the fork point, or ``""``
+        on any error or when there are no tracked changes.
     """
     import subprocess
 
     try:
+        git_args, git_env = agent_git(["diff", _worktree_fork_point(worktree_path)], worktree_path)
         result = subprocess.run(
-            ["git", "diff", "HEAD"],
+            ["git", *git_args],
             cwd=worktree_path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=15,
+            **git_env,
         )
         if result.returncode == 0:
             return result.stdout
@@ -5878,7 +6646,7 @@ def handle_permission_denied_error(error_message: str, task_id: str, role: str, 
     hint = get_permission_hint(error_message)
 
     if hint:
-        logger.warning(f"Permission denied for task {task_id} ({role}): {error_message}\nHint: {hint}")
+        logger.warning("Permission denied for task %s (%s): %s\nHint: %s", task_id, role, error_message, hint)
 
         # Determine if we should retry
         should_retry = retry_count < 2  # Max 2 retries for permission issues
@@ -5892,7 +6660,7 @@ def handle_permission_denied_error(error_message: str, task_id: str, role: str, 
             "max_retries": 2,
         }
     else:
-        logger.warning(f"Permission denied for task {task_id} ({role}): {error_message}")
+        logger.warning("Permission denied for task %s (%s): %s", task_id, role, error_message)
 
         return {
             "permission_denied": True,

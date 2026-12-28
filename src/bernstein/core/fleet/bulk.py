@@ -150,7 +150,7 @@ def _bernstein_command() -> list[str]:
         return shlex.split(override)
     import sys
 
-    return [sys.executable, "-m", "bernstein"]
+    return [sys.executable, "-P", "-m", "bernstein"]
 
 
 async def _dispatch_one(

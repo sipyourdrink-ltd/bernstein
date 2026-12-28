@@ -90,22 +90,7 @@ def register_node(body: NodeRegisterRequest, request: Request) -> NodeResponse:
 
     _verify_cluster_auth(request, SCOPE_NODE_REGISTER)
     node_registry = _get_node_registry(request)
-    capacity = NodeCapacity(
-        max_agents=body.capacity.max_agents,
-        available_slots=body.capacity.available_slots,
-        active_agents=body.capacity.active_agents,
-        gpu_available=body.capacity.gpu_available,
-        supported_models=body.capacity.supported_models,
-    )
-    # Re-registration is keyed on the node's operator-visible identity
-    # (name + url), not on a per-call id -- the same rule the gRPC
-    # RegisterNode handler follows (grpc_server.py). A worker that restarts
-    # has no memory of the id the server gave it, so minting a fresh NodeInfo
-    # per call left the old entry behind: the registry carried one row per
-    # restart, and cluster_summary counted that worker's capacity once per
-    # row. The request already carries the whole identity, so this is a
-    # lookup before the register call rather than a schema change.
-    existing = node_registry.find_by_identity(body.name, body.url)
+    capacity = NodeCapacity(**body.capacity.model_dump())
     node = NodeInfo(
         name=body.name,
         url=body.url,
@@ -113,9 +98,7 @@ def register_node(body: NodeRegisterRequest, request: Request) -> NodeResponse:
         labels=body.labels,
         cell_ids=body.cell_ids,
     )
-    if existing is not None:
-        node.id = existing.id
-    registered = node_registry.register(node)
+    registered = node_registry.register(node, resolve_identity=True)
     return node_to_response(registered)
 
 
@@ -139,13 +122,7 @@ def node_heartbeat(node_id: str, body: NodeHeartbeatRequest, request: Request) -
     node_registry = _get_node_registry(request)
     capacity: NodeCapacity | None = None
     if body.capacity is not None:
-        capacity = NodeCapacity(
-            max_agents=body.capacity.max_agents,
-            available_slots=body.capacity.available_slots,
-            active_agents=body.capacity.active_agents,
-            gpu_available=body.capacity.gpu_available,
-            supported_models=body.capacity.supported_models,
-        )
+        capacity = NodeCapacity(**body.capacity.model_dump())
     node = node_registry.heartbeat(node_id, capacity)
     if node is None:
         raise HTTPException(

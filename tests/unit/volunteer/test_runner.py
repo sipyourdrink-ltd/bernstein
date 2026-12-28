@@ -21,11 +21,13 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 
 from bernstein.adapters._contract import AuthBasis
+from bernstein.core.git.worktree import WorktreeManager
 from bernstein.core.volunteer.manifest import load_manifest
 from bernstein.core.volunteer.runner import (
     AgentInvocation,
@@ -162,6 +164,30 @@ def _python_agent(body: str) -> Any:
         script.parent.mkdir(parents=True, exist_ok=True)
         script.write_text(body, encoding="utf-8")
         return [sys.executable, str(script)]
+
+    return build
+
+
+#: Enough for the clone, the worktree and git on a slow, busy runner.
+_SETUP_SECONDS = 120.0
+
+
+def _leaving(seconds: float, budget: WallClockBudget, monkeypatch: pytest.MonkeyPatch, inner: Any) -> Any:
+    """Wrap a launcher so the agent starts with *seconds* of *budget* left.
+
+    One budget covers the clone, the worktree and the agent.  With a budget of
+    a few seconds a slow machine spends it before the agent starts, and the run
+    is refused for a different reason than the one under test.  So the budget
+    is generous, and the clock moves forward when the runner asks for the
+    agent's command, which is the last thing it does before starting it.
+    """
+
+    def build(invocation: AgentInvocation) -> Sequence[str]:
+        argv = inner(invocation)
+        real = time.monotonic
+        skipped = max(0.0, budget.remaining_seconds - seconds)
+        monkeypatch.setattr(time, "monotonic", lambda: real() + skipped)
+        return argv
 
     return build
 
@@ -355,10 +381,10 @@ def test_auth_basis_subscription_oauth_is_refused_in_volunteer_mode(fixture_repo
     assert isinstance(outcome, TaskRefusal)
     assert outcome.stage == RefusalStage.AGENT
     assert outcome.reason == "provider_terms_unavailable"
-    record = outcome.as_record()
-    assert "subscription OAuth" in record["detail"]
-    assert "API-key adapter" in record["detail"]
-    assert "local endpoint adapter" in record["detail"]
+    detail = cast(str, outcome.as_record()["detail"])
+    assert "subscription OAuth" in detail
+    assert "API-key adapter" in detail
+    assert "local endpoint adapter" in detail
 
 
 def test_auth_basis_unknown_is_refused_in_volunteer_mode(fixture_repo: Path, tmp_path: Path) -> None:
@@ -376,10 +402,10 @@ def test_auth_basis_unknown_is_refused_in_volunteer_mode(fixture_repo: Path, tmp
     assert isinstance(outcome, TaskRefusal)
     assert outcome.stage == RefusalStage.AGENT
     assert outcome.reason == "provider_terms_unavailable"
-    record = outcome.as_record()
-    assert "unknown" in record["detail"].lower()
-    assert "API-key adapter" in record["detail"]
-    assert "local endpoint adapter" in record["detail"]
+    detail = cast(str, outcome.as_record()["detail"])
+    assert "unknown" in detail.lower()
+    assert "API-key adapter" in detail
+    assert "local endpoint adapter" in detail
 
 
 def test_auth_basis_api_key_is_accepted_in_volunteer_mode(fixture_repo: Path, tmp_path: Path) -> None:
@@ -532,20 +558,29 @@ def test_private_github_repository_is_refused_in_volunteer_mode(
     class _FakeResponse:
         status = 200
 
-        def read(self):
-            return b'{"private": true, "full_name": "owner/repo"}'
+        def __init__(self) -> None:
+            import io
 
-        def __enter__(self):
+            self.body = io.BytesIO(b'{"private": true, "full_name": "owner/repo"}')
+
+        def read(self, size: int = -1) -> bytes:
+            return self.body.read(size)
+
+        def __enter__(self) -> _FakeResponse:
             return self
 
-        def __exit__(self, *exc_info):
+        def __exit__(self, *exc_info: object) -> Literal[False]:
             return False
 
-    def mock_urlopen(req, *, timeout: int = 10):
+    def mock_open(req: urllib.request.Request, *, timeout: int = 10) -> _FakeResponse:
         assert req.full_url.startswith("https://api.github.com/repos/owner/repo")
         return _FakeResponse()
 
-    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+    monkeypatch.setattr(
+        "bernstein.core.volunteer.runner.ensure_public_http_url",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_args: SimpleNamespace(open=mock_open))
 
     outcome = _run(
         "https://github.com/owner/repo",
@@ -559,40 +594,133 @@ def test_private_github_repository_is_refused_in_volunteer_mode(
     assert "private" in outcome.detail.lower()
 
 
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://github.com/public-org/public-repo/../../other/repo",
+        "https://github.com/owner/repo?private=false",
+        "https://github.com/owner/repo#frag",
+        "https://user:pass@github.com/owner/repo",
+        "https://github.com:443/owner/repo",
+        "https://github.com/owner/..",
+        "https://github.com/owner/repo/extra/segment",
+    ],
+)
+def test_preflight_rejects_malformed_github_urls(bad_url: str) -> None:
+    from bernstein.core.volunteer.runner import _validate_open_source_preflight
+
+    problem = _validate_open_source_preflight(bad_url, "Apache-2.0")
+    assert problem is not None
+    assert "invalid github repository url" in problem.lower()
+
+
+def test_preflight_normalizes_git_suffix_and_uppercase_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import urllib.request
+
+    from bernstein.core.volunteer.runner import _validate_open_source_preflight
+
+    seen_urls: list[str] = []
+
+    class _FakeResp:
+        status = 200
+
+        def __init__(self, body: bytes) -> None:
+            self._buf = io.BytesIO(body)
+
+        def read(self, size: int = -1) -> bytes:
+            return self._buf.read(size)
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *exc_info: object) -> Literal[False]:
+            return False
+
+    def mock_open(req: urllib.request.Request, *, timeout: int = 10) -> _FakeResp:
+        seen_urls.append(req.full_url)
+        if req.full_url.endswith("/license"):
+            return _FakeResp(b'{"spdx_id": "MIT"}')
+        return _FakeResp(b'{"private": false}')
+
+    monkeypatch.setattr(
+        "bernstein.core.volunteer.runner.ensure_public_http_url",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_args: SimpleNamespace(open=mock_open))
+
+    assert _validate_open_source_preflight("https://GITHUB.COM/Owner/Repo.git/", "MIT") is None
+    assert seen_urls == [
+        "https://api.github.com/repos/Owner/Repo",
+        "https://api.github.com/repos/Owner/Repo/license",
+    ]
+
+
+def test_preflight_fails_closed_when_url_allowlist_rejects_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.request
+
+    from bernstein.core.security.url_allowlist import UrlSchemeError
+    from bernstein.core.volunteer.runner import _validate_open_source_preflight
+
+    def raise_redirect(*_args: object, **_kwargs: object) -> object:
+        raise UrlSchemeError("blocked redirect to loopback")
+
+    monkeypatch.setattr(
+        "bernstein.core.volunteer.runner.ensure_public_http_url",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_args: SimpleNamespace(open=raise_redirect))
+
+    problem = _validate_open_source_preflight("https://github.com/owner/repo", "MIT")
+    assert problem is not None
+    assert "UrlSchemeError" in problem
+
+
 # --------------------------------------------------------------------------
 # The wall clock, against real process trees
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.slow
-def test_a_hanging_agent_is_killed_at_the_run_ceiling_and_becomes_a_refusal(fixture_repo: Path, tmp_path: Path) -> None:
+def test_a_hanging_agent_is_killed_at_the_run_ceiling_and_becomes_a_refusal(
+    fixture_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The property the cap exists for, measured rather than asserted.
 
     Elapsed time has to land near the ceiling, not near the sleep: a test that
     only checked the refusal code would pass against an implementation that
     waited out the full sleep and then reported a timeout.
     """
-    started = time.monotonic()
+    budget = WallClockBudget.start(_SETUP_SECONDS)
+    agent_started: list[float] = []
+
+    def agent(invocation: AgentInvocation) -> Sequence[str]:
+        argv = _python_agent("import time; time.sleep(120)\n")(invocation)
+        # perf_counter, because _leaving moves the monotonic clock.
+        agent_started.append(time.perf_counter())
+        return argv
 
     outcome = _run(
         fixture_repo,
         tmp_path,
-        agent_argv=_python_agent("import time; time.sleep(120)\n"),
-        budget=WallClockBudget.start(4),
+        agent_argv=_leaving(4, budget, monkeypatch, agent),
+        budget=budget,
     )
-    elapsed = time.monotonic() - started
+    elapsed = time.perf_counter() - agent_started[0]
 
     assert isinstance(outcome, TaskRefusal)
     assert outcome.stage == RefusalStage.AGENT
     assert outcome.reason == "wall_clock_exceeded"
     assert outcome.wall_clock is not None
     assert outcome.wall_clock["killed"] is True
-    assert elapsed < 30, f"the run held the machine for {elapsed:.1f}s against a 4s ceiling"
+    assert elapsed < 30, f"the agent held the machine for {elapsed:.1f}s with 4s left"
 
 
 @POSIX_ONLY
 @pytest.mark.slow
-def test_the_run_ceiling_kills_the_agents_own_child_processes(fixture_repo: Path, tmp_path: Path) -> None:
+def test_the_run_ceiling_kills_the_agents_own_child_processes(
+    fixture_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Killing the agent alone is the failure the cap exists to prevent.
 
     An agent shells out -- a test runner, a build, a package install.  If the
@@ -604,16 +732,19 @@ def test_the_run_ceiling_kills_the_agents_own_child_processes(fixture_repo: Path
     past the ceiling.  After the kill, that pid must be gone.
     """
     marker = tmp_path / "grandchild.pid"
+    budget = WallClockBudget.start(_SETUP_SECONDS)
+    agent = _python_agent(
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        f"open({str(marker)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(120)\n"
+    )
     outcome = _run(
         fixture_repo,
         tmp_path,
-        agent_argv=_python_agent(
-            "import subprocess, sys, time\n"
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
-            f"open({str(marker)!r}, 'w').write(str(child.pid))\n"
-            "time.sleep(120)\n"
-        ),
-        budget=WallClockBudget.start(3),
+        # Longer than its neighbours: the agent has to start and write the pid first.
+        agent_argv=_leaving(10, budget, monkeypatch, agent),
+        budget=budget,
     )
 
     assert isinstance(outcome, TaskRefusal)
@@ -622,7 +753,9 @@ def test_the_run_ceiling_kills_the_agents_own_child_processes(fixture_repo: Path
 
 
 @pytest.mark.slow
-def test_a_budget_shared_across_phases_is_spent_down_rather_than_refreshed(fixture_repo: Path, tmp_path: Path) -> None:
+def test_a_budget_shared_across_phases_is_spent_down_rather_than_refreshed(
+    fixture_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The one-budget-per-run decision, as something a caller can observe.
 
     A donor lends N seconds of their machine, not N seconds per phase.  The
@@ -631,12 +764,12 @@ def test_a_budget_shared_across_phases_is_spent_down_rather_than_refreshed(fixtu
     hangs and spends the loan; the second must refuse for want of time rather
     than start with a fresh ceiling.
     """
-    shared = WallClockBudget.start(4)
+    shared = WallClockBudget.start(_SETUP_SECONDS)
 
     first = _run(
         fixture_repo,
         tmp_path,
-        agent_argv=_python_agent("import time; time.sleep(120)\n"),
+        agent_argv=_leaving(4, shared, monkeypatch, _python_agent("import time; time.sleep(120)\n")),
         budget=shared,
     )
     second = _run(
@@ -650,6 +783,30 @@ def test_a_budget_shared_across_phases_is_spent_down_rather_than_refreshed(fixtu
     assert first.reason == "wall_clock_exceeded"
     assert isinstance(second, TaskRefusal)
     assert second.reason == "budget_exhausted", "the second phase was handed a fresh ceiling"
+
+
+@pytest.mark.parametrize("time_left", [True, False])
+def test_an_unread_base_commit_is_blamed_on_the_budget_only_when_it_is_spent(
+    fixture_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, time_left: bool
+) -> None:
+    """A slow machine must not be reported as a repository without a commit."""
+    create = WorktreeManager.create
+
+    def create_then_fail(self: WorktreeManager, *args: Any, **kwargs: Any) -> Path:
+        worktree = create(self, *args, **kwargs)
+        if time_left:
+            (worktree / ".git").write_text("gitdir: /nonexistent\n", encoding="utf-8")
+        else:
+            monkeypatch.setattr(WallClockBudget, "remaining_seconds", property(lambda _: 0.0))
+        return worktree
+
+    monkeypatch.setattr(WorktreeManager, "create", create_then_fail)
+
+    outcome = _run(fixture_repo, tmp_path, agent_argv=_python_agent("pass\n"))
+
+    assert isinstance(outcome, TaskRefusal)
+    assert outcome.stage == RefusalStage.WORKTREE
+    assert outcome.reason == ("base_commit_unreadable" if time_left else "budget_exhausted")
 
 
 def test_a_caller_supplied_budget_can_only_tighten_the_profile_ceiling() -> None:

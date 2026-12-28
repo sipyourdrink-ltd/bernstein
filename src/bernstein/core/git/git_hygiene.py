@@ -1,7 +1,7 @@
 """Git hygiene - mechanical cleanup of worktrees, branches, and stale state.
 
 This module handles ONLY the safe, mechanical operations:
-- Removing stale worktree directories
+- Removing stale worktree directories that hold nothing but our own state
 - Deleting merged agent branches
 - Pruning git worktree registry
 - Cleaning stale PID files
@@ -31,13 +31,24 @@ import stat
 import subprocess
 import sys
 import time
+from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from bernstein.core.git.git_basic import run_git
+from bernstein.core.git.git_basic import run_git, tracked_files
+from bernstein.core.git.salvage import (
+    is_registered,
+    prune_worktrees,
+    registered_worktrees,
+    remove_worktree,
+    worktree_directories,
+)
+from bernstein.core.git.worktree_claude_md import restore_claude_md
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
+
+    from bernstein.core.git.git_basic import TrackedFiles
 
 logger = logging.getLogger(__name__)
 
@@ -140,9 +151,9 @@ def run_hygiene(
               If False, only quick checks (periodic mode).
         target_branch: Branch that agent work must be merged into before a
             local agent/* branch can be safely deleted. Defaults to ``main``.
-        active_session_ids: Session identifiers whose branches must be
-            preserved regardless of merge status (branches currently being
-            committed to by live agents).
+        active_session_ids: Session identifiers whose directories and
+            branches must be preserved regardless of merge status (branches
+            currently being committed to by live agents).
         force_unmerged: **Dangerous.** When True, delete agent branches even
             if they are not merged into ``target_branch``. This is a
             privileged opt-in - automated periodic/bootstrap/shutdown
@@ -151,7 +162,8 @@ def run_hygiene(
 
     Returns:
         Dict with counts: worktrees_cleaned, branches_deleted, stash_dropped,
-        branches_skipped (new: unmerged branches left alone for safety).
+        branches_skipped (unmerged branches left alone for safety).
+        stash_dropped is retained for compatibility and is always zero.
     """
     stats: dict[str, int] = {
         "worktrees_cleaned": 0,
@@ -161,7 +173,7 @@ def run_hygiene(
     }
 
     # 1. Clean stale worktrees
-    stats["worktrees_cleaned"] = _clean_stale_worktrees(workdir)
+    stats["worktrees_cleaned"] = _clean_stale_worktrees(workdir, active_session_ids or frozenset())
 
     # 2. Delete merged agent branches (preserves unmerged work by default)
     deleted, skipped = _delete_merged_agent_branches(
@@ -174,55 +186,51 @@ def run_hygiene(
     stats["branches_skipped"] = skipped
 
     # 3. Prune git worktree registry
-    run_git(["worktree", "prune"], workdir, timeout=10)
+    prune_worktrees(workdir)
 
-    # 4. Clear stale skip-worktree / assume-unchanged files (e.g. CLAUDE.md from crashed runs, issue #4394)
-    _clean_skip_worktree_files(workdir)
+    # 4. Put back the CLAUDE.md that a killed run replaced (issue #4394)
+    _restore_shim_claude_md(workdir)
 
     if full:
-        # 5. Drop stale stashes (shutdown only)
-        stats["stash_dropped"] = _drop_stale_stashes(workdir)
-
-        # 6. Clean stale runtime state
+        # Stashes belong to the entire repository, including linked worktrees.
+        # We cannot establish ownership, so never remove them during hygiene.
+        # 5. Clean stale runtime state
         _clean_stale_runtime(workdir)
 
     total = sum(stats.values())
     if total > 0:
         logger.info(
-            "Git hygiene: cleaned %d worktree(s), %d branch(es) deleted, "
-            "%d branch(es) preserved (unmerged), %d stash(es)",
+            "Git hygiene: cleaned %d worktree(s), %d branch(es) deleted, %d branch(es) preserved (unmerged)",
             stats["worktrees_cleaned"],
             stats["branches_deleted"],
             stats["branches_skipped"],
-            stats["stash_dropped"],
         )
 
     return stats
 
 
-def _clean_stale_worktrees(workdir: Path) -> int:
-    """Remove worktree directories that aren't tracked by git."""
-    worktree_dir = workdir / ".sdd" / "worktrees"
-    if not worktree_dir.exists():
+def _clean_stale_worktrees(workdir: Path, active_session_ids: frozenset[str] | set[str] = frozenset()) -> int:
+    """Remove worktree directories git no longer lists, unless in use or with files we did not write."""
+    from bernstein.core.git.worktree import session_in_use
+
+    entries = worktree_directories(workdir / ".sdd" / "worktrees")
+    if not entries:
         return 0
 
-    # Get list of git-tracked worktrees
-    result = run_git(["worktree", "list", "--porcelain"], workdir, timeout=10)
-    tracked_paths: set[str] = set()
-    if result.ok:
-        for line in result.stdout.splitlines():
-            if line.startswith("worktree "):
-                tracked_paths.add(line.split(" ", 1)[1])
+    registered = registered_worktrees(workdir)
+    if registered is None:
+        # Without the list every directory would look stale, live agents' included.
+        return 0
 
     cleaned = 0
-    for entry in worktree_dir.iterdir():
-        if not entry.is_dir():
+    for entry in entries:
+        if is_registered(entry, registered):
             continue
-        if str(entry) not in tracked_paths:  # noqa: SIM102
-            # Stale directory - not tracked by git
-            if _rmtree_windows_safe(entry):
-                cleaned += 1
-                logger.debug("Removed stale worktree dir: %s", entry.name)
+        if entry.name in active_session_ids or session_in_use(workdir, entry.name, ignore_own_lock=True):
+            continue
+        if remove_worktree(workdir, entry, entry.name, partial(_rmtree_windows_safe, entry)).removed:
+            cleaned += 1
+            logger.debug("Removed stale worktree dir: %s", entry.name)
 
     return cleaned
 
@@ -313,6 +321,12 @@ def safe_force_delete_branch(
     if not merged:
         eff_run_id = run_id or _resolve_run_id(workdir)
         rescue_ref = f"refs/rescue/{eff_run_id}/{branch}"
+        # A session name can come back within a run, and then the ref has the work of the earlier one.
+        if (
+            run_git(["rev-parse", "--verify", "--quiet", rescue_ref], workdir, timeout=10).ok
+            and not run_git(["merge-base", "--is-ancestor", rescue_ref, branch], workdir, timeout=10).ok
+        ):
+            rescue_ref = f"{rescue_ref}-{time.time_ns()}"
         update_res = run_git(["update-ref", rescue_ref, branch], workdir, timeout=10)
         if not update_res.ok:
             logger.warning(
@@ -433,85 +447,68 @@ def _delete_merged_agent_branches(
     return deleted, skipped
 
 
-def _drop_stale_stashes(workdir: Path) -> int:
-    """Drop all git stashes (agent work should be committed, not stashed)."""
-    result = run_git(["stash", "list"], workdir, timeout=10)
-    if not result.ok or not result.stdout.strip():
-        return 0
+def clean_runtime(workdir: Path, *patterns: str, signals: bool = False) -> None:
+    """Delete what a finished run left under ``.sdd/runtime``; never raises.
 
-    count = len(result.stdout.strip().splitlines())
-    if count > 0:
-        run_git(["stash", "clear"], workdir, timeout=10)
-        logger.debug("Dropped %d stash(es)", count)
-    return count
+    Files that the repository tracks stay. So does a directory with the name of
+    one of our files, because we only write files there.
+
+    Args:
+        workdir: Repository root.
+        patterns: Files to delete, as names or globs relative to ``.sdd/runtime``.
+        signals: Delete the ``signals`` directory too.
+    """
+    runtime = workdir / ".sdd" / "runtime"
+    if not os.path.isdir(runtime):
+        return
+    tracked = tracked_files(workdir)
+    if tracked is None:
+        return
+    for pattern in patterns:
+        try:
+            # A plain name is not looked up: that would follow a link to a place we may not read.
+            leftovers = list(runtime.glob(pattern)) if "*" in pattern else [runtime / pattern]
+        except OSError as exc:
+            logger.warning("Could not look for %s in %s: %s", pattern, runtime, exc)
+            continue
+        for path in leftovers:
+            _remove_leftover(path, tracked)
+
+    folder = runtime / "signals"
+    if not signals or os.path.islink(folder):
+        return
+    if not tracked.overlaps(folder):
+        shutil.rmtree(folder, ignore_errors=True)
+        return
+    for root, _dirs, files in os.walk(folder):
+        for name in files:
+            _remove_leftover(Path(root, name), tracked)
+
+
+def _remove_leftover(path: Path, tracked: TrackedFiles) -> None:
+    try:
+        if not tracked.overlaps(path) and (path.is_symlink() or not path.is_dir()):
+            path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Could not remove %s: %s", path, exc)
 
 
 def _clean_stale_runtime(workdir: Path) -> None:
     """Remove stale PID files and agent state from prior crashed runs."""
-    runtime = workdir / ".sdd" / "runtime"
-    if not runtime.exists():
-        return
-
-    # Remove stale PID files
-    pids_dir = runtime / "pids"
-    if pids_dir.exists():
-        for pid_file in pids_dir.glob("*.pid"):
-            with contextlib.suppress(OSError):
-                pid_file.unlink()
-
-    # Remove stale agents.json (will be recreated)
-    agents_json = runtime / "agents.json"
-    if agents_json.exists():
-        with contextlib.suppress(OSError):
-            agents_json.unlink()
+    # The next run writes agents.json again.
+    clean_runtime(workdir, "pids/*.pid", "agents.json")
 
 
-def _clean_skip_worktree_files(workdir: Path) -> int:
-    """Clear stale skip-worktree / assume-unchanged bits and restore tracked files to HEAD.
+def _restore_shim_claude_md(workdir: Path) -> bool:
+    """Put the tracked CLAUDE.md back when a killed run left its own version there (#4394).
 
-    Interrupted runs leave task-specific CLAUDE.md files with the skip-worktree
-    bit set in git's index, making them invisible to ``git status`` and immune to
-    ``git reset --hard`` / ``git clean -fd`` (#4394). This sweeps ``git ls-files -v``
-    for 'S'/'s' entries, clears the bit, and checks out the HEAD version.
+    Such a file carries the skip-worktree bit, so ``git status`` does not show it
+    and ``git reset --hard`` does not touch it. The bit alone proves nothing: people
+    set it to keep local settings, and sparse checkouts set it on every file they
+    leave out. The hash Bernstein writes into the file tells that it is ours and
+    that nobody changed it since.
     """
-    result = run_git(["ls-files", "-v"], workdir, timeout=10)
-    restored = 0
-    if result.ok and result.stdout.strip():
-        for line in result.stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            parts = line.split(" ", 1)
-            if len(parts) != 2:
-                continue
-            flag, rel_path = parts[0], parts[1].strip()
-            if flag in ("S", "s"):
-                if flag == "S":
-                    run_git(["update-index", "--no-skip-worktree", rel_path], workdir, timeout=10)
-                else:
-                    run_git(["update-index", "--no-assume-unchanged", rel_path], workdir, timeout=10)
-                run_git(["checkout", "HEAD", "--", rel_path], workdir, timeout=10)
-                restored += 1
-                logger.info(
-                    "Cleared stale %s flag on %s and restored from HEAD",
-                    "skip-worktree" if flag == "S" else "assume-unchanged",
-                    rel_path,
-                )
-
-    # Also restore CLAUDE.md if it was left modified with an agent shim header
-    claude_md = workdir / "CLAUDE.md"
-    if claude_md.exists():
-        try:
-            header = claude_md.read_text(encoding="utf-8", errors="ignore")[:300]
-            if (
-                header.startswith("# Bernstein Agent:")
-                or "This file was auto-generated by Bernstein for this agent session." in header
-            ):
-                run_git(["update-index", "--no-skip-worktree", "CLAUDE.md"], workdir, timeout=10)
-                run_git(["checkout", "HEAD", "--", "CLAUDE.md"], workdir, timeout=10)
-                restored += 1
-                logger.info("Restored agent-shim CLAUDE.md to HEAD in %s", workdir)
-        except OSError as exc:
-            logger.debug("Failed reading CLAUDE.md during hygiene: %s", exc)
-
-    return restored
+    if not restore_claude_md(workdir):
+        return False
+    logger.info("Restored agent-shim CLAUDE.md to HEAD in %s", workdir)
+    return True

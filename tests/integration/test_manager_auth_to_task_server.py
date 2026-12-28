@@ -5,9 +5,9 @@ spawns a subprocess in a *worktree-like* cwd (a subdir of the
 orchestrator workdir, mirroring the runtime layout the production
 spawner produces). The subprocess receives exactly the env that
 :func:`bernstein.adapters.env_isolation.build_filtered_env` would hand a
-real agent - i.e. the ``BERNSTEIN_AUTH_TOKEN`` env var passes through
-the allowlist - and is given the prompt fragment :func:`_render_auth_section`
-would inject.
+real agent - i.e. its own token as ``BERNSTEIN_AGENT_TOKEN`` and never the
+operator's ``BERNSTEIN_AUTH_TOKEN`` - and is given the prompt fragment
+:func:`_render_auth_section` would inject.
 
 The subprocess then POSTs to ``/tasks`` using both auth channels:
 
@@ -15,7 +15,7 @@ The subprocess then POSTs to ``/tasks`` using both auth channels:
    prompt (the primary channel - broken before this fix, because the
    path could resolve as relative and miss the real token file when the
    spawn cwd was a git worktree).
-2. The Bearer header sourced from ``$BERNSTEIN_AUTH_TOKEN`` (the
+2. The Bearer header sourced from ``$BERNSTEIN_AGENT_TOKEN`` (the
    documented fallback - also surfaced in the auth section after the
    fix).
 
@@ -46,7 +46,7 @@ import pytest
 import uvicorn
 from fastapi import FastAPI
 
-from bernstein.adapters.env_isolation import build_filtered_env
+from bernstein.adapters.env_isolation import agent_token_scope, build_filtered_env, use_agent_token
 from bernstein.core.agents.spawner_core import (
     AgentSpawner,
     _render_auth_section,
@@ -190,10 +190,10 @@ def test_manager_subprocess_can_post_via_token_file(
     assert str(token_path) in auth_section
 
     # 4. Build the env the env_isolation layer would hand the agent.
-    #    BERNSTEIN_AUTH_TOKEN passes through the allowlist.
+    #    The operator token stays behind, so only the file authenticates.
     monkeypatch.setenv("BERNSTEIN_AUTH_TOKEN", _BEARER_TOKEN)
     agent_env = build_filtered_env()
-    assert agent_env.get("BERNSTEIN_AUTH_TOKEN") == _BEARER_TOKEN
+    assert _BEARER_TOKEN not in agent_env.values()
 
     # 5. The subprocess script: reads the token from the absolute path
     #    embedded in the prompt and POSTs to /tasks. Mirrors what the
@@ -252,13 +252,12 @@ def test_manager_subprocess_can_post_via_env_var_fallback(
     auth_server: _AuthServer,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``BERNSTEIN_AUTH_TOKEN`` env fallback also reaches the server with 201.
+    """``BERNSTEIN_AGENT_TOKEN`` env fallback also reaches the server with 201.
 
     Defence-in-depth half of #1261 - if the per-agent token file is
-    missing or unreadable, the env var (passed through the
-    env_isolation allowlist) must still authenticate the request. This
-    guards against silent regressions in the env allowlist as much as in
-    the path-resolution fix.
+    missing or unreadable, the agent's own token in its environment must
+    still authenticate the request. This guards against silent regressions
+    in the env the agent is given as much as in the path-resolution fix.
     """
     project_root = tmp_path / "project-env"
     project_root.mkdir()
@@ -266,8 +265,13 @@ def test_manager_subprocess_can_post_via_env_var_fallback(
     worktree_dir.mkdir(parents=True)
 
     monkeypatch.setenv("BERNSTEIN_AUTH_TOKEN", _BEARER_TOKEN)
-    agent_env = build_filtered_env()
-    assert agent_env.get("BERNSTEIN_AUTH_TOKEN") == _BEARER_TOKEN
+    _, agent_token = auth_server.app.state.identity_store.create_identity(
+        "manager-cafefeed", "manager", task_ids=["T-001"]
+    )
+    with agent_token_scope():
+        use_agent_token(agent_token)
+        agent_env = build_filtered_env()
+    assert _BEARER_TOKEN not in agent_env.values()
 
     script = textwrap.dedent(
         f"""
@@ -276,7 +280,7 @@ def test_manager_subprocess_can_post_via_env_var_fallback(
         import sys
         import urllib.request
 
-        token = os.environ["BERNSTEIN_AUTH_TOKEN"]
+        token = os.environ["BERNSTEIN_AGENT_TOKEN"]
         req = urllib.request.Request(
             "{auth_server.endpoint}/tasks",
             method="POST",

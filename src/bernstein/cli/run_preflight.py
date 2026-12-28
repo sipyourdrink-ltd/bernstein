@@ -38,35 +38,20 @@ logger = logging.getLogger(__name__)
 _TERMINAL_TASK_STATES = frozenset(status.value for status in SUCCESSFUL_TASK_STATUSES | UNSUCCESSFUL_TERMINAL_STATUSES)
 
 
-def validate_seed_or_exit(seed_file: str | None) -> SeedConfig | None:
+def validate_seed_or_exit(seed_file: str | None, *, from_plan: bool = False) -> SeedConfig | None:
     """Parse and validate the seed file with the same rules the real run uses.
 
-    Resolves the seed path (falling back to :func:`find_seed_file` when
-    ``seed_file`` is ``None``) and parses it through
-    :func:`bernstein.core.seed.parse_seed` -- the single shared validation
-    boundary. A :class:`~bernstein.core.seed.SeedError` is surfaced as the
-    same structured CLI error the real run raises and aborts the process, so
-    ``--dry-run`` can no longer report success on a seed the run would reject
-    (issue #2785).
-
-    Args:
-        seed_file: Explicit seed path, or ``None`` to auto-discover one.
-
-    Returns:
-        The parsed :class:`SeedConfig` when a seed file exists and validates,
-        or ``None`` when no seed file is present (inline-goal and empty-backlog
-        modes validate elsewhere).
-
-    Raises:
-        SystemExit: When the seed file exists but fails validation.
+    Only a plan may supply a missing goal. An explicit selection must be
+    readable, while a project without any seed can still use an inline goal.
     """
-    from bernstein.core.config.seed import SeedError, parse_seed
+    from bernstein.core.config.seed import SeedError, resolve_launch_seed
+    from bernstein.core.config.seed_parser import parse_launch_seed
 
-    seed_path = Path(seed_file) if seed_file is not None else find_seed_file()
-    if seed_path is None or not seed_path.exists():
+    seed_path = resolve_launch_seed(Path.cwd(), Path(seed_file) if seed_file is not None else None)
+    if seed_path is None:
         return None
     try:
-        return parse_seed(seed_path)
+        return parse_launch_seed(seed_path, from_plan=from_plan, apply_tuning=False)
     except SeedError as exc:
         from bernstein.cli.utils.errors import seed_parse_error
 
@@ -104,18 +89,14 @@ def _abort_if_default_branch_merge_target(workdir: Path) -> None:
         SystemExit: When the checked-out branch is a protected default branch
             and ``BERNSTEIN_ALLOW_MERGE_TO_DEFAULT_BRANCH`` is not set.
     """
+    from bernstein.cli.first_run_readiness import merge_target
     from bernstein.core.agents.spawner_merge import (
         ENV_ALLOW_MERGE_TO_DEFAULT_BRANCH,
         _allow_merge_to_default_branch,
     )
-    from bernstein.core.git_ops import current_branch, protected_default_branches
 
-    branch = current_branch(workdir)
-    if branch is None:
-        # Detached HEAD or not a git repo: mirror the merge guard, which only
-        # refuses when a named protected branch is checked out.
-        return
-    if branch not in protected_default_branches(workdir):
+    branch, protected = merge_target(workdir)
+    if not protected:
         return
     if _allow_merge_to_default_branch():
         return
@@ -129,6 +110,57 @@ def _abort_if_default_branch_merge_target(workdir: Path) -> None:
         f"{ENV_ALLOW_MERGE_TO_DEFAULT_BRANCH}=1 to explicitly allow merging to the default branch."
     )
     raise SystemExit(1)
+
+
+def _iter_pinned_step_clis(seed: SeedConfig | None, plan_file: Path | None) -> list[str]:
+    from bernstein.adapters.registry import adapter_name_for_provider
+
+    pins: list[str] = []
+    policies = getattr(seed, "role_model_policy", None)
+    if isinstance(policies, dict):
+        for policy in policies.values():
+            if not isinstance(policy, dict):
+                continue
+            raw_cli = policy.get("cli")
+            if isinstance(raw_cli, str) and raw_cli.strip() not in ("", "auto"):
+                pins.append(raw_cli.strip())
+                continue
+            raw_provider = policy.get("provider")
+            if isinstance(raw_provider, str) and raw_provider.strip() not in ("", "auto"):
+                mapped = adapter_name_for_provider(raw_provider.strip(), "")
+                if mapped is not None:
+                    pins.append(mapped)
+    if plan_file is not None and plan_file.is_file():
+        from bernstein.core.planning.plan_loader import load_plan_from_yaml
+
+        try:
+            tasks = load_plan_from_yaml(plan_file)
+        except Exception:
+            tasks = []
+        for task in tasks:
+            raw_cli = getattr(task, "cli", None)
+            if isinstance(raw_cli, str) and raw_cli.strip() not in ("", "auto"):
+                pins.append(raw_cli.strip())
+    return pins
+
+
+def _abort_if_no_cli_adapter(
+    *,
+    cli: str | None,
+    seed: SeedConfig | None = None,
+    plan_file: Path | None = None,
+) -> None:
+    """Fail fast before cost preview, planning, or auto-approval when no local CLI adapter exists."""
+    from bernstein.adapters.registry import adapter_name_for_provider
+    from bernstein.core.orchestration.preflight import ensure_cli_adapter_available, resolve_effective_cli
+
+    effective_cli = resolve_effective_cli(cli, seed.cli if seed is not None else None)
+    checked: set[str] = set()
+    for target in [effective_cli, *_iter_pinned_step_clis(seed, plan_file)]:
+        resolved = target if target in ("auto", "mock") else (adapter_name_for_provider(target, "") or target)
+        if resolved not in checked:
+            checked.add(resolved)
+            ensure_cli_adapter_available(resolved)
 
 
 def _surface_merge_refusals(workdir: Path, *, since_ts: float, console: Console) -> None:
@@ -243,6 +275,13 @@ def _exit_nonzero_on_unhealthy_run(status_payload: object) -> None:
         run_health_exit_code,
         run_healthy_from_status_counts,
     )
+
+    if status_payload.get("journal_finalized") is False:
+        console.print(
+            "[red]Run journal did not finalize[/red] -- the orchestrator exited or timed out "
+            "before completing journal finalization."
+        )
+        raise SystemExit(run_health_exit_code(healthy=False))
 
     counts: dict[str, object] = status_payload
     for key in ("task_counts", "summary"):

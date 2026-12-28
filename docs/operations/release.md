@@ -11,6 +11,8 @@ This page documents which GitHub Actions workflows own each release entrypoint.
 
 Update this table whenever a release workflow is added, renamed, or moved.
 
+The major/minor release check requires a successful `CI gate`. It identifies failed PR publication suites by the `pr-publish.yml` workflow identity because GitHub attaches their `workflow_run` checks to the default-branch SHA. Other completed failures on the release commit still block release.
+
 ## Release Workflow Ownership
 
 | Workflow | Name | Triggers | Owns | Handoff |
@@ -20,7 +22,7 @@ Update this table whenever a release workflow is added, renamed, or moved.
 | `.github/workflows/publish.yml` | Publish | `push` | Builds release distributions, attests `dist/*`, publishes PyPI, npm and Copr RPM packages, and creates or updates the GitHub Release for a `v*` tag. | Dispatches the Docker, Homebrew, and SBOM follow-up workflows after creating the release, because a release created with `GITHUB_TOKEN` emits no `release: published` event. |
 | `.github/workflows/release-major-minor.yml` | Major/Minor Release | `workflow_dispatch` | Manually cuts major or minor releases: checks CI, then bumps the version with `scripts/bump_version.py`. | Opens an `auto/bump-vX.Y.0` PR with auto-merge armed for the merge queue; `.github/workflows/auto-release.yml` tags the merge commit and `.github/workflows/publish.yml` builds, publishes, and creates the release from that tag -- the same chain patch releases use. |
 | `.github/workflows/reconcile-release.yml` | Reconcile release drift | `schedule`, `workflow_dispatch` | Compares `pyproject.toml` against PyPI, Copr, npm, the Homebrew tap, and GitHub Release assets (dist + SBOM) to detect missed publish work. | Opens or updates a `release-drift` issue naming the channels that are behind; fails the run and leaves open issues open when a channel could not be read. |
-| `.github/workflows/publish-docker.yml` | Publish Docker Image | `release`, `workflow_dispatch` | Publishes the GHCR image and image provenance for a released tag. | Dispatched by `publish.yml` after it creates the release; the `release` event covers releases created in the UI. |
+| `.github/workflows/publish-docker.yml` | Publish Docker Image | `release`, `workflow_dispatch` | Publishes the GHCR image and image provenance for a released tag. | Dispatched by `publish.yml` after it creates the release; the `release` event covers releases created in the UI. Dispatches `publish.yml` with `registry_only` when the PyPI package is already live. |
 | `.github/workflows/publish-homebrew.yml` | Publish Homebrew Formula | `release`, `workflow_dispatch` | Updates the Homebrew tap formula for a released version. | Dispatched by `publish.yml` after it creates the release; the `release` event covers releases created in the UI. |
 | `.github/workflows/sbom.yml` | SBOM | `release`, `workflow_dispatch` | Generates SPDX + CycloneDX SBOMs and attaches them to the release that exists for the built ref. | Dispatched by `publish.yml` after it creates the release; the `release` event covers releases created in the UI. |
 
@@ -28,34 +30,68 @@ Update this table whenever a release workflow is added, renamed, or moved.
 
 A release touches four independent publish channels (PyPI, npm, the Copr
 RPM build, the MCP registry listing) plus the GitHub Release page, the
-Docker image, the Homebrew formula and the SBOM attachments. Only one of
-them needs a human in front of it: PyPI. `publish.yml`'s `publish` job
-carries PyPI's trusted-publisher OIDC exchange, which is scoped to the
-`pypi` environment on the PyPI project side -- that binding is what the
-approval actually protects.
+Docker image, the Homebrew formula and the SBOM attachments. Every job
+that publishes to one of them waits for a required reviewer, in one of three
+environments. All three allow only `main`, `v*` and `ext-v*`.
 
-Every other job that used to sit behind the same `pypi` environment
-(`github-release`, `publish-npm`, `publish-mcp-registry`, and the single
-job in each of `publish-docker.yml`, `publish-homebrew.yml`, `sbom.yml`)
-authenticates a different way -- `GITHUB_TOKEN`, a long-lived
+| Environment | Jobs |
+|---|---|
+| `pypi` | `publish` in `publish.yml`; also `publish` in `publish-extension.yml`, which ships the VS Code extension separately |
+| `copr` | `publish-copr` in `publish.yml` |
+| `release-channels` | `github-release`, `publish-npm`, `dispatch-homebrew` and `publish-mcp-registry` in `publish.yml`; the publishing job in each of `publish-docker.yml`, `publish-homebrew.yml` and `sbom.yml` |
+
+One release needs several approvals. Docker, Homebrew and the SBOM run in
+their own workflow runs, and each run asks for its own. Within `publish.yml`,
+an approval covers the jobs waiting at that moment; a job that reaches the
+environment later asks again. A channel that has not published may only be
+waiting for its approval, so check the run before you dispatch it again.
+
+Reviewers are a repository setting, not part of the workflow files. To see
+the current ones:
+
+```sh
+gh api repos/sipyourdrink-ltd/bernstein/environments/release-channels \
+  --jq '.protection_rules[] | select(.type == "required_reviewers") | .reviewers[].reviewer.login'
+```
+
+`pypi` is separate because PyPI's trusted-publisher OIDC exchange is scoped
+to that environment on the PyPI project side. The `release-channels` jobs
+authenticate a different way -- `GITHUB_TOKEN`, a long-lived
 `HOMEBREW_TAP_TOKEN`, npm trusted publishing (the registry-side publisher
 is bound to this repository, `publish.yml` and `release-channels`; no token
 is stored), or an OIDC audience that is not scoped by environment at all (the MCP registry's GitHub OIDC exchange grants
-`io.github.<owner>/*` off the token's repository-owner claim only). None
-of them had a credential the approval was protecting, so they now run
-under `release-channels`, an environment with the same branch/tag
-restriction as `pypi` (`main`, `v*`, `ext-v*`) but no required reviewer.
+`io.github.<owner>/*` off the token's repository-owner claim only).
 
-PyPI waits for a human; the other channels do not. The one exception is the
-Copr RPM job: it runs under its own `copr` environment, which carries
-`COPR_CONFIG` and the same reviewer gate and branch/tag restriction as `pypi`.
-Keeping it off `pypi` means its deployments and failures are recorded apart
-from the PyPI upload, so a Copr build failure does not mark the PyPI
-deployment as failed.
+The Copr RPM job runs under its own `copr` environment, which carries
+`COPR_CONFIG`. Keeping it off `pypi` means its deployments and failures are
+recorded apart from the PyPI upload, so a Copr build failure does not mark
+the PyPI deployment as failed.
+
+### MCP registry listing order
+
+The MCP registry accepts a listing only when the PyPI package and the Docker
+image it names both exist. They come from separate workflows, so whichever
+lands last submits the listing:
+
+| Last to land | Who submits the listing |
+|---|---|
+| PyPI package | `publish.yml`, after the upload |
+| Docker image | `publish-docker.yml` dispatches `publish.yml` with `registry_only` |
+
+If the image is not there after the PyPI upload, `publish.yml` leaves a notice
+and skips the listing. A `registry_only` run fails when either artifact is
+missing. If both land within a few minutes of each other, the listing can be
+requested twice; the second submission is treated as a success.
+
+To submit a missing listing by hand:
+
+```bash
+gh workflow run publish.yml --ref main -f tag=vX.Y.Z -f registry_only=true
+```
 
 ## Release Milestones
 
-Bernstein uses GitHub milestones to plan minor and major releases. Patch releases do not get milestones; they ship from `main` as the `auto-release.yml` workflow determines they have meaningful changes.
+Public GitHub milestones list the public issues targeted at a minor or major release; the maintainer's own plans are kept privately (see GOVERNANCE.md). Patch releases do not get milestones; they ship from `main` as the `auto-release.yml` workflow determines they have meaningful changes.
 
 Only open, version-numbered milestones are listed below -- a shipped version drops off this table rather than being marked done, and non-version tracking milestones (e.g. epics like "Volunteer workers") are out of scope since they don't follow this release cadence. Re-derive the rows from `gh api repos/sipyourdrink-ltd/bernstein/milestones` when this goes stale; don't hand-edit target dates.
 
@@ -118,20 +154,10 @@ manifest cannot fall out of the bump the same way. Note that `.mcp.json` is an
 
 ## Security supported-versions table
 
-`SECURITY.md`'s Supported Versions table names the current minor release line
-as the only supported one (no backport branch), so a **minor or major** bump
-changes it: `pyproject.toml` moves to the new `X.Y`, and the table must move
-with it. `scripts/bump_version.py` does not touch `SECURITY.md`, and
-`release-major-minor.yml`'s `add-paths` does not carry it either, so this is
-a manual edit on the bump PR, the same as writing the version's release-notes
-page is. A **patch** bump (`vX.Y.Z` with the same `X.Y`) needs no edit here.
-
-Update both rows to the new minor:
-
-```
-| X.Y.x | Yes |
-| < X.Y | No  |
-```
+`SECURITY.md` names the minor line that receives regular fixes. For a minor
+or major bump, update the table on the bump PR. Document any agreed backport
+by its exact version. For 4.0.x the single exception is the planned 3.24.2
+backport. A patch bump within the same line needs no table edit.
 
 `tests/unit/test_security_md.py` derives the expected line from
 `pyproject.toml`'s version at test time and fails on a stale table instead of
@@ -155,13 +181,18 @@ empty. `tests/unit/test_unreleased_notes_rotation.py` fails on any entry naming
 an issue or PR a tagged release page already documents, so a page left
 un-rotated stops the next PR rather than the next release.
 
-The script does not write the page. `bernstein`'s local release-notes lookup
-resolves the highest-versioned page in this directory, so a bump without its
-page serves the previous release as if it were current;
-`tests/unit/test_release_notes.py` fails on exactly that state.
+Write `docs/release-notes/v<version>.md` before running the bump script.
+Bernstein first fetches the installed version's release notes or uses the
+explicit URL when one is supplied. If the default fetch fails for a prerelease,
+Bernstein first tries the exact local filename, then checks filenames with a
+PEP 440-equivalent version in alphabetical order. If it finds no readable
+match, it tries the latest numeric stable page, then `CHANGELOG.md`,
+`docs/CHANGELOG.md`, and `README.md` in that order. Stable installations and
+calls with an explicit URL start their local fallback at the latest stable
+page. `tests/unit/test_release_notes.py` checks that the local checkout serves
+the page for its package version.
 
-`CHANGELOG.md` and `docs/CHANGELOG.md` are pointer documents. Do not add release
-entries to them.
+Keep `CHANGELOG.md` and `docs/CHANGELOG.md` as pointers to the release history.
 
 ## RPM channel (Copr)
 
@@ -220,6 +251,16 @@ scripts/rpm_install_smoke.sh fedora:43 3.15.0
 scripts/rpm_install_smoke.sh quay.io/centos/centos:stream9 3.15.0
 ```
 
+Every DNF invocation in the smoke uses `minrate=32768` and `timeout=30`,
+including the EPEL 9 interpreter bootstrap and the final RPM install. DNF
+aborts a connection if its transfer rate stays at or below 32 KiB/s for
+30 seconds; the timeout also limits connection establishment. These options
+are supported by both [DNF 4](https://dnf.readthedocs.io/en/latest/conf_ref.html)
+and [DNF 5](https://dnf5.readthedocs.io/en/latest/dnf5.conf.5.html). They do not
+limit the entire transaction or guarantee that another mirror will succeed.
+The job deadline, repository signatures, build/install failures and offline
+CLI checks remain enforced.
+
 ### Chroots
 
 The intended chroot set for the Copr project. This list is the single source
@@ -252,9 +293,13 @@ replayed on its own without cutting a release:
 gh workflow run publish.yml --ref main -f tag=v3.13.0 -f copr_only=true
 ```
 
-`copr_only` skips the release gates and the rest of the publish graph and runs
-`publish-copr` alone. Submitting a version Copr already holds is rejected by
-the build service, so bump the release or delete the existing build first.
+`copr_only` leaves the other publishing channels untouched. It resolves the
+trusted RPM packaging source from the dispatch ref (`main` above), then runs
+all four RPM install smokes before `publish-copr` can submit a build. The
+application version comes from `tag`; the packaging source may therefore be
+a newer reviewed commit than the release tag. The protected Copr environment
+still requires its normal approval. Check the existing Copr builds before
+dispatching recovery so an in-flight or completed build is not submitted twice.
 
 ### What fails the job, and what does not
 
@@ -290,6 +335,7 @@ cancels the step mid-wait instead of ending it; a guard test enforces the gap.
 - `.github/workflows/auto-release.yml` only creates tags.
 - `.github/workflows/publish.yml` owns tag-triggered package and GitHub Release publication.
 - `.github/workflows/reconcile-release.yml` is the drift detector for every published channel: PyPI, Copr, npm, the Homebrew tap, and the GitHub Release's dist and SBOM assets.
+- The reconciliation job summary and its linked tracking issue list workflow runs waiting on a deployment environment for more than 24 hours, including active wait timers. The table shows the workflow, linked run, environment and minimum confirmed wait. If the table exceeds the summary limit, the summary lists run IDs and the issue holds the details. An incomplete scan retains verified waits and fails the job.
 - Events raised with `GITHUB_TOKEN` do not start further workflow runs, so every entrypoint that creates a GitHub Release dispatches the follow-up workflows explicitly rather than relying on `release: published`. `publish.yml` is currently the only one -- `release-major-minor.yml` no longer creates a release itself, it opens a version-bump PR and lets `publish.yml` handle the rest. A new follow-up workflow needs a dispatch step there plus its own `workflow_dispatch` inputs; a new release entrypoint needs the full dispatch set.
 - `release-major-minor.yml` decides readiness from **check runs**, not the combined status API. No lane in this repo posts a commit status, so `/commits/{sha}/status` answers `pending` with an empty `statuses` array on every commit here, green tags included. The gate reads `/commits/{sha}/check-runs`, requires `CI gate` (the sole required context) to be `success`, and refuses any other lane that ran to completion and failed. A cancelled lane is routine and does not block: queue-branch runs get cancelled to free runners.
 - `release-major-minor.yml` does not run the suite; it defers to the matrix that already did. The step that used to sit after the readiness gate re-ran every test unsharded on the release job's single runner, against the same tree the gate had just proved green. It did not fit: at 49 minutes it was still running when the job's 60-minute `timeout-minutes` cancelled it, and a cancelled step cancels the release. The tree is covered twice without it -- `Test` runs the full OS/Python shard matrix on `main`, and the bump PR clears that same required matrix again in the merge queue. Do not add a test step back here; add coverage to `Test`, where it runs in parallel and gates every change rather than only releases.

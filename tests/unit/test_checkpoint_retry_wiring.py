@@ -17,10 +17,12 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
+from bernstein.core.tasks.artifacts import ArtifactSpec
 from bernstein.core.tasks.checkpoint_retry import (
     record_task_checkpoint,
     workspace_hash,
 )
+from bernstein.core.tasks.models import DispatchTier
 from bernstein.core.tasks.task_lifecycle import (
     _write_retry_checkpoint,
     maybe_retry_task,
@@ -48,6 +50,7 @@ class _Task:
         self.role = "backend"
         self.priority = 1
         self.scope = _Scope()
+        self.dispatch_tier = DispatchTier.LOCAL
         self.complexity = _Complexity()
         self.estimated_minutes = 10
         self.depends_on: list[str] = []
@@ -62,6 +65,7 @@ class _Task:
         self.metadata: dict[str, Any] = {}
         self.retry_count = 0
         self.max_retries = 3
+        self.artifact_spec = ArtifactSpec()
         self.retry_delay_s = 0.0
         self.terminal_reason = None
         self.deadline = None

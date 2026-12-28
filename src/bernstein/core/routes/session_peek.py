@@ -48,6 +48,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from bernstein.core.agents.agent_ipc import has_stdin_pipe, send_message
 from bernstein.core.handoff import StreamTailBuffer
+from bernstein.core.security.tenant_gate import resolve_request_effective_tenant, session_accessible_in_tenant
 
 router = APIRouter()
 
@@ -202,6 +203,13 @@ def peek_grid(request: Request) -> HTMLResponse:
     viewport. Each id is validated and HTML-escaped before injection.
     """
     raw_ids = [request.query_params.get(f"s{i}") for i in (1, 2, 3, 4)]
+    try:
+        effective_tenant = resolve_request_effective_tenant(request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    app = request.scope.get("app") or getattr(request, "app", None)
     safe_ids: list[str | None] = []
     for raw in raw_ids:
         if raw is None or not raw.strip():
@@ -209,6 +217,8 @@ def peek_grid(request: Request) -> HTMLResponse:
             continue
         if not _SESSION_ID_RE.fullmatch(raw):
             raise HTTPException(status_code=400, detail="invalid session id")
+        if not session_accessible_in_tenant(app, raw, effective_tenant):
+            raise HTTPException(status_code=404, detail=f"Session '{raw}' not found")
         safe_ids.append(html.escape(raw))
     return HTMLResponse(_render_grid_page(safe_ids))
 

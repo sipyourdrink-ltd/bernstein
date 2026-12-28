@@ -98,6 +98,8 @@ class AgentTokenHistory:
         session_id: The agent session this history belongs to.
         samples: Chronological list of token samples (newest last).
         last_file_offset: Byte offset of the last read position in the sidecar.
+        total_tokens: Cumulative total of every record read up to that offset.
+            Samples are taken less often, so they cannot stand in for it.
         warned_quadratic: Whether a quadratic-growth warning has been emitted.
         warned_context_window: Whether a high context-window warning was emitted.
         warned_budget: Whether a token-budget continuation nudge was sent.
@@ -110,6 +112,7 @@ class AgentTokenHistory:
     session_id: str
     samples: list[TokenSample] = field(default_factory=list[TokenSample])
     last_file_offset: int = 0
+    total_tokens: int = 0
     warned_quadratic: bool = False
     warned_context_window: bool = False
     warned_budget: bool = False
@@ -340,15 +343,19 @@ class TokenGrowthMonitor:
             return self._current_total(session_id)
 
         current = self._current_total(session_id)
-        for raw_line in new_bytes.splitlines():
+        for raw_line in new_bytes.splitlines(keepends=True):
             line = raw_line.strip()
             if not line:
                 continue
             try:
                 rec: dict[str, Any] = json.loads(line)
                 current += int(rec.get("in", 0)) + int(rec.get("out", 0))
-            except ValueError:
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                if not raw_line.endswith((b"\n", b"\r")):
+                    # The agent is still writing this line: read it again next time.
+                    history.last_file_offset -= len(raw_line)
                 continue
+        history.total_tokens = current
 
         # Append a sample if enough time has passed since the last one
         now = time.time()
@@ -371,6 +378,7 @@ class TokenGrowthMonitor:
             tokens: Latest cumulative token total.
         """
         history = self._get_or_create(session_id)
+        history.total_tokens = tokens
         if history.samples:
             history.samples[-1] = TokenSample(
                 timestamp=history.samples[-1].timestamp,
@@ -681,10 +689,7 @@ class TokenGrowthMonitor:
         return self._history[session_id]
 
     def _current_total(self, session_id: str) -> int:
-        history = self._get_or_create(session_id)
-        if not history.samples:
-            return 0
-        return history.samples[-1].total_tokens
+        return self._get_or_create(session_id).total_tokens
 
 
 # ---------------------------------------------------------------------------

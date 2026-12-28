@@ -71,12 +71,14 @@ __all__ = [
     "DecisionCheck",
     "DecisionOutcome",
     "DecisionSource",
+    "NotRegularFileError",
     "build_decision_record",
     "check_decision_file",
     "decision_key",
     "inspect_decisions",
     "new_request_nonce",
     "quarantine_decision_file",
+    "read_regular_file",
     "read_request_nonce",
     "write_decision_record",
 ]
@@ -303,12 +305,12 @@ class DecisionCheck:
         return details
 
 
-class _NotRegularFileError(OSError):
+class NotRegularFileError(OSError):
     """The decision slot is a link, FIFO, device, or directory."""
 
 
-def _read_regular_file(path: Path) -> bytes:
-    """Read at most ``_MAX_RECORD_BYTES + 1`` bytes from a regular file.
+def read_regular_file(path: Path, *, max_bytes: int = _MAX_RECORD_BYTES) -> bytes:
+    """Read at most ``max_bytes + 1`` bytes from a regular file.
 
     Opened without following a final symlink and without blocking, then
     checked with ``fstat``: a FIFO or device planted in the decision slot must
@@ -318,16 +320,17 @@ def _read_regular_file(path: Path) -> bytes:
     try:
         fd = os.open(path, flags)
     except OSError as exc:
-        if path.is_symlink():
-            raise _NotRegularFileError(str(exc)) from exc
+        # Windows refuses to open a directory at all.
+        if path.is_symlink() or path.is_dir():
+            raise NotRegularFileError(str(exc)) from exc
         raise
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise _NotRegularFileError(path.name)
+            raise NotRegularFileError(path.name)
         chunks: list[bytes] = []
         total = 0
-        while total <= _MAX_RECORD_BYTES:
-            chunk = os.read(fd, _MAX_RECORD_BYTES + 1 - total)
+        while total <= max_bytes:
+            chunk = os.read(fd, max_bytes + 1 - total)
             if not chunk:
                 break
             chunks.append(chunk)
@@ -361,8 +364,8 @@ def check_decision_file(
         return DecisionCheck(slot=slot, path=path, verified=False, failure=reason, record=record)
 
     try:
-        raw = _read_regular_file(path)
-    except _NotRegularFileError:
+        raw = read_regular_file(path)
+    except NotRegularFileError:
         return _fail("not-a-regular-file")
     except OSError:
         return _fail("unreadable")

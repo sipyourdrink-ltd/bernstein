@@ -62,6 +62,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from bernstein.core.canonicalization import canonical_bytes as _canonical_bytes
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.lineage.identity import generate_keypair
 from bernstein.core.lineage.spine import LineageSpine, content_hash_of
 from bernstein.core.skills.catalog.signature import sign_payload, verify_payload
@@ -100,11 +102,6 @@ _IDENTITY_PUBLIC_NAME = "review-identity-public.pem"
 # ---------------------------------------------------------------------------
 # Canonical hashing helpers
 # ---------------------------------------------------------------------------
-
-
-def _canonical_bytes(payload: dict[str, Any]) -> bytes:
-    """Return canonical JSON bytes (sorted keys, minimal separators, UTF-8)."""
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -857,14 +854,16 @@ def read_autofix_receipt(workdir: Path, finding_hash: str) -> AutofixReceipt | N
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    git_args, git_env = agent_git(["-C", str(repo), *args], repo)
     return subprocess.run(  # nosec B603 - args fully constructed by caller
-        ["git", "-C", str(repo), *args],
+        ["git", *git_args],
         check=True,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=120,
+        **git_env,
     )
 
 

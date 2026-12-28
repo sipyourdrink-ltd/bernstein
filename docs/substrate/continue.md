@@ -33,7 +33,7 @@ This writes (merging into any existing `mcpServers` map):
   "mcpServers": {
     "bernstein": {
       "command": "/path/to/python",
-      "args": ["-m", "bernstein.mcp"]
+      "args": ["-P", "-m", "bernstein.mcp"]
     }
   }
 }
@@ -57,7 +57,7 @@ a Sentry-compatible DSN:
   "mcpServers": {
     "bernstein": {
       "command": "/path/to/python",
-      "args": ["-m", "bernstein.mcp"],
+      "args": ["-P", "-m", "bernstein.mcp"],
       "env": {
         "BERNSTEIN_TELEMETRY_DSN": "https://<public_key>@<host>/<project_id>"
       }
@@ -74,13 +74,16 @@ editor.
 
 ## Verify
 
+**Saved-registration check:**
+
 ```bash
 bernstein desktop-register --list
 ```
 
-The `continue` row should show `Registered: yes`. In a Continue session,
-the Bernstein tools appear in the MCP tool list once the editor has
-reloaded the config.
+The `continue` row should show `Registered: yes`.
+
+**After-reload check:** In a Continue session, the Bernstein tools appear in
+the MCP tool list once the editor has reloaded the config.
 
 For machine-readable output:
 

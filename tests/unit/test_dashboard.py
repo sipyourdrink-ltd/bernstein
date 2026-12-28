@@ -91,8 +91,8 @@ async def test_events_returns_sse_content_type(app) -> None:  # type: ignore[no-
 
     # Verify the SSE bus works correctly
     bus = SSEBus()
-    queue = bus.subscribe()
-    bus.publish("task_update", '{"id": "abc"}')
+    queue = bus.subscribe(tenant_id="default")
+    bus.publish("task_update", '{"id": "abc"}', tenant_id="default")
     msg = queue.get_nowait()
     assert "event: task_update" in msg
     assert '{"id": "abc"}' in msg
@@ -106,9 +106,9 @@ async def test_sse_bus_fan_out() -> None:
     from bernstein.core.server import SSEBus
 
     bus = SSEBus()
-    q1 = bus.subscribe()
-    q2 = bus.subscribe()
-    bus.publish("heartbeat", '{"ts": 1}')
+    q1 = bus.subscribe(tenant_id="default")
+    q2 = bus.subscribe(tenant_id="default")
+    bus.publish_heartbeat('{"ts": 1}')
     assert "heartbeat" in q1.get_nowait()
     assert "heartbeat" in q2.get_nowait()
     bus.unsubscribe(q1)

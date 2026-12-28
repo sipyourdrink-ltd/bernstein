@@ -7,12 +7,13 @@ compatibility.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from bernstein.core.models import (
+from bernstein.core.tasks.models import (
     BatchConfig,
     BridgeConfigSet,
     ClusterConfig,
@@ -85,6 +86,9 @@ def warn_internal_llm_preflight_once(provider: str) -> str | None:
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
+
     from bernstein.agents.catalog import CatalogRegistry
     from bernstein.core.compliance import ComplianceConfig
     from bernstein.core.config.visual_config import VisualConfig
@@ -408,6 +412,7 @@ class SeedConfig:
     # the live registry rather than a hardcoded subset (issue #2781).
     cli: str = "auto"
     max_agents: int = 6
+    hash_profile: str = "py-json-v1"
     model: str | None = None
     constraints: tuple[str, ...] = ()
     context_files: tuple[str, ...] = ()
@@ -502,3 +507,52 @@ class SeedConfig:
     def __post_init__(self) -> None:
         """Emit preflight warnings for provider/env mismatches (once/process)."""
         warn_internal_llm_preflight_once(self.internal_llm_provider)
+
+
+_LAUNCH_ENV = "BERNSTEIN_SEED_LAUNCH"
+
+
+@dataclass(frozen=True)
+class SeedOverrides:
+    """Per-launch inputs kept out of the seed file and supervisor snapshots."""
+
+    goal: str | None = None
+    from_plan: bool = False
+    cli: str | None = None
+    model: str | None = None
+    cells: int | None = None
+
+    def apply(self, seed: SeedConfig) -> SeedConfig:
+        return replace(
+            seed,
+            goal=self.goal if self.goal is not None else seed.goal,
+            cli=self.cli if self.cli is not None else seed.cli,
+            model=self.model if self.model is not None else seed.model,
+            cells=self.cells if self.cells is not None else seed.cells,
+        )
+
+    def bind(self, env: dict[str, str], path: Path) -> None:
+        """Bind to exactly one file in a copy of the child's environment."""
+        env[_LAUNCH_ENV] = json.dumps({"path": str(path), "overrides": asdict(self)})
+
+    @classmethod
+    def for_child(cls, path: Path, env: Mapping[str, str]) -> SeedOverrides | None:
+        raw = env.get(_LAUNCH_ENV)
+        if not raw or env.get("BERNSTEIN_SEED_PATH") != str(path.resolve()):
+            return None
+        try:
+            data = json.loads(raw)
+            if data["path"] != str(path.resolve()):
+                return None
+            values = data["overrides"]
+            cells = values["cells"]
+            if (
+                not isinstance(values["from_plan"], bool)
+                or any(values[k] is not None and not isinstance(values[k], str) for k in ("goal", "cli", "model"))
+                or (values["from_plan"] and not (values["goal"] or "").strip())
+                or (cells is not None and (type(cells) is not int or cells < 1))
+            ):
+                raise ValueError
+            return cls(**values)
+        except (ValueError, KeyError, TypeError):
+            raise SeedError(f"Invalid launch overrides for selected seed {path}") from None

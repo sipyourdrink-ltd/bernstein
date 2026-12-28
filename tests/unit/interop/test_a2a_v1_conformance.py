@@ -1,10 +1,11 @@
-"""A2A v1.0 agent-card conformance profile over the golden vector corpus (#2525).
+"""Historical Bernstein signed-card golden vectors retained for compatibility.
 
 The corpus under ``tests/fixtures/a2a/v1_agent_card/`` is a deterministic set:
 a valid card that passes every check, plus one deliberately-broken variant per
 named check (bad canonicalization, wrong typ, expired, unknown kid, tampered
-signatures). This proves the card we emit verifies the way a peer checks it and
-that each invalid vector is rejected by a *named* check.
+signatures). These archived service manifests predate the standard ProtoJSON
+AgentCard shape. Their original signatures still verify, and each invalid
+vector is rejected by a *named* check. Modern emission has its own route tests.
 """
 
 from __future__ import annotations

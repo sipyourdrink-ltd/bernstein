@@ -222,6 +222,32 @@ async def test_store_claim_filters_dependencies_and_verifies_snapshot(app, clien
     assert not app.state.claim_backlog_path.exists()
 
 
+async def test_capability_scoped_store_claim_is_granted_and_verifiable(app, client: AsyncClient) -> None:
+    created = await client.post(
+        "/tasks",
+        json={
+            "title": "Capability-gated",
+            "description": "Needs a python worker",
+            "role": "docs",
+            "requires": ["python"],
+        },
+    )
+    task_id = created.json()["id"]
+    for capability, granted in (("rust", False), ("python", True)):
+        wire = (
+            await client.post(
+                "/tasks/claim-receipt",
+                json={"claimer_id": "worker", "role": "docs", "capability": capability},
+            )
+        ).json()
+        assert wire["granted"] is granted, wire
+    assert wire["taskId"] == task_id
+    assert wire["backlogSource"] == "task_store"
+    assert [row["capabilities"] for row in wire["backlogSnapshot"]] == [["python"]]
+    ok, reason = verify_claim_receipt(ClaimReceipt.from_wire(wire), wire["backlogSnapshot"], app.state.audit_chain)
+    assert ok, reason
+
+
 async def test_creation_uses_install_hmac_chain(app, client: AsyncClient, tmp_path: Path) -> None:
     response = await client.post(
         "/api/v1/tasks",
@@ -281,7 +307,7 @@ async def test_real_mcp_create_claim_complete(app, monkeypatch: pytest.MonkeyPat
 
     async def invoke(name, args):
         result = await mcp.call_tool(name, args)
-        payload = json.loads(result[0][0].text)
+        payload = json.loads(result.content[0].text)
         return payload.get("result", payload)
 
     task = await invoke(
@@ -334,7 +360,7 @@ async def test_mcp_invalid_create_does_not_send_http(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr("bernstein.mcp.server.httpx.AsyncClient", network)
     mcp = create_mcp_server(server_url="http://test")
     result = await mcp.call_tool("bernstein_create_task", {"title": "", "description": "brief"})
-    assert "error" in result[0][0].text.lower()
+    assert "error" in result.content[0].text.lower()
     network.assert_not_called()
 
 
@@ -382,3 +408,26 @@ async def test_default_application_persists_creation_on_reload(tmp_path: Path, m
     assert len(events) == 1
     assert events[0].details["description"] == "Persist without an orchestrator"
     assert events[0].details["role"] == "docs"
+
+
+async def test_unavailable_plugin_quarantine_blocks_creation_but_preserves_completion(
+    app, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bernstein.plugins.manager import PluginQuarantineUnavailable
+
+    payload = {"title": "Plugin fixture", "description": "Fixture", "role": "backend", "priority": 1}
+    created = await client.post("/tasks", json=payload)
+    assert created.status_code == 201, created.text
+    task_id = created.json()["id"]
+    claimed = await client.post("/tasks/claim-receipt", json={"claimer_id": "worker-1", "role": "backend"})
+    assert claimed.status_code == 200, claimed.text
+
+    def unavailable(*_args, **_kwargs):
+        raise PluginQuarantineUnavailable("Plugin declaration quarantine is unavailable")
+
+    monkeypatch.setattr("bernstein.core.routes.task_crud.get_plugin_manager", unavailable)
+    blocked = await client.post("/tasks", json={**payload, "title": "Blocked plugin fixture"})
+    assert blocked.status_code == 503, blocked.text
+    completed = await client.post(f"/tasks/{task_id}/complete", json={"result_summary": "Fixture complete"})
+    assert completed.status_code == 200, completed.text
+    assert app.state.store.get_task(task_id).status.value == "done"

@@ -84,11 +84,16 @@ class OpenClawBridge(RuntimeBridge):
         """Return the runtime bridge identifier."""
         return "openclaw"
 
+    def resolve_model_settings(self, request: SpawnRequest) -> tuple[str, str]:
+        """Resolve the configured gateway override and its accepted thinking level."""
+        return self._model_override or request.model, self._thinking_for_request(request)
+
     async def spawn(self, request: SpawnRequest) -> AgentStatus:
         """Submit a Bernstein task batch as an OpenClaw agent turn."""
         if not request.prompt.strip():
             raise BridgeError("OpenClawBridge requires SpawnRequest.prompt")
 
+        model, thinking = self.resolve_model_settings(request)
         session_key = self._derive_session_key(request)
         log_path = str(self._run_store.log_path(request.agent_id, request.log_path))
         pending = OpenClawRunRecord(
@@ -106,8 +111,8 @@ class OpenClawBridge(RuntimeBridge):
                 agent_id=self._agent_id,
                 message=request.prompt,
                 timeout_seconds=request.timeout_seconds,
-                thinking=self._thinking_for_request(request),
-                model=self._model_override or request.model or None,
+                thinking=thinking,
+                model=model or None,
                 metadata=self._metadata_for_request(request),
             )
         except Exception:

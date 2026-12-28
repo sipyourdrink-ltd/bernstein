@@ -6,6 +6,7 @@ import subprocess
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 from bernstein.core.agent_discovery import (
     AgentCapabilities,
     DiscoveryResult,
@@ -293,21 +294,29 @@ class TestDetectClaude:
 
     @patch("bernstein.core.agents.agent_discovery._run_probe")
     @patch("bernstein.core.agents.agent_discovery.shutil.which", return_value="/usr/local/bin/claude")
-    def test_logged_in_via_oauth(self, _which: Any, mock_probe: MagicMock, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("logged_in", [True, False])
+    def test_uses_oauth_status(self, _which: Any, mock_probe: MagicMock, tmp_path: Path, logged_in: bool) -> None:
         version_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="2.1.0\n", stderr="")
         mock_probe.return_value = version_result
         claude_dir = tmp_path / ".claude"
         claude_dir.mkdir()
+        status = subprocess.CompletedProcess(
+            args=[],
+            returncode=0 if logged_in else 1,
+            stdout='{"loggedIn": ' + str(logged_in).lower() + "}",
+            stderr="",
+        )
 
         with (
-            patch.dict("os.environ", {}, clear=True),
-            patch("bernstein.core.agents.agent_discovery.Path.home", return_value=tmp_path),
+            patch.dict("os.environ", {"HOME": str(tmp_path), "PATH": "/usr/local/bin"}, clear=True),
+            patch("bernstein.core.orchestration.preflight.subprocess.run", return_value=status),
         ):
-            agent, _warnings = _detect_claude()
+            agent, warnings = _detect_claude()
 
         assert agent is not None
-        assert agent.logged_in is True
-        assert agent.login_method == "OAuth"
+        assert agent.logged_in is logged_in
+        assert agent.login_method == ("OAuth" if logged_in else "")
+        assert any("claude auth login" in warning for warning in warnings) is not logged_in
 
 
 # ---------------------------------------------------------------------------

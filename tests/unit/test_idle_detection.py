@@ -31,7 +31,7 @@ class TestIdleDetection:
         tmp_path: Path,
         mock_aggregator: AgentLogAggregator,
     ) -> None:
-        """Test detection when log is unchanged and no git activity."""
+        """A line-count baseline alone cannot establish an elapsed timeout."""
         # Setup: log summary with 100 lines, last activity at line 50
         summary = AgentLogSummary(
             session_id="test-session",
@@ -67,7 +67,8 @@ class TestIdleDetection:
                 last_known_log_lines=last_known,
             )
 
-        assert result.is_idle is True
+        assert result.is_idle is False
+        assert result.idle_seconds == 0
         assert result.log_lines_unchanged is True
         assert result.git_changes_detected is False
         assert "log_unchanged" in result.reason

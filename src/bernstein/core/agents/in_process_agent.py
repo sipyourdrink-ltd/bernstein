@@ -21,6 +21,7 @@ Typical usage::
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -57,6 +58,7 @@ class _ThreadResult:
     exit_code: int | None = None
     error_detail: str = ""
     stop_requested: bool = False
+    spawn_result: SpawnResult | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -130,17 +132,14 @@ class InProcessAgent:
         # can report it immediately.  We will update it once the thread starts.
         fake_pid = _next_pid()
 
+        def run_worker() -> None:
+            self._run_worker(prompt, workdir, model_config, session, mcp_config, timeout_seconds)
+
+        # The adapter builds the agent's environment in this thread and finds
+        # the agent's own token in the context of the spawn that started it.
         thread = threading.Thread(
-            target=self._run_worker,
-            args=(
-                prompt,
-                workdir,
-                model_config,
-                session_id,
-                mcp_config,
-                timeout_seconds,
-                log_path,
-            ),
+            target=contextvars.copy_context().run,
+            args=(run_worker,),
             name=f"in-process-agent-{session_id}",
             daemon=True,
         )
@@ -294,10 +293,9 @@ class InProcessAgent:
         prompt: str,
         workdir: Path,
         model_config: ModelConfig,
-        session_id: str,
+        session: _ThreadResult,
         mcp_config: dict[str, Any] | None,
         timeout_seconds: int,
-        log_path: Path,
     ) -> None:
         """Target function for the agent thread.
 
@@ -308,11 +306,12 @@ class InProcessAgent:
             prompt: Full prompt passed to the adapter.
             workdir: Working directory.
             model_config: Model config.
-            session_id: Session identifier.
+            session: This dispatch's result, retained even after registry retirement.
             mcp_config: MCP config for the agent.
             timeout_seconds: Timeout for the spawned subprocess.
-            log_path: Where to write agent output.
         """
+        session_id = session.session_id
+        log_path = session.log_path
         exit_code: int | None = None
         error_detail = ""
 
@@ -325,8 +324,10 @@ class InProcessAgent:
                 mcp_config=mcp_config,
                 timeout_seconds=timeout_seconds,
             )
+            session.spawn_result = result
+            log_path = result.log_path
 
-            # so that ``is_alive()`` and ``wait()`` reflect the true status.
+            # Wait for the spawned process so the thread reports its actual exit.
             proc = result.proc
             if proc is not None:
                 _proc_waitable: Any = proc
@@ -364,11 +365,10 @@ class InProcessAgent:
 
         finally:
             with self._lock:
-                if session_id in self._sessions:
-                    current = self._sessions[session_id]
-                    current.exit_code = exit_code
-                    current.finished_at = time.time()
-                    current.error_detail = error_detail
+                session.log_path = log_path
+                session.exit_code = exit_code
+                session.finished_at = time.time()
+                session.error_detail = error_detail
 
 
 # ---------------------------------------------------------------------------

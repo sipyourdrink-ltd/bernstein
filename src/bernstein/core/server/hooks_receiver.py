@@ -342,7 +342,8 @@ def write_gate_decision_event(
         gate_event: ``"pretooluse"`` or ``"completion"``.
         blocked: Whether the action was refused.
         reason: Human-readable decision reason.
-        receipt_task_id: The task id of the sealed gate receipt.
+        receipt_task_id: The task id of the sealed gate receipt, or an empty
+            string when no receipt is known to be sealed.
 
     Raises:
         InvalidSessionIdError: If ``session_id`` fails validation or resolves

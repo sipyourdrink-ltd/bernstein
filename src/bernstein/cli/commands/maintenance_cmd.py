@@ -88,11 +88,15 @@ def _history_rows(workdir: Path, file_path: Path, *, limit: int) -> list[History
     Args:
         workdir: Repository root.
         file_path: File to inspect.
-        limit: Maximum number of rows to return.
+        limit: Maximum number of rows to return; zero returns none.
 
     Returns:
         Newest-first history rows for the requested file.
     """
+    # Zero asks for no records. The loop below appends before it checks the count, so without this a
+    # zero limit returned one record (#7957).
+    if limit <= 0:
+        return []
     normalized_path = _normalize_repo_path(workdir, file_path)
     store = _load_task_store(workdir)
     matches: list[HistoryRow] = []
@@ -198,6 +202,12 @@ def cleanup_cmd(workdir: Path, yes: bool, force: bool) -> None:
     candidates = sorted(session_id for session_id in manager.list_active() if session_id not in active_sessions)
     for session_id in candidates:
         manager.cleanup(session_id)
+    # A worktree whose work could not be saved is still there; the log says why.
+    # One that cannot be reached, for example on a disk that is not mounted, looks
+    # as if it were gone, but git still lists it.
+    listed = set(manager.list_active())
+    base = resolved_workdir / ".sdd" / "worktrees"
+    kept = [name for name in candidates if name in listed or (base / name).exists()]
 
     hygiene = run_hygiene(
         resolved_workdir,
@@ -208,11 +218,12 @@ def cleanup_cmd(workdir: Path, yes: bool, force: bool) -> None:
     skipped = hygiene.get("branches_skipped", 0)
     console.print(
         "[green]Cleanup complete.[/green] "
-        f"Removed {len(candidates)} inactive worktree(s); "
+        f"Removed {len(candidates) - len(kept)} inactive worktree(s); "
         f"pruned {hygiene['branches_deleted']} branch(es), "
-        f"preserved {skipped} unmerged branch(es), "
-        f"dropped {hygiene['stash_dropped']} stash(es)."
+        f"preserved {skipped} unmerged branch(es). Git stashes left intact."
     )
+    if kept:
+        console.print(f"[yellow]Not removed, the log says why:[/yellow] {', '.join(kept)}")
 
 
 @click.command("history")
@@ -224,12 +235,18 @@ def cleanup_cmd(workdir: Path, yes: bool, force: bool) -> None:
     show_default=True,
     help="Project root containing .sdd/archive/tasks.jsonl.",
 )
-@click.option("--limit", type=int, default=10, show_default=True, help="Maximum number of matching tasks to show.")
+@click.option(
+    "--limit",
+    type=click.IntRange(min=0),
+    default=10,
+    show_default=True,
+    help="Maximum number of matching tasks to show, newest first. 0 shows none.",
+)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output raw JSON.")
 def history_cmd(file_path: Path, workdir: Path, limit: int, as_json: bool) -> None:
-    """Show archived tasks that modified a specific file."""
+    """Show archived tasks that list FILE_PATH as an owned file."""
     resolved_workdir = workdir.resolve()
-    rows = _history_rows(resolved_workdir, file_path, limit=max(1, limit))
+    rows = _history_rows(resolved_workdir, file_path, limit=limit)
 
     if as_json:
         click.echo(json.dumps({"file": _normalize_repo_path(resolved_workdir, file_path), "tasks": rows}, indent=2))

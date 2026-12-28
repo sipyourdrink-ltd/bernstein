@@ -1,0 +1,1 @@
+Task API responses now include `approval_spec` and `sensitivity`, and the task journal keeps `sensitivity` and `approval_required` across a restart. Previously a task read back over the API did not show its approval policy, and a restart reset a `confidential` task to `internal`.

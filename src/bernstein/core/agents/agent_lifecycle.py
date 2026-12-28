@@ -12,6 +12,7 @@ kept on a salvage or graveyard ref by worktree cleanup, never merged (#6539).
 from __future__ import annotations
 
 import contextlib
+import glob
 import json
 import logging
 import signal
@@ -19,6 +20,7 @@ import subprocess
 import time
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -27,7 +29,14 @@ import httpx
 from bernstein.core import defaults as _defaults
 from bernstein.core import heartbeat as heartbeat_protocol  # type: ignore[attr-defined]  # meta-path redirect
 from bernstein.core.cost import price_model_usage
-from bernstein.core.git.salvage import SALVAGE_EXCLUDE_PATHSPECS
+from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.salvage import (
+    SALVAGE_EXCLUDE_PATHSPECS,
+    left_out_of_the_branch,
+    preserve_runner_logs,
+    project_of,
+    save_before_commit,
+)
 from bernstein.core.lifecycle import transition_agent
 from bernstein.core.metrics import get_collector
 from bernstein.core.models import AbortReason, AgentSession, Task, TaskStatus, TransitionReason
@@ -37,6 +46,7 @@ from bernstein.core.task_lifecycle import (
     retry_or_fail_task,
 )
 from bernstein.core.tasks.artifact_completion import is_artifact_mode, verify_task_completion
+from bernstein.core.tasks.unchanged_work import changed_nothing, no_change_reason, note_worktree_change
 from bernstein.core.tick_pipeline import (
     block_task,
     complete_task,
@@ -254,14 +264,11 @@ def _capture_agent_crash(
 
 
 def _preserve_runner_logs(orch: Any, session: Any) -> Path | None:
-    """Copy the session's runner logs out of the worktree before cleanup.
+    """Copy the session's runner logs out of the worktree ahead of its cleanup.
 
-    Adapter runners (e.g. openai_agents) write their transcript to
-    ``<worktree>/.sdd/runtime/<session_id>*.log`` and their manifest to
-    ``<session_id>.manifest.json``. ``cleanup_worktree()`` deletes the
-    whole worktree, so a dead agent's ONLY diagnostic artifacts are
-    destroyed at exactly the moment they are needed. Copy them into the
-    orchestrator's ``.sdd/runtime/agent_logs/<session_id>/`` first.
+    ``WorktreeManager.cleanup`` makes the same copy on every path. The
+    dead-agent and recycle paths call this earlier because they read the copy
+    while they decide what to do with the task.
 
     All errors are suppressed so the cleanup path is never interrupted.
 
@@ -269,41 +276,46 @@ def _preserve_runner_logs(orch: Any, session: Any) -> Path | None:
         The destination directory when at least one file was preserved,
         ``None`` otherwise.
     """
-    import shutil
-
     try:
         worktree_path = orch._spawner.get_worktree_path(session.id)
         if worktree_path is None:
             return None
-        runtime_dir = Path(worktree_path) / ".sdd" / "runtime"
-        if not runtime_dir.is_dir():
-            return None
-        candidates = [
-            *runtime_dir.glob(f"{session.id}*.log"),
-            *runtime_dir.glob(f"{session.id}.manifest.json"),
-        ]
-        if not candidates:
-            return None
-        dest_dir = Path(orch._workdir) / ".sdd" / "runtime" / "agent_logs" / session.id
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        copied: list[str] = []
-        for src in candidates:
-            with contextlib.suppress(OSError):
-                shutil.copy2(src, dest_dir / src.name)
-                copied.append(src.name)
-        if not copied:
-            return None
-        logger.info(
-            "Preserved %d runner log/manifest file(s) for dead agent %s: %s -> %s",
-            len(copied),
-            session.id,
-            ", ".join(sorted(copied)),
-            dest_dir,
-        )
-        return dest_dir
+        return preserve_runner_logs(Path(orch._workdir), Path(worktree_path), session.id)
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("Runner log preservation for %s skipped: %s", session.id, exc)
         return None
+
+
+def _capture_salvage_diff(recorder: Any, session: Any, worktree: str) -> None:
+    """Capture the review-board diff for a salvage merge, before it lands.
+
+    Agents that exit without a completion signal are accepted and merged
+    here rather than through the task-lifecycle completion seam, so without
+    this their board cards would carry no diff. Must run before the merge:
+    afterwards the main checkout contains the work and the fork point no
+    longer separates it. Fail-open, like the lifecycle capture.
+    """
+    from bernstein.core.replay.review_board import record_task_diff_captured, store_task_diff
+
+    run_id = getattr(recorder, "run_id", "")
+    journal_path = getattr(recorder, "path", None)
+    task_ids = getattr(session, "task_ids", []) or []
+    if not run_id or journal_path is None or not task_ids:
+        return
+    try:
+        # Lazy: task_lifecycle imports this module.
+        from bernstein.core.tasks.task_lifecycle import _get_git_diff_text_in_worktree
+
+        diff_text = _get_git_diff_text_in_worktree(Path(worktree))
+        if not diff_text:
+            return
+        sdd_dir = Path(journal_path).parent.parent.parent
+        for tid in task_ids:
+            summary = store_task_diff(sdd_dir, run_id, tid, diff_text)
+            if summary is not None:
+                record_task_diff_captured(recorder, task_id=tid, summary=summary)
+    except Exception as exc:
+        logger.debug("salvage diff capture failed for session %s: %s", getattr(session, "id", "?"), exc)
 
 
 def _save_partial_work(
@@ -312,6 +324,7 @@ def _save_partial_work(
     *,
     recorder: Any = None,
     reason: str = "dead_agent",
+    report: Callable[[str], None] | None = None,
 ) -> bool:
     """Commit and merge an accepted attempt's work before worktree destruction.
 
@@ -322,17 +335,25 @@ def _save_partial_work(
     then attempts to merge the branch back to main via
     ``reap_completed_agent()``.
 
+    A commit holds one version of each file, so the work is copied to
+    ``.sdd/runtime/salvage/`` first. Without a complete copy there is no commit;
+    the merge then takes what the agent committed, and the worktree stays.
+
     All errors are suppressed so the cleanup path is never interrupted.
 
     Args:
         recorder: Run journal recorder. When given, a successful salvage
             merge is recorded as ``task_merged`` for every task on the
-            session (#5271); ``None`` records nothing.
+            session (#5271); ``None`` records nothing. When some of the work
+            could not be committed, the merge does not have it and is not
+            recorded.
         reason: Why the merge is a recovery merge, written on the journal
             row. Every production caller passes its own -- ``dead_agent``,
             ``orphan_no_signals``, ``completed``, or the idle reason that
             recycled the agent. The default only serves callers with no
             recorder, where nothing reads it.
+        report: Gets a sentence for the progress log of the tasks when some of
+            the work could not be committed.
 
     Returns:
         True if a WIP commit was created, False otherwise.
@@ -344,30 +365,53 @@ def _save_partial_work(
     wt = str(worktree_path)
     committed = False
     salvaged_commit = ""
+    problem = "git did not commit it"
+    left: list[str] | None = None
     try:
-        subprocess.run(
-            ["git", "add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS],
-            cwd=wt,
-            capture_output=True,
-            timeout=10,
-        )
-        result = subprocess.run(
-            ["git", "commit", "-m", f"[WIP] {session.id} partial work"],
-            cwd=wt,
-            capture_output=True,
-            timeout=10,
-        )
-        committed = result.returncode == 0
+        project = project_of(Path(wt))
+        saved = save_before_commit(project, Path(wt), session.id) if project is not None else None
+        # After the copy, which takes a while: what the agent writes meanwhile is its work.
+        reading = note_worktree_change(spawner, session)
+        if saved is not None and saved.salvaged:
+            git_args, git_env = agent_git(["add", "-A", "--", ".", *SALVAGE_EXCLUDE_PATHSPECS, *saved.leave_out], wt)
+            added = subprocess.run(
+                ["git", *git_args],
+                cwd=wt,
+                capture_output=True,
+                timeout=10,
+                **git_env,
+            )
+            if added.returncode != 0:
+                logger.warning("git add failed in %s: %s", wt, added.stderr.decode(errors="replace").strip())
+            else:
+                git_args, git_env = agent_git(["commit", "-m", f"[WIP] {session.id} partial work"], wt)
+                result = subprocess.run(
+                    ["git", *git_args],
+                    cwd=wt,
+                    capture_output=True,
+                    timeout=10,
+                    **git_env,
+                )
+                committed = result.returncode == 0
+        elif saved is None or saved.had_changes:
+            problem = "; ".join(saved.errors) if saved is not None else "git could not list the worktrees"
+            logger.warning("Not committing the uncommitted work in %s: %s", wt, problem)
         if committed:
+            git_args, git_env = agent_git(["rev-parse", "HEAD"], wt)
             rev_r = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
+                ["git", *git_args],
                 cwd=wt,
                 capture_output=True,
                 text=True,
                 timeout=10,
+                **git_env,
             )
             if rev_r.returncode == 0:
                 salvaged_commit = rev_r.stdout.strip()
+                if reading is False:
+                    # Later readings must not count this commit as the agent's.
+                    session.wip_commit = salvaged_commit
+        left = left_out_of_the_branch(Path(wt), session.id)
     except Exception:
         logger.exception(
             "Partial-work WIP commit failed during reap (session_id=%s role=%s worktree=%s) - reap continues",
@@ -375,6 +419,8 @@ def _save_partial_work(
             session.role,
             wt,
         )
+
+    _capture_salvage_diff(recorder, session, wt)
 
     # Try to merge the branch before cleanup
     merge_result: Any = None
@@ -392,8 +438,16 @@ def _save_partial_work(
     if committed:
         logger.info("Saved partial work for agent %s", session.id)
 
+    if left != []:
+        what = ", ".join(left[:5]) + (f" and {len(left) - 5} more" if len(left) > 5 else "") if left else "unknown"
+        logger.warning(
+            "The merge of %s does not have all of its work. Left in %s: %s (%s)", session.id, wt, what, problem
+        )
+        if report is not None:
+            report(f"not merged, left in {wt} or saved under .sdd/runtime/salvage/{session.id}-*: {what} ({problem})")
+
     # If merge succeeded and we have a recorder, record task_merged for all associated tasks
-    if merge_result is not None and getattr(merge_result, "success", False):
+    if left == [] and merge_result is not None and getattr(merge_result, "success", False):
         from bernstein.core.replay.review_board import record_task_merged
 
         merge_commit = getattr(merge_result, "merge_commit", "")
@@ -447,12 +501,14 @@ def _session_repo_root(spawner: Any, session: AgentSession) -> Path | None:
         worktree_path = spawner.get_worktree_path(session.id)
         if worktree_path is None:
             return None
+        git_args, git_env = agent_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], str(worktree_path))
         result = subprocess.run(
-            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             timeout=10,
+            **git_env,
         )
         common_dir = result.stdout.strip()
         return Path(common_dir).parent if result.returncode == 0 and common_dir else None
@@ -481,7 +537,7 @@ def _salvage_ref(repo_root: Path, session_id: str) -> tuple[str, str] | None:
             [
                 "git",
                 "for-each-ref",
-                "--sort=-refname",
+                "--sort=-version:refname",  # A tenth entry within a second ends in -10.
                 "--count=1",
                 "--format=%(refname) %(objectname)",
                 f"refs/graveyard/{session_id}-*",
@@ -497,6 +553,15 @@ def _salvage_ref(repo_root: Path, session_id: str) -> tuple[str, str] | None:
     except Exception:
         logger.debug("Salvage ref lookup failed for session %s", session_id, exc_info=True)
     return None
+
+
+def _post_progress(orch: Any, session: AgentSession, message: str) -> None:
+    """Write *message* into the progress log of each task of *session*. Never raises."""
+    for task_id in session.task_ids:
+        try:
+            orch._client.post(f"{orch._config.server_url}/tasks/{task_id}/progress", json={"message": message})
+        except Exception as exc:
+            logger.warning("Progress entry for task %s failed: %s", task_id, exc)
 
 
 def _record_salvage(orch: Any, session: AgentSession, repo_root: Path, *, reason: str) -> None:
@@ -524,13 +589,57 @@ def _record_salvage(orch: Any, session: AgentSession, repo_root: Path, *, reason
             )
         except Exception as exc:
             logger.warning("Journal row for the salvage of task %s failed: %s", task_id, exc)
-        try:
-            orch._client.post(
-                f"{orch._config.server_url}/tasks/{task_id}/progress",
-                json={"message": f"unmerged work kept on {ref} at {sha}"},
-            )
-        except Exception as exc:
-            logger.warning("Progress entry for the salvage of task %s failed: %s", task_id, exc)
+    _post_progress(orch, session, f"unmerged work kept on {ref} at {sha}")
+
+
+def has_held_tasks(orch: Any, session: AgentSession) -> bool:
+    """True while a done task of *session* still waits to be processed.
+
+    Such a session keeps its task mapping and worktree, and nothing is merged
+    here: ``process_completed_tasks`` handles the dead session in its usual
+    place, where the gates and approval decide the merge. A task the agent left
+    unfinished is retried or failed by ``_release_stale_claims``.
+    """
+    held = getattr(orch, "_held_done_tasks", None)
+    return isinstance(held, set) and not held.isdisjoint(session.task_ids)
+
+
+def _may_still_be_done(orch: Any, task_id: str) -> bool:
+    """False only when the task server says *task_id* is no longer ``done``."""
+    try:
+        resp = orch._client.get(f"{orch._config.server_url}/tasks/{task_id}")
+        if resp.status_code == 404:
+            return False
+        resp.raise_for_status()
+        return Task.from_dict(resp.json()).status == TaskStatus.DONE
+    except Exception as exc:
+        logger.warning("Could not read held task %s (%s); it stays held", task_id, exc)
+        return True
+
+
+def release_moved_holds(orch: Any, done_tasks: list[Task]) -> None:
+    """Stop holding a task that was closed, reopened or failed while it waited.
+
+    A dead session kept only for such a task is disposed of here: the reapers
+    act once, at death. Each missing task is read again, because a list read
+    page by page can skip one. A session with a ``done`` task is left alone:
+    ``process_completed_tasks`` decides that merge.
+    """
+    held: set[str] = orch._held_done_tasks
+    missing = held - {task.id for task in done_tasks}
+    moved = {task_id for task_id in missing if not _may_still_be_done(orch, task_id)}
+    if not moved:
+        return
+    held -= moved
+    for session in list(orch._agents.values()):
+        if session.status != "dead" or moved.isdisjoint(session.task_ids) or has_held_tasks(orch, session):
+            continue
+        if _has_accepted_task(orch, session):
+            continue
+        _dispose_dead_worktree(orch, session, reason="held_task_released")
+        # A task claimed again since then keeps its new agent's mapping, and an
+        # unfinished one keeps this session's: it shows that its agent died.
+        _release_task_to_session(orch, [tid for tid in moved if orch._task_to_session.get(tid) == session.id])
 
 
 def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> None:
@@ -548,6 +657,8 @@ def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> 
         session: The agent session being disposed of.
         reason: Why the agent is reaped, written on the merge or salvage row.
     """
+    if has_held_tasks(orch, session):
+        return
     spawner = orch._spawner
     try:
         worktree_path = spawner.get_worktree_path(session.id)
@@ -556,7 +667,13 @@ def _dispose_dead_worktree(orch: Any, session: AgentSession, *, reason: str) -> 
         has_worktree = False
     merged = has_worktree and _has_accepted_task(orch, session)
     if merged:
-        _save_partial_work(spawner, session, recorder=getattr(orch, "_recorder", None), reason=reason)
+        _save_partial_work(
+            spawner,
+            session,
+            recorder=getattr(orch, "_recorder", None),
+            reason=reason,
+            report=partial(_post_progress, orch, session),
+        )
     elif has_worktree:
         try:
             spawner.reap_completed_agent(session, skip_merge=True, defer_cleanup=True)
@@ -600,7 +717,15 @@ def _handle_orphaned_task_guarded(
 
 def _handle_dead_agent(orch: Any, session: AgentSession, tasks_snapshot: dict[str, list[Task]]) -> None:
     """Process a single agent that has been detected as dead."""
-    abort_reason, abort_detail = classify_agent_abort_reason(session)
+    collect = getattr(getattr(orch, "_spawner", None), "collect_adapter_outcome", None)
+    if collect is not None:
+        collect(session)
+    # Capture this before the lifecycle transition supplies its own exit classification.
+    clean_exit = session.exit_code == 0 and session.abort_reason is None
+    if session.abort_reason is not None:
+        abort_reason, abort_detail = session.abort_reason, session.abort_detail
+    else:
+        abort_reason, abort_detail = classify_agent_abort_reason(session)
     transition_reason = TransitionReason.ABORTED
     if session.finish_reason == "max_output_tokens":
         transition_reason = TransitionReason.MAX_OUTPUT_TOKENS
@@ -615,6 +740,7 @@ def _handle_dead_agent(orch: Any, session: AgentSession, tasks_snapshot: dict[st
         abort_detail=abort_detail,
         finish_reason=session.finish_reason or "agent_exit",
     )
+    orch._spawner.revoke_agent_token(session.id)
     _capture_agent_crash(session, abort_reason, abort_detail)
     _propagate_abort_to_children(orch, session.id)
     if session.role and _is_adapter_failure_exit(session, abort_reason):
@@ -622,19 +748,29 @@ def _handle_dead_agent(orch: Any, session: AgentSession, tasks_snapshot: dict[st
         orch._agent_failure_timestamps[adapter_name] = time.time()
 
     _release_file_ownership(orch, session.id)
-    _release_task_to_session(orch, session.task_ids)
+    held = has_held_tasks(orch, session)
+    if not held:
+        _release_task_to_session(orch, session.task_ids)
     _rl_tracker = getattr(orch, "_rate_limit_tracker", None)
     if _rl_tracker is not None and session.provider:
         _rl_tracker.decrement_active(session.provider)
     _preserve_runner_logs(orch, session)
+    workdir = getattr(orch, "_workdir", None)
+    if isinstance(workdir, Path):
+        from bernstein.core.cost.model_call_ledger import finalize_session_model_call_on_cleanup
+
+        finalize_session_model_call_on_cleanup(workdir / ".sdd", session, execution_succeeded=clean_exit)
     # issue #5844: record the checkpointed-retry reference before any of this
     # session's tasks reach a retry decision below, and before _dispose_dead_worktree
     # touches the worktree.
     _write_retry_checkpoint(orch, session, detector="crash")
     for task_id in session.task_ids:
         orch._crash_counts[task_id] = orch._crash_counts.get(task_id, 0) + 1
-        _maybe_preserve_worktree(orch, session, task_id)
-        _handle_orphaned_task_guarded(orch, task_id, session, tasks_snapshot)
+        # Orphan handling would take the held task's commits for this one's
+        # work and complete it.
+        if not held:
+            _maybe_preserve_worktree(orch, session, task_id)
+            _handle_orphaned_task_guarded(orch, task_id, session, tasks_snapshot)
     _dispose_dead_worktree(orch, session, reason="dead_agent")
     with contextlib.suppress(OSError):
         orch._signal_mgr.clear_signals(session.id)
@@ -711,7 +847,7 @@ def purge_dead_agents(orch: Any) -> None:
     Args:
         orch: Orchestrator instance.
     """
-    dead = [(sid, s) for sid, s in orch._agents.items() if s.status == "dead"]
+    dead = [(sid, s) for sid, s in orch._agents.items() if s.status == "dead" and not has_held_tasks(orch, s)]
     if len(dead) <= orch._MAX_DEAD_AGENTS_KEPT:
         return
     # Sort by heartbeat_ts (oldest first), remove excess
@@ -1557,7 +1693,12 @@ def _read_runner_cost_usd(
         return 0.0, 0, 0
 
     model = session.model_config.model if session.model_config else ""
-    price_result = price_model_usage(model, total_in, total_out)
+    price_result = price_model_usage(
+        model,
+        total_in,
+        total_out,
+        model_call_id=getattr(session, "model_call_id", "") or "",
+    )
     logger.info(
         "orphan_cost_recovered: task_id=%s agent_id=%s source=%s "
         "input_tokens=%d output_tokens=%d cost_usd=%.6f priced=%s",
@@ -2338,15 +2479,18 @@ def _handle_orphan_no_signals(
     if worktree_path is not None:
         has_commits = _has_git_commits_on_branch(worktree_path, start_ts)
     clean_exit = session.exit_code == 0
+    # Outweighs both counts above: the files are read from the agent's own log,
+    # and commits can cancel each other out (#8472).
+    no_change = changed_nothing(orch, task, session)
 
-    if files_changed > 0:
+    if files_changed > 0 and not no_change:
         summary = f"Auto-completed: agent {session.id} modified {files_changed} files (no signals to verify)"
         log_msg = (
             f"Orphaned task {task_id} auto-completed "
             f"({files_changed} files modified, no signals) after agent {session.id} died"
         )
         return _try_auto_complete(orch, task_id, base, summary, log_msg, session=session, start_ts=start_ts)
-    if has_commits:
+    if has_commits and not no_change:
         summary = f"Auto-completed: agent {session.id} made git commits on branch (no signals to verify)"
         log_msg = (
             f"Orphaned task {task_id} auto-completed (git commits detected, no signals) after agent {session.id} died"
@@ -2402,6 +2546,26 @@ def _handle_orphan_no_signals(
         # suspicious fast clean exit instead of auto-completing it, so the run
         # surfaces UNHEALTHY and the lineage can retry or reach the DLQ.
         _probe_result = _probe_fast_exit(orch, session, task_id)
+        if not _probe_result.get("suspicious") and no_change:
+            # Time to do the work is not the work: this task had to change
+            # files, and git is sure that none changed (#8472).
+            logger.warning(
+                "NOT auto-completing task %s: agent %s exited cleanly and changed nothing", task_id, session.id
+            )
+            try:
+                retry_or_fail_task(
+                    task_id,
+                    no_change_reason(orch, task, session),
+                    client=orch._client,
+                    server_url=base,
+                    max_task_retries=orch._config.max_task_retries,
+                    retried_task_ids=orch._retried_task_ids,
+                    workdir=getattr(orch, "_workdir", None),
+                    **_retry_escalation_context(orch),
+                )
+            except httpx.HTTPError as exc:
+                logger.error("Failed to retry/fail unchanged clean-exit task %s: %s", task_id, exc)
+            return False, "clean_exit_no_changes"
         if not _probe_result.get("suspicious"):
             # Long-lived clean exit: the agent had time to do real work and
             # decided nothing needed changing. Record that as a completion.
@@ -2714,12 +2878,39 @@ def handle_orphaned_task(
 
     # Artifact-mode tasks run the pass even with no declared signals: the
     # signed receipt it records is their completion identity (issue #2608).
+    verification_evidence: dict[str, Any] = {}
     if task.completion_signals or is_artifact_mode(task):
-        passed, failed_signals = verify_task_completion(task, orch._workdir)
+        verification_workdir = orch._workdir
+        no_change_exit = False
+        if session.exit_code == 0 and task.completion_signals and not is_artifact_mode(task):
+            worktree = orch._spawner.get_worktree_path(session.id) or orch._workdir
+            completion_data = collect_completion_data(orch._workdir, session)
+            no_change_exit = (
+                not completion_data.get("files_modified")
+                and not _has_git_commits_on_branch(worktree, start_ts)
+                and _satisfied_on_base_is_safe(worktree, task)
+            )
+            if no_change_exit:
+                # The agent can legitimately find the deliverable already on
+                # base. Verify its worktree, not a potentially stale run checkout.
+                verification_workdir = worktree
+        passed, failed_signals = verify_task_completion(task, verification_workdir)
+        if no_change_exit:
+            verification_evidence = {
+                "completion_signals_checked": True,
+                "janitor_passed": passed,
+                "verification_workdir": str(verification_workdir),
+            }
         if passed:
             try:
+                summary = f"Auto-completed after agent {session.id} died; janitor passed"
+                if no_change_exit:
+                    summary = (
+                        f"Auto-completed (already satisfied on base): agent {session.id} "
+                        "exited cleanly with empty diff; janitor gates verified"
+                    )
                 result_payload: dict[str, Any] = {
-                    "result_summary": f"Auto-completed after agent {session.id} died; janitor passed",
+                    "result_summary": summary,
                 }
                 orch._client.post(
                     f"{base}/tasks/{task_id}/complete",
@@ -2778,7 +2969,7 @@ def handle_orphaned_task(
             _wal.write_entry(
                 decision_type=_wal_dtype,
                 inputs={"task_id": task_id, "agent_id": session.id, "orphaned": True},
-                output={"success": success, "error_type": error_type or ""},
+                output={"success": success, "error_type": error_type or "", **verification_evidence},
                 actor="agent_lifecycle",
             )
         except OSError:
@@ -3066,6 +3257,128 @@ _ADAPTER_GITIGNORE_PREFIX = ".aider"
 _ORCHESTRATOR_WORKTREE_DIRS: tuple[str, ...] = (".sdd/",)
 
 
+def _literal_git(worktree_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run git in an agent's worktree, taking every path as it is written."""
+    git_args, git_env = agent_git(["--literal-pathspecs", *args], worktree_path)
+    return subprocess.run(
+        ["git", *git_args],
+        cwd=str(worktree_path),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=5,
+        **git_env,
+    )
+
+
+def _satisfied_on_base_is_safe(worktree_path: Path, task: Task) -> bool:
+    """Require path-bearing gates to be satisfiable by committed content.
+
+    Unrelated orchestrator/adapter files do not affect delivery. Gate targets
+    must be tracked, and ``file_contains`` must see unchanged HEAD content in
+    a non-symlink file so an uncommitted edit or link target cannot establish
+    completion (#6606, #2760).
+
+    Each gate type mirrors the janitor it will be re-checked against:
+    ``path_exists`` is literal-first (a literal path wins even when it holds
+    glob metacharacters; only a literal miss expands a glob pattern) and a
+    tracked symlink target must itself resolve to tracked content, because
+    ``Path.exists`` follows the link and a worktree-only target dangles after a
+    merge. ``glob_exists`` is always expanded as a pattern -- a tracked match
+    satisfies it even when an ignored literal of the same name exists only in
+    the worktree. ``file_contains`` is literal and rejects a symlink.
+
+    Non-incidental uncommitted work or an unreadable status blocks every gate.
+    Ignored agent-created files used by ``test_passes`` or ``glob_exists``
+    cannot in general be distinguished from ordinary ignored build state
+    (.venv, __pycache__, caches): this is an accepted shortcut limitation.
+    ``glob_exists`` still needs a tracked candidate; all ``path_exists`` and
+    ``file_contains`` targets remain guarded, even when ignored.
+    """
+    try:
+        status_ok, paths = _filtered_worktree_status(worktree_path)
+        if not status_ok or paths:
+            return False
+        for completion_signal in task.completion_signals:
+            if completion_signal.type not in ("path_exists", "glob_exists", "file_contains"):
+                continue
+            target = completion_signal.value
+            if completion_signal.type == "file_contains":
+                parts = target.split(" :: ", maxsplit=1)
+                if len(parts) != 2:
+                    return False
+                target = parts[0].strip()
+                if (worktree_path / target).is_symlink():
+                    return False
+            if completion_signal.type == "glob_exists":
+                # The janitor always expands glob_exists as a pattern (never
+                # literal-first), so a tracked file that matches satisfies it
+                # even when an ignored literal of the same name exists only in
+                # the worktree. Require a tracked match.
+                if not _has_tracked_glob_candidate(worktree_path, target):
+                    return False
+                continue
+            # path_exists / file_contains are literal-first, exactly like the
+            # janitor's _check_path_exists: a literal path that exists wins even
+            # when it holds glob metacharacters (a Next.js route
+            # ``app/[id]/page.tsx``, a fixture ``foo[1].json``); only on a
+            # literal miss is a path_exists pattern expanded. path_exists accepts
+            # a directory (janitor uses Path.exists); git ls-files then confirms
+            # the matched path is tracked, so a worktree-only file never
+            # establishes delivery.
+            if (worktree_path / target).exists():
+                if completion_signal.type == "path_exists" and (worktree_path / target).is_symlink():
+                    # path_exists follows the link (Path.exists), so a tracked
+                    # symlink to an ignored/worktree-only target passes here yet
+                    # dangles once the worktree is deleted. Require the resolved
+                    # target to be tracked so the gate survives a merge.
+                    try:
+                        resolved = (worktree_path / target).resolve(strict=True)
+                        relative_target = str(resolved.relative_to(worktree_path.resolve()))
+                    except (OSError, RuntimeError, ValueError):
+                        return False
+                    result = _literal_git(worktree_path, "ls-files", "-z", "--", relative_target)
+                    if result.returncode != 0 or not result.stdout:
+                        return False
+                result = _literal_git(worktree_path, "ls-files", "-z", "--", target)
+                if result.returncode != 0 or not result.stdout:
+                    return False
+                if completion_signal.type == "file_contains":
+                    result = _literal_git(worktree_path, "diff", "--quiet", "HEAD", "--", target)
+                    if result.returncode != 0:
+                        return False
+            elif completion_signal.type == "path_exists" and any(c in "*?[" for c in target):
+                # Literal miss + glob syntax: the janitor expands the pattern.
+                if not _has_tracked_glob_candidate(worktree_path, target):
+                    return False
+            else:
+                # Literal miss with no path_exists glob pattern (or a missing
+                # file_contains target): committed content cannot satisfy it.
+                return False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def _has_tracked_glob_candidate(worktree_path: Path, pattern: str) -> bool:
+    """Whether a glob pattern matches at least one tracked path in the worktree.
+
+    Mirrors the janitor's Python glob semantics (``*`` does not span ``/``,
+    unlike a Git pathspec), then confirms a match is tracked so a worktree-only
+    file never establishes delivery (#6606, #2760). A failed ``git ls-files``
+    probe is treated as no match (fail closed).
+    """
+    for candidate in glob.glob(str(worktree_path / pattern), recursive=True):
+        relative_path = str(Path(candidate).relative_to(worktree_path))
+        result = _literal_git(worktree_path, "ls-files", "-z", "--", relative_path)
+        if result.returncode != 0:
+            return False
+        if result.stdout:
+            return True
+    return False
+
+
 def _uncommitted_work_paths(worktree_path: Path | None) -> list[str]:
     """Return worktree paths the agent wrote and never committed.
 
@@ -3091,20 +3404,28 @@ def _uncommitted_work_paths(worktree_path: Path | None) -> list[str]:
     """
     if worktree_path is None:
         return []
+    status_ok, paths = _filtered_worktree_status(worktree_path)
+    return paths if status_ok else []
+
+
+def _filtered_worktree_status(worktree_path: Path) -> tuple[bool, list[str]]:
+    """Read status and drop incidental artifacts, preserving Git failure state."""
     try:
+        git_args, git_env = agent_git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], str(worktree_path))
         result = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
     except Exception:
-        return []
+        return False, []
     if result.returncode != 0:
-        return []
+        return False, []
     paths: list[str] = []
     records = iter(result.stdout.split("\0"))
     for record in records:
@@ -3123,7 +3444,7 @@ def _uncommitted_work_paths(worktree_path: Path | None) -> list[str]:
         if path == ".gitignore" and _gitignore_change_is_adapter_noise(worktree_path):
             continue
         paths.append(path)
-    return paths
+    return True, paths
 
 
 def _gitignore_change_is_adapter_noise(worktree_path: Path) -> bool:
@@ -3137,14 +3458,16 @@ def _gitignore_change_is_adapter_noise(worktree_path: Path) -> bool:
     Unreadable diffs are not noise: the caller then counts the path.
     """
     try:
+        git_args, git_env = agent_git(["diff", "HEAD", "--unified=0", "--", ".gitignore"], str(worktree_path))
         result = subprocess.run(
-            ["git", "diff", "HEAD", "--unified=0", "--", ".gitignore"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
     except Exception:
         return False
@@ -3177,14 +3500,16 @@ def _has_git_commits_on_branch(worktree_path: Path, since_ts: float) -> bool:
     i.e. its ``spawn_ts``) count as evidence this agent did something.
     """
     try:
+        git_args, git_env = agent_git(["log", "--format=%ct", "main..HEAD"], str(worktree_path))
         result = subprocess.run(
-            ["git", "log", "--format=%ct", "main..HEAD"],
+            ["git", *git_args],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            **git_env,
         )
         for line in result.stdout.splitlines():
             line = line.strip()
@@ -3303,7 +3628,9 @@ def _reap_wall_clock_timeout(
     _propagate_abort_to_children(orch, session.id)
     result.reaped.append(session.id)
     _release_file_ownership(orch, session.id)
-    _release_task_to_session(orch, session.task_ids)
+    held = has_held_tasks(orch, session)
+    if not held:
+        _release_task_to_session(orch, session.task_ids)
     collector.end_agent(session.id)
     if orch._evolution is not None:
         try:
@@ -3329,7 +3656,7 @@ def _reap_wall_clock_timeout(
     # issue #5844: same ordering guarantee as the crash path in _handle_dead_agent,
     # before any retry decision and before _dispose_dead_worktree touches the worktree.
     _write_retry_checkpoint(orch, session, detector="wall_clock_timeout")
-    for task_id in session.task_ids:
+    for task_id in [] if held else session.task_ids:
         _handle_orphaned_task_guarded(orch, task_id, session, tasks_snapshot)
     _dispose_dead_worktree(orch, session, reason="orphan_no_signals")
 
@@ -3349,7 +3676,9 @@ def _reap_heartbeat_timeout(
     _propagate_abort_to_children(orch, session.id)
     result.reaped.append(session.id)
     _release_file_ownership(orch, session.id)
-    _release_task_to_session(orch, session.task_ids)
+    held = has_held_tasks(orch, session)
+    if not held:
+        _release_task_to_session(orch, session.task_ids)
     collector.end_agent(session.id)
     if orch._evolution is not None:
         try:
@@ -3376,7 +3705,7 @@ def _reap_heartbeat_timeout(
     # issue #5844: same ordering guarantee as the other two reap paths, before
     # the retry_or_fail_task call below reaches its checkpoint-retry decision.
     _write_retry_checkpoint(orch, session, detector="heartbeat_timeout")
-    for task_id in session.task_ids:
+    for task_id in [] if held else session.task_ids:
         _wal_r = getattr(orch, "_wal_writer", None)
         if _wal_r is not None:
             try:
@@ -3496,33 +3825,6 @@ def reap_dead_agents(
 # ---------------------------------------------------------------------------
 
 
-def check_kill_signals(orch: Any, result: Any) -> None:
-    """Process ``.kill`` signal files from the runtime directory.
-
-    For each ``<session_id>.kill`` file found, terminates the matching
-    agent (if alive) and removes the signal file.
-
-    Args:
-        orch: Orchestrator instance.
-        result: Current tick result to record reaped agents.
-    """
-    runtime_dir = orch._workdir / ".sdd" / "runtime"
-    if not runtime_dir.is_dir():
-        return
-    for kill_file in runtime_dir.glob("*.kill"):
-        session_id = kill_file.stem
-        # Remove the signal file first (idempotent)
-        with contextlib.suppress(OSError):
-            kill_file.unlink()
-        session = orch._agents.get(session_id)
-        if session is None or session.status == "dead":
-            continue
-        logger.info("Kill signal received for %s, terminating", session_id)
-        orch._spawner.kill(session)
-        _propagate_abort_to_children(orch, session_id)
-        result.reaped.append(session_id)
-
-
 def send_shutdown_signals(orch: Any, reason: str, stagger_delay_s: float = 0.0) -> None:
     """Write SHUTDOWN signal files to all currently active agents.
 
@@ -3614,5 +3916,6 @@ from bernstein.core.agents.agent_recycling import (  # noqa: E402, F401 - re-exp
     _detect_idle_reason,
     _reap_completed_agent,
     _recycle_or_kill,
+    check_kill_signals,
     recycle_idle_agents,
 )

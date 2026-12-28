@@ -1,14 +1,19 @@
 import json
+import sys
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import quote
 
+import pytest
 from scripts import trunk_health_slo
 from scripts.trunk_health_slo import (
+    MAX_SAMPLE_SIZE,
     MIN_SAMPLE_SIZE,
     marker_should_open,
+    newest_red_streak,
+    newest_verdicts,
     score_runs,
-    trunk_is_red_now,
 )
 
 
@@ -171,7 +176,7 @@ def test_one_red_run_does_not_hold_the_repo() -> None:
     the 24h window. At these sample sizes a percentage threshold below
     1/MIN_SAMPLE_SIZE is a zero-tolerance gate wearing a rate's clothes.
     """
-    assert marker_should_open(total=19, red=1, red_pct=5, threshold_pct=5, trunk_red_now=True) is False
+    assert marker_should_open(total=19, red_pct=5, threshold_pct=5, red_streak=1) is False
 
 
 def test_a_second_red_run_does_hold_the_repo() -> None:
@@ -180,12 +185,12 @@ def test_a_second_red_run_does_hold_the_repo() -> None:
     Without this the test above is satisfied by a function that never opens
     a marker at all.
     """
-    assert marker_should_open(total=19, red=2, red_pct=10, threshold_pct=5, trunk_red_now=True) is True
+    assert marker_should_open(total=19, red_pct=10, threshold_pct=5, red_streak=2) is True
 
 
 def test_reds_under_the_threshold_do_not_hold_the_repo() -> None:
     """Two reds are necessary, not sufficient - the rate still has to cross."""
-    assert marker_should_open(total=100, red=2, red_pct=2, threshold_pct=5, trunk_red_now=True) is False
+    assert marker_should_open(total=100, red_pct=2, threshold_pct=5, red_streak=2) is False
 
 
 def test_a_thin_sample_never_holds_the_repo() -> None:
@@ -193,10 +198,9 @@ def test_a_thin_sample_never_holds_the_repo() -> None:
     assert (
         marker_should_open(
             total=MIN_SAMPLE_SIZE - 1,
-            red=MIN_SAMPLE_SIZE - 1,
             red_pct=100,
             threshold_pct=5,
-            trunk_red_now=True,
+            red_streak=MIN_SAMPLE_SIZE - 1,
         )
         is False
     )
@@ -212,7 +216,7 @@ def test_latest_verdict_is_the_newest_completed_run() -> None:
         _run("failure", "2026-08-26T11:00:00Z"),
         _run("cancelled", "2026-08-26T21:00:00Z"),
     ]
-    assert trunk_is_red_now(runs) is False
+    assert newest_red_streak(runs) == 0
 
 
 def test_latest_verdict_reads_red_when_the_newest_completed_run_failed() -> None:
@@ -220,7 +224,7 @@ def test_latest_verdict_reads_red_when_the_newest_completed_run_failed() -> None
         _run("failure", "2026-08-26T20:00:00Z"),
         _run("success", "2026-08-26T11:00:00Z"),
     ]
-    assert trunk_is_red_now(runs) is True
+    assert newest_red_streak(runs) == 1
 
 
 def test_marker_stays_shut_when_trunk_is_green_again() -> None:
@@ -229,8 +233,100 @@ def test_marker_stays_shut_when_trunk_is_green_again() -> None:
     The andon exists to stop merges piling onto a broken main, so a main whose
     newest run is green releases it.
     """
-    assert marker_should_open(total=27, red=2, red_pct=7, threshold_pct=5, trunk_red_now=False) is False
+    assert marker_should_open(total=27, red_pct=7, threshold_pct=5, red_streak=0) is False
 
 
 def test_marker_opens_when_the_rate_is_over_and_trunk_is_red_now() -> None:
-    assert marker_should_open(total=27, red=2, red_pct=7, threshold_pct=5, trunk_red_now=True) is True
+    assert marker_should_open(total=27, red_pct=7, threshold_pct=5, red_streak=2) is True
+
+
+# ---------------------------------------------------------------------------
+# The verdict, end to end, on recorded run histories
+# ---------------------------------------------------------------------------
+
+
+def _history(verdicts: str) -> list[dict[str, str]]:
+    """Runs one hour apart, oldest first: ``R`` failed, ``.`` passed, ``c`` cancelled."""
+    conclusions = {"R": "failure", ".": "success", "c": "cancelled"}
+    return [_run(conclusions[v], f"2026-11-{1 + i // 24:02d}T{i % 24:02d}:00:00Z") for i, v in enumerate(verdicts)]
+
+
+def _outputs(runs: list[dict[str, str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    output = tmp_path / "github-output.txt"
+    monkeypatch.setattr(trunk_health_slo, "fetch_ci_runs", lambda *a, **k: runs)
+    monkeypatch.setenv("GH_TOKEN", "unused")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(sys, "argv", ["trunk_health_slo.py", "--repo", "acme/widgets"])
+    trunk_health_slo.main()
+    return dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+
+
+def _verdict(outputs: dict[str, str]) -> str:
+    if outputs["insufficient_sample"] == "true":
+        return "undecided"
+    if outputs["unstable"] == "true":
+        return "hold"
+    return "healthy" if outputs["healthy"] == "true" else "red, not held"
+
+
+@pytest.mark.parametrize(
+    ("verdicts", "expected"),
+    [
+        pytest.param("RRRRRRR", "hold", id="2026-11-15-window-seven-of-seven-red"),
+        pytest.param("..RRRRRRRR", "hold", id="2026-11-15-newest-ten"),
+        pytest.param("RRRRR.R", "red, not held", id="2026-12-24-window-six-of-seven-red"),
+        pytest.param(".RRRRRRR.R", "red, not held", id="2026-12-24-newest-ten"),
+        pytest.param("." * 17 + "R", "red, not held", id="issue-4590-one-flaky-run"),
+        pytest.param("RRR.....R", "red, not held", id="flake-after-a-repaired-defect"),
+        pytest.param("RRRRRR.", "red, not held", id="recovered-releases-the-hold"),
+        pytest.param("RR" + "." * 10, "healthy", id="old-reds-leave-the-sample"),
+        pytest.param(".....", "healthy", id="five-green-runs"),
+        pytest.param("....", "undecided", id="four-green-runs"),
+        pytest.param("RRRR", "undecided", id="four-red-runs"),
+        pytest.param("....cccc", "undecided", id="cancelled-runs-do-not-fill-the-sample"),
+        pytest.param("", "undecided", id="no-runs"),
+    ],
+)
+def test_the_verdict_on_a_run_history(
+    verdicts: str, expected: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _verdict(_outputs(_history(verdicts), tmp_path, monkeypatch)) == expected
+
+
+def test_the_sample_is_the_newest_verdicts_in_any_input_order() -> None:
+    runs = _history("R" * 3 + "." * MAX_SAMPLE_SIZE + "c")
+    for order in (runs, runs[::-1]):
+        sample = newest_verdicts(order)
+        assert len(sample) == MAX_SAMPLE_SIZE
+        assert {r["conclusion"] for r in sample} == {"success"}
+
+
+def test_the_default_window_spans_enough_days_to_fill_the_sample(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Main gets 2-3 full runs a day; at 2.5 the window must hold a full sample."""
+    asked: list[datetime] = []
+
+    def _fetch(repo: str, token: str, since: datetime) -> list[dict[str, str]]:
+        asked.append(since)
+        return []
+
+    monkeypatch.setattr(trunk_health_slo, "fetch_ci_runs", _fetch)
+    monkeypatch.setenv("GH_TOKEN", "unused")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "github-output.txt"))
+    monkeypatch.setattr(sys, "argv", ["trunk_health_slo.py", "--repo", "acme/widgets"])
+    trunk_health_slo.main()
+
+    days = (datetime.now(UTC) - asked[0]).total_seconds() / 86400
+    assert 2.5 * days >= MAX_SAMPLE_SIZE
+
+
+@pytest.mark.parametrize("conclusion", ["startup_failure", "action_required", "neutral", "stale"])
+def test_a_run_that_neither_passed_nor_failed_is_not_a_verdict(conclusion: str) -> None:
+    """It is no evidence of a healthy trunk and does not end a red streak."""
+    older = [_run("failure", "2026-11-01T01:00:00Z"), _run("failure", "2026-11-01T02:00:00Z")]
+    runs = [*older, _run(conclusion, "2026-11-01T03:00:00Z")]
+
+    assert newest_red_streak(runs) == 2
+    assert score_runs(runs) == (2, 2, 100)
+    assert score_runs([_run(conclusion, "2026-11-01T03:00:00Z")] * MIN_SAMPLE_SIZE) == (0, 0, 0)

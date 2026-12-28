@@ -102,6 +102,23 @@ _CODEX_AUTH_FILE = Path.home() / ".codex" / "auth.json"
 _DEFAULT_CODEX_MODEL = "gpt-5.5"
 _CLAUDE_TIER_MODELS = frozenset({"opus", "sonnet", "haiku"})
 
+#: Bernstein's routing vocabulary includes ``normal`` and ``max`` (notably
+#: _select_batch_config's defaults). Translate at the CLI boundary without
+#: changing the internal request: normal is medium, and max maps UP to xhigh.
+#: Native Codex values pass through; empty effort keeps the CLI/account default.
+#: See docs/adapters/capability_contract.md#reasoning-effort.
+_CODEX_EFFORT_MAP: dict[str, str] = {
+    "": "",
+    "none": "none",
+    "minimal": "minimal",
+    "low": "low",
+    "normal": "medium",
+    "medium": "medium",
+    "high": "high",
+    "max": "xhigh",
+    "xhigh": "xhigh",
+}
+
 #: Sandbox argv for a spawn that keeps the vendor sandbox. Codex implements
 #: this profile with bubblewrap on Linux, so it needs an unprivileged user
 #: namespace the host must allow.
@@ -307,6 +324,28 @@ def detect_sandbox_failure(log_text: str) -> tuple[str, int, int] | None:
     return detail, failed, total
 
 
+def _confirmed_codex_turn(log_text: str) -> bool:
+    """The local effort header and a partial JSON stream cannot confirm a clean turn."""
+    completed = False
+    for line in log_text.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return False
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind in ("turn.failed", "error"):
+            return False
+        if kind == "turn.started":
+            completed = False
+        elif kind == "turn.completed":
+            completed = True
+    return completed
+
+
 class CodexAdapter(CLIAdapter):
     """Spawn and monitor OpenAI Codex CLI sessions."""
 
@@ -424,6 +463,14 @@ class CodexAdapter(CLIAdapter):
         system_addendum: str = "",
         multimodal_context: Any | None = None,
     ) -> SpawnResult:
+        effort = model_config.effort
+        if effort not in _CODEX_EFFORT_MAP:
+            raise ValueError(
+                f"Unsupported Codex reasoning effort {effort!r}; "
+                f"supported internal values: {', '.join(value for value in _CODEX_EFFORT_MAP if value)} "
+                "(or empty for CLI default)"
+            )
+        cli_effort = _CODEX_EFFORT_MAP[effort]
         self.refuse_multimodal_if_needed(multimodal_context)
         self.enforce_network_policy()
         log_path = workdir / ".sdd" / "runtime" / f"{session_id}.log"
@@ -448,6 +495,8 @@ class CodexAdapter(CLIAdapter):
             "-o",
             str(output_path),
         ]
+        if cli_effort:
+            cmd.extend(["-c", f"model_reasoning_effort={cli_effort}"])
         # Make the worktree's git dir writable so the agent can actually commit.
         # No-op outside a linked worktree. See _worktree_gitdir_roots.
         #
@@ -484,6 +533,21 @@ class CodexAdapter(CLIAdapter):
 
         env = build_filtered_env(["OPENAI_API_KEY", "OPENAI_ORG_ID", "OPENAI_BASE_URL"])
         with log_path.open("w") as log_file:
+            # Record the internal request and mapped CLI override separately.
+            # The effective provider effort still needs provider attestation;
+            # forwarding an override does not prove the gateway used it.
+            log_file.write(
+                json.dumps(
+                    {
+                        "type": "bernstein.codex.effort",
+                        "requested_effort": effort or None,
+                        "effective_cli_effort": cli_effort or None,
+                        "effective_effort": None,
+                    }
+                )
+                + "\n"
+            )
+            log_file.flush()
             try:
                 proc = subprocess.Popen(
                     wrapped_cmd,
@@ -500,7 +564,7 @@ class CodexAdapter(CLIAdapter):
 
         self._probe_fast_exit(proc, log_path, provider_name="codex")
 
-        result = SpawnResult(pid=proc.pid, log_path=log_path, proc=proc)
+        result = SpawnResult(pid=proc.pid, log_path=log_path, proc=proc, post_exit_outcome_checked=False)
         if timeout_seconds > 0:
             result.timeout_timer = self._start_timeout_watchdog(proc.pid, timeout_seconds, session_id)
 
@@ -520,20 +584,25 @@ class CodexAdapter(CLIAdapter):
         nothing; it does not raise, because by this point the process is gone
         and there is nothing left to fail.
         """
+        result.post_exit_outcome_checked = False
         try:
             proc.wait()
-            detected = detect_sandbox_failure(log_path.read_text(encoding="utf-8", errors="replace"))
-        except Exception as exc:  # bookkeeping must never wedge the worker
-            logger.debug("codex: sandbox-failure check skipped (%s)", type(exc).__name__)
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+            detected = detect_sandbox_failure(log_text)
+            if detected is None:
+                result.post_exit_outcome_checked = _confirmed_codex_turn(log_text)
+                return
+        except Exception as exc:
+            logger.debug("codex: post-exit outcome unavailable (%s)", type(exc).__name__)
             return
 
-        if detected is None:
-            return
         from bernstein.core.models import AbortReason
 
         detail, failed, total = detected
-        result.abort_reason = AbortReason.PERMISSION_DENIED
-        result.abort_detail = detail
+        if result.abort_reason is None:
+            result.abort_reason = AbortReason.PERMISSION_DENIED
+            result.abort_detail = detail
+        result.post_exit_outcome_checked = True
         logger.error("CodexAdapter: %s", detail)
         logger.error(
             "CodexAdapter: %d/%d shell commands refused; the run reported success regardless",

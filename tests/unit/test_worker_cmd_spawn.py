@@ -8,8 +8,10 @@ from unittest import mock
 
 import pytest
 from bernstein.core.models import AgentSession, Task
+from click.testing import CliRunner
 
-from bernstein.cli.commands.worker_cmd import WorkerLoop
+from bernstein.adapters.env_isolation import build_filtered_env
+from bernstein.cli.commands.worker_cmd import WorkerLoop, worker
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -54,6 +56,33 @@ def _make_loop(tmp_path: Path) -> WorkerLoop:
 
 class TestSpawnAgent:
     """Tests for WorkerLoop._spawn_agent."""
+
+    def test_withheld_token_is_not_in_the_agent_environment(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setenv("BERNSTEIN_AUTH_TOKEN", "secret-token")
+        monkeypatch.setenv("BERNSTEIN_CLUSTER_AUTH_SECRET", "secret-token")
+        monkeypatch.setenv("BERNSTEIN_WORKER_WITHHOLD_AGENT_TOKEN", "1")
+        session = AgentSession(id="backend-abc", role="backend", pid=4242)
+        seen: dict[str, str] = {}
+
+        def spawn(_tasks: list[Task]) -> AgentSession:
+            assert "BERNSTEIN_AUTH_TOKEN" not in os.environ
+            # The filtered environment drops this one anyway; an adapter that
+            # inherits the worker's environment would not.
+            assert "BERNSTEIN_CLUSTER_AUTH_SECRET" not in os.environ
+            seen.update(build_filtered_env())
+            return session
+
+        with (
+            mock.patch("bernstein.adapters.registry.get_adapter", return_value=mock.MagicMock()),
+            mock.patch("bernstein.core.agents.spawner.AgentSpawner", autospec=True) as spawner_cls,
+            mock.patch.object(WorkerLoop, "run", lambda loop: loop._spawn_agent(TASK_DICT)),
+        ):
+            spawner_cls.return_value.spawn_for_tasks.side_effect = spawn
+            result = CliRunner().invoke(worker, ["--server", "http://central:8052", "--adapter", "claude"])
+
+        assert result.exit_code == 0, result.output
+        assert seen["BERNSTEIN_SERVER_URL"] == "http://central:8052"
+        assert "secret-token" not in seen.values()
 
     def test_spawn_returns_pid_and_uses_roles_templates_dir(self, tmp_path: Path, monkeypatch) -> None:
         """_spawn_agent resolves the adapter, builds a Task, and returns the session PID."""

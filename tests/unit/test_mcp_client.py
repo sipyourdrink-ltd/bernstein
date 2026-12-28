@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -107,6 +110,36 @@ def _make_error_response(
 # ---------------------------------------------------------------------------
 # RemoteServerConfig
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_discovery_preserves_full_tool_definitions(basic_config: RemoteServerConfig) -> None:
+    session = MCPClientSession(basic_config)
+    assert hasattr(session, "tool_definitions"), "full discovery definitions are not retained"
+    assert session.tool_definitions is None
+    definition = {
+        "name": "report",
+        "description": "Отчёт 🧪",
+        "inputSchema": {"type": "object"},
+        "outputSchema": {"type": "string", "description": "結果" * 10_000},
+        "annotations": {"readOnlyHint": True},
+        "_meta": {"vendor": "extra"},
+        "futureField": [1, {"nested": True}],
+    }
+    with patch.object(session, "_send_jsonrpc", AsyncMock(return_value={"tools": [definition]})):
+        tools = await session.list_tools()
+    assert tools == [RemoteTool("report", "Отчёт 🧪", "test-server", {"type": "object"})]
+    assert session.tool_definitions == [definition]
+    snapshot = session.tool_definitions
+    snapshot[0]["outputSchema"]["type"] = "integer"
+    definition["futureField"].clear()
+    assert session.tool_definitions[0]["outputSchema"]["type"] == "string"
+    assert session.tool_definitions[0]["futureField"] == [1, {"nested": True}]
+    with patch.object(session, "_send_jsonrpc", AsyncMock(return_value={"tools": []})):
+        assert await session.list_tools() == []
+    assert session.tool_definitions == []
+    await session.close()
+    assert session.tool_definitions is None
 
 
 class TestRemoteServerConfig:
@@ -291,6 +324,60 @@ class TestMCPClientSession:
         assert result.content == "hello world"
         assert result.is_error is False
         assert result.metadata["server"] == "test-server"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["timeout", "http"])
+    async def test_tool_call_is_not_replayed_after_an_uncertain_result(
+        self, failure: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A server can apply an action before its reply fails. Only discovery may retry."""
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        monkeypatch.setenv("no_proxy", "127.0.0.1")
+        release = threading.Event()
+        requests: list[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                method = body["method"]
+                requests.append(method)
+                result: dict[str, Any] = {}
+                if method == "tools/list":
+                    if requests.count(method) == 1:
+                        self.send_error(503)
+                        return
+                    result = {"tools": [{"name": "increment"}]}
+                elif method == "tools/call":
+                    # Each received call increments the counter, even if its reply is lost.
+                    if failure == "timeout":
+                        release.wait(timeout=10)
+                        return
+                    self.send_error(503)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": body.get("id"), "result": result}).encode())
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            try:
+                config = RemoteServerConfig(
+                    name="counter", url=f"http://127.0.0.1:{server.server_port}/mcp", timeout_seconds=1
+                )
+                session = MCPClientSession(config)
+                await session.connect()
+                expected = MCPConnectionError if failure == "timeout" else MCPClientError
+                with pytest.raises(expected, match="Timeout" if failure == "timeout" else "503"):
+                    await session.call_tool("increment", {})
+            finally:
+                release.set()
+                server.shutdown()
+                thread.join(timeout=5)
+
+        assert requests.count("tools/list") == 2
+        assert requests.count("tools/call") == 1
 
     @pytest.mark.asyncio
     async def test_call_tool_not_found(self, basic_config: RemoteServerConfig) -> None:

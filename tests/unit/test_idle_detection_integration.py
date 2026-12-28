@@ -16,6 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from bernstein.core.agent_log_aggregator import AgentLogAggregator, AgentLogSummary
 from bernstein.core.idle_detection import integrate_idle_detection
 
@@ -29,7 +30,7 @@ def _make_orch(tmp_path: Path, sessions: dict[str, MagicMock]) -> MagicMock:
     orch._signal_mgr = MagicMock()
     # Remove auto-created attributes so integrate_idle_detection creates them
     # (it uses hasattr as a guard).
-    for attr in ("_last_known_log_lines", "_idle_shutdown_ts"):
+    for attr in ("_last_known_log_lines", "_log_quiet_since", "_idle_shutdown_ts"):
         if hasattr(orch, attr):
             delattr(orch, attr)
     return orch
@@ -90,34 +91,91 @@ class TestIntegrateIdleDetection:
         assert orch._last_known_log_lines == {"sess-1": 42}
         orch._signal_mgr.write_shutdown.assert_not_called()
 
-    def test_signals_shutdown_when_idle(self, tmp_path: Path) -> None:
-        """Unchanged log + no git activity triggers SHUTDOWN + timestamp record."""
+    @pytest.mark.parametrize("timeout", [180, 600])
+    def test_signals_shutdown_after_elapsed_quiet_time(self, tmp_path: Path, timeout: int) -> None:
+        """Equal line counts on consecutive ticks do not prove a full idle interval."""
         sess = _make_session("sess-2")
-        orch = _make_orch(tmp_path, {"sess-2": sess})
-        # Pre-populate baseline so the heuristic can compare across ticks.
-        orch._last_known_log_lines = {"sess-2": 100}
-
-        aggregator = MagicMock(spec=AgentLogAggregator)
-        aggregator.parse_log.return_value = _make_summary("sess-2", 100)
+        orch = _make_orch(tmp_path, {sess.id: sess})
+        orch._config.idle_timeout_seconds = timeout
+        log = tmp_path / ".sdd" / "runtime" / f"{sess.id}.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("Waiting for a long operation\n", encoding="utf-8")
 
         with (
-            patch(
-                "bernstein.core.agent_log_aggregator.AgentLogAggregator",
-                return_value=aggregator,
-            ),
-            patch(
-                "bernstein.core.agents.idle_detection._check_git_changes",
-                return_value=False,
-            ),
+            patch("bernstein.core.agents.idle_detection.time") as clock,
+            patch("bernstein.core.agents.idle_detection._check_git_changes", return_value=False),
         ):
-            integrate_idle_detection(orch)
+            for elapsed in (0, 18, timeout - 1):
+                clock.monotonic.return_value = elapsed
+                clock.time.return_value = 10_000 + elapsed
+                integrate_idle_detection(orch)
+                orch._signal_mgr.write_shutdown.assert_not_called()
 
-        orch._signal_mgr.write_shutdown.assert_called_once()
-        kwargs = orch._signal_mgr.write_shutdown.call_args.kwargs
-        assert "log_unchanged" in kwargs["reason"]
-        # The orchestrator should have recorded the shutdown timestamp for the
-        # force-kill grace period watcher.
-        assert "sess-2" in orch._idle_shutdown_ts
+            clock.monotonic.return_value = timeout
+            clock.time.return_value = 10_000 + timeout
+            integrate_idle_detection(orch)
+            orch._signal_mgr.write_shutdown.assert_called_once_with(
+                sess.id, reason=f"log_unchanged_{timeout}s_no_git_changes", task_title=f"task-{sess.id}"
+            )
+
+            clock.monotonic.return_value = timeout + 18
+            clock.time.return_value = 10_000 + timeout + 18
+            integrate_idle_detection(orch)
+            orch._signal_mgr.write_shutdown.assert_called_once()
+            assert orch._idle_shutdown_ts[sess.id] == 10_000 + timeout
+
+    @pytest.mark.parametrize("activity", ["log", "git"])
+    def test_progress_restarts_quiet_interval(self, tmp_path: Path, activity: str) -> None:
+        sess = _make_session("working")
+        orch = _make_orch(tmp_path, {sess.id: sess})
+        with (
+            patch("bernstein.core.agents.idle_detection.time") as clock,
+            patch("bernstein.core.agents.agent_log_aggregator.AgentLogAggregator") as factory,
+            patch("bernstein.core.agents.idle_detection._check_git_changes") as changed,
+        ):
+            for elapsed in (0, 170, 180, 349, 350):
+                clock.monotonic.return_value = elapsed
+                clock.time.return_value = 10_000 + elapsed
+                changed.return_value = elapsed == 170 and activity == "git"
+                lines = 2 if activity == "log" and elapsed >= 170 else 1
+                factory.return_value.parse_log.return_value = _make_summary(sess.id, lines)
+                integrate_idle_detection(orch)
+                if elapsed < 350:
+                    orch._signal_mgr.write_shutdown.assert_not_called()
+            orch._signal_mgr.write_shutdown.assert_called_once()
+
+    def test_empty_log_does_not_age_into_shutdown(self, tmp_path: Path) -> None:
+        sess = _make_session("empty")
+        orch = _make_orch(tmp_path, {sess.id: sess})
+        with (
+            patch("bernstein.core.agents.idle_detection.time") as clock,
+            patch("bernstein.core.agents.agent_log_aggregator.AgentLogAggregator") as factory,
+            patch("bernstein.core.agents.idle_detection._check_git_changes", return_value=False),
+        ):
+            for elapsed, lines in ((0, 0), (600, 0), (610, 1), (611, 1)):
+                clock.monotonic.return_value = elapsed
+                factory.return_value.parse_log.return_value = _make_summary(sess.id, lines)
+                integrate_idle_detection(orch)
+            orch._signal_mgr.write_shutdown.assert_not_called()
+
+    def test_failed_shutdown_is_retried_without_starting_grace(self, tmp_path: Path) -> None:
+        sess = _make_session("retry")
+        orch = _make_orch(tmp_path, {sess.id: sess})
+        orch._signal_mgr.write_shutdown.side_effect = [OSError("failed write"), None]
+        with (
+            patch("bernstein.core.agents.idle_detection.time") as clock,
+            patch("bernstein.core.agents.agent_log_aggregator.AgentLogAggregator") as factory,
+            patch("bernstein.core.agents.idle_detection._check_git_changes", return_value=False),
+        ):
+            factory.return_value.parse_log.return_value = _make_summary(sess.id, 1)
+            for elapsed in (0, 180, 198):
+                clock.monotonic.return_value = elapsed
+                clock.time.return_value = 10_000 + elapsed
+                integrate_idle_detection(orch)
+                if elapsed == 180:
+                    assert sess.id not in orch._idle_shutdown_ts
+            assert orch._signal_mgr.write_shutdown.call_count == 2
+            assert orch._idle_shutdown_ts[sess.id] == 10_198
 
     def test_skips_dead_sessions(self, tmp_path: Path) -> None:
         """Dead agents are not considered for idle shutdown."""

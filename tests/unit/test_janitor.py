@@ -453,45 +453,85 @@ class TestGlobExists:
 
 
 class TestTestPasses:
-    def test_passes_on_exit_zero(self, tmp_path: Path) -> None:
-        signal = CompletionSignal(
-            type="test_passes",
-            value=f'{sys.executable} -c "raise SystemExit(0)"',
-        )
-        passed, _ = evaluate_signal(signal, tmp_path)
+    @pytest.fixture(autouse=True)
+    def policy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("BERNSTEIN_COMPLETION_CHECKS", '{"check-package":["check-package","--ci"]}')
+        monkeypatch.setenv("BERNSTEIN_COMPLETION_CHECK_IMAGE", "checks-fixture")
+
+    @pytest.mark.parametrize(
+        ("configured", "expected"),
+        [(None, 120), ("300", 300), ("1", 1), ("0", 1), ("-5", 1), ("invalid", 120), ("", 120), ("1.5", 120)],
+    )
+    def test_signal_timeout_configuration(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: str | None, expected: int
+    ) -> None:
+        if configured is None:
+            monkeypatch.delenv("BERNSTEIN_SIGNAL_TIMEOUT_S", raising=False)
+        else:
+            monkeypatch.setenv("BERNSTEIN_SIGNAL_TIMEOUT_S", configured)
+        signal = CompletionSignal(type="test_passes", value="check-package")
+        with patch(
+            "bernstein.core.sandbox.isolated_process.run_isolated",
+            return_value=subprocess.CompletedProcess([], 0),
+        ) as run:
+            passed, _ = evaluate_signal(signal, tmp_path)
+
         assert passed is True
+        assert run.call_args.args == ("checks-fixture", ["check-package", "--ci"])
+        assert run.call_args.kwargs["timeout"] == expected
+        assert run.call_args.kwargs["workdir"] == "/workspace"
+        assert run.call_args.kwargs["mounts"] == (f"type=bind,source={tmp_path.resolve()},target=/workspace,readonly",)
 
-    def test_fails_on_nonzero_exit(self, tmp_path: Path) -> None:
-        signal = CompletionSignal(
-            type="test_passes",
-            value=f'{sys.executable} -c "raise SystemExit(1)"',
-        )
-        passed, _ = evaluate_signal(signal, tmp_path)
+    def test_timeout_logs_configured_limit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setenv("BERNSTEIN_SIGNAL_TIMEOUT_S", "300")
+        signal = CompletionSignal(type="test_passes", value="check-package")
+        with patch(
+            "bernstein.core.sandbox.isolated_process.run_isolated",
+            side_effect=subprocess.TimeoutExpired(cmd="check-package", timeout=300),
+        ):
+            passed, _ = evaluate_signal(signal, tmp_path)
+
         assert passed is False
+        timeout_records = [r for r in caplog.records if "test_passes TIMEOUT" in r.message]
+        assert len(timeout_records) == 1
+        assert "timeout=300s" in timeout_records[0].message
+        assert "check-package" not in caplog.text
+        assert str(tmp_path) not in caplog.text
 
-    def test_fails_on_bad_command(self, tmp_path: Path) -> None:
-        signal = CompletionSignal(
-            type="test_passes",
-            value="nonexistent_command_xyz_12345",
-        )
-        passed, _ = evaluate_signal(signal, tmp_path)
-        assert passed is False
+    @pytest.mark.parametrize("returncode", [0, 1])
+    def test_result_matches_isolated_exit_code(self, tmp_path: Path, returncode: int) -> None:
+        with patch(
+            "bernstein.core.sandbox.isolated_process.run_isolated",
+            return_value=subprocess.CompletedProcess([], returncode),
+        ):
+            assert evaluate_signal(CompletionSignal(type="test_passes", value="check-package"), tmp_path)[0] == (
+                returncode == 0
+            )
 
-    def test_nonzero_exit_logs_failure_detail(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-        """Logging gap: a failing test_passes command used to fail silently
-        (no log line at all).  Assert the FAIL log line fires with the
-        command, exit code, and captured stderr/stdout."""
+    def test_unapproved_legacy_command_never_launches(self, tmp_path: Path) -> None:
+        with patch("bernstein.core.sandbox.isolated_process.run_isolated") as run:
+            passed, detail = evaluate_signal(CompletionSignal(type="test_passes", value="example-check --ci"), tmp_path)
+        run.assert_not_called()
+        assert not passed
+        assert "operator-approved" in detail
+
+    def test_nonzero_exit_logs_failure_metadata(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         caplog.set_level("INFO", logger="bernstein.core.quality.janitor")
-        signal = CompletionSignal(
-            type="test_passes",
-            value=f"{sys.executable} -c \"import sys; sys.stderr.write('boom'); raise SystemExit(1)\"",
-        )
-        passed, _ = evaluate_signal(signal, tmp_path)
-        assert passed is False
+        signal = CompletionSignal(type="test_passes", value="check-package")
+        with patch(
+            "bernstein.core.sandbox.isolated_process.run_isolated",
+            return_value=subprocess.CompletedProcess([], 1, b"", b"boom"),
+        ):
+            passed, _ = evaluate_signal(signal, tmp_path)
+        assert not passed
         fail_records = [r for r in caplog.records if "test_passes FAIL" in r.message]
-        assert fail_records, f"expected a test_passes FAIL log line, got: {[r.message for r in caplog.records]}"
+        assert len(fail_records) == 1
         assert "exit=1" in fail_records[0].message
-        assert "boom" in fail_records[0].message
+        assert fail_records[0].levelname == "WARNING"
+        assert "boom" not in caplog.text
+        assert str(tmp_path) not in caplog.text
 
 
 # --- bug 12: branch-check acceptance signals vs actual pushed branch ---
@@ -594,41 +634,26 @@ class TestBranchCheckAcceptanceEndToEnd:
 
     def test_janitor_accepts_slash_branch_when_signal_expects_hyphens(self, tmp_path: Path) -> None:
         _init_git_repo_with_branch(tmp_path, "fix/905-demo-worker-record")
-        signal = CompletionSignal(
-            type="test_passes",
-            value="git rev-parse --verify fix-905-demo-worker-record",
-        )
-        passed, _ = evaluate_signal(signal, tmp_path)
-        assert passed is True
+        command = "git rev-parse --verify fix-905-demo-worker-record"
+        assert _resolve_branch_check_command(command, tmp_path) == ("git rev-parse --verify fix/905-demo-worker-record")
 
     def test_janitor_accepts_commit_message_check_across_naming_drift(self, tmp_path: Path) -> None:
         _init_git_repo_with_branch(tmp_path, "fix/905-demo-worker-record")
-        signal = CompletionSignal(
-            type="test_passes",
-            value="git log -1 --format=%s fix-905-demo-worker-record | grep -q '#905'",
-        )
-        passed, _ = evaluate_signal(signal, tmp_path)
-        assert passed is True
+        command = "git log -1 --format=%s fix-905-demo-worker-record | grep -q '#905'"
+        assert _resolve_branch_check_command(command, tmp_path) == command.replace("fix-905-", "fix/905-")
 
     def test_janitor_still_fails_when_branch_never_pushed(self, tmp_path: Path) -> None:
         _init_git_repo_with_branch(tmp_path, "feat/unrelated-branch")
-        signal = CompletionSignal(
-            type="test_passes",
-            value="git rev-parse --verify fix-905-demo-worker-record",
-        )
-        passed, _ = evaluate_signal(signal, tmp_path)
-        assert passed is False
+        command = "git rev-parse --verify fix-905-demo-worker-record"
+        assert _resolve_branch_check_command(command, tmp_path) == command
 
     def test_logs_expected_and_found_branches_with_verdict(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         _init_git_repo_with_branch(tmp_path, "fix/905-demo-worker-record")
-        signal = CompletionSignal(
-            type="test_passes",
-            value="git rev-parse --verify fix-905-demo-worker-record",
-        )
+        command = "git rev-parse --verify fix-905-demo-worker-record"
         with caplog.at_level("INFO", logger="bernstein.core.quality.janitor"):
-            evaluate_signal(signal, tmp_path)
+            _resolve_branch_check_command(command, tmp_path)
         combined = "\n".join(rec.getMessage() for rec in caplog.records)
         assert "fix-905-demo-worker-record" in combined
         assert "fix/905-demo-worker-record" in combined
@@ -792,6 +817,84 @@ class TestLlmReview:
         assert cmd[4] == "sonnet"
         assert call_args[1]["timeout"] == 60
         assert call_args[1]["cwd"] == tmp_path
+
+    def test_asks_cli_to_ignore_configuration_of_the_reviewed_tree(self, tmp_path: Path) -> None:
+        """The review runs on the host, so the CLI is told to load nothing from the tree under review."""
+        mock_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="PASS: looks good\n", stderr="")
+        with patch("bernstein.core.quality.janitor.subprocess.run", return_value=mock_result) as mock_run:
+            passed, _ = evaluate_signal(CompletionSignal(type="llm_review", value="Check error handling"), tmp_path)
+
+        assert passed is True
+        cmd = mock_run.call_args[0][0]
+        assert cmd[cmd.index("--setting-sources") + 1] == "user"
+        assert "--strict-mcp-config" in cmd
+        assert "--mcp-config" not in cmd
+        settings = jsonlib.loads(cmd[cmd.index("--settings") + 1])
+        assert settings["disableAllHooks"] is True
+        assert settings["autoMemoryEnabled"] is False
+        assert settings["env"] == {
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1",
+        }
+        assert settings["permissions"] == {"blockReadsOutsideWorkingDirectories": True}
+
+    def test_operator_environment_cannot_turn_memory_or_mentions_back_on(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An inherited value can win over the --settings one, so the call sets the variables itself."""
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0")
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "0")
+        monkeypatch.setenv("UNRELATED_VARIABLE", "kept")
+        mock_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="PASS: looks good\n", stderr="")
+        with patch("bernstein.core.quality.janitor.subprocess.run", return_value=mock_result) as mock_run:
+            evaluate_signal(CompletionSignal(type="llm_review", value="Check error handling"), tmp_path)
+
+        env = mock_run.call_args[1]["env"]
+        assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+        assert env["CLAUDE_CODE_DISABLE_FILE_MENTIONS"] == "1"
+        assert env["UNRELATED_VARIABLE"] == "kept"
+
+    def test_review_tools_are_read_only(self, tmp_path: Path) -> None:
+        """The reviewer can find and read files; nothing it may call writes or runs a command."""
+        mock_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="PASS: looks good\n", stderr="")
+        with patch("bernstein.core.quality.janitor.subprocess.run", return_value=mock_result) as mock_run:
+            evaluate_signal(CompletionSignal(type="llm_review", value="Check error handling"), tmp_path)
+
+        cmd = mock_run.call_args[0][0]
+        assert set(cmd[cmd.index("--tools") + 1].split(",")) == {"Read", "Grep", "Glob"}
+        assert cmd[cmd.index("--permission-mode") + 1] == "dontAsk"
+
+    def test_fails_when_cli_lacks_a_flag(self, tmp_path: Path) -> None:
+        """An older CLI rejects the call; the review fails with that reason and is not retried without the flag."""
+        mock_result = subprocess.CompletedProcess(
+            args=[],
+            returncode=1,
+            stdout="",
+            stderr="error: unknown option '--setting-sources'\n",
+        )
+        with patch("bernstein.core.quality.janitor.subprocess.run", return_value=mock_result) as mock_run:
+            passed, detail = evaluate_signal(CompletionSignal(type="llm_review", value="Check something"), tmp_path)
+        assert passed is False
+        assert "unknown option '--setting-sources'" in detail
+        mock_run.assert_called_once()
+
+    def test_fails_on_nonzero_exit_despite_pass_output(self, tmp_path: Path) -> None:
+        mock_result = subprocess.CompletedProcess(args=[], returncode=1, stdout="PASS: looks good\n", stderr="")
+        with patch("bernstein.core.quality.janitor.subprocess.run", return_value=mock_result):
+            passed, detail = evaluate_signal(CompletionSignal(type="llm_review", value="Check something"), tmp_path)
+        assert passed is False
+        assert "exited 1" in detail
+
+    def test_reports_stdout_and_stderr_of_a_failed_run(self, tmp_path: Path) -> None:
+        """A warning on stderr does not hide the reason that the CLI prints on stdout."""
+        mock_result = subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="Not logged in\n", stderr="warning: old version\n"
+        )
+        with patch("bernstein.core.quality.janitor.subprocess.run", return_value=mock_result):
+            passed, detail = evaluate_signal(CompletionSignal(type="llm_review", value="Check something"), tmp_path)
+        assert passed is False
+        assert "Not logged in" in detail
+        assert "warning: old version" in detail
 
 
 # --- verify_task ---
@@ -1049,18 +1152,19 @@ class TestCreateFixTasks:
         assert ids == ["fix-001"]
 
     @pytest.mark.asyncio
-    async def test_retry_preserves_signals_owned_files_and_dependencies(self) -> None:
+    async def test_retry_preserves_signals_owned_files_and_dependencies(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import httpx
 
         from bernstein.core.server.server_models import TaskCreate
 
+        monkeypatch.setenv("BERNSTEIN_COMPLETION_CHECKS", '{"example-unit":["pytest","tests/test_example.py"]}')
         task = Task(
             id="T-SIGNALS",
             title="Implement feature",
             description="Implement and verify the feature.",
             role="backend",
             completion_signals=[
-                CompletionSignal(type="test_passes", value="pytest tests/test_example.py"),
+                CompletionSignal(type="test_passes", value="example-unit"),
                 CompletionSignal(type="file_contains", value="feature is ready"),
                 CompletionSignal(type="path_exists", value="src/feature.py"),
             ],
@@ -1068,7 +1172,7 @@ class TestCreateFixTasks:
             depends_on=["T-DEP-1", "T-DEP-2"],
         )
         expected_signals = [
-            {"type": "test_passes", "value": "pytest tests/test_example.py"},
+            {"type": "test_passes", "value": "example-unit"},
             {"type": "file_contains", "value": "feature is ready"},
             {"type": "path_exists", "value": "src/feature.py"},
         ]
@@ -1089,7 +1193,7 @@ class TestCreateFixTasks:
             return httpx.Response(status_code=201, json={"id": "fix-signals-001"}, request=httpx.Request("POST", url))
 
         with patch.object(httpx.AsyncClient, "post", mock_post):
-            ids = await create_fix_tasks(task, ["test_passes: pytest tests/test_example.py"], "http://localhost:8052")
+            ids = await create_fix_tasks(task, ["test_passes: example-unit"], "http://localhost:8052")
 
         assert ids == ["fix-signals-001"]
 
@@ -1255,8 +1359,8 @@ class TestJudgeTask:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff --git a/foo.py\n+pass\n",
-            stderr="",
+            stdout=b"diff --git a/foo.py\n+pass\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1283,8 +1387,8 @@ class TestJudgeTask:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1307,8 +1411,8 @@ class TestJudgeTask:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1332,8 +1436,8 @@ class TestJudgeTask:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         with (
@@ -1357,8 +1461,8 @@ class TestJudgeTask:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1394,8 +1498,8 @@ class TestRunJanitorWithJudge:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1431,8 +1535,8 @@ class TestRunJanitorWithJudge:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1519,8 +1623,8 @@ class TestRunJanitorWithJudge:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1556,8 +1660,8 @@ class TestRunJanitorWithJudge:
         mock_diff = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="diff\n",
-            stderr="",
+            stdout=b"diff\n",
+            stderr=b"",
         )
 
         async def mock_call_llm(**kwargs: object) -> str:  # type: ignore[override]
@@ -1667,12 +1771,12 @@ class TestEmptyDiffGuardAndAttribution:
 
     @pytest.mark.asyncio
     async def test_unattributable_diff_with_nontrivial_signal_accepted_with_warning(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A task that landed real work in a commit whose message omits the
         task id and which has no owned_files (attribution returns empty) must
         NOT be hard-rejected when it has a passing non-trivial completion
-        signal (a passing test_passes). Instead it is accepted and flagged for
+        signal. Instead it is accepted and flagged for
         review, so real completions are not false-rejected just because the
         commit did not stamp the task id."""
         _init_git_repo(tmp_path)
@@ -1686,17 +1790,24 @@ class TestEmptyDiffGuardAndAttribution:
             check=True,
             capture_output=True,
         )
+        monkeypatch.setenv("BERNSTEIN_COMPLETION_CHECKS", '{"example-unit":["pytest"]}')
+        monkeypatch.setenv("BERNSTEIN_COMPLETION_CHECK_IMAGE", "check-fixture")
         task = _make_task(
             id="NOSTAMP-1",
             signals=[
                 CompletionSignal(
                     type="test_passes",
-                    value=f'{sys.executable} -c "raise SystemExit(0)"',
+                    value="example-unit",
                 )
             ],
         )
 
-        with caplog.at_level("WARNING"):
+        with (
+            caplog.at_level("WARNING"),
+            patch(
+                "bernstein.core.sandbox.isolated_process.run_isolated", return_value=subprocess.CompletedProcess([], 0)
+            ),
+        ):
             results = await run_janitor([task], tmp_path)
 
         assert len(results) == 1

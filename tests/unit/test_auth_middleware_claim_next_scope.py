@@ -226,7 +226,7 @@ def test_store_receipt_claim_respects_task_scope_without_snapshot_leak(app: Fast
     own = _create_task(app, "own brief", priority=3)
     headers = _agent_headers(app, "backend-scoped", "backend", [own])
     response = _client(app).post(
-        f"{prefix}/tasks/claim-receipt", headers=headers, json={"claimer_id": "worker", "role": "backend"}
+        f"{prefix}/tasks/claim-receipt", headers=headers, json={"claimer_id": "backend-scoped", "role": "backend"}
     )
     assert response.status_code == 200, response.text
     wire = response.json()
@@ -235,6 +235,6 @@ def test_store_receipt_claim_respects_task_scope_without_snapshot_leak(app: Fast
     assert peer not in response.text
     assert _status(app, peer) == TaskStatus.OPEN
     refused = _client(app).post(
-        f"{prefix}/tasks/claim-receipt", headers=headers, json={"claimer_id": "worker", "role": "docs"}
+        f"{prefix}/tasks/claim-receipt", headers=headers, json={"claimer_id": "backend-scoped", "role": "docs"}
     )
     assert refused.status_code == 403

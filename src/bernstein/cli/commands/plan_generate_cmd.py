@@ -22,6 +22,7 @@ import click
 import yaml
 
 from bernstein.cli.helpers import console
+from bernstein.core.defaults import REVIEWER_MODEL_CLAUDE
 from bernstein.core.plan_schema import KNOWN_ROLES
 
 # ---------------------------------------------------------------------------
@@ -324,7 +325,7 @@ def _shape_check_yaml_plan(
 )
 @click.option(
     "--model",
-    default="anthropic/claude-haiku-4-5",
+    default=REVIEWER_MODEL_CLAUDE,
     show_default=True,
     help="LLM model to use for generation.",
 )

@@ -312,3 +312,33 @@ def test_the_dispatch_point_actually_calls_the_gate(tmp_path: Path, monkeypatch:
 
     assert code == _ALLOW
     assert calls == ["Bash"], "the dispatch point did not reach gate_tool_call"
+
+
+# ---------------------------------------------------------------------------
+# The queue fails: a call that needs an operator is denied
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("step", ["__init__", "push", "wait_for"])
+def test_a_failing_queue_blocks_the_tool_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str) -> None:
+    _isolate_audit_key(tmp_path, monkeypatch)
+    _enable_interactive(tmp_path)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("queue directory is unavailable")
+
+    monkeypatch.setattr(ApprovalQueue, step, fail)
+    exit_code, output = _pretooluse(tmp_path)
+
+    assert exit_code == _BLOCK
+    assert "approval queue is unavailable" in output
+
+
+def test_an_unusable_request_file_does_not_open_the_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_audit_key(tmp_path, monkeypatch)
+    _enable_interactive(tmp_path, timeout_seconds=1)
+    _queue_dir(tmp_path).mkdir(parents=True)
+    (_queue_dir(tmp_path) / "ap-bad.json").write_text("[]", encoding="utf-8")
+
+    exit_code, output = _pretooluse(tmp_path)
+
+    assert exit_code == _BLOCK
+    assert "no decision within TTL" in output

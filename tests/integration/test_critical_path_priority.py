@@ -76,7 +76,10 @@ async def test_critical_path_priority(test_client: TestClient, orchestrator_fact
 
         def _auto_complete_claimed(tasks_data):
             for t in tasks_data:
-                if t["status"] == "claimed":
+                agent = orch._find_session_for_task(t["id"])
+                if t["status"] == "claimed" and agent is not None:
+                    # The mock agent is still asleep, so its work is done here.
+                    (orch._spawner.get_worktree_path(agent.id) / f"{t['id']}.txt").write_text("work\n")
                     test_client.post(f"/tasks/{t['id']}/complete", json={"result_summary": "done"})
 
         from tests.integration.conftest import make_proxy_handler

@@ -63,4 +63,4 @@ def test_exec_restart_still_execs_outside_pytest(monkeypatch: pytest.MonkeyPatch
 
     assert len(calls) == 1
     _executable, argv = calls[0]
-    assert argv[1:] == ["-m", "bernstein.cli.main", "run"]
+    assert argv[1:] == ["-P", "-m", "bernstein.cli.main", "run"]

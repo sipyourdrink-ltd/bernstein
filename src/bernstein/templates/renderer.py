@@ -10,12 +10,13 @@ Nested conditionals are NOT supported in v1.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shlex
 import subprocess
 from pathlib import Path
 
-from bernstein import _BUNDLED_TEMPLATES_DIR  # type: ignore[reportPrivateUsage]
+from bernstein import _BUNDLED_TEMPLATES_DIR, _PACKAGE_DIR  # type: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,10 @@ class TemplateError(Exception):
 
 # Default templates directory - works both from source tree and after pip install.
 _DEFAULT_TEMPLATES_DIR = _BUNDLED_TEMPLATES_DIR / "roles"
+
+# Templates inside the installed package. In a source checkout the bundled
+# templates are project files instead, which agents can change like any other.
+_SHIPPED_TEMPLATES_DIR = _PACKAGE_DIR / "_default_templates"
 
 # Regex patterns - compiled once at module level.
 _IF_BLOCK_RE = re.compile(r"\{\{#IF\s+(\w+)\}\}(.*?)\{\{/IF\}\}", re.DOTALL)
@@ -108,6 +113,29 @@ def _execute_shell_commands(template: str) -> str:
     return _SHELL_CMD_RE.sub(_run_cmd, template)
 
 
+def _may_run_commands(template_path: Path, workspace: Path | None) -> bool:
+    """Return whether the shell commands in a template may run.
+
+    They may in the templates that ship with Bernstein, and in those of a
+    project once a person ran ``bernstein trust`` there. The path counts as
+    written: the partials of a linked template come from beside the link.
+    """
+    if Path(os.path.abspath(template_path)).is_relative_to(_SHIPPED_TEMPLATES_DIR):
+        return True
+    if workspace is None:
+        return False
+    # Lazy import, for the reason given in render_role_prompt.
+    from bernstein.core.persistence.workspace import is_workspace_trusted
+
+    return is_workspace_trusted(workspace)
+
+
+def _workspace_of(roles_dir: Path) -> Path:
+    """Return the project root that ``templates/roles`` or ``.bernstein/templates/roles`` belongs to."""
+    root = Path(os.path.abspath(roles_dir)).parent.parent
+    return root.parent if root.name == ".bernstein" else root
+
+
 def _resolve_includes(template: str, template_path: Path) -> str:
     """Expand ``{{INCLUDE name}}`` directives from shared partial files.
 
@@ -171,18 +199,20 @@ def _substitute_placeholders(template: str, context: dict[str, str]) -> str:
     return _PLACEHOLDER_RE.sub(_replace, template)
 
 
-def render_template(template_path: Path, context: dict[str, str]) -> str:
+def render_template(template_path: Path, context: dict[str, str], *, workspace: Path | None = None) -> str:
     """Load a template file and render it with the given context.
 
     Processing order:
       1. Expand ``{{INCLUDE name}}`` partials from ``_includes/``.
       2. Resolve {{#IF VAR}}...{{/IF}} and {{#IF_NOT VAR}}...{{/IF_NOT}} blocks.
-      3. Execute ``!`command` shell command tokens.
+      3. Execute ``!`command` shell command tokens. In a project template
+         they stay as text unless *workspace* is trusted.
       4. Substitute remaining {{VAR}} placeholders.
 
     Args:
         template_path: Absolute or relative path to the template file.
         context: Mapping of placeholder names to replacement strings.
+        workspace: Root of the project the template belongs to.
 
     Returns:
         Fully rendered template string.
@@ -202,7 +232,16 @@ def render_template(template_path: Path, context: dict[str, str]) -> str:
 
     rendered = _resolve_includes(raw, path)
     rendered = _resolve_conditionals(rendered, context)
-    rendered = _execute_shell_commands(rendered)
+    if _SHELL_CMD_RE.search(rendered):
+        if _may_run_commands(path, workspace):
+            rendered = _execute_shell_commands(rendered)
+        else:
+            logger.warning(
+                "Shell commands in template %s stay as text: workspace %s is not trusted. "
+                "Run `bernstein trust` there to let them run.",
+                path,
+                workspace,
+            )
     rendered = _substitute_placeholders(rendered, context)
     return rendered
 
@@ -241,7 +280,7 @@ def render_role_prompt(
     """
     base = templates_dir if templates_dir is not None else _DEFAULT_TEMPLATES_DIR
     template_path = base / role / "system_prompt.md"
-    rendered = render_template(template_path, context)
+    rendered = render_template(template_path, context, workspace=_workspace_of(base))
 
     # Lazy import - keeps templates/ importable in stripped test envs and
     # avoids a cycle if identity ever needs templating.  Reading the gate

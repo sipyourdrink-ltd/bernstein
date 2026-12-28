@@ -14,6 +14,7 @@ import logging
 import re
 import time
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -21,6 +22,7 @@ import httpx
 from bernstein.core.models import TaskStatus, TaskType
 from bernstein.core.orchestration.evolution import UpgradeStatus
 from bernstein.core.platform_compat import kill_process_group
+from bernstein.core.quality.gate_env import GateEnvironment, withheld_hint
 from bernstein.core.tasks.auto_spawn_guard import AutoSpawnGuard
 from bernstein.evolution.upgrade_targets import upgrade_owned_files
 
@@ -248,6 +250,22 @@ def check_evolve(orch: Any, result: Any, tasks_by_status: dict[str, list[Any]]) 
     )
 
 
+@lru_cache
+def _environment(passthrough: tuple[str, ...]) -> GateEnvironment:
+    """Return one policy per list, so that repeated launches log it once."""
+    return GateEnvironment(passthrough)
+
+
+def _project_env(orch: Any) -> tuple[dict[str, str], set[str]]:
+    """Return the environment for a command that runs project code, and the names withheld.
+
+    Agents changed that code. Every ``uv run`` counts, because uv can build the
+    project before it starts the tool.
+    """
+    gates = getattr(orch, "_quality_gate_config", None)
+    return _environment(tuple(gates.env_passthrough) if gates else ()).build()
+
+
 def run_ruff_check(orch: Any) -> list[RuffViolation]:
     """Run ruff check and return parsed violations (runs in a background thread).
 
@@ -259,6 +277,7 @@ def run_ruff_check(orch: Any) -> list[RuffViolation]:
     """
     import subprocess
 
+    env, _ = _project_env(orch)
     proc = subprocess.Popen(
         ["uv", "run", "ruff", "check", ".", "--output-format", "json"],
         stdout=subprocess.PIPE,
@@ -267,6 +286,7 @@ def run_ruff_check(orch: Any) -> list[RuffViolation]:
         encoding="utf-8",
         errors="replace",
         cwd=orch._workdir,
+        env=env,
         start_new_session=True,
     )
     try:
@@ -375,6 +395,7 @@ def run_pytest(orch: Any) -> TestResults:
     import subprocess
 
     info: TestResults = {"passed": 0, "failed": 0, "summary": ""}
+    env, withheld = _project_env(orch)
     proc = subprocess.Popen(
         ["uv", "run", "pytest", _TESTS_DIR, "-x", "-q", "--tb=line"],
         stdout=subprocess.PIPE,
@@ -383,6 +404,7 @@ def run_pytest(orch: Any) -> TestResults:
         encoding="utf-8",
         errors="replace",
         cwd=orch._workdir,
+        env=env,
         start_new_session=True,
     )
     try:
@@ -396,6 +418,8 @@ def run_pytest(orch: Any) -> TestResults:
         return info
 
     output = stdout + stderr
+    if proc.returncode != 0:
+        logger.warning("Evolve: background tests failed. %s", withheld_hint(withheld, output))
     info["summary"] = output.strip().splitlines()[-1] if output.strip() else ""
     match = re.search(r"(\d+)[ \t]{1,10}passed\b", output)
     if match:
@@ -492,6 +516,7 @@ def evolve_auto_commit(orch: Any) -> bool:
     """
     import subprocess
 
+    from bernstein.core.git.protected_changes import ChangeUnreadableError, changed_files, commit_of
     from bernstein.core.git_ops import (
         checkout_discard,
         conventional_commit,
@@ -500,6 +525,7 @@ def evolve_auto_commit(orch: Any) -> bool:
         status_porcelain,
     )
     from bernstein.core.quality.run_config_gate import check_commit
+    from bernstein.core.security.protected_paths import protected_paths
 
     try:
         changed = status_porcelain(orch._workdir)
@@ -508,6 +534,7 @@ def evolve_auto_commit(orch: Any) -> bool:
 
         stage_all_except(orch._workdir, exclude=[".sdd/runtime/", ".sdd/metrics/"])
 
+        env, withheld = _project_env(orch)
         test_result = subprocess.run(
             ["uv", "run", "pytest", _TESTS_DIR, "-x", "-q", "--tb=line"],
             capture_output=True,
@@ -515,10 +542,13 @@ def evolve_auto_commit(orch: Any) -> bool:
             encoding="utf-8",
             errors="replace",
             cwd=orch._workdir,
+            env=env,
             timeout=300,
         )
         if test_result.returncode != 0:
-            logger.warning("Evolve: tests failed, rolling back changes")
+            # The work is staged, so the discard below leaves it in place.
+            hint = withheld_hint(withheld, test_result.stdout + test_result.stderr)
+            logger.warning("Evolve: tests failed, nothing committed. %s", hint)
             checkout_discard(orch._workdir)
             return False
 
@@ -537,6 +567,13 @@ def evolve_auto_commit(orch: Any) -> bool:
             logger.error("Evolve: refusing to push - %s", run_config_verdict.details)
             return False
 
+        # The push sends every commit origin/main lacks, so each of them counts.
+        remote_main = commit_of(orch._workdir, "refs/remotes/origin/main")
+        held = protected_paths(changed_files(orch._workdir, "HEAD", base=remote_main or "HEAD~1"))
+        if held:
+            logger.error("Evolve: refusing to push - needs a person's approval: %s", ", ".join(held))
+            return False
+
         safe_push(orch._workdir, "main")
         logger.info("Evolve: auto-committed and pushed changes")
 
@@ -548,7 +585,7 @@ def evolve_auto_commit(orch: Any) -> bool:
 
         return True
 
-    except (subprocess.TimeoutExpired, OSError) as exc:
+    except (subprocess.TimeoutExpired, OSError, ChangeUnreadableError) as exc:
         logger.warning("Evolve: auto-commit failed: %s", exc)
         return False
 
@@ -705,7 +742,8 @@ def make_evolution_loop(orch: Any, **kwargs: Any) -> Any:
 
     Passes the orchestrator's governor so the evolution loop shares the
     same weight history and governance log as the orchestrator's evolve
-    cycles.  Any extra keyword arguments are forwarded to ``EvolutionLoop``.
+    cycles, and the run's ``quality_gates.env_passthrough``.  Any extra keyword
+    arguments are forwarded to ``EvolutionLoop``.
 
     Args:
         orch: The orchestrator instance.
@@ -716,6 +754,8 @@ def make_evolution_loop(orch: Any, **kwargs: Any) -> Any:
     """
     from bernstein.evolution.loop import EvolutionLoop
 
+    if orch._quality_gate_config is not None:
+        kwargs.setdefault("env_passthrough", orch._quality_gate_config.env_passthrough)
     return EvolutionLoop(
         state_dir=orch._workdir / ".sdd",
         repo_root=orch._workdir,

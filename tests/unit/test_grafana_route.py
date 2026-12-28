@@ -50,9 +50,9 @@ class TestGrafanaRoute:
         resp = await client.get("/grafana/dashboard?datasource=MyProm")
         assert resp.status_code == 200
         data = json.loads(resp.text)
-        # Datasource should appear in templating
-        template_list = data["dashboard"]["templating"]["list"]
-        assert any(t["datasource"] == "MyProm" for t in template_list)
+        panels = data["dashboard"]["panels"]
+        assert panels
+        assert all(panel["datasource"] == "MyProm" for panel in panels)
 
     @pytest.mark.anyio()
     async def test_grafana_has_panels(self, client: AsyncClient) -> None:

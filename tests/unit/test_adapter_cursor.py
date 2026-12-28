@@ -78,7 +78,7 @@ class TestCursorAdapterSpawn:
     def test_wrapped_with_worker(self, tmp_path: Path) -> None:
         cmd, _, _ = _spawn(tmp_path)
         assert cmd[0] == sys.executable
-        assert cmd[1:3] == ["-m", "bernstein.core.orchestration.worker"]
+        assert cmd[1:4] == ["-P", "-m", "bernstein.core.orchestration.worker"]
 
     def test_inner_cmd_uses_cursor_agent_binary(self, tmp_path: Path) -> None:
         """Real binary is the single token ``cursor-agent`` - not ``cursor agent``."""

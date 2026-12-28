@@ -17,7 +17,7 @@ Directly under each translated `###` heading sits one HTML comment
 line:
 
 ```html
-<!-- l10n: en="install in 30 seconds" hash="sha256:3f9a1c2b..." -->
+<!-- l10n: en="install and run" hash="sha256:3f9a1c2b..." -->
 ```
 
 - `en` is the *English* section heading (the `###` text, no prefix).
@@ -159,7 +159,7 @@ The owner is the person a drift report is addressed to. When `verify`
 fails, it prints the stale section *and* the owner:
 
 ```
-DRIFT    README.zh-Hans.md: section "install in 30 seconds" is stale: ...
+DRIFT    README.zh-Hans.md: section "install and run" is stale: ...
 OWNER    README.zh-Hans.md is kept current by @your-handle
 ```
 

@@ -28,10 +28,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, cast
 
+import httpx
 import jsonschema
 
 from bernstein.core.planning.plan_schema import KNOWN_ROLES
@@ -500,6 +503,92 @@ def validation_error_response(err: ValidationError) -> str:
     """
     payload = {"error": err.message, "jsonrpc_error": to_jsonrpc_error(err)}
     return json.dumps(payload)
+
+
+#: Strict format for administrative container identifiers (``admin-<32 hex>``).
+ADMIN_RUN_ID_RE: Final[re.Pattern[str]] = re.compile(r"^admin-[a-f0-9]{32}$")
+
+#: Allowlist for single URL path segments representing task/run identifiers.
+SAFE_PATH_SEGMENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.:-]{1,256}$")
+
+#: Allowlist for MCP Tasks extension ``taskId`` components around ``:``.
+SAFE_MCP_TASK_PART_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.-]{1,256}$")
+
+
+def validate_admin_run_id(run_id: str) -> str:
+    """Validate an administrative run identifier before URL interpolation."""
+    raw_obj: object = run_id
+    if not isinstance(raw_obj, str) or not ADMIN_RUN_ID_RE.fullmatch(raw_obj):
+        preview = repr(raw_obj)[:128]
+        msg = f"Invalid administrative run_id: {preview}"
+        raise ValueError(msg)
+    return raw_obj
+
+
+def validate_url_path_segment(value: str, *, field_name: str = "id") -> str:
+    """Validate and percent-encode a single identifier path segment.
+
+    Rejects empty strings, ``.`` and ``..`` dot-segments, path separators,
+    percent-escapes, query/fragment delimiters, whitespace, and control
+    characters so HTTP client URL normalization can never redirect a request
+    outside its intended route prefix.
+    """
+    raw_obj: object = value
+    if not isinstance(raw_obj, str) or raw_obj in {".", ".."} or not SAFE_PATH_SEGMENT_RE.fullmatch(raw_obj):
+        msg = f"Invalid {field_name}: must be a plain identifier path segment"
+        raise ValueError(msg)
+    return urllib.parse.quote(raw_obj, safe="-._")
+
+
+def extract_mcp_task_id(raw_task_id: str) -> str:
+    """Extract and validate the task identifier from an MCP Tasks ``taskId``.
+
+    MCP Tasks handles take the form ``<task_id>`` or ``<task_id>:<journal_head>``.
+    Both parts are checked against single-segment identifier rules before any
+    outbound request is constructed.
+    """
+    raw_obj: object = raw_task_id
+    if not isinstance(raw_obj, str) or not (1 <= len(raw_obj) <= 512):
+        preview = repr(raw_obj)[:128]
+        msg = f"Invalid taskId: {preview}"
+        raise ValueError(msg)
+    task_part, sep, head_part = raw_obj.partition(":")
+    if task_part in {".", ".."} or not SAFE_MCP_TASK_PART_RE.fullmatch(task_part):
+        msg = f"Invalid taskId: {repr(raw_task_id)[:128]}"
+        raise ValueError(msg)
+    if sep and head_part and (head_part in {".", ".."} or not SAFE_MCP_TASK_PART_RE.fullmatch(head_part)):
+        msg = f"Invalid taskId: {repr(raw_task_id)[:128]}"
+        raise ValueError(msg)
+    return urllib.parse.quote(task_part, safe="-._")
+
+
+def build_contained_server_url(server_url: str, *segments: str) -> str:
+    """Join ``server_url`` with pre-validated path segments and verify containment.
+
+    Asserts that RFC 3986 dot-segment normalization inside :class:`httpx.URL`
+    preserves the exact scheme, authority, and raw path without collapsing any
+    segments or injecting query/fragment components.
+    """
+    if any(not seg or "/" in seg or "\\" in seg or seg in {".", ".."} for seg in segments):
+        msg = f"Refusing unsafe URL path segments: {segments!r}"
+        raise ValueError(msg)
+    base_str = server_url.rstrip("/")
+    base = httpx.URL(base_str)
+    if base.query or base.fragment:
+        msg = "Refusing server_url containing query or fragment components"
+        raise ValueError(msg)
+    base_raw_path = base.raw_path.decode("ascii").rstrip("/")
+    expected_raw_path = f"{base_raw_path}/{'/'.join(segments)}" if segments else (base_raw_path or "/")
+    candidate = f"{base_str}/{'/'.join(segments)}" if segments else base_str
+    target = httpx.URL(candidate)
+    if (
+        target.scheme != base.scheme
+        or target.netloc != base.netloc
+        or target.raw_path.decode("ascii") != expected_raw_path
+    ):
+        msg = f"Refusing non-canonical target path: {expected_raw_path!r}"
+        raise ValueError(msg)
+    return str(target)
 
 
 def to_jsonrpc_error(err: ValidationError) -> dict[str, Any]:

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Any, cast
-from unittest.mock import MagicMock
+from typing import Any, ClassVar, cast
+from unittest.mock import MagicMock, create_autospec
 
 import pytest
 from bernstein.core.models import ModelConfig
@@ -323,6 +323,12 @@ def test_model_vendor_forwards_the_wrapped_adapter_declaration(tmp_path: Path) -
     assert adapter.model_vendor == "anthropic"
 
 
+def test_model_vendor_assignment_updates_the_wrapped_adapter(adapter: CachingAdapter, mock_inner: MagicMock) -> None:
+    adapter.model_vendor = "anthropic"
+
+    assert mock_inner.model_vendor == adapter.model_vendor == "anthropic"
+
+
 def test_model_vendor_defaults_to_empty_when_the_inner_adapter_declares_none(tmp_path: Path) -> None:
     """An undeclared vendor stays empty rather than guessing a name."""
     inner = MagicMock(spec=CLIAdapter)
@@ -330,3 +336,186 @@ def test_model_vendor_defaults_to_empty_when_the_inner_adapter_declares_none(tmp
     adapter = CachingAdapter(inner, tmp_path)
 
     assert adapter.model_vendor == ""
+
+
+def test_spawn_relays_task_titles_when_inner_adapter_accepts_it(tmp_path: Path) -> None:
+    """Grouped mock spawns must receive every batched task title through CachingAdapter."""
+    received: dict[str, Any] = {}
+
+    class _BatchAwareAdapter(CLIAdapter):
+        def name(self) -> str:
+            return "mock"
+
+        def spawn(
+            self,
+            *,
+            prompt: str,
+            workdir: Path,
+            model_config: ModelConfig,
+            session_id: str,
+            mcp_config: dict[str, Any] | None = None,
+            timeout_seconds: int = 60,
+            task_scope: str = "medium",
+            budget_multiplier: float = 1.0,
+            system_addendum: str = "",
+            multimodal_context: Any | None = None,
+            task_id: str = "",
+            task_title: str = "",
+            task_titles: list[str] | None = None,
+        ) -> SpawnResult:
+            received["task_title"] = task_title
+            received["task_titles"] = task_titles
+            return SpawnResult(pid=123, log_path=workdir / "mock.log")
+
+    adapter = CachingAdapter(_BatchAwareAdapter(), tmp_path)
+    adapter.spawn(
+        prompt="Batched tasks",
+        workdir=tmp_path,
+        model_config=_model_config("mock"),
+        session_id="batch-1",
+        task_id="t1",
+        task_title="Task A",
+        task_titles=["Task A", "Task B"],
+    )
+
+    assert received == {"task_title": "Task A", "task_titles": ["Task A", "Task B"]}
+
+
+class _SchemaFixture(CLIAdapter):
+    parameter_schema: ClassVar[dict[str, Any]] = {
+        "type": "object",
+        "properties": {"temperature": {"type": "number", "maximum": 1}},
+        "additionalProperties": False,
+    }
+    parameter_schema_version = "schema-a"
+    model_version = "model-a"
+
+    def name(self) -> str:
+        return "Pretty fixture"
+
+    def model_version_for(self, model: str) -> str:
+        return f"{model}/{self.model_version}"
+
+    def validate_parameters(self, parameters):
+        normalized = super().validate_parameters(parameters)
+        return {"temperature": normalized.get("temperature", 0.25)}
+
+    def spawn(self, **kwargs):
+        raise AssertionError("the fixture does not launch workers")
+
+
+class _InvocableSchemaFixture(_SchemaFixture):
+    def invoke(self, *, model, input_text, parameters):
+        return f"{model}/{parameters['temperature']}"
+
+
+def test_cached_adapter_relays_live_schema_validator_and_resolved_model_version(tmp_path: Path) -> None:
+    from bernstein.core.cost.model_call_ledger import begin_adapter_call
+
+    inner = _SchemaFixture()
+    wrapped = CachingAdapter(inner, tmp_path)
+    assert wrapped.parameter_schema == inner.parameter_schema
+    assert wrapped.parameter_schema_version == "schema-a"
+    with pytest.raises(ValueError, match="Invalid parameters"):
+        begin_adapter_call(
+            tmp_path / ".sdd",
+            adapter=wrapped,
+            adapter_id="fixture",
+            capability_id="agent.spawn",
+            model="local",
+            parameters={"temperature": 1.5},
+        )
+    inner.parameter_schema_version = "schema-b"
+    inner.model_version = "model-b"
+    assert wrapped.model_version == "model-b" and wrapped.parameter_schema_version == "schema-b"
+    record = begin_adapter_call(
+        tmp_path / ".sdd", adapter=wrapped, adapter_id="fixture", capability_id="agent.spawn", model="local"
+    )
+    assert (record.parameters, record.parameter_schema_version, record.model_version) == (
+        {"temperature": 0.25},
+        "schema-b",
+        "local/model-b",
+    )
+
+
+def test_wrapped_direct_adapter_shares_registered_identity_and_spawn_only_remains_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bernstein.adapters.registry import _ADAPTERS
+    from bernstein.core.cost.model_call_ledger import ModelCallLedger
+
+    ledger = ModelCallLedger(tmp_path / ".sdd")
+    inner = _InvocableSchemaFixture()
+    monkeypatch.setitem(_ADAPTERS, "wrapped-test", inner)
+    wrapped = CachingAdapter(inner, tmp_path)
+    record = wrapped.invoke_recorded(ledger=ledger, capability_id="test", model="local", input_text="hello")
+    assert (record.adapter_id, record.output_text) == ("wrapped-test", "local/0.25")
+    assert ledger.replay_adapter(record.id, adapter=inner).output_text == record.output_text
+    assert ledger.replay_adapter(record.id, adapter=CachingAdapter(wrapped, tmp_path)).output_text == record.output_text
+    with pytest.raises(NotImplementedError, match="direct"):
+        CachingAdapter(_SchemaFixture(), tmp_path).invoke_recorded(
+            ledger=ledger, capability_id="test", model="local", input_text="hello"
+        )
+    assert len(ledger.list_records()) == 3
+
+
+def test_spawn_relays_owned_files_only_to_an_inner_adapter_that_accepts_them(tmp_path: Path) -> None:
+    class _Inner(_SchemaFixture):
+        received: ClassVar[list[list[str] | None]] = []
+
+        def spawn(self, *, owned_files: list[str] | None = None, **kwargs: Any) -> SpawnResult:
+            self.received.append(owned_files)
+            return SpawnResult(pid=1, log_path=tmp_path / "a.log")
+
+    plain = create_autospec(CLIAdapter, instance=True)
+    plain.spawn.return_value = SpawnResult(pid=2, log_path=tmp_path / "b.log")
+    plain.name.return_value = "plain"
+    for inner in (_Inner(), plain):
+        CachingAdapter(inner, tmp_path).spawn(
+            prompt=f"task for {inner.name()}",
+            workdir=tmp_path,
+            model_config=_model_config("sonnet"),
+            session_id="s1",
+            owned_files=["a.py"],
+        )
+    assert _Inner.received == [["a.py"]]
+    assert "owned_files" not in plain.spawn.call_args.kwargs
+
+
+def test_cache_answers_only_a_call_that_hands_the_inner_adapter_no_declared_files(tmp_path: Path) -> None:
+    class _Takes(_SchemaFixture):
+        def spawn(self, *, owned_files: list[str] | None = None, **kwargs: Any) -> SpawnResult:
+            return SpawnResult(pid=1, log_path=tmp_path / "a.log")
+
+    class _PositionalOnly(_SchemaFixture):
+        def spawn(self, owned_files: list[str] | None = None, /, **kwargs: Any) -> SpawnResult:
+            assert "owned_files" not in kwargs
+            return SpawnResult(pid=2, log_path=tmp_path / "b.log")
+
+    def spawn(inner: CLIAdapter, owned_files: list[str] | None) -> tuple[int, int]:
+        """The pid, and how many calls the cache says it has saved."""
+        wrapper = CachingAdapter(inner, tmp_path)
+        cache = _response_cache(wrapper)
+        cache.store(cache.task_key(inner.name(), "task", "task"), "done", verified=True)
+        saved = cache.get_stats()["total_saved_calls"]
+        pid = wrapper.spawn(
+            prompt="task",
+            workdir=tmp_path,
+            model_config=_model_config("sonnet"),
+            session_id="s1",
+            owned_files=owned_files,
+        ).pid
+        return pid, cache.get_stats()["total_saved_calls"] - saved
+
+    assert spawn(_Takes(), ["a.py"]) == (1, 0)
+    assert spawn(_Takes(), None) == (0, 1)
+    assert spawn(_PositionalOnly(), ["a.py"]) == (0, 1)
+    # A cache miss must not pass the keyword to a positional-only parameter.
+    result = CachingAdapter(_PositionalOnly(), tmp_path).spawn(
+        prompt="another task",
+        workdir=tmp_path,
+        model_config=_model_config("sonnet"),
+        session_id="s2",
+        owned_files=["a.py"],
+    )
+    assert result.pid == 2

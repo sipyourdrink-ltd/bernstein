@@ -35,12 +35,8 @@ Apply the same principle: set `max_agents` so that peak parallelism stays below 
 max_agents: 6         # start here; tune up/down based on 429 rate
 ```
 
-```bash
-# Override at runtime
-bernstein run --max-agents 10
-# Or via environment variable
-BERNSTEIN_MAX_AGENTS=10 bernstein run
-```
+Set `max_agents` in the run's `bernstein.yaml` before starting
+Bernstein. The orchestrator reads the limit from that seed.
 
 ---
 
@@ -68,14 +64,18 @@ Tasks/hour        ▲
 
 ### The idle-agent tax
 
-An idle agent still holds a worktree on disk and occupies a slot. Watch `agent_idle_pct` in the dashboard:
+An idle agent still holds a worktree on disk and occupies a slot. Inspect
+the per-agent states and task assignments in the status response:
 
 ```bash
-bernstein status          # shows idle %
-curl http://127.0.0.1:8052/status | jq '.metrics.agent_idle_pct'
+bernstein status
+curl http://127.0.0.1:8052/status | jq '.agents.items[] | {id, status, task_ids}'
 ```
 
-If idle % stays above 40% for more than a few minutes, you have too many agents for the current backlog depth.
+The response exposes an `agents` object with `count` and `items`; each item
+includes its `status` and assigned `task_ids`. If agents remain `idle`
+across repeated snapshots while the backlog is shallow, consider reducing
+`max_agents`. The response does not expose an idle percentage.
 
 ### Model selection per task complexity
 
@@ -172,15 +172,16 @@ cache:
 context_files:
   - README.md
   - docs/architecture/ARCHITECTURE.md
-  - src/bernstein/core/models.py
+  - src/bernstein/core/tasks/models.py
 ```
 
 ### Reading cache metrics
 
 ```bash
-bernstein cost --by model       # shows cost breakdown including cache savings
-curl http://127.0.0.1:8052/status | jq '.metrics.cache_hit_rate'
+bernstein cost --json | jq '.cache_hit_rate'
 ```
+
+The `cache_hit_rate` field is a percentage (for example, `72.2`). It is `null` when there are no cache observations.
 
 Target: cache hit rate ≥ 50% in runs with 10+ agent turns per session.
 
@@ -248,11 +249,118 @@ Use this only when:
 
 ### Cleaning up stale worktrees
 
-After a crash or `SIGKILL`, orphaned worktrees accumulate. Clean them:
+After a crash or `SIGKILL`, orphaned worktrees accumulate. Inspect them first
+with the read-only command described in [worktree operations](worktrees.md):
 
 ```bash
-bernstein cleanup            # removes worktrees for completed/failed tasks
-bernstein cleanup --force    # removes all non-active worktrees
+bernstein worktrees list --json
+```
+
+Both cleanup commands select worktrees whose sessions no longer back active
+tasks. Removing a selected worktree also attempts to delete its
+`agent/<session>` branch, after best-effort salvage and graveyard preservation.
+This applies even without `--force`.
+
+The subsequent branch hygiene preserves other unmerged agent branches by
+default. The `--force` flag also permits deleting those remaining branches,
+even when their commits are not merged into `main`. Branches belonging to
+active sessions stay protected. Inspect the inactive worktrees and branches
+for work you want to keep before either cleanup command; preservation is
+best-effort.
+
+Git hygiene at startup, shutdown, and explicit cleanup leaves the
+repository-wide stash stack intact, including across linked worktrees. It also
+leaves alone local edits in tracked files marked `skip-worktree`. A `CLAUDE.md`
+that a killed run left in the checkout is replaced with the committed one only when the
+hash in it shows that nobody edited it, and no other version is staged. Otherwise the
+file, its index entry and its flags stay as they are, and the log says why. Older
+versions wrote no hash, so a file that such a version left behind stays until you
+restore it with the command in the log.
+
+Files under `.sdd/runtime` and `.sdd/runs` that the repository tracks, and tracked
+worktree locks, are left alone, by the retention of old runs and logs as well. Names
+are compared without regard to case, and through linked directories. When git cannot
+list the tracked files, nothing there is deleted.
+
+A directory under `.sdd/worktrees` that git no longer lists is removed only when it
+holds nothing but `.sdd/runtime` and `.sdd/logs`. Those move to
+`.sdd/runtime/salvage/`, which nothing cleans up on its own, and runner logs are also
+copied to `.sdd/runtime/agent_logs/`. With other files in it, or files that the
+repository tracks, the directory stays, and the log names it. Delete it yourself once
+you have moved out what you need.
+
+A worktree with uncommitted changes, including changes hidden by `skip-worktree` or
+`assume-unchanged`, is saved to `.sdd/runtime/salvage/` before removal, and to a
+`salvage/<session>` branch when it was on an agent branch. It stays when that copy is
+not complete, when git cannot tell what changed, or when it contains a separate
+repository or a submodule with changes, stashes or commits that are on no remote. That
+holds in every directory, also in an ignored one, and for the history of a submodule
+that the project has removed since. A commit that a clone got from another worktree or
+clone inside the same worktree counts as being on no remote, and so does one from a
+remote on this computer that is gone. Bernstein goes by what git still notes about the
+source. After the address of a remote was changed, or after a later fetch, that note can
+be gone, and such a commit can then be lost with the worktree.
+
+A clean clone of a dependency goes with the worktree, unless git no longer shows where
+the commit that is checked out came from. An empty repository goes as well, and so does
+a clean worktree that somebody made inside with `git worktree add`; its branch stays. A
+bare repository inside the worktree is not recognized: it goes too, and what a clone
+pushed there counts as being on a remote.
+
+The worktree also stays when it is on a detached HEAD with commits that are on no
+branch, and while a merge or rebase in it holds an autostash.
+
+Right before the removal Bernstein looks once more, and also saves what somebody saved
+in the worktree in the meantime. While its files keep changing, for example because a
+server that an agent started still writes a log there, the worktree stays and is not
+copied. If they change only while it is being saved, there are up to three copies, and
+the next attempt waits until the files have been quiet for a minute. A file saved while
+the directory is already being deleted can be lost, as with `git worktree remove`.
+
+In the saved directory, `diff.patch` and `staged.patch` are for `git apply`. A patch can
+have other line endings than the file had, so `modified.json` and `untracked.json` keep
+the exact bytes in base64. `conflicts.json` is there when a merge conflict was not
+resolved: it has the common ancestor and both sides of each file, which no patch can
+hold. File modes and timestamps of changed files are not kept.
+
+`bernstein stop` commits the work of agents that were still running, and the cleanup of
+a finished session commits what its agent left. Both write the same copy first, because
+a commit drops what was staged in another version. Without a complete copy they do not
+commit. They also do not commit while a submodule is at a commit that is on no remote.
+A separate repository inside the worktree is left out of the commit. For an accepted
+task, its progress log says what is not merged. That includes a separate repository with
+work of its own, and changes that no commit takes because git does not show them, such as
+a new `auth/login.py`. New files below `.sdd/`, where some adapters keep their state or
+write a report, are saved but not mentioned. The same holds for
+`.claude/settings.local.json` and `.claude/scheduled_tasks.json`.
+
+`bernstein stop` also removes worktrees under `.claude/worktrees`, but only those on an
+`agent/*` branch. It moves taken tickets back to `.sdd/backlog/open/`. When another
+version of a ticket is there, the taken one stays in `claimed/`, and the log names it.
+
+While a merge, rebase, cherry-pick or revert is in progress in the main checkout,
+Bernstein does not merge there. The work stays on the branch of the agent. Once a
+cleanup has removed that branch, it is under `refs/graveyard/<session>-<time>`.
+
+Background cleanup and `bernstein worktrees gc` leave a worktree alone while another
+live process holds its lock, and while the lock or the PID record cannot be read. The
+orchestrator holds the locks of all worktrees it created, so `gc` removes those only
+after it has stopped. A drain, the cleanup of a finished session and `bernstein cleanup`
+do not check this: they remove the worktree of an agent they consider stopped, after
+saving its work.
+
+What counts as a change is git's decision. Files that `.gitignore`,
+`.git/info/exclude` or your `core.excludesFile` match are removed with the worktree and
+are not saved, as with `git worktree remove`. Bernstein hides a few more names from git
+in its worktrees, such as `.env` and `auth/`. Such a file is saved unless Bernstein put
+it there. `git worktree add` inside such a worktree copies that setting, so `git add -A`
+leaves out the same names in the new one; a file like that keeps the outer worktree. A
+file that differs from the commit only in what `.gitattributes` normalizes, such as line
+endings, is not a change.
+
+```bash
+bernstein cleanup            # removes inactive worktrees and their branches
+bernstein cleanup --force    # also permits pruning other unmerged agent branches
 ```
 
 Set automatic cleanup in config:
@@ -396,17 +504,23 @@ memory:
 
 ```bash
 bernstein status
-curl http://127.0.0.1:8052/status | jq '.metrics'
+curl http://127.0.0.1:8052/status | jq '{summary, agents}'
 ```
 
-| Metric | Healthy range | Action if outside |
+`GET /status` builds these panels in
+`src/bernstein/core/routes/status_dashboard.py`. It does not expose a
+`metrics` object. The targets below are operator heuristics, not enforced
+thresholds or guarantees.
+
+| Report field | Source and meaning | Operator target / action |
 |---|---|---|
-| `tasks_completed_per_hour` | > 10 | Increase `max_agents` or reduce task size |
-| `avg_task_duration_s` | < 300 | Check for stuck agents |
-| `agent_idle_pct` | 10–30% | > 40%: fewer agents; < 5%: more agents |
-| `merge_conflict_rate` | < 5% | Reduce `max_agents` or improve scope isolation |
-| `cache_hit_rate` | > 50% | Fix dynamic system prompt content |
-| `wal_write_latency_ms` | < 50 ms | Move WAL to faster disk |
+| `summary.open`, `summary.claimed`, `summary.done`, `summary.failed` | Task-store status counts in `/status`. | Investigate a growing backlog or failed count across snapshots. |
+| `summary.agents`, `summary.max_agents` | Live agent count and the configured slot limit in `/status`. | Compare available capacity with ready work before changing the limit. |
+| `agents.items[].status`, `agents.items[].task_ids`, `agents.items[].runtime_s` | Normalized agent rows in `/status`; runtime is time since spawn. | Inspect long-lived workers alongside their assigned tasks; runtime is not task duration. |
+| `summary.cost_usd` | Accumulated spend reported by `/status`. | Compare spend against the run's budget. |
+
+Prometheus exposition is a separate `/metrics` endpoint, described below;
+these status fields are JSON report paths, not Prometheus metric names.
 
 ### Prometheus
 

@@ -29,6 +29,8 @@
 // token as this wrapper. Their callers pass fully-qualified ``/api/v1/...``
 // URLs because the stream helper does not rewrite paths.
 
+import { isUpstreamDown, setConnectionLost } from './connection.ts';
+
 const TOKEN_KEY = 'bernstein_token';
 const BASE = '/api/v1';
 
@@ -54,6 +56,9 @@ export function buildUrl(path: string): string {
   if (path === BASE || path.startsWith(`${BASE}/`)) return path;
   return `${BASE}${path}`;
 }
+
+/** Friendly text shown whenever a write is refused by a read-only server. */
+export const READ_ONLY_MESSAGE = 'This demo is read-only.';
 
 export class ApiError extends Error {
   public readonly status: number;
@@ -133,14 +138,23 @@ export async function api<T = unknown>(
   const baseHeaders: Record<string, string> = { Accept: 'application/json' };
   if (hasBody) baseHeaders['Content-Type'] = 'application/json';
   const token = getAuthToken();
-  const r = await fetch(url, {
-    ...init,
-    headers: {
-      ...baseHeaders,
-      ...authHeaders(token),
-      ...(init.headers ?? {}),
-    },
-  });
+  let r: Response;
+  try {
+    r = await fetch(url, {
+      ...init,
+      headers: {
+        ...baseHeaders,
+        ...authHeaders(token),
+        ...(init.headers ?? {}),
+      },
+    });
+  } catch (err) {
+    // A network failure (server restarting, offline) is a connection problem,
+    // not a screen problem; a caller-initiated abort says nothing either way.
+    if (!(err instanceof DOMException && err.name === 'AbortError')) setConnectionLost(true);
+    throw err;
+  }
+  setConnectionLost(isUpstreamDown(r.status));
   if (r.status === 401) {
     rejectAuthToken(token);
     // Preserve any server-provided error body so callers can surface a reason.
@@ -149,6 +163,9 @@ export async function api<T = unknown>(
   }
   if (!r.ok) {
     const body = await readBody(r);
+    // A read-only server answers every write with 405; never show the raw
+    // "405 Method Not Allowed - /path" line to a visitor.
+    if (r.status === 405) throw new ApiError(405, body, READ_ONLY_MESSAGE);
     throw new ApiError(r.status, body, `${r.status} ${r.statusText} - ${path}`);
   }
   // The server accepted the token this request carried, so a prompt raised by

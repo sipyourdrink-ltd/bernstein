@@ -115,7 +115,8 @@ Risk: external UI; the egress data stays publicly visible.
 ## 8. (Optional) Renovate vs Dependabot evaluation
 
 Both are configured: `.github/dependabot.yml` (weekly, grouped; patch/minor
-groups are auto-enqueued by `dependabot-auto-merge.yml`) and `renovate.json`
+groups are armed by `dependabot-auto-merge.yml` on `GITHUB_TOKEN` and enqueued
+into the merge queue manually by a maintainer, see #6845) and `renovate.json`
 (custom managers and package rules). No action required now; if the two
 produce duplicate PRs, retire one.
 
@@ -142,7 +143,7 @@ current repo, so cloning and pushing to `chernistry/homebrew-tap` needs a PAT.
 |---|--------|-------|
 | 1 | Generate a PAT with write access to `chernistry/homebrew-tap` only (fine-grained: **Contents: Read & write**). 90-day expiry. | <https://github.com/settings/personal-access-tokens/new> |
 | 2 | Add the PAT as secret `HOMEBREW_TAP_TOKEN` on the `release-channels` environment. | <https://github.com/sipyourdrink-ltd/bernstein/settings/environments> |
-| 3 | Re-dispatch `publish-homebrew.yml` for the current release. | <https://github.com/sipyourdrink-ltd/bernstein/actions/workflows/publish-homebrew.yml> |
+| 3 | Re-dispatch `publish-homebrew.yml` for the current release and approve its `release-channels` deployment. | <https://github.com/sipyourdrink-ltd/bernstein/actions/workflows/publish-homebrew.yml> |
 | 4 | Verify the tap commit landed. | <https://github.com/chernistry/homebrew-tap/commits/main> |
 
 ### Commands

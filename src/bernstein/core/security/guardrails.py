@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from bernstein.core.arch_conformance import ArchConformanceConfig, check_arch_conformance
+from bernstein.core.diff_paths import classify_diff_lines, diff_lines
 from bernstein.core.models import GuardrailResult, Task
 from bernstein.core.security.always_allow import (
     AlwaysAllowEngine,
@@ -276,14 +277,16 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"),
     ),
     ("pgp_private", re.compile(r"-----BEGIN PGP PRIVATE KEY BLOCK-----")),
-    # JWT tokens (embedded)
+    # JWT tokens (embedded). Tried once per word, at its first ``eyJ``: with a try
+    # at every ``eyJ``, the time grows with the square of the length of the word.
     (
         "jwt_token",
-        re.compile(r"eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}"),
+        re.compile(r"(?<![\w-])(?>[\w-]*?eyJ)[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}"),
     ),
     # Azure
     ("azure_storage_key", re.compile(r"(?i)AccountKey=[a-z\d+/=]{44,}")),
-    ("azure_connection_string", re.compile(r"(?i)DefaultEndpointsProtocol=https?;.*AccountKey=")),
+    # Tried once per line, for the same reason.
+    ("azure_connection_string", re.compile(r"(?im)^(?>.*?DefaultEndpointsProtocol=https?;).*AccountKey=")),
     # Stripe
     ("stripe_live_key", re.compile(r"sk_live_[A-Za-z\d]{24,}")),
     ("stripe_restricted", re.compile(r"rk_live_[A-Za-z\d]{24,}")),
@@ -347,19 +350,6 @@ _AUTOMATED_BLOCK_FILENAMES: frozenset[str] = frozenset(
     }
 )
 
-# Paths that are NEVER allowed to be modified by an agent without human intervention,
-# regardless of permission modes or hook overrides.
-_IMMUNE_CRITICAL_PATHS: tuple[str, ...] = (
-    ".sdd/*",
-    ".git/*",
-    ".github/*",
-    ".bashrc",
-    ".bash_profile",
-    ".zshrc",
-    ".profile",
-    "bernstein.yaml",
-)
-
 
 # ---------------------------------------------------------------------------
 # Diff parsing helpers
@@ -367,15 +357,10 @@ _IMMUNE_CRITICAL_PATHS: tuple[str, ...] = (
 
 
 def _parse_diff_files(diff: str) -> list[str]:
-    """Extract modified file paths from a git diff (a/ prefix stripped)."""
-    files: list[str] = []
-    for line in diff.splitlines():
-        if line.startswith(_DIFF_GIT_PREFIX):
-            # "diff --git a/path/to/file b/path/to/file"
-            parts = line.split(" ", 3)
-            if len(parts) >= 3:
-                files.append(parts[2].removeprefix("a/"))
-    return files
+    """Extract the file paths a git diff changes, both names of a renamed file included."""
+    from bernstein.core.diff_paths import git_diff_paths
+
+    return git_diff_paths(diff)
 
 
 def _parse_new_files(diff: str) -> list[str]:
@@ -391,7 +376,7 @@ def _parse_new_files(diff: str) -> list[str]:
     """
     new_files: list[str] = []
     current_file: str | None = None
-    for line in diff.splitlines():
+    for line in diff_lines(diff):
         if line.startswith(_DIFF_GIT_PREFIX):
             parts = line.split(" ", 3)
             current_file = parts[2].removeprefix("a/") if len(parts) >= 3 else None
@@ -400,19 +385,16 @@ def _parse_new_files(diff: str) -> list[str]:
     return new_files
 
 
-def _is_file_deleted(diff: str, filepath: str) -> bool:
-    """Return True if *filepath* was deleted in the diff."""
-    header_prefix = f"diff --git a/{filepath}"
-    in_file = False
-    for line in diff.splitlines():
+def _parse_deleted_files(diff: str) -> set[str]:
+    """Extract file paths that are deleted in a git diff."""
+    deleted: set[str] = set()
+    header = ""
+    for line in diff_lines(diff):
         if line.startswith(_DIFF_GIT_PREFIX):
-            in_file = line.startswith(header_prefix)
-        elif in_file and line.startswith("deleted file mode"):
-            return True
-        elif in_file and line.startswith("@@"):
-            # Past the extended header - no deletion marker
-            break
-    return False
+            header = line
+        elif line.startswith("deleted file mode"):
+            deleted.update(_parse_diff_files(header))
+    return deleted
 
 
 def _calc_deletion_pct(added: int, removed: int) -> int:
@@ -432,22 +414,22 @@ def _extract_file_from_diff_header(line: str) -> str | None:
 def _parse_deletion_pct_per_file(diff: str) -> dict[str, int]:
     """Estimate deletion percentage per file from diff change lines.
 
-    For each file, counts lines starting with '-' vs '+' (excluding headers)
+    For each file, counts removed vs added lines (excluding headers)
     and returns the fraction that are removals as an integer 0-100.
     """
     pct: dict[str, int] = {}
     current_file: str | None = None
     added = removed = 0
 
-    for line in diff.splitlines():
-        if line.startswith(_DIFF_GIT_PREFIX):
+    for kind, line in classify_diff_lines(diff):
+        if kind == "file":
             if current_file is not None and (added + removed) > 0:
                 pct[current_file] = _calc_deletion_pct(added, removed)
             current_file = _extract_file_from_diff_header(line)
             added = removed = 0
-        elif line.startswith("+") and not line.startswith("+++"):
+        elif kind == "added":
             added += 1
-        elif line.startswith("-") and not line.startswith("---"):
+        elif kind == "removed":
             removed += 1
 
     if current_file is not None and (added + removed) > 0:
@@ -486,7 +468,8 @@ def check_secrets(diff: str) -> list[PermissionDecision]:
 def check_immune_paths(diff: str) -> list[PermissionDecision]:
     """Hard-block any modifications to safety-critical paths that bypass other checks.
 
-    These paths (.sdd, .git, etc.) are always protected regardless of permission mode.
+    These paths (:mod:`bernstein.core.security.protected_paths`) are always protected
+    regardless of permission mode.
 
     Args:
         diff: Git diff output string.
@@ -494,10 +477,9 @@ def check_immune_paths(diff: str) -> list[PermissionDecision]:
     Returns:
         List containing one PermissionDecision for the "immune_path_enforcement" check.
     """
-    from bernstein.core.security.permissions import path_matches_any
+    from bernstein.core.security.protected_paths import protected_paths
 
-    changed_files = _parse_diff_files(diff)
-    violations = [f for f in changed_files if path_matches_any(f, _IMMUNE_CRITICAL_PATHS)]
+    violations = protected_paths(_parse_diff_files(diff))
 
     if violations:
         return [
@@ -593,9 +575,10 @@ def check_dangerous_operations(
     """
     issues: list[str] = []
     changed_files = _parse_diff_files(diff)
+    deleted_files = _parse_deleted_files(diff)
 
     for filepath in changed_files:
-        if not _is_file_deleted(diff, filepath):
+        if filepath not in deleted_files:
             continue
         filename = Path(filepath).name
         if filename in _CRITICAL_FILENAMES:
@@ -1012,7 +995,7 @@ def check_review_checklist(
         diff: Git diff string.
         task: The task that produced the diff.
         checklist: List of items to check (e.g. "Proper error handling").
-        workdir: Project root directory.
+        _workdir: Reserved parameter.
 
     Returns:
         List of PermissionDecision, one for each checklist item.

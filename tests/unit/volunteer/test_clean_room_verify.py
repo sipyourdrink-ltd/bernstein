@@ -34,8 +34,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+from click.testing import CliRunner
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from bernstein.cli.commands.volunteer_cmd import volunteer_group
 from bernstein.core.security.audit_dsse import export_public_key_pem, keyid_from_public_key
 from bernstein.core.security.result_receipt_bundle import (
     GENESIS_ANCHOR,
@@ -46,6 +49,7 @@ from bernstein.core.security.result_receipt_bundle import (
     build_result_bundle,
 )
 from bernstein.core.volunteer.clean_room import (
+    CLEAN_ROOM_REFUSAL_REASONS,
     REASON_PATCH_CONFLICT,
     build_clean_room_receipt,
     clean_room_receipt_from_result,
@@ -343,3 +347,51 @@ def test_gate_nondeterminism_surfaces_as_divergence_not_a_silent_pass(tmp_path: 
     # exit-code-vs-log-digest note: a log-only mismatch is reported
     # differently from an outcome mismatch, but it is not silently ignored.
     assert result.passed is False
+
+
+# --------------------------------------------------------------------------
+# the gates run the patch author's code, so they get the filtered environment
+# --------------------------------------------------------------------------
+
+
+def test_gates_do_not_inherit_the_callers_environment_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = tmp_path / "seen"
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        f"import os\nopen({str(marker)!r}, 'w').write(str('BERNSTEIN_TEST_CANARY' in os.environ))\n",
+        encoding="utf-8",
+    )
+    repo, base_commit = _fixture_repo(tmp_path, gates=[[sys.executable, str(probe)]])
+    key = _key()
+    gate = GateResult(command="probe", exit_code=0, log="")
+    bundle = _bundle(key, base_commit=base_commit, patch="", gates=(gate,))
+    monkeypatch.setenv("BERNSTEIN_TEST_CANARY", "marker")
+
+    verify_in_clean_room(build_result_bundle(bundle, signing_key=key), repo_root=repo, public_key=key.public_key())
+
+    assert marker.read_text(encoding="utf-8") == "False"
+
+
+def test_verify_bundle_help_says_the_patch_runs_on_this_machine() -> None:
+    result = CliRunner().invoke(volunteer_group, ["verify-bundle", "--help"])
+
+    assert result.exit_code == 0
+    assert "runs on this machine" in " ".join(result.output.split())
+
+
+def test_a_gate_program_that_is_not_found_is_a_refusal(tmp_path: Path) -> None:
+    repo, base_commit = _fixture_repo(tmp_path, gates=[["no-such-gate-program"]])
+    key = _key()
+    gate = GateResult(command="no-such-gate-program", exit_code=0, log="")
+    bundle = _bundle(key, base_commit=base_commit, patch="", gates=(gate,))
+
+    result = verify_in_clean_room(
+        build_result_bundle(bundle, signing_key=key), repo_root=repo, public_key=key.public_key()
+    )
+
+    assert result.passed is False
+    assert result.refusal_reason == "gate_not_executable"
+    assert result.refusal_reason in CLEAN_ROOM_REFUSAL_REASONS
+    assert "no-such-gate-program" in str(result.refusal_detail)

@@ -88,6 +88,26 @@ def _setup_dirs(tmp_path: Path) -> tuple[Path, Path]:
 # ---------------------------------------------------------------------------
 
 
+def test_a_ticket_in_another_encoding_does_not_block_the_others(tmp_path: Path) -> None:
+    open_dir, claimed_dir = _setup_dirs(tmp_path)
+    _write_backlog_files(open_dir, 1)
+    (open_dir / "a-first.md").write_bytes("# Prüfen\n\n**Role:** backend\n".encode("latin-1"))
+    posted: list[Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/tasks":
+            return httpx.Response(200, json=[])
+        if request.method == "POST" and request.url.path == "/tasks/batch":
+            posted.extend(json.loads(request.content)["tasks"])
+            return httpx.Response(200, json={"created": len(posted)})
+        return httpx.Response(200, json={})
+
+    assert _build_orchestrator(tmp_path, httpx.MockTransport(handler)).ingest_backlog() == 1
+
+    assert [task["title"] for task in posted] == ["Task 0"]
+    assert sorted(path.name for path in claimed_dir.iterdir()) == ["a-first.md", "task-000.md"]
+
+
 class TestBatchIngestPostsAllAtOnce:
     """5 files should produce a single POST to /tasks/batch."""
 

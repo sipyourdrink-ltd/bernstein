@@ -157,7 +157,7 @@ def test_every_asset_the_shipped_css_references_is_in_the_bundle(stylesheet: Pat
 def test_both_dashboard_typefaces_are_declared_locally() -> None:
     """The families the UI names must be the ones the bundle carries.
 
-    ``tailwind.config.js`` and ``index.css`` set ``Inter Tight`` and
+    ``tailwind.config.js`` and ``index.css`` set ``Inter`` and
     ``JetBrains Mono`` on ``body`` and on the numeric cells. If a refactor drops
     an ``@font-face`` the fallback stack silently takes over everywhere, which
     is a quiet visual regression rather than a loud one.
@@ -170,7 +170,7 @@ def test_both_dashboard_typefaces_are_declared_locally() -> None:
         if (match := re.search(r"font-family\s*:\s*([^;}]+)", block))
     }
 
-    assert {"Inter Tight", "JetBrains Mono"} <= declared, f"declared @font-face families: {sorted(declared)}"
+    assert {"Inter", "JetBrains Mono"} <= declared, f"declared @font-face families: {sorted(declared)}"
 
 
 def test_the_scan_catches_the_import_that_was_removed() -> None:

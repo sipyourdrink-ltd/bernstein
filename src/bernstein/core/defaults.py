@@ -1,7 +1,11 @@
-"""Centralized default values for the Bernstein orchestrator.
+"""Centralized default values for Bernstein, including scheduler, task, approval,
+cost, history, and other settings.
 
-All magic numbers, timeouts, thresholds, and tuning parameters live here.
-Override via bernstein.yaml ``tuning:`` section or environment variables.
+Scheduler defaults retain the ``OrchestratorDefaults`` / ``ORCHESTRATOR`` names
+and the ``orchestrator`` configuration section; task, approval, cost, and
+history-related defaults live alongside them. All magic numbers, timeouts,
+thresholds, and tuning parameters live here. Override via bernstein.yaml
+``tuning:`` section or environment variables.
 
 Usage::
 
@@ -91,6 +95,20 @@ the Copilot adapter are remapped to ``COPILOT_DEFAULT_MODEL``."""
 QWEN_INSTALL_HINT: Final[str] = "npm install -g @qwen-code/qwen-code"
 """Install command for the Qwen CLI package that provides the ``qwen`` binary."""
 
+# Default models for calls that go to OpenRouter. The names are OpenRouter's own
+# IDs (``claude-haiku-4.5``), which differ from the Anthropic API's
+# (``claude-haiku-4-5-20251001``). The reviewers cap replies at 256 to 1024
+# tokens and set a temperature, so a replacement has to accept one and should
+# spend little or nothing of that cap on reasoning by default.
+REVIEWER_MODEL_GEMINI: Final[str] = "google/gemini-3.5-flash-lite"
+"""Cheap reviewer for code that a non-Google model wrote."""
+
+REVIEWER_MODEL_CLAUDE: Final[str] = "anthropic/claude-haiku-4.5"
+"""Cheap reviewer for code that a non-Anthropic model wrote."""
+
+JUDGE_MODEL_CLAUDE: Final[str] = "anthropic/claude-sonnet-4.5"
+"""Judge of the janitor and of the evaluation harness."""
+
 
 # ---------------------------------------------------------------------------
 # Orchestrator defaults
@@ -114,7 +132,7 @@ class OrchestratorDefaults:
     server_failure_threshold: int = 12  # ticks of server unreachability → stop
     server_failure_warn: int = 3  # warn after N consecutive server failures
 
-    stale_claim_timeout_s: float = 900.0  # 15 min
+    stale_claim_timeout_s: float = 900.0  # 15 min after a live agent's runtime budget ends
     deadline_warning_window_s: float = 300.0  # 5 min warning before deadline
 
     # Terminal state for a run that reaches quiescence having produced zero
@@ -609,6 +627,8 @@ class JanitorDefaults:
     run_retention_count: int = 20  # keep last 20 runs; older are pruned
     # Per-run WAL file retention under .sdd/runtime/wal/
     wal_retention_count: int = 50  # keep last 50 WAL files per run
+    # Per-session log directories under .sdd/runtime/agent_logs/
+    agent_log_retention_count: int = 200  # keep the last 200 sessions
 
     # Rotation thresholds for append-only JSONL files (bytes).
     bridge_lineage_rotate_bytes: int = 10 * 1024 * 1024  # 10 MiB

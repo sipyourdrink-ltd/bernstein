@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
+import sys
 import threading
 import time
 from pathlib import Path
@@ -12,6 +14,9 @@ import pytest
 from bernstein.core.gate_runner import GatePipelineStep, GateResult, GateRunner, normalize_gate_condition
 from bernstein.core.models import Complexity, Scope, Task
 from bernstein.core.quality_gates import QualityGatesConfig
+
+from bernstein.core.quality.benchmark_gate import BenchmarkGate
+from bernstein.core.quality.coverage_gate import CoverageGate
 
 
 def _make_task(*, owned_files: list[str] | None = None) -> Task:
@@ -901,6 +906,136 @@ def test_existing_base_ref_is_kept(tmp_path: Path) -> None:
     _git(repo, "branch", "main")
 
     assert GateRunner(QualityGatesConfig(cache_enabled=False), repo)._base_ref == "main"
+
+
+def test_a_tag_does_not_stand_in_for_a_missing_main(tmp_path: Path) -> None:
+    repo, worktree = _run_branch_repo(tmp_path)
+    _git(worktree, "tag", "main")
+    runner = GateRunner(QualityGatesConfig(cache_enabled=False), repo)
+
+    assert runner._resolve_changed_files_sync(_make_task(), worktree) == ["src/new.py"]
+
+
+def _tag_instead_of_main(tmp_path: Path) -> tuple[Path, Path]:
+    """Return a detached checkout without a branch ``main``, and an agent worktree whose commit has that tag."""
+    repo, worktree = _run_branch_repo(tmp_path)
+    _git(worktree, "tag", "main")
+    _git(repo, "switch", "--detach")
+    return repo, worktree
+
+
+def test_no_condition_skips_a_gate_when_a_detached_checkout_has_only_a_tag_named_main(tmp_path: Path) -> None:
+    repo, worktree = _tag_instead_of_main(tmp_path)
+    config = QualityGatesConfig(
+        pipeline=[GatePipelineStep(name="lint", required=True, condition="python_changed")], cache_enabled=False
+    )
+
+    with patch("bernstein.core.quality.quality_gates._run_command", return_value=(False, "a finding", 1)):
+        report = asyncio.run(GateRunner(config, repo).run_all(_make_task(), worktree))
+
+    assert [(result.status, result.blocked) for result in report.results] == [("fail", True)]
+
+
+def test_no_baseline_is_measured_on_a_tag_in_a_detached_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _ = _tag_instead_of_main(tmp_path)
+    monkeypatch.setattr(CoverageGate, "_run_measurement", lambda *_: 1.0)
+    monkeypatch.setattr(BenchmarkGate, "_run_measurement", lambda *_: 1.0)
+    monkeypatch.setattr(GateRunner, "_measure_complexity_sync", lambda *_: (1.0, ""))
+    runner = GateRunner(QualityGatesConfig(cache_enabled=False), repo)
+
+    # The stored baselines are found by this name.
+    assert runner._base_ref == "main"
+    with pytest.raises(RuntimeError):
+        CoverageGate(repo, repo, base_ref=runner._base_ref).measure_baseline()
+    with pytest.raises(RuntimeError):
+        BenchmarkGate(repo, repo, benchmark_command="true", base_ref=runner._base_ref).measure_baseline()
+    assert runner._measure_complexity_base_sync("true")[0] is None
+
+
+def _tag_the_work_as_base(tmp_path: Path) -> tuple[Path, Path, str]:
+    """Return a repo and an agent worktree whose commit has a tag with the name of the base branch."""
+    repo, worktree = _run_branch_repo(tmp_path)
+    _git(repo, "branch", "main")
+    _git(worktree, "tag", "main")
+    return repo, worktree, _git(repo, "rev-parse", "refs/heads/main")
+
+
+def test_a_tag_named_like_the_base_hides_no_changed_file(tmp_path: Path) -> None:
+    repo, worktree, _ = _tag_the_work_as_base(tmp_path)
+    runner = GateRunner(QualityGatesConfig(cache_enabled=False), repo)
+
+    assert runner._resolve_changed_files_sync(_make_task(), worktree) == ["src/new.py"]
+
+
+@pytest.mark.parametrize("gate", ["coverage", "benchmark", "complexity"])
+def test_a_baseline_is_measured_on_the_branch_not_on_a_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gate: str
+) -> None:
+    repo, _, base = _tag_the_work_as_base(tmp_path)
+    measured: list[str] = []
+
+    def measure(*args: object) -> tuple[float, str]:
+        measured.append(_git(next(arg for arg in reversed(args) if isinstance(arg, Path)), "rev-parse", "HEAD"))
+        return 1.0, ""
+
+    monkeypatch.setattr(CoverageGate, "_run_measurement", measure)
+    monkeypatch.setattr(BenchmarkGate, "_run_measurement", measure)
+    monkeypatch.setattr(GateRunner, "_measure_complexity_sync", measure)
+    if gate == "coverage":
+        CoverageGate(repo, repo).measure_baseline()
+    elif gate == "benchmark":
+        BenchmarkGate(repo, repo, benchmark_command="true").measure_baseline()
+    else:
+        GateRunner(QualityGatesConfig(cache_enabled=False), repo)._measure_complexity_base_sync("true")
+
+    assert measured == [base]
+
+
+def test_a_merge_conflict_with_the_base_branch_is_found_despite_a_tag(tmp_path: Path) -> None:
+    repo, worktree, _ = _tag_the_work_as_base(tmp_path)
+    _git(repo, "switch", "main")
+    (repo / "src").mkdir()
+    (repo / "src" / "new.py").write_text("y = 2\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "the same file")
+    config = QualityGatesConfig(
+        pipeline=[GatePipelineStep(name="merge_conflict", required=True, condition="always")], cache_enabled=False
+    )
+
+    report = asyncio.run(GateRunner(config, repo).run_all(_make_task(), worktree))
+
+    assert [(result.status, result.blocked) for result in report.results] == [("fail", True)]
+
+
+_NOT_A_WINDOWS_NAME = pytest.mark.skipif(sys.platform == "win32", reason="Windows allows no such file name")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "café.py",
+        " app.py",
+        *(pytest.param(name, marks=_NOT_A_WINDOWS_NAME) for name in ('say "hi".py', "a\tb.py", "a\\b.py")),
+    ],
+)
+def test_a_gate_runs_for_a_changed_file_whatever_its_name_is(tmp_path: Path, name: str) -> None:
+    repo, worktree = _run_branch_repo(tmp_path)
+    _git(repo, "branch", "main", "agent/A-1")
+    (worktree / name).write_text("x = 1\n", encoding="utf-8")
+    _git(worktree, "add", ".")
+    _git(worktree, "commit", "-m", "agent: add a file")
+    config = QualityGatesConfig(
+        pipeline=[GatePipelineStep(name="lint", required=True, condition="python_changed")], cache_enabled=False
+    )
+
+    with patch("bernstein.core.quality.quality_gates._run_command", return_value=(False, "a finding", 1)) as run:
+        report = asyncio.run(GateRunner(config, repo).run_all(_make_task(), worktree))
+
+    assert report.changed_files == [name]
+    assert [(result.status, result.blocked) for result in report.results] == [("fail", True)]
+    assert shlex.split(run.call_args.args[0])[-1] == name
 
 
 def test_dlp_gate_reads_only_the_agent_change_when_base_ref_is_missing(tmp_path: Path) -> None:

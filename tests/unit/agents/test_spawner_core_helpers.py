@@ -78,8 +78,8 @@ def test_render_auth_section_resolves_relative_path() -> None:
 
 
 def test_render_auth_section_documents_env_fallback() -> None:
-    """The section documents the BERNSTEIN_AUTH_TOKEN env fallback."""
-    assert "BERNSTEIN_AUTH_TOKEN" in _render_auth_section(Path("/tmp/tok.jwt"))
+    """The section documents the BERNSTEIN_AGENT_TOKEN env fallback."""
+    assert "$BERNSTEIN_AGENT_TOKEN" in _render_auth_section(Path("/tmp/tok.jwt"))
 
 
 def test_render_auth_section_does_not_embed_token_value() -> None:

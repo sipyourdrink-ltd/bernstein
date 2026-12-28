@@ -22,6 +22,8 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from bernstein.core.cost.model_prices import blended_rate_per_1k
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -53,8 +55,8 @@ _BLENDED_COST_PER_1K: dict[str, float] = {
     "o3": 0.005,
     "o4-mini": 0.00275,
     "gemini-3": 0.009,
-    "gemini-3.1-pro": 0.00175,
-    "gemini-3-flash": 0.000575,
+    "gemini-3.1-pro": 0.007,
+    "gemini-3-flash": 0.00175,
     "qwen3-coder": 0.00056,
     "qwen-max": 0.001,
     "qwen-plus": 0.0005,
@@ -222,11 +224,8 @@ def _dot(a: list[float], b: list[float]) -> float:
 
 def _model_cost_per_1k(model: str) -> float:
     """Blended cost per 1k tokens for a model name."""
-    model_lower = model.lower()
-    for key, cost in _BLENDED_COST_PER_1K.items():
-        if key in model_lower:
-            return cost
-    return _DEFAULT_COST_PER_1K
+    rate = blended_rate_per_1k(model, _BLENDED_COST_PER_1K)
+    return rate if rate is not None else _DEFAULT_COST_PER_1K
 
 
 class PredictiveCostModel:

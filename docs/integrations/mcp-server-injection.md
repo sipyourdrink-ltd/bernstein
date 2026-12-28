@@ -1,11 +1,19 @@
 # MCP Server Injection
 
-A Bernstein plugin can inject Model Context Protocol (MCP) server
-definitions into every spawned agent's MCP config. The `provide_mcp_servers`
-plugin hook lets your distribution ship - for example - a Postgres MCP
-server, an internal-knowledge-base MCP, a credentials vault MCP, or a
-filesystem MCP scoped to the agent's worktree, **without** asking each
-operator to edit `bernstein.yaml`.
+A Bernstein plugin can supply Model Context Protocol (MCP) server
+definitions through the `provide_mcp_servers` collection hook. Collection,
+registry selection, adapter handoff and a client tool call are separate
+steps. A hook declaration alone does not establish all four.
+
+Source inspection on `91700f085f23008c59b14ca63c1f6c3377281ab3`
+found no production call to `collect_plugin_mcp_servers`; the ordinary
+orchestrator constructs its registry from an existing YAML catalog.
+Codex and Gemini accept the spawner's `mcp_config` argument without reading
+it. Pi explicitly ignores it and disables extension discovery. These paths
+do not currently prove task-supplied MCP delivery. The collection and mocked
+spawner tests exercise narrower contracts. Track consumer evidence in
+[#8367](https://github.com/sipyourdrink-ltd/bernstein/issues/8367);
+the HTTP catalog remains the separate #6456 / #7663 work below.
 
 This page covers the hook contract, the merge flow at spawn time,
 security considerations, and a worked example.
@@ -49,7 +57,11 @@ collection (`plugins/manager.py`).
 
 ---
 
-## What gets injected & when
+## Collection contract and spawn-time merge
+
+The following describes the helper calls required for collection and the
+existing spawn-time merge. The process-startup call shown in the first
+section is not wired into the ordinary orchestrator at the revision above.
 
 ```text
 Plugin loading (process startup)
@@ -105,10 +117,16 @@ servers, account connectors, and subagent servers referenced by name. To give a
 spawned agent one of those, declare it in `bernstein.yaml` `mcp_servers` or in
 `~/.claude/mcp.json`, which bernstein reads itself.
 
+Claude's command builder also includes `--strict-mcp-config` when called
+without an MCP payload. This hardens that helper path; normal `spawn()`
+already supplies a nonempty payload containing the Bernstein bridge.
+
 The `pi` adapter takes no `mcp_config`: pi has no MCP of its own and reaches
 MCP servers only through extensions. It is spawned with `--no-extensions`, so
 the extensions in the operator's `~/.pi/agent/extensions/` (and a repo's
 `.pi/extensions/`) do not load into a spawned agent (#5965).
+Task-supplied MCP server definitions are not delivered to Pi. Keeping the
+caller's `mcp_config` unchanged does not demonstrate server delivery.
 
 ---
 
@@ -155,11 +173,11 @@ version = "0.1.0"
 acme = "acme_fs:AcmeFilesystemPlugin"
 ```
 
-After `pip install acme-fs-plugin`, every agent spawn receives a merged
-config containing `mcpServers["acme__shared-fs"]` pointing at the
-filesystem MCP. A task whose description mentions "shared assets" gets
-the server auto-attached via `MCPRegistry.detect_servers()` keyword match
-even when the operator did not list it in `task.mcp_servers`.
+Installing this example registers the plugin entry point. To exercise the
+collection helper, explicitly collect into a test registry as shown below.
+After collection, a matching task can resolve
+`mcpServers["acme__shared-fs"]` in that registry. This is not evidence that
+the ordinary orchestrator collected it or that any adapter delivered it.
 
 ---
 
@@ -201,18 +219,18 @@ def test_plugin_servers_are_namespaced():
     assert "acme__shared-fs" in config["mcpServers"]
 ```
 
-### Integration check - observe the merged config
+### Integration check - follow one tool call
 
-Spawn one task in dry-run mode, then ripgrep the merged MCP config the
-spawner emitted into the worktree:
+For an already approved test server, record collection into the actual
+runtime registry, task selection, the concrete adapter's emitted native
+configuration and the client's observed `tools/call` result. Use a bounded
+read-only tool and synthetic data. A mocked adapter receiving a dictionary,
+a dry-run, or a matching string in a file stops short of this proof.
 
-```bash
-bernstein run --dry-run -t "use the shared fs"
-rg --no-heading "acme__shared-fs" .sdd/worktrees/*/mcp.json
-```
-
-A match confirms hook return → registration → keyword resolution →
-spawn-time write all line up.
+Report an unsupported adapter or missing runtime collection as a gap. Do
+not enable native extensions, change grants or add a shell to make the
+example pass. The [consumer checklist](agent-plugin-verification.md) keeps
+these observations separate from installing Bernstein into an outer host.
 
 ---
 
@@ -238,3 +256,75 @@ spawn-time write all line up.
 - `integrations/hook-system.md` - wider hook lifecycle.
 - `architecture/state-persistence.md` - where the merged MCP config
   lands on disk.
+
+## Proposed HTTP catalog contract (#6456)
+
+**Design proposal only: unimplemented.** This section records the boundary
+for [issue #6456](https://github.com/sipyourdrink-ltd/bernstein/issues/6456);
+it does not enable HTTP catalog entries or claim passing runtime tests.
+The issue remains assigned to `georgeatparallel`, who accepted the scoped
+contributor handoff. This proposal does not replace that assignment.
+
+The accepted goal is optional `url` and `headers` support in the saved
+`.sdd/config/mcp_servers.yaml` catalog, preserving stdio entries and the
+existing per-task selection path. Compatible adapters must receive the
+selected HTTP configuration; incompatible adapters must refuse it clearly.
+Credential header values must come from the environment rather than be
+stored in the catalog. No vendor entry is added to the bundled marketplace,
+and offline verification and air-gapped operation keep their current behavior.
+The separate fetched/signed catalog described in
+[MCP Catalog](../reference/mcp-catalog.md) is outside this proposal.
+
+Today `MCPServerEntry` requires a package and serializes command/args;
+URL-only entries are rejected and HTTP fields cannot round-trip.
+`MCPServerConfig` separately infers SSE from a URL and cannot retain headers.
+Lower-level HTTP transports exist, but that does not establish saved-catalog
+handoff or adapter compatibility.
+
+### Unresolved boundaries
+
+1. **Transport and invalid combinations.** Decide the meaning of URL-only
+   entries, preserve explicit SSE separately from streamable HTTP, and define
+   saved/emitted transport spelling and command/URL mutual exclusion. No
+   transport default or schema extension is selected by this proposal.
+2. **Credential reference and lifecycle.** Decide the header-reference shape,
+   permitted literal headers, sensitive-header classification, missing-env
+   refusal, resolution timing and handling of runtime config files. Expanded
+   credentials must not enter saved catalogs, previews, errors or audit output.
+   This proposal does not select a resolver or credential-storage API.
+3. **Capability and refusal ownership.** Decide where evidence-backed remote
+   transport support is enforced, which adapters are supported, and how retry
+   and resume preserve the refusal. A generic MCP-client capability is not
+   evidence of HTTP support. No new capability API is selected here.
+
+### Future acceptance matrix
+
+These are proposed property names and required observations, not implemented
+or executed tests. They become actionable after the boundaries above are agreed.
+
+1. `test_saved_http_endpoint_survives_catalog_round_trip`: preserve URL/header
+   references through load/save/reload without a dummy package; retain legacy
+   stdio command/args/env and explicit selection behavior.
+2. `test_invalid_transport_combinations_refuse_before_catalog_write`: reject
+   malformed or ambiguous definitions under the agreed contract and preserve
+   the distinction between SSE and streamable HTTP.
+3. `test_selected_remote_config_survives_registry_manager_and_spawn_handoff`:
+   exercise real task selection, base precedence, manager layering and an inert
+   compatible-adapter invocation without dropping URL, transport or headers.
+4. `test_unsupported_adapter_refuses_selected_remote_server_before_spawn`:
+   unsupported or unknown support refuses clearly before child creation,
+   including retry/resume; stdio and no-MCP controls retain their behavior.
+5. `test_credential_header_reference_is_resolved_without_persisting_secret`:
+   synthetic credentials reach only the approved runtime consumer, remain
+   absent from persisted/preview/error/audit surfaces, and missing environment
+   values refuse before connection or child creation; safe headers survive.
+6. `test_plugin_namespacing_preserves_remote_endpoint_and_headers`: retain
+   remote fields and collision behavior when the shared entry type is copied
+   for plugin registration, without an unrelated plugin-schema expansion.
+7. `test_remote_selection_respects_existing_network_and_offline_boundaries`:
+   use inert fixtures to prove denied policies never connect and unused
+   entries, stdio tasks and offline verification add no network requirement.
+8. `test_saved_http_support_does_not_add_bundled_vendor_or_mutate_signed_catalog`:
+   preserve bundled reference entries and the separate signed-catalog path;
+   document only implemented transports, adapters and credential-reference
+   behavior in the eventual implementation and release note.

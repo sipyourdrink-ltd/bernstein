@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+import pytest
+
 from bernstein.core.cost.cli_adapter_usage import (
     capture_cli_adapter_usage,
     parse_stream_json_usage,
@@ -139,6 +141,39 @@ class TestParseStreamJsonUsage:
         assert tokens_out == 7
         assert model == "qwen3-coder-plus"
 
+    def test_codex_terminal_usage_does_not_add_cached_or_reasoning_subtotals(self) -> None:
+        # The terminal Codex event reports totals, including these subtotals.
+        usage = {
+            "input_tokens": 24763,
+            "cached_input_tokens": 24448,
+            "output_tokens": 122,
+            "reasoning_output_tokens": 42,
+        }
+        turn = json.dumps({"type": "turn.completed", "usage": usage})
+        assistant = json.dumps({"type": "assistant", "usage": {"input_tokens": 2, "output_tokens": 1}})
+        assert parse_stream_json_usage(f"{assistant}\n{turn}") == (24763, 122, "")
+
+    def test_codex_ignores_failed_turns_and_keeps_existing_result_precedence(self) -> None:
+        failed = '{"type":"turn.failed","usage":{"input_tokens":9,"output_tokens":3}}'
+        assert parse_stream_json_usage(failed) == (0, 0, "")
+        turn = '{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":1}}'
+        result = '{"type":"result","usage":{"input_tokens":10,"output_tokens":4}}'
+        assert parse_stream_json_usage(f"{turn}\n{result}") == (10, 4, "")
+
+    @pytest.mark.parametrize("field", ["input_tokens", "output_tokens"])
+    @pytest.mark.parametrize("invalid", ["1e400", "true", "false", "-1", "1.5", '"2"', "null", str(2**63)])
+    def test_codex_skips_whole_turn_with_invalid_counter(self, field: str, invalid: str) -> None:
+        other = "output_tokens" if field == "input_tokens" else "input_tokens"
+        bad = f'{{"type":"turn.completed","usage":{{"{field}":{invalid},"{other}":42}}}}'
+        valid = '{"type":"turn.completed","usage":{"input_tokens":29,"output_tokens":17}}'
+        assert parse_stream_json_usage(bad) == (0, 0, "")
+        assert parse_stream_json_usage(f"{bad}\n{valid}") == (29, 17, "")
+
+    def test_codex_accepts_zero_and_maximum_counter(self) -> None:
+        usage = {"input_tokens": 0, "output_tokens": 2**63 - 1}
+        turn = json.dumps({"type": "turn.completed", "usage": usage})
+        assert parse_stream_json_usage(turn) == (0, 2**63 - 1, "")
+
     def test_empty_and_nonjson_log_returns_zeros(self) -> None:
         assert parse_stream_json_usage("") == (0, 0, "")
         assert parse_stream_json_usage("not json at all\njust text\n") == (0, 0, "")
@@ -152,6 +187,20 @@ class TestCaptureCliAdapterUsage:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text(text, encoding="utf-8")
         return log_path
+
+    def test_codex_first_run_captures_usage_once(self, tmp_path: Path) -> None:
+        from bernstein.core.cost.cost import read_tokens_sidecar_totals
+
+        # Mirror tests/integration/fake_cli/fake_cli.py's first_run_greeting.
+        log = (
+            '{"type":"bernstein.codex.effort","requested_effort":"normal"}\n'
+            "Modified: src/greeting.py\n"
+            '{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":12}}\n'
+        )
+        path = self._write_log(tmp_path, "codex-first", log)
+        assert capture_cli_adapter_usage(tmp_path, "codex-first") == (40, 12, "")
+        assert capture_cli_adapter_usage(tmp_path, "codex-first") == (0, 0, "")
+        assert read_tokens_sidecar_totals(path.with_suffix(".tokens")) == (40, 12)
 
     def test_writes_sidecar_from_qwen_log(self, tmp_path: Path) -> None:
         self._write_log(tmp_path, "s1", _QWEN_STREAM_JSON_LOG)

@@ -19,6 +19,7 @@ import json
 import logging
 import sys
 import time
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -52,26 +53,25 @@ _STYLE_BOLD_CYAN = "bold cyan"
     "--interval",
     default=2.0,
     show_default=True,
-    help="Polling interval in seconds.",
+    help="Polling interval in seconds for --classic.",
 )
 @click.option(
     "--classic",
     is_flag=True,
     default=False,
-    help="Use the classic Rich Live display instead of the interactive TUI.",
+    help="Use the classic Rich Live display.",
 )
 @click.option(
     "--no-splash",
     is_flag=True,
     default=False,
-    help="Skip the premium startup splash.",
+    help="Skip the Textual startup splash.",
 )
 def live(interval: float, classic: bool, no_splash: bool) -> None:
-    """Live dashboard: active agents, task events, and stats (Ctrl+C to exit).
+    """Live dashboard for active agents, tasks, and activity (Ctrl+C to exit).
 
-    Launches the two-column interactive Textual TUI by default:
-    Agents | Tasks, with a full-width activity feed + sparkline + chat input below.
-    Mouse + keyboard. Pass --classic for the simpler Rich Live display.
+    The default Textual dashboard shows Agents and Tasks side by side, with
+    the activity feed below. Use --classic for the Rich Live display.
     """
     seed_path = find_seed_file()
     seed_cfg = _load_live_seed_config(seed_path)
@@ -298,7 +298,7 @@ def _generate_archive_report(
     "--archive",
     default=".sdd/archive/tasks.jsonl",
     show_default=True,
-    help="Path to archive file.",
+    help="Path to the archive file.",
 )
 def retro(
     since: float | None,
@@ -323,6 +323,15 @@ def retro(
     workdir = Path.cwd()
     archive_path = Path(archive)
     runtime_dir = workdir / ".sdd" / "runtime"
+
+    # Reject an explicitly named missing path or directory (#7959).
+    # Existing JSONL streams and the default empty workspace still use the archive loader.
+    source = click.get_current_context().get_parameter_source("archive")
+    if source is not click.core.ParameterSource.DEFAULT and (archive_path.is_dir() or not archive_path.exists()):
+        reason = "is a directory" if archive_path.is_dir() else "does not exist"
+        raise click.BadParameter(
+            f"{archive_path} {reason}; pass the path of a tasks.jsonl archive file", param_hint="--archive"
+        )
 
     since_ts: float | None = None
     if since is not None:
@@ -976,12 +985,73 @@ def _recap_since(since: str, workdir: str, *, as_json: bool) -> None:
     console.print(format_away_report(summary))
 
 
+def _recap_from_archive(path: Path) -> dict[str, Any]:
+    """Build a recap from the terminal records in an explicit JSONL archive."""
+    tasks_by_id: dict[str, dict[str, Any]] = {}
+    total_cost = 0.0
+    recorded_cost_count = 0
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    raise click.ClickException(f"Invalid archive record at {path}:{line_number}") from None
+                if not isinstance(record, dict):
+                    raise click.ClickException(f"Invalid archive record at {path}:{line_number}")
+                task_id = record.get("task_id") or record.get("id")
+                status = record.get("status")
+                if not isinstance(task_id, str) or not task_id or not isinstance(status, str) or not status:
+                    raise click.ClickException(f"Missing task ID or status at {path}:{line_number}")
+                tasks_by_id[task_id] = {
+                    "id": task_id,
+                    "title": record.get("title"),
+                    "status": status,
+                    "role": record.get("role"),
+                    "complexity": record.get("complexity"),
+                }
+                # Count all recorded attempt costs, including those of retried tasks.
+                cost = record.get("cost_usd")
+                if cost is None:
+                    continue
+                if type(cost) not in (int, float):
+                    raise click.ClickException(f"Invalid archive cost at {path}:{line_number}")
+                try:
+                    total_cost += cost
+                except OverflowError:
+                    raise click.ClickException(f"Archive cost is out of range at {path}:{line_number}") from None
+                if not isfinite(total_cost):
+                    raise click.ClickException(f"Archive cost is out of range at {path}:{line_number}")
+                recorded_cost_count += 1
+    except (OSError, UnicodeError) as exc:
+        raise click.ClickException(f"Cannot read archive {path}: {exc}") from exc
+
+    tasks = list(tasks_by_id.values())
+    total = len(tasks)
+    completed = sum(task["status"] == "done" for task in tasks)
+    failed = sum(task["status"] == "failed" for task in tasks)
+    return {
+        "tasks": tasks,
+        "summary": {
+            "total": total,
+            "completed": completed,
+            "failed": failed,
+            "success_rate": round(completed / total * 100, 1) if total else 0.0,
+        },
+        "cost_breakdown": {
+            "total_cost_usd": round(total_cost, 4) if recorded_cost_count else None,
+            "records_with_cost": recorded_cost_count,
+        },
+    }
+
+
 @click.command("recap")
 @click.option(
     "--archive",
-    default=".sdd/archive/tasks.jsonl",
-    show_default=True,
-    help="Path to task archive.",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Read this local task archive instead of contacting the task server.",
 )
 @click.option(
     "--since",
@@ -1002,19 +1072,31 @@ def _recap_since(since: str, workdir: str, *, as_json: bool) -> None:
     default=False,
     help="Output raw JSON.",
 )
-def recap(archive: str, since: str | None, workdir: str, as_json: bool) -> None:
+def recap(archive: Path | None, since: str | None, workdir: str, as_json: bool) -> None:
     """Post-run summary: tasks, pass/fail, cost.
 
-    Reads the task archive and prints a summary of what happened.
+    Reads from the task server by default. With ``--archive``, reports task
+    counts and recorded costs from a local JSONL file. An unreadable or
+    invalid archive exits with status 1.
 
     With ``--since`` the summary is built from the workspace's own
     ``.sdd/`` metrics and task journal instead of the task server, so it
     still answers "what happened while I was away" after the run has ended.
     """
     if since is not None:
+        if archive is not None:
+            raise click.UsageError("--archive and --since select different report sources; choose one.")
         _recap_since(since, workdir, as_json=as_json)
         return
 
+    data = _recap_from_archive(archive) if archive is not None else _recap_from_server()
+    if as_json:
+        console.print_json(json.dumps(data))
+    else:
+        _render_recap(data, archive_only=archive is not None)
+
+
+def _recap_from_server() -> dict[str, Any]:
     try:
         data = server_get("/recap", raise_on_auth_error=True)
     except ServerAuthError:
@@ -1027,17 +1109,14 @@ def recap(archive: str, since: str | None, workdir: str, as_json: bool) -> None:
 
         server_unreachable().print()
         raise SystemExit(1)
+    return data
 
-    if as_json:
-        console.print_json(json.dumps(data))
-        return
 
+def _render_recap(data: dict[str, Any], *, archive_only: bool) -> None:
     from rich.table import Table
 
     tasks = data.get("tasks", [])
     summary = data.get("summary", {})
-    diff_stats = data.get("diff_stats", {})
-    quality_scores = data.get("quality_scores", {})
     cost_breakdown = data.get("cost_breakdown", {})
 
     total = summary.get("total", len(tasks))
@@ -1057,6 +1136,38 @@ def recap(archive: str, since: str | None, workdir: str, as_json: bool) -> None:
 
     console.print(table)
     console.print()
+
+    if archive_only:
+        recorded_cost = cost_breakdown.get("total_cost_usd")
+        if recorded_cost is None:
+            console.print("Recorded archive cost: Unavailable")
+        else:
+            console.print(f"Recorded archive cost: ${recorded_cost:.4f}")
+        return
+
+    _render_recap_workspace_details(data.get("diff_stats", {}), data.get("quality_scores", {}))
+
+    # Cost breakdown
+    cost_table = Table(title="Cost Breakdown", show_header=True, header_style="bold magenta")
+    cost_table.add_column("Model")
+    cost_table.add_column("Cost (USD)")
+    cost_table.add_column("Tokens")
+    cost_table.add_column("Invocations")
+
+    total_cost = cost_breakdown.get("total_cost_usd", 0.0)
+    for model_data in cost_breakdown.get("per_model", []):
+        model = model_data.get("model", "unknown")
+        cost = model_data.get("cost_usd", 0.0)
+        tokens = model_data.get("tokens", 0)
+        invocations = model_data.get("invocations", 0)
+        cost_table.add_row(model, f"${cost:.4f}", str(tokens), str(invocations))
+
+    cost_table.add_row("TOTAL", f"${total_cost:.4f}", "", "")
+    console.print(cost_table)
+
+
+def _render_recap_workspace_details(diff_stats: dict[str, Any], quality_scores: dict[str, Any]) -> None:
+    from rich.table import Table
 
     # Git diff stats
     diff_table = Table(title="Git Diff Stats", show_header=True, header_style="bold green")
@@ -1084,25 +1195,6 @@ def recap(archive: str, since: str | None, workdir: str, as_json: bool) -> None:
 
     console.print(quality_table)
     console.print()
-
-    # Cost breakdown
-    cost_table = Table(title="Cost Breakdown", show_header=True, header_style="bold magenta")
-    cost_table.add_column("Model")
-    cost_table.add_column("Cost (USD)")
-    cost_table.add_column("Tokens")
-    cost_table.add_column("Invocations")
-
-    total_cost = cost_breakdown.get("total_cost_usd", 0.0)
-    for model_data in cost_breakdown.get("per_model", []):
-        model = model_data.get("model", "unknown")
-        cost = model_data.get("cost_usd", 0.0)
-        tokens = model_data.get("tokens", 0)
-        invocations = model_data.get("invocations", 0)
-        cost_table.add_row(model, f"${cost:.4f}", str(tokens), str(invocations))
-
-    cost_table.add_row("TOTAL", f"${total_cost:.4f}", "", "")
-
-    console.print(cost_table)
 
 
 # ---------------------------------------------------------------------------
@@ -1433,6 +1525,14 @@ def trace_follow_cmd(
         console.print(f"[yellow]No trace entries reference:[/yellow] {entity_id}")
         raise SystemExit(1)
 
+    # Snapshot terminal status against the initial row set before table/file
+    # rendering. Re-checking disk only after rendering dropped entries that
+    # arrived alongside run.closed while the initial snapshot was printing.
+    already_terminal = False
+    if live and _is_entity_terminal(traces_path.parent, entity_id, unfiltered_ledger_entries):
+        _, _, post_terminal_rows = _collect_follow_entries(traces_path, entity_id)
+        already_terminal = {r[1] for r in post_terminal_rows} == live_seen_ids
+
     if since_id:
         match_idx = None
         for idx, r in enumerate(rows):
@@ -1596,7 +1696,7 @@ def trace_follow_cmd(
     if not live:
         return
 
-    if _is_entity_terminal(traces_path.parent, entity_id, unfiltered_ledger_entries):
+    if already_terminal:
         return
 
     seen_ids = live_seen_ids
@@ -2266,6 +2366,7 @@ def _record_otel_projection_event(
 #: Canonical per-run event journal filename (issue #2293). The old
 #: ``replay.jsonl`` recorder was consolidated into ``journal.jsonl``.
 _REPLAY_JSONL = "journal.jsonl"
+_EXIT_REPLAY_JOURNAL_NOT_FOUND = 1
 
 
 def _replay_print_header(
@@ -2309,7 +2410,7 @@ def _replay_find_run_dirs(runs_dir: Path) -> list[Path]:
 
     def _has_journal(d: Path) -> bool:
         journal = contained_run_journal(runs_dir, d.name, _REPLAY_JSONL)
-        return journal is not None and journal.exists()
+        return journal is not None and journal.is_file()
 
     return sorted(
         (d for d in runs_dir.iterdir() if d.is_dir() and _has_journal(d)),
@@ -2356,14 +2457,27 @@ def _replay_list_runs(runs_dir: Path) -> None:
     console.print(table)
 
 
-def _replay_resolve_latest(runs_dir: Path) -> str:
-    """Resolve 'latest' to the most recent run ID or exit."""
+def _replay_journal_not_found(*, as_json: bool, path: Path | None = None) -> int:
+    """Report an absent run on the requested output channel."""
+    from bernstein.cli.commands.replay_cmd import _fail
+
+    return _fail(
+        as_json=as_json,
+        error="journal_not_found",
+        prose="[red]No replay logs found.[/red]" if path is None else f"[red]Journal not found:[/red] {path}",
+        detail="No replay logs found." if path is None else f"Journal not found: {path}",
+        code=_EXIT_REPLAY_JOURNAL_NOT_FOUND,
+    )
+
+
+def _replay_resolve_latest(runs_dir: Path, *, as_json: bool) -> str:
+    """Prefer orchestration runs over task checkpoints, as the demo does."""
     run_dirs = _replay_find_run_dirs(runs_dir)
     if not run_dirs:
-        console.print("[red]No replay logs found.[/red]")
-        raise SystemExit(1)
-    latest = run_dirs[0].name
-    console.print(f"[dim]Replaying latest run:[/dim] {latest}")
+        raise SystemExit(_replay_journal_not_found(as_json=as_json))
+    latest = next((d.name for d in run_dirs if not d.name.startswith("task-")), run_dirs[0].name)
+    if not as_json:
+        console.print(f"[dim]Replaying latest run:[/dim] {latest}")
     return latest
 
 
@@ -2462,20 +2576,18 @@ def _replay_run_impl(
         _replay_list_runs(runs_dir)
         return
 
-    # Resolve "latest"
-    if run_id == "latest":
-        run_id = _replay_resolve_latest(runs_dir)
-
-    replay_path = _resolve_journal_path(run_id, runs_dir)
-    if not replay_path.exists():
+    run_id, replay_path = _resolve_run_journal(run_id, runs_dir, as_json=as_json)
+    if not replay_path.is_file():
+        if as_json:
+            raise SystemExit(_replay_journal_not_found(as_json=True, path=replay_path))
         console.print(f"[red]Replay log not found:[/red] {replay_path}")
         console.print("[dim]Use 'bernstein replay list' to see available runs.[/dim]")
-        raise SystemExit(1)
+        raise SystemExit(_EXIT_REPLAY_JOURNAL_NOT_FOUND)
 
     from bernstein.core.recorder import compute_replay_fingerprint, load_replay_events
 
     events = load_replay_events(replay_path)
-    if not events:
+    if not events and not as_json:
         console.print("[yellow]Replay log is empty.[/yellow]")
         return
     metadata = read_session_replay_metadata(replay_path.parent)
@@ -2587,16 +2699,16 @@ def _replay_run_impl(
     console.print("[dim]This fingerprint proves the exact sequence of events in this run.[/dim]")
 
 
-def _resolve_journal_path(run_id: str, runs_dir: Path) -> Path:
-    """Resolve a run id (or ``latest``) to its canonical journal path.
+def _resolve_run_journal(run_id: str, runs_dir: Path, *, as_json: bool) -> tuple[str, Path]:
+    """Resolve the ID and journal together so the seal and output refer to the same run.
 
     Contained under ``runs_dir``: the id reaches here straight from argv.
     """
     from bernstein.core.security.path_containment import contained_path
 
     if run_id == "latest":
-        run_id = _replay_resolve_latest(runs_dir)
-    return contained_path(runs_dir, run_id, _REPLAY_JSONL, label="run id")
+        run_id = _replay_resolve_latest(runs_dir, as_json=as_json)
+    return run_id, contained_path(runs_dir, run_id, _REPLAY_JSONL, label="run id")
 
 
 def _replay_sealed_journal_head(*, run_id: str, sdd_dir: str) -> str | None:
@@ -2634,13 +2746,11 @@ def _replay_verify_journal(*, run_id: str, sdd_dir: str, as_json: bool) -> None:
     from bernstein.core.replay.journal import JournalIdentityStatus, JournalSeal, verify_journal
 
     runs_dir = Path(sdd_dir) / "runs"
-    journal_path = _resolve_journal_path(run_id, runs_dir)
-    if not journal_path.exists():
-        console.print(f"[red]Journal not found:[/red] {journal_path}")
-        raise SystemExit(1)
+    run_id, journal_path = _resolve_run_journal(run_id, runs_dir, as_json=as_json)
+    if not journal_path.is_file():
+        raise SystemExit(_replay_journal_not_found(as_json=as_json, path=journal_path))
 
-    resolved_run_id = _replay_resolve_latest(runs_dir) if run_id == "latest" else run_id
-    sealed_head = _replay_sealed_journal_head(run_id=resolved_run_id, sdd_dir=sdd_dir)
+    sealed_head = _replay_sealed_journal_head(run_id=run_id, sdd_dir=sdd_dir)
     seal = None
     if sealed_head is not None:
         # The seal records only the head (in the spine entry's step_id), not
@@ -2814,7 +2924,7 @@ def _replay_rederive(*, run_id: str, sdd_dir: str, as_json: bool) -> None:
     )
 
     runs_dir = Path(sdd_dir) / "runs"
-    journal_path = _resolve_journal_path(run_id, runs_dir)
+    run_id, journal_path = _resolve_run_journal(run_id, runs_dir, as_json=as_json)
     if not journal_path.exists():
         if as_json:
             console.print_json(
@@ -2872,16 +2982,15 @@ def _replay_from_step(*, run_id: str, sdd_dir: str, from_step: int, as_json: boo
     from bernstein.core.replay.journal import rebuild_state
 
     runs_dir = Path(sdd_dir) / "runs"
-    journal_path = _resolve_journal_path(run_id, runs_dir)
-    if not journal_path.exists():
-        console.print(f"[red]Journal not found:[/red] {journal_path}")
-        raise SystemExit(1)
+    run_id, journal_path = _resolve_run_journal(run_id, runs_dir, as_json=as_json)
+    if not journal_path.is_file():
+        raise SystemExit(_replay_journal_not_found(as_json=as_json, path=journal_path))
 
     state = rebuild_state(journal_path, from_step=from_step)
     if as_json:
         # Sorted keys + no run-id envelope keeps the output byte-stable
         # across invocations so replay reconstruction is reproducible.
-        console.print(json.dumps(state, sort_keys=True))
+        click.echo(json.dumps(state, sort_keys=True))
         return
     console.print(f"[bold]Rebuilt state for {run_id} through step {state['step_count']}[/bold]")
     console.print(f"[dim]head:[/dim] {state['head_hash']}")
@@ -2996,8 +3105,9 @@ def replay_cmd(
     Rich table showing timing, event type, agent, task, and details.
 
     \b
-    If run_id is "latest", replays the most recent run. Use "list" to
-    show all available run IDs. Use ``diff`` to localise the first
+    "latest" prefers orchestration runs over task checkpoints and exits
+    with code 1 if no journal exists. Use "list" to show all available
+    run IDs. Use ``diff`` to localise the first
     divergence between two recorded runs (events.jsonl).
 
     \b
@@ -3383,12 +3493,33 @@ def quarantine_store_path(workdir: str | Path = ".") -> Path:
 
 @click.group("quarantine")
 def quarantine_group() -> None:
-    """Inspect and clear cross-run task quarantine.
+    """Inspect task quarantine and explicitly re-enable failed declarations.
 
     Quarantine state lives in the workspace at ``.sdd/runtime/quarantine.json``
     and is written by the orchestrator, so these commands read and write it
     directly and do not need a running task server.
     """
+
+
+@quarantine_group.command("re-enable")
+@click.argument("declaration_id")
+@click.option("--workdir", "-w", default=".", type=click.Path(exists=True, file_okay=False), show_default=True)
+def _quarantine_reenable(declaration_id: str, workdir: str) -> None:
+    """Clear a declaration failure marker and journal the local operator.
+
+    Exit codes: 0 released; 1 no matching declaration or state/audit failure.
+    """
+    import getpass
+
+    from bernstein.core.security.declaration_quarantine import DeclarationQuarantineStore
+
+    try:
+        released = DeclarationQuarantineStore(Path(workdir)).reenable(declaration_id, actor=getpass.getuser())
+    except (OSError, ValueError, TypeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    if not released:
+        raise click.ClickException(f"No quarantined declaration {declaration_id!r}.")
+    click.echo(f"Re-enabled declaration {declaration_id}.")
 
 
 @quarantine_group.command("list")

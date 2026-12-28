@@ -11,6 +11,6 @@
     "webui-settings.png": "captured",
     "webui-tasks.png": "captured"
   },
-  "spa_bundle_files": 7,
-  "spa_bundle_sha256": "d255cba30c5f484e6a739f9feff5d2e42466bc0cf9b075f8ac57a2a8010ab3c8"
+  "spa_bundle_files": 13,
+  "spa_bundle_sha256": "50b656d2ae4672cc133605bd4a6d622687d754e5f1bd57215f3d365514e1a990"
 }

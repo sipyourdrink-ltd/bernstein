@@ -12,6 +12,8 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from bernstein.core.cost.model_prices import _pricing_for_model  # pyright: ignore[reportPrivateUsage]
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -119,12 +121,11 @@ def _compute_token_cost(
     _model_cost: Any,
 ) -> float:
     """Compute cost using detailed or fallback pricing."""
-    model_lower = model.lower()
-    for key, costs in model_costs.items():
-        if key in model_lower:
-            cost = (est_input / 1_000_000.0) * costs.get("input", 0.0)
-            cost += (est_output / 1_000_000.0) * costs.get("output", 0.0)
-            return cost
+    costs = _pricing_for_model(model, model_costs)
+    if costs is not None:
+        cost = (est_input / 1_000_000.0) * costs.get("input", 0.0)
+        cost += (est_output / 1_000_000.0) * costs.get("output", 0.0)
+        return cost
     cost_per_1k = _model_cost(model)
     return ((est_input + est_output) / 1000.0) * cost_per_1k
 

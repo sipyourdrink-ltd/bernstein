@@ -54,7 +54,7 @@ def test_status_table_includes_adapter_and_model_columns() -> None:
     assert "Adapter" in col_names
     assert "Model" in col_names
 
-    console = Console(record=True, force_terminal=True, width=140)
+    console = Console(record=True, force_terminal=True, width=140, height=40)
     console.print(table)
     output = console.export_text()
 
@@ -172,7 +172,7 @@ def test_status_render_recorded_runtime_state_has_adapter_column() -> None:
         "costs": {"spent_usd": 0.42},
     }
 
-    console = Console(record=True, force_terminal=True, width=140)
+    console = Console(record=True, force_terminal=True, width=140, height=40)
     render_status(recorded_runtime_payload, console=console, view_config=get_view_config(ViewMode.STANDARD))
     output = console.export_text()
 

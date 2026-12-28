@@ -141,10 +141,11 @@ curl -H "Authorization: Bearer $BERNSTEIN_AUTH_TOKEN" \
 # Prometheus datasource that matches `?datasource=` above.
 ```
 
-The dashboard ships as `Content-Disposition: attachment` so the response
-is safe to save directly. The `?datasource=` query parameter rewrites the
-datasource references in the JSON
-(`grafana.py:18-30`); pass the exact name of your Grafana datasource.
+The dashboard uses the current `/metrics` scrape. It shows completed and
+failed tasks per minute, active agents, queue depth, and cumulative and
+past-hour cost. Pass the exact name of your Grafana datasource in
+`?datasource=` to set it on every panel. The HTTP response includes the
+dashboard under the `dashboard` key and ships as a JSON attachment.
 
 ## Datadog APM
 
@@ -192,25 +193,26 @@ tracer, meter, span context manager, and named presets for common
 backends (`telemetry.py:1-22`).
 
 ```python
-from bernstein.core.observability.telemetry import init_telemetry_from_preset, init_telemetry, start_span
+from bernstein.core.observability.telemetry import init_telemetry, start_span
 
-# Built-in presets (telemetry.py:86-100): "jaeger", "grafana", "datadog",
-# "zipkin", "console", and more. Each preset hardcodes endpoint, protocol,
-# and TLS expectations.
-init_telemetry_from_preset("jaeger")
-
-# Or supply a custom OTLP endpoint
-init_telemetry("http://my-collector:4317", protocol="grpc")
+init_telemetry("http://my-collector:4317")
 
 # Spans are produced from anywhere in the runtime
 with start_span("task.run", {"task.id": task_id}):
     ...
 ```
 
-The default protocol is OTLP/gRPC (`telemetry.py:50,
-DEFAULT_PROTOCOL`); switch to HTTP/protobuf via the `protocol` argument
-or via the preset's `_HTTP_PROTOBUF` (`telemetry.py:53`). The default
-service name is `bernstein` (`telemetry.py:58`).
+Alternatively, choose a named preset when you initialise the process.
+For OTLP over HTTP/protobuf, use `otlp-http`. Pass `endpoint_override`
+to set a different collector base URL.
+
+```python
+from bernstein.core.observability.telemetry import init_telemetry_from_preset
+
+init_telemetry_from_preset("otlp-http", endpoint_override="http://my-collector:4318")
+```
+
+The default service name is `bernstein`.
 
 Service maps work out of the box because every span carries
 `service.name` as a resource attribute; no extra config required for
@@ -305,9 +307,8 @@ detection modes (`behavior_anomaly.py:1-20`):
 2. **Real-time** - `RealtimeBehaviorMonitor` tracks in-flight session
    state on every progress update and fires immediately on suspicious
    activity. On `KILL_AGENT` severity it writes a structured kill-signal
-   file (`.sdd/runtime/{session_id}.kill`) so the orchestrator
-   terminates the agent on the next tick - the same mechanism the
-   circuit breaker uses.
+   file. The orchestrator does not act on that file today, so the agent
+   keeps running (see [Circuit breakers](#circuit-breakers)).
 
 Real-time detection dimensions (`behavior_anomaly.py:11-19`):
 
@@ -329,11 +330,9 @@ How to interpret alerts:
   many files at once.
 - **`WARN`** - investigate the agent log; the agent is misbehaving but
   not necessarily compromised.
-- **`KILL_AGENT`** - the runtime has already written a kill signal. The
-  orchestrator will terminate the agent on its next tick and the
-  agent's branch is preserved for human review under
-  `.sdd/quarantine/{session_id}.json` (see [Circuit breakers](#circuit-breakers)
-  below).
+- **`KILL_AGENT`** - the monitor recommends a stop but does not carry it
+  out. Look at the agent and stop it yourself if needed, for example with
+  `POST /agents/{id}/kill`.
 
 To export anomaly events to your stack, watch
 `/observability/incidents` and `/observability/incident-timeline/{id}`,
@@ -346,12 +345,16 @@ Two distinct breakers, both producing structured signals.
 
 **Agent-level circuit breaker** (`core/observability/circuit_breaker.py`):
 
-Real-time breaker that auto-terminates misbehaving agents
-(`circuit_breaker.py:1-15`). Triggers:
+Runs once per tick and stops an agent on:
 
-- **Scope violation** - agent edited files outside the task's
-  `owned_files`.
-- **Budget violation** - agent exceeded a per-session token limit.
+- **Budget violation** - agent used more than twice its per-task token
+  budget. No run sets this budget yet: `max_tokens_per_task` does not reach
+  the agent spawner.
+
+The module also has live checks for edits outside the task's
+`owned_files` and for secrets in the worktree, but no run calls them.
+Both rules are applied when a finished task is verified, not while the
+agent works.
 
 On trigger:
 
@@ -361,8 +364,12 @@ On trigger:
 3. Writes `.sdd/quarantine/{session_id}.json` so the agent's git branch
    is preserved for review (`:75-...`).
 
-The orchestrator picks up `.kill` files via `check_kill_signals()` in
-the `agent_lifecycle` module on the next tick.
+The orchestrator reads `.kill` files via `check_kill_signals()` in the
+`agent_recycling` module on the next tick. It acts on a file named after an
+agent session, as `POST /agents/{id}/kill` writes it. The monitor's file is
+named after the orchestrator's run, so it is dropped: the monitor records and
+logs, and its stop is not carried out. The token budget check stops the agent
+itself; its file is a record and is dropped on the next tick.
 
 **Service-level cascading-failure circuit breaker**
 (`core/observability/cascading_failure_circuit_breaker.py`):
@@ -400,9 +407,9 @@ state machine with per-provider rate-limit awareness; they feed into
 
 | Concern                                | File                                                                    |
 | -------------------------------------- | ----------------------------------------------------------------------- |
-| Prometheus counters/gauges             | `src/bernstein/core/prometheus.py`, `core/observability/prometheus.py`  |
+| Prometheus counters/gauges             | `src/bernstein/core/observability/prometheus.py`                        |
 | `/metrics` route                       | `src/bernstein/core/routes/status_lifecycle.py:251-265`                 |
-| Grafana dashboard generator            | `src/bernstein/core/grafana_dashboard.py`, `core/routes/grafana.py`     |
+| Grafana dashboard generator            | `src/bernstein/core/observability/grafana_dashboard.py`, `core/routes/grafana.py` |
 | OpenTelemetry tracer + presets         | `src/bernstein/core/observability/telemetry.py`                         |
 | Datadog / New Relic APM                | `src/bernstein/core/observability/apm_integration.py`                   |
 | OTLP exporters                         | `src/bernstein/core/observability/apm_export.py`, `metric_export.py`    |
@@ -413,7 +420,7 @@ state machine with per-provider rate-limit awareness; they feed into
 | Cascading-failure circuit breaker      | `src/bernstein/core/observability/cascading_failure_circuit_breaker.py` |
 | Provider circuit breaker               | `src/bernstein/core/observability/provider_circuit_breaker.py`          |
 | Provider latency tracker               | `src/bernstein/core/observability/provider_latency.py`, `routes/provider_latency.py` |
-| Custom metrics evaluator               | `src/bernstein/core/custom_metrics.py`, `routes/custom_metrics.py`      |
+| Custom metrics evaluator               | `src/bernstein/core/observability/custom_metrics.py`, `routes/custom_metrics.py` |
 | Predictive alerts                      | `src/bernstein/core/observability/predictive_alerts.py`, `routes/predictive.py` |
 | Observability detail routes            | `src/bernstein/core/routes/observability.py`                            |
 | Cost routes (12 endpoints)             | `src/bernstein/core/routes/costs.py`                                    |

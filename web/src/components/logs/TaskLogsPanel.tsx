@@ -158,12 +158,20 @@ export function TaskLogsPanel({ taskId, active = true, className }: Props) {
     setFollowing(true);
   }, [stream, search]);
 
+  const navigateMatch = (navigate: () => void) => {
+    navigate();
+    // A sole match keeps the same index when navigating either direction.
+    if (search.matches.length === 1) listRef.current?.revealActiveMatch();
+  };
+  const nextMatch = () => navigateMatch(search.next);
+  const previousMatch = () => navigateMatch(search.prev);
+
   useLogShortcuts({
     containerRef,
     enabled: active,
     onFocusSearch: () => searchRef.current?.focus(),
-    onNextMatch: search.next,
-    onPrevMatch: search.prev,
+    onNextMatch: nextMatch,
+    onPrevMatch: previousMatch,
     onJumpTop: handleJumpTop,
     onJumpBottom: handleJumpBottom,
     onTogglePause: () => setPaused((p) => !p),
@@ -227,8 +235,8 @@ export function TaskLogsPanel({ taskId, active = true, className }: Props) {
         onQueryChange={search.setQuery}
         onRegexToggle={() => search.setRegex(!search.regex)}
         onCaseToggle={() => search.setCaseSensitive(!search.caseSensitive)}
-        onNext={search.next}
-        onPrev={search.prev}
+        onNext={nextMatch}
+        onPrev={previousMatch}
         onClearSearch={search.clear}
         activeLevels={activeLevels}
         includeUntyped={includeUntyped}

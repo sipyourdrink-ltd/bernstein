@@ -6,7 +6,7 @@
 // screens. Terminal tasks render a disabled card with the reason instead of
 // the live controls: there is no worker to steer.
 
-import { ShieldCheck } from 'lucide-react';
+import { ShieldCheck } from '@/components/icons';
 
 import SteeringControls from '@/components/SteeringControls';
 import { cn } from '@/lib/utils';

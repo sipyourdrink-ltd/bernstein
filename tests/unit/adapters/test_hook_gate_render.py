@@ -9,13 +9,18 @@ weakening (AC4).
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
+
 from bernstein.adapters._contract import (
     IN_PROCESS_GATE_CAPABILITY_MATRIX,
     STRATEGY_MATRIX,
     InProcessGateCapability,
     in_process_gate_capability,
 )
-from bernstein.adapters.hook_gate_render import gate_capable, render_gate_hooks
+from bernstein.adapters.hook_gate_render import gate_capable, render_gate_hooks, rules_hook_timeout
+from bernstein.core.approval.config import DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS, SETTLE_LIMIT_SECONDS
 
 # ---------------------------------------------------------------------------
 # Capability map
@@ -69,6 +74,33 @@ def test_render_gate_hooks_for_capable_adapter() -> None:
     assert "hook-gate" in pre_cmd
 
 
+@pytest.mark.parametrize(
+    ("section", "wait"),
+    [
+        (None, DEFAULT_TTL_SECONDS),
+        ("{interactive: true}", DEFAULT_TTL_SECONDS),
+        ("{interactive: true, timeout_seconds: 1}", 1),
+        ("{interactive: true, timeout_seconds: 3600}", 3600),
+        ("{interactive: true, timeout_seconds: 1000000000}", MAX_TTL_SECONDS),
+        ("{interactive: true, timeout_seconds: soon}", DEFAULT_TTL_SECONDS),
+        ("{interactive: true, timeout_seconds: [1]}", DEFAULT_TTL_SECONDS),
+        ("{interactive: true, timeout_seconds: .inf}", DEFAULT_TTL_SECONDS),
+    ],
+)
+def test_permission_hook_outlasts_the_approval_wait(tmp_path: Path, section: str | None, wait: int) -> None:
+    if section is not None:
+        (tmp_path / "bernstein.yaml").write_text(f"approvals: {section}\n", encoding="utf-8")
+
+    hooks = render_gate_hooks("claude", session_id="qa-abc12345", workdir=tmp_path)
+
+    assert hooks is not None
+    timeout = hooks["PreToolUse"][0]["hooks"][0]["timeout"]
+    assert isinstance(timeout, int)
+    assert wait + SETTLE_LIMIT_SECONDS < timeout < wait + 600
+    # Never less than Claude Code gives a hook without a timeout.
+    assert timeout >= 600
+
+
 def test_render_gate_hooks_none_for_incapable_adapter() -> None:
     # AC4: no blocking surface -> nothing injected, scheduler-side gate intact.
     assert render_gate_hooks("gemini", session_id="qa-abc12345") is None
@@ -78,3 +110,8 @@ def test_render_gate_hooks_none_for_incapable_adapter() -> None:
 def test_gate_capable_predicate() -> None:
     assert gate_capable("claude") is True
     assert gate_capable("gemini") is False
+
+
+def test_the_rules_hook_outlasts_the_longest_wait_for_an_operator() -> None:
+    # Claude Code lets a call continue when its hook times out.
+    assert rules_hook_timeout() > MAX_TTL_SECONDS + SETTLE_LIMIT_SECONDS

@@ -37,6 +37,7 @@ import httpx
 from bernstein.core.agent_lifecycle import (
     reap_dead_agents,
     refresh_agent_states,
+    release_moved_holds,
 )
 from bernstein.core.agent_recycling import (
     check_kill_signals,
@@ -63,7 +64,7 @@ from bernstein.core.context_degradation_detector import (
     ContextDegradationDetector,
 )
 from bernstein.core.context_recommendations import RecommendationEngine
-from bernstein.core.cost.budget_actions import BudgetAction, BudgetPolicy, apply_policy
+from bernstein.core.cost.budget_actions import BudgetAction, BudgetActionResult, BudgetPolicy, apply_policy
 from bernstein.core.cost_tracker import CostTracker
 from bernstein.core.defaults import ORCHESTRATOR
 from bernstein.core.dep_validator import DependencyValidator
@@ -77,6 +78,7 @@ from bernstein.core.fast_path import (
     load_fast_path_config,
 )
 from bernstein.core.file_locks import FileLockManager
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.hook_events import HookEvent
 from bernstein.core.incident import IncidentManager
 from bernstein.core.knowledge.task_graph import TaskGraph
@@ -140,6 +142,7 @@ from bernstein.core.orchestration.tick_pipeline import (
     fetch_active_holds,
     fetch_all_tasks,
     group_by_role,
+    known_task_epoch,
     parse_backlog_file,
 )
 from bernstein.core.orchestration.tick_pipeline import (
@@ -174,6 +177,7 @@ from bernstein.core.skills.provenance import record_usage
 from bernstein.core.slo import SLOTracker, apply_error_budget_adjustments, error_budget_from_task_board
 from bernstein.core.task_grouping import compact_small_tasks
 from bernstein.core.task_lifecycle import (
+    ask_about_protected_change,
     auto_decompose_task,
     claim_and_spawn_batches,
     collect_completion_data,
@@ -185,6 +189,7 @@ from bernstein.core.task_lifecycle import (
     retry_or_fail_task,
     should_auto_decompose,
 )
+from bernstein.core.tasks.lifecycle import LANE_FINISHED_STATUSES
 from bernstein.core.token_monitor import check_token_growth
 from bernstein.core.wal import WALEntry, WALReader, WALRecovery, WALWriter
 from bernstein.core.wal_replay import WALReplayEngine
@@ -205,6 +210,8 @@ if TYPE_CHECKING:
     from bernstein.core.container import ContainerConfig
     from bernstein.core.permission_mode import PermissionMode
     from bernstein.core.protocols.cluster.mesh_coordinator import MeshCoordinator
+    from bernstein.core.protocols.mcp.mcp_manager import MCPManager as _MCPManager
+    from bernstein.core.protocols.mcp.mcp_manager import MCPServerConfig
     from bernstein.core.quality.quality_gates import QualityGatesConfig
     from bernstein.core.security.sandbox import SandboxRuntime
     from bernstein.core.spawner import AgentSpawner
@@ -448,6 +455,8 @@ class Orchestrator:
         formal_verification_config: Any | None = None,
         data_class: str | None = None,
     ) -> None:
+        if config.hash_profile not in ("py-json-v1", "jcs-v2"):
+            raise ValueError(f"unknown hash_profile {config.hash_profile!r}")
         self._config = config
         self._spawner = spawner
         self._warm_pool = getattr(spawner, "_warm_pool", None)
@@ -487,6 +496,8 @@ class Orchestrator:
         self.session_id: str = _uuid.uuid4().hex[:16]  # Unique ID for this orchestrator session
         self._task_to_session: dict[str, str] = {}  # task_id -> agent_id (reverse index)
         self._batch_sessions: dict[str, AgentSession] = {}
+        # Done tasks waiting for their agent to finish its other tasks.
+        self._held_done_tasks: set[str] = set()
         self._processed_done_tasks: collections.OrderedDict[str, None] = collections.OrderedDict()  # FIFO eviction
         self._retried_task_ids: set[str] = set()  # tasks that already have a retry queued
         self._decomposed_task_ids: set[str] = set()  # large tasks queued for decomposition
@@ -797,7 +808,7 @@ class Orchestrator:
         # identity. Records by default (issue #2293); size is bounded by
         # BERNSTEIN_REPLAY_RETENTION over past runs rather than an on/off
         # gate.
-        self._recorder = EventJournal(run_id=run_id, sdd_dir=workdir / ".sdd")
+        self._recorder = EventJournal.resume(run_id=run_id, sdd_dir=workdir / ".sdd", hash_profile=config.hash_profile)
 
         # Last ``plan.graph`` digest appended this run (issue #3613). Empty
         # until the first normal tick records one. Held on the instance so a
@@ -903,6 +914,8 @@ class Orchestrator:
                 if _approval_mode != ApprovalMode.AUTO
                 else None
             )
+        # In every mode, "auto" included, a change to protected files waits for a person.
+        self._spawner.set_protected_change_reviewer(lambda change: ask_about_protected_change(self, change))
 
         # Manager queue review: trigger after N completions/failures or stall.
         self._completions_since_review: int = 0
@@ -1270,12 +1283,15 @@ class Orchestrator:
 
     def _current_capacity(self) -> NodeCapacity:
         """Build a NodeCapacity snapshot reflecting current agent usage."""
+        from bernstein.core.protocols.cluster.cluster import local_worker_capacity
+
         alive = sum(1 for a in self._agents.values() if a.status != "dead")
-        return NodeCapacity(
+        capacity = NodeCapacity(
             max_agents=self._config.max_agents,
             available_slots=max(0, self._config.max_agents - alive),
             active_agents=alive,
         )
+        return local_worker_capacity(self._workdir, capacity)
 
     @property
     def active_agents(self) -> dict[str, AgentSession]:
@@ -1396,24 +1412,34 @@ class Orchestrator:
     def _evaluate_budget_policy(self, tasks: list[Task]) -> Any | None:
         """Evaluate the budget policy for this tick and apply model downgrades.
 
-        When ``budget_usd`` is 0 (unlimited) the policy is not evaluated and
-        ``None`` is returned. Otherwise the policy is evaluated against the
-        current spend ratio; on ``DOWNGRADE_MODEL`` the task model fields are
-        rewritten in place so downstream spawn code picks up the cheaper
-        tier. Transitions between actions emit a single notification so the
-        operator is warned on escalation without log spam.
+        A reached hard cap (``--hard-budget``) is an ``ABORT`` on its own:
+        neither the soft budget nor the policy rules can lift it. Below the
+        hard cap, a ``budget_usd`` of 0 (unlimited) means the policy is not
+        evaluated and ``None`` is returned. Otherwise the policy is evaluated
+        against the current spend ratio; on ``DOWNGRADE_MODEL`` the task model
+        fields are rewritten in place so downstream spawn code picks up the
+        cheaper tier. Transitions between actions emit a single notification
+        so the operator is warned on escalation without log spam.
 
         Args:
             tasks: Ready tasks eligible for spawn this tick.
 
         Returns:
-            The :class:`BudgetActionResult` produced by
-            :func:`apply_policy`, or ``None`` when no budget is configured.
+            The :class:`BudgetActionResult` to act on, or ``None`` when no
+            soft budget is configured and no hard cap is reached.
         """
-        if self._cost_tracker.budget_usd <= 0:
+        tracker = self._cost_tracker
+        if tracker.hard_cap_reached:
+            result = BudgetActionResult(
+                action=BudgetAction.ABORT,
+                threshold_pct=1.0,
+                percentage_used=tracker.spent_usd / tracker.hard_budget_usd,
+                message=f"Hard budget of ${tracker.hard_budget_usd:.2f} reached; aborting run.",
+            )
+        elif tracker.budget_usd <= 0:
             return None
-        status = self._cost_tracker.status()
-        result = apply_policy(self._budget_policy, status.percentage_used, tasks=tasks)
+        else:
+            result = apply_policy(self._budget_policy, tracker.status().percentage_used, tasks=tasks)
         if result.action != self._last_budget_action:
             logger.info(
                 "Budget policy transition: %s -> %s at %.1f%% spend (threshold %.0f%%) - %s",
@@ -1699,6 +1725,13 @@ class Orchestrator:
 
         # Record tick start for deterministic replay
         self._recorder.record("tick_start", tick=self._tick_count)
+
+        # Requests to stop an agent need no task server, so they come before
+        # every early return below.
+        try:
+            self._check_kill_signals(result)
+        except Exception:
+            logger.exception("Processing kill signals failed")
         if self._quota_poller is not None:
             self._quota_poller.maybe_poll()
 
@@ -1872,7 +1905,10 @@ class Orchestrator:
         # 1b-i.5. Release claimed tasks stuck without a live agent (every normal tick)
         if _run_normal:
             try:
-                self._release_stale_claims(tasks_by_status.get("claimed", []))
+                self._release_stale_claims(
+                    tasks_by_status.get("claimed", [])
+                    + [t for t in tasks_by_status.get("in_progress", []) if self._holder_died(t.id)]
+                )
             except Exception as exc:
                 logger.warning("Stale claim release failed: %s", exc)
 
@@ -2041,7 +2077,7 @@ class Orchestrator:
             task.id: max(1, task.priority - 1) for task in ready_tasks if task.id in critical_path_ids
         }
         # Build task creation timestamp map for fair scheduling
-        task_created_at = {task.id: task.created_at for task in ready_tasks}
+        task_created_at = {task.id: task.created_at for task in ready_tasks if task.created_at > 0}
         batches = group_by_role(
             ready_tasks,
             self._config.max_tasks_per_agent,
@@ -2137,22 +2173,24 @@ class Orchestrator:
             )
             result.cost_dispatch_halt = cost_dispatch_halt.decision_hash
         elif budget_decision is not None and budget_decision.action == BudgetAction.ABORT:
-            _bs = self._cost_tracker.status()
+            _spent_usd = self._cost_tracker.spent_usd
+            _cap_usd = self._cost_tracker.stop_cap_usd
             logger.warning(
                 "Budget exhausted - $%.2f spent of $%.2f budget. "
-                "Fix: increase budget with --budget N or wait for running tasks to complete",
-                _bs.spent_usd,
-                _bs.budget_usd,
+                "Fix: increase budget with %s N or wait for running tasks to complete",
+                _spent_usd,
+                _cap_usd,
+                "--hard-budget" if self._cost_tracker.hard_cap_reached else "--budget",
             )
             self._notify(
                 "budget.exhausted",
                 "Budget cap reached",
-                f"Spending cap of ${_bs.budget_usd:.2f} reached. "
-                f"${_bs.spent_usd:.2f} spent ({_bs.percentage_used * 100:.0f}%). "
+                f"Spending cap of ${_cap_usd:.2f} reached. "
+                f"${_spent_usd:.2f} spent ({budget_decision.percentage_used * 100:.0f}%). "
                 "Agent spawning paused.",
-                budget_usd=round(_bs.budget_usd, 2),
-                spent_usd=round(_bs.spent_usd, 4),
-                percent_used=round(_bs.percentage_used * 100, 1),
+                budget_usd=round(_cap_usd, 2),
+                spent_usd=round(_spent_usd, 4),
+                percent_used=round(budget_decision.percentage_used * 100, 1),
             )
             # ABORT used to only skip spawn, so in-flight agents
             # kept draining budget until they completed on their own.  Now
@@ -2178,6 +2216,7 @@ class Orchestrator:
 
         # 4. Check done tasks, run janitor, record evolution metrics
         process_completed_tasks(self, done_tasks, result)
+        release_moved_holds(self, done_tasks)
 
         # 4x. Periodic git hygiene
         # Gated behind _run_slow - git operations are IO-heavy.
@@ -2185,15 +2224,13 @@ class Orchestrator:
             with contextlib.suppress(Exception):
                 from bernstein.core.git_hygiene import run_hygiene
 
-                active_ids = {s.id for s in self._agents.values() if s.status != "dead"}
-                run_hygiene(self._workdir, active_session_ids=active_ids)
+                run_hygiene(self._workdir, active_session_ids=self._worktree_holders(tasks_by_status))
 
         # 4x-ii. Periodic worktree garbage collection
         # Gated behind _run_slow - worktree GC is IO-heavy.
         if _run_slow:
             try:
-                active_ids = {s.id for s in self._agents.values() if s.status != "dead"}
-                cleaned = self._spawner.prune_orphan_worktrees(active_ids)
+                cleaned = self._spawner.prune_orphan_worktrees(self._worktree_holders(tasks_by_status))
                 if cleaned:
                     logger.info("Periodic worktree GC: cleaned %d orphan worktree(s)", cleaned)
             except Exception as exc:
@@ -2467,7 +2504,7 @@ class Orchestrator:
 
             # Defect 29 (2026-07-02, work/bernstein/proofs/d2/minimax/attempt-83808a8a):
             # process_completed_tasks (the post-/complete chain) ran at step
-            # 1c above, BEFORE the refetch. Any task that became terminal
+            # 4 above, BEFORE the refetch. Any task that became terminal
             # during this same tick - e.g. via reap_dead_agents' orphan
             # auto-complete at step 5, or via a /complete POST that landed
             # between step 1 and step 8b - was NOT in process_completed_tasks'
@@ -2476,6 +2513,10 @@ class Orchestrator:
             # can fire on this tick instead of waiting one full poll cycle.
             _newly_terminal_for_chain: list[Task] = []
             for bucket in ("done", "failed"):
+                # On refetch failure every original done row already ran in step 4.
+                # A reopen clears its processed marker for the next attempt.
+                if bucket == "done" and refreshed_tasks_by_status is tasks_by_status:
+                    continue
                 for task in refreshed_tasks_by_status.get(bucket, []):
                     if task.id not in self._processed_done_tasks:
                         _newly_terminal_for_chain.append(task)
@@ -2488,17 +2529,13 @@ class Orchestrator:
                     ", ".join(t.id for t in _newly_terminal_for_chain),
                 )
                 try:
-                    _chain_result = TickResult()
+                    # The journal records this tick's verdicts once, after the refetch.
                     # Pass both done and failed - process_completed_tasks
                     # registers every task in ``_processed_done_tasks`` and
                     # runs the post-/complete chain for the done ones only.
                     # A pure done-only filter here would strand failed tasks
                     # in the drain tracker.
-                    process_completed_tasks(
-                        self,
-                        _newly_terminal_for_chain.copy(),
-                        _chain_result,
-                    )
+                    process_completed_tasks(self, _newly_terminal_for_chain.copy(), result)
                 except Exception as exc:
                     logger.exception(
                         "8b pre-summary process_completed_tasks raised (tick #%d): %s",
@@ -3192,27 +3229,32 @@ class Orchestrator:
         return signals_dir / name
 
     def _mark_finalization_started(self) -> None:
-        """Write the entry sentinel for demo teardown.
+        """Write the run-bound entry sentinel for teardown and ``--wait``.
 
-        Written *before* the seal/receipt so teardown can detect that
-        finalization is in progress. Without this, teardown cannot
-        distinguish "finalization hasn't started yet" from "already done"
-        from "crashed" — all three present as "no completion marker exists."
+        Written *before* ``run_completed`` and the seal/receipt so teardown and
+        ``--wait`` can detect that finalization is in progress without racing
+        the ``run_completed`` journal write or trusting a prior run's sentinel.
         """
         try:
-            self._finalization_marker(".finalizing").touch()
+            self._finalization_marker(".finalizing").write_text(
+                json.dumps({"run_id": self._run_id, "ts": time.time()}),
+                encoding="utf-8",
+            )
         except OSError as exc:
             logger.warning("failed to write .finalizing marker: %s", exc)
 
     def _mark_finalization_done(self) -> None:
-        """Write the completion sentinel for demo teardown.
+        """Write the run-bound completion sentinel for teardown and ``--wait``.
 
         Written in a finally so it appears on both success and failure.
-        A missing .finalized always means "still running", never "failed
-        silently" — that is what makes it safe to wait on.
+        A missing or mismatched ``.finalized`` always means "still running",
+        never "failed silently" — that is what makes it safe to wait on.
         """
         try:
-            self._finalization_marker(".finalized").write_text(json.dumps({"ts": time.time()}))
+            self._finalization_marker(".finalized").write_text(
+                json.dumps({"run_id": self._run_id, "ts": time.time()}),
+                encoding="utf-8",
+            )
         except OSError as exc:
             logger.warning("failed to write .finalized marker: %s", exc)
 
@@ -3283,6 +3325,9 @@ class Orchestrator:
         # longer exist.  Must happen after the server is confirmed reachable but
         # before the first tick.
         self._reconcile_claimed_tasks()
+        for stale_sentinel in (".finalizing", ".finalized"):
+            with contextlib.suppress(OSError):
+                (self._workdir / ".sdd" / "runtime" / stale_sentinel).unlink(missing_ok=True)
         self._record_run_started()
         # The owner record names the ``run_started`` row itself: recovery
         # verifies it against the journal's first event, so it is published
@@ -3511,16 +3556,17 @@ class Orchestrator:
         self._regenerate_final_retrospective(trigger_path="tick-loop-drain")
 
         self._post_bulletin("status", "run stopped")
-        self._recorder.record(
-            "run_completed",
-            run_id=self._run_id,
-            ticks=self._tick_count,
-            fingerprint=self._recorder.fingerprint(),
-            outcome=self._closure_outcome.value,
-        )
         self._mark_finalization_started()
         try:
+            self._recorder.record(
+                "run_completed",
+                run_id=self._run_id,
+                ticks=self._tick_count,
+                fingerprint=self._recorder.fingerprint(),
+                outcome=self._closure_outcome.value,
+            )
             self._record_run_quiescence()
+            self._finalize_delegation_manifest()
             self._seal_journal_into_lineage_spine()
             if self._otel_stream is not None:
                 self._otel_stream.finalize()
@@ -3532,6 +3578,20 @@ class Orchestrator:
             self._recorder.path,
             self._recorder.fingerprint()[:16] + "...",
         )
+
+    def _finalize_delegation_manifest(self) -> None:
+        """Declare the delegation tail after cleanup, before final run receipts.
+
+        A failed atomic write leaves the startup manifest incomplete; it must
+        never be presented as a complete delegation chain by the verifier.
+        """
+        try:
+            from bernstein.core.identity.delegation import default_ledger
+
+            sdd_dir = self._workdir / ".sdd"
+            default_ledger(sdd_dir / "audit").finalize_manifest(sdd_dir, self._run_id)
+        except Exception as exc:
+            logger.warning("Delegation manifest not finalized for run %s: %s", self._run_id, sanitize_log(str(exc)))
 
     def _record_run_quiescence(self) -> None:
         """Record whether every process the run started had exited.
@@ -3658,7 +3718,9 @@ class Orchestrator:
         try:
             from bernstein.core.replay.run_receipt import write_run_receipt_if_configured
 
-            receipt_path = write_run_receipt_if_configured(self._run_id, self._workdir / ".sdd")
+            receipt_path = write_run_receipt_if_configured(
+                self._run_id, self._workdir / ".sdd", hash_profile=self._recorder.hash_profile
+            )
         except Exception as exc:
             logger.warning("Failed to write run receipt: %s", sanitize_log(str(exc)))
         else:
@@ -4175,25 +4237,29 @@ class Orchestrator:
             if src.is_dir():
                 has_wip = False
                 try:
+                    git_args, git_env = agent_git(["status", "--porcelain"], src)
                     status = subprocess.run(
-                        ["git", "status", "--porcelain"],
+                        ["git", *git_args],
                         cwd=src,
                         capture_output=True,
                         text=True,
                         timeout=5,
                         check=False,
+                        **git_env,
                     )
                     has_wip = status.returncode == 0 and bool(status.stdout.strip())
                     if not has_wip:
                         # Also preserve if the branch has commits not in
                         # the parent (covers ``git commit`` without push).
+                        git_args, git_env = agent_git(["log", "-1", "--format=%H"], src)
                         rev = subprocess.run(
-                            ["git", "log", "-1", "--format=%H"],
+                            ["git", *git_args],
                             cwd=src,
                             capture_output=True,
                             text=True,
                             timeout=5,
                             check=False,
+                            **git_env,
                         )
                         has_wip = rev.returncode == 0 and bool(rev.stdout.strip())
                 except (OSError, subprocess.SubprocessError) as exc:
@@ -4269,11 +4335,13 @@ class Orchestrator:
 
         Scans ``.sdd/worktrees/`` for directories whose name is not in the
         current run's active sessions.  For any such directory with a
-        non-empty ``git status --porcelain`` the directory is renamed into
+        non-empty ``git status --porcelain`` git moves the worktree to
         ``.sdd/worktrees/preserved/<session_id>-<timestamp>`` and a bulletin
         message is posted so a fresh agent can pick it up.  Worktrees with
         a clean status are left untouched -- the normal zombie cleanup will
-        remove them.
+        remove them.  So are those that a live process uses, those that a
+        person made, and those that git cannot move: a plain rename would
+        cut them off from their index and detached commits.
 
         Errors are logged at debug level and swallowed; this runs on the
         startup hot-path and must never block orchestrator boot.
@@ -4282,6 +4350,10 @@ class Orchestrator:
             List of preserved worktree paths (after the move).
         """
         import subprocess
+
+        from bernstein.core.git.git_basic import run_git
+        from bernstein.core.git.salvage import made_by_us
+        from bernstein.core.git.worktree import session_in_use
 
         worktree_base = self._workdir / ".sdd" / "worktrees"
         if not worktree_base.is_dir():
@@ -4297,16 +4369,18 @@ class Orchestrator:
             # Skip bookkeeping dirs (.locks) and the preserved root itself
             if entry.name.startswith(".") or entry.name == "preserved":
                 continue
-            if entry.name in active_session_ids:
+            if entry.name in active_session_ids or session_in_use(self._workdir, entry.name, ignore_own_lock=True):
                 continue
             try:
+                git_args, git_env = agent_git(["status", "--porcelain"], entry)
                 result = subprocess.run(
-                    ["git", "status", "--porcelain"],
+                    ["git", *git_args],
                     cwd=entry,
                     capture_output=True,
                     text=True,
                     timeout=5,
                     check=False,
+                    **git_env,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 logger.debug("git status failed for %s: %s", entry, exc)
@@ -4316,11 +4390,16 @@ class Orchestrator:
                 continue
 
             try:
+                if (entry / ".git").is_file() and not made_by_us(entry, entry.name):
+                    continue  # A person works there and expects it to stay in its place.
                 preserved_root.mkdir(parents=True, exist_ok=True)
                 dest = preserved_root / f"{entry.name}-{int(time.time())}"
-                entry.rename(dest)
-            except OSError as exc:
+                moved = run_git(["worktree", "move", str(entry), str(dest)], self._workdir)
+            except (OSError, subprocess.SubprocessError) as exc:
                 logger.debug("Failed to preserve worktree %s: %s", entry, exc)
+                continue
+            if not moved.ok:
+                logger.warning("Leaving %s with uncommitted work in its place: %s", entry, moved.stderr.strip())
                 continue
 
             preserved.append(dest)
@@ -4379,6 +4458,21 @@ class Orchestrator:
         """Delegate to task_lifecycle.process_completed_tasks."""
         process_completed_tasks(self, done_tasks, result)
 
+    def _worktree_holders(self, tasks_by_status: Mapping[str, list[Task]]) -> set[str]:
+        """Session ids whose worktree and branch the periodic cleanup must keep.
+
+        Live agents, plus finished ones whose preserved worktree is waiting
+        for the agent that resumes it (crash recovery, gate repair). Once the
+        task it is kept for has finished, no agent will: a crashed task is
+        failed and retried under a new id.
+        """
+        live = {s.id for s in self._agents.values() if s.status != "dead"}
+        live |= {self._task_to_session[tid] for tid in self._held_done_tasks if tid in self._task_to_session}
+        finished = {t.id for status in LANE_FINISHED_STATUSES for t in tasks_by_status.get(status.value, [])}
+        return live | {
+            worktree.name for task_id, worktree in self._preserved_worktrees.items() if task_id not in finished
+        }
+
     def _maybe_retry_task(self, task: Task) -> bool:
         """Delegate to task_lifecycle.maybe_retry_task."""
         session = self._find_session_for_task(task.id)
@@ -4393,6 +4487,7 @@ class Orchestrator:
             session_id=session.id if session is not None else None,
             role_model_policy=getattr(self._spawner, "role_model_policy", None),
             run_pinned_model=getattr(self._spawner, "default_model", None),
+            default_adapter_name=getattr(self._spawner, "default_adapter_name", None),
         )
 
     def _handle_anomaly_signal(self, signal: object) -> None:
@@ -4525,7 +4620,8 @@ class Orchestrator:
         """
         from bernstein.core.cost.cost import read_tokens_sidecar_totals  # local: avoid import cycle
 
-        any_change = False
+        budget_changed = False
+        new_sidecar_account = False
         for session in self._agents.values():
             if session.status == "dead":
                 continue
@@ -4535,7 +4631,8 @@ class Orchestrator:
             # the orchestrator root (never inside a per-task worktree).
             sidecar_path = self._workdir / ".sdd" / "runtime" / f"{session.id}.tokens"
             sidecar_in, sidecar_out = read_tokens_sidecar_totals(sidecar_path)
-            if sidecar_in > 0 or sidecar_out > 0:
+            runner_sidecar = sidecar_in > 0 or sidecar_out > 0
+            if runner_sidecar:
                 total_in, total_out = sidecar_in, sidecar_out
                 token_source = str(sidecar_path)
             elif session.tokens_used > 0:
@@ -4558,6 +4655,8 @@ class Orchestrator:
             # Issue #1320: tag the call with the session's role so the
             # ledger can attribute spend by role without an extra lookup.
             role_label = getattr(session, "role", "") or ""
+            if runner_sidecar and not self._cost_tracker.has_runner_sidecar_account(session.id):
+                new_sidecar_account = True
             delta_cost = self._cost_tracker.record_cumulative(
                 agent_id=session.id,
                 task_id=task_id,
@@ -4565,9 +4664,11 @@ class Orchestrator:
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
                 role=role_label,
+                cost_tags={"model_call_id": session.model_call_id} if session.model_call_id else None,
+                runner_sidecar=runner_sidecar,
             )
             if delta_cost > 0:
-                any_change = True
+                budget_changed = True
 
             if (
                 self._config.max_cost_per_agent > 0
@@ -4575,15 +4676,19 @@ class Orchestrator:
                 and self._cost_tracker.spent_for_agent(session.id) >= self._config.max_cost_per_agent
             ):
                 self._kill_agent_for_cost_cap(session)
-                any_change = True
+                budget_changed = True
 
-        if not any_change:
+        # A legacy snapshot may already include the observed tokens. Save its
+        # stream identity without reporting a budget change that never happened.
+        if not budget_changed and not new_sidecar_account:
             return
 
         try:
             self._cost_tracker.save(self._workdir / ".sdd")
         except OSError as exc:
             logger.warning("Failed to persist live cost tracker: %s", exc)
+        if not budget_changed:
+            return
         status = self._cost_tracker.status()
         self._post_bulletin(
             "status",
@@ -4708,10 +4813,12 @@ class Orchestrator:
 
         transition_agent(session, "dead", actor="orchestrator", reason="max_cost_per_agent exceeded")
         self._release_file_ownership(session.id)
-        self._release_task_to_session(session.task_ids)
+        held = not self._held_done_tasks.isdisjoint(session.task_ids)
+        if not held:
+            self._release_task_to_session(session.task_ids)
         self._record_provider_health(session, success=False)
 
-        for task_id in list(session.task_ids):
+        for task_id in [] if held else list(session.task_ids):
             with contextlib.suppress(Exception):
                 retry_or_fail_task(
                     task_id,
@@ -4760,10 +4867,10 @@ class Orchestrator:
         # First transition: SHUTDOWN everyone and emit the exhaust event.
         if self._budget_stop_fired_at is None:
             self._budget_stop_fired_at = time.time()
-            reason = (
-                f"budget exhausted: ${status.spent_usd:.4f} of ${status.budget_usd:.2f} "
-                f"({status.percentage_used * 100:.1f}%)"
-            )
+            # should_stop is only True with a positive cap, so this cannot divide by zero.
+            cap_usd = self._cost_tracker.stop_cap_usd
+            percent_used = status.spent_usd / cap_usd * 100
+            reason = f"budget exhausted: ${status.spent_usd:.4f} of ${cap_usd:.2f} ({percent_used:.1f}%)"
             logger.warning(
                 "Budget kill-switch fired - sending SHUTDOWN to %d live agent(s); SIGKILL after %ds grace period",
                 len(live_sessions),
@@ -4774,22 +4881,21 @@ class Orchestrator:
                     self._send_shutdown_signals(reason)
             self._post_bulletin(
                 "alert",
-                f"budget.exhaust: ${status.spent_usd:.4f}/${status.budget_usd:.2f} "
-                f"({status.percentage_used * 100:.1f}%); "
+                f"budget.exhaust: ${status.spent_usd:.4f}/${cap_usd:.2f} ({percent_used:.1f}%); "
                 f"SHUTDOWN sent to {len(live_sessions)} agent(s)",
             )
             self._notify(
                 "budget.exhaust",
                 "Budget exhausted - terminating agents",
                 (
-                    f"Spent ${status.spent_usd:.4f} of ${status.budget_usd:.2f} "
-                    f"({status.percentage_used * 100:.1f}%). SHUTDOWN sent to "
+                    f"Spent ${status.spent_usd:.4f} of ${cap_usd:.2f} "
+                    f"({percent_used:.1f}%). SHUTDOWN sent to "
                     f"{len(live_sessions)} in-flight agent(s); SIGKILL after "
                     f"{self._cost_tracker.kill_grace_period_s}s grace."
                 ),
-                budget_usd=round(status.budget_usd, 4),
+                budget_usd=round(cap_usd, 4),
                 spent_usd=round(status.spent_usd, 6),
-                percent_used=round(status.percentage_used * 100, 2),
+                percent_used=round(percent_used, 2),
                 live_agents=len(live_sessions),
                 grace_period_s=int(self._cost_tracker.kill_grace_period_s),
             )
@@ -4837,7 +4943,7 @@ class Orchestrator:
         check_stale_agents(self)
 
     def _check_kill_signals(self, result: TickResult) -> None:
-        """Delegate to agent_lifecycle.check_kill_signals."""
+        """Delegate to agent_recycling.check_kill_signals."""
         check_kill_signals(self, result)
 
     def _send_shutdown_signals(self, reason: str) -> None:
@@ -5031,6 +5137,14 @@ class Orchestrator:
             )
         return unclaimed
 
+    def _holder_died(self, task_id: str) -> bool:
+        """True when the agent this orchestrator tracks for *task_id* is dead.
+
+        An untracked holder is not dead here: it may be a remote worker.
+        """
+        agent = self._agents.get(self._task_to_session.get(task_id, ""))
+        return agent is not None and agent.status == "dead"
+
     def _release_stale_claims(self, claimed_tasks: list[Task]) -> int:
         """Release claimed tasks whose agent is dead or whose claim is stale.
 
@@ -5038,10 +5152,13 @@ class Orchestrator:
         - Dead/gone agent: retry immediately via ``_retry_or_fail_task``.
           The agent is confirmed gone (not tracked, or marked dead), so
           waiting for a timeout is pointless.
-        - Live but slow agent: fail after ``stale_claim_timeout_s``.
+        - Live agent: keep the claim for the agent's own runtime budget,
+          which the reaper extends or ends. Fail only once
+          ``stale_claim_timeout_s`` has passed after that budget ran out.
 
         Args:
-            claimed_tasks: Tasks with status "claimed" from the current tick.
+            claimed_tasks: Tasks with status "claimed" from the current tick, and
+                those "in_progress" whose agent is known to be dead.
 
         Returns:
             Number of tasks released.
@@ -5086,11 +5203,17 @@ class Orchestrator:
                     )
                 continue
 
-            # Agent is alive but the claim may be stale (slow agent).
-            if task.id in self._task_to_session:
-                claim_epoch = task.claimed_at if task.claimed_at is not None else task.created_at
+            # Agent is alive but the claim may be stale. The timeout counts from
+            # the end of the agent's budget: this check runs before the reaper in
+            # the tick, and the reaper may still extend that budget.
+            if agent is not None:
+                claim_epoch = known_task_epoch(task.claimed_at if task.claimed_at is not None else task.created_at)
+                if not claim_epoch:
+                    # No measured age. The reaper still enforces the live agent's runtime budget.
+                    continue
                 age_s = now - claim_epoch
-                if age_s < timeout:
+                budget_s = agent.timeout_s if agent.timeout_s is not None else self._config.max_agent_runtime_s
+                if min(age_s, now - agent.spawn_ts - budget_s) < timeout:
                     continue
 
                 try:
@@ -5098,7 +5221,10 @@ class Orchestrator:
                         self._client,
                         self._config.server_url,
                         task.id,
-                        reason=f"Stale claim: task stuck in claimed state for {age_s / 60:.0f}m with no live agent",
+                        reason=(
+                            f"Stale claim: task still claimed after {age_s / 60:.0f}m, "
+                            f"past the {budget_s / 60:.0f}m runtime budget of agent {agent_id}"
+                        ),
                     )
                     released += 1
                     logger.warning(
@@ -5583,7 +5709,15 @@ class Orchestrator:
             if (claimed_dir / backlog_file.name).exists():
                 continue
 
-            content = backlog_file.read_text(encoding="utf-8")
+            try:
+                content = backlog_file.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                logger.warning("ingest_backlog: %s is not UTF-8 - skipping", backlog_file.name)
+                self._claim_backlog_file(backlog_file, open_dir, claimed_dir)
+                continue
+            except OSError as exc:
+                logger.warning("ingest_backlog: could not read %s - %s", backlog_file.name, exc)
+                continue
             try:
                 parsed_task = parse_backlog_text(backlog_file.name, content)
             except BacklogParseError as exc:
@@ -6226,6 +6360,10 @@ class Orchestrator:
                 endpoint_base_url=session.endpoint_base_url,
                 endpoint_profile_name=session.endpoint_profile_name,
             )
+            # Existing artifact events become signed, hop-scoped Trust Record
+            # references. These are evidence pointers, never admission inputs.
+            for reference in session.agent_manifest_references:
+                self._recorder.record("artifact_produced", agent_id=session.id, **reference)
             # Issue #3375: pin the declared context files the spawner resolved
             # for this session at their content addresses. Recorded only when
             # the tasks declared something, so undeclared runs journal exactly
@@ -6807,6 +6945,25 @@ def _stand_down_watchdog(workdir: Path, reason: str) -> None:
         marker.write_text(reason)
 
 
+def _start_mcp_manager(
+    configs: list[MCPServerConfig], *, signing_mode: Any, audit_enabled: bool, workdir: Path
+) -> _MCPManager:
+    """Start MCP only after enabled auditing has been successfully initialized."""
+    from bernstein.core.mcp_manager import MCPManager, _resolve_signing_mode
+
+    chain = None
+    if audit_enabled and _resolve_signing_mode(mode=signing_mode) != "off":
+        try:
+            from bernstein.core.security.audit_chain import AuditChainStore
+
+            chain = AuditChainStore(workdir / ".sdd" / "audit")
+        except Exception:
+            raise RuntimeError("MCP audit initialization failed") from None
+    manager = MCPManager(configs, signing_mode=signing_mode, audit_chain=chain)
+    manager.start_all()
+    return manager
+
+
 if __name__ == "__main__":
     import argparse
     import sys
@@ -6814,7 +6971,7 @@ if __name__ == "__main__":
     from pathlib import Path
 
     from bernstein.adapters.registry import get_adapter
-    from bernstein.core.seed import SeedConfig, parse_seed
+    from bernstein.core.seed import SeedConfig, SeedError, parse_seed
     from bernstein.core.spawner import AgentSpawner
 
     parser = argparse.ArgumentParser()
@@ -6849,21 +7006,6 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    print(f"[SPAWNER-DEBUG] orchestrator __main__: parsed CLI args={vars(args)!r}", file=sys.stderr, flush=True)
-    print(
-        f"[SPAWNER-DEBUG] orchestrator __main__: BERNSTEIN_SEED_PATH env var="
-        f"{os.environ.get('BERNSTEIN_SEED_PATH', '<unset>')!r}",
-        file=sys.stderr,
-        flush=True,
-    )
-    print(
-        f"[SPAWNER-DEBUG] orchestrator __main__: BERNSTEIN_ADAPTER env var="
-        f"{os.environ.get('BERNSTEIN_ADAPTER', '<unset>')!r}, BERNSTEIN_MODEL env var="
-        f"{os.environ.get('BERNSTEIN_MODEL', '<unset>')!r}",
-        file=sys.stderr,
-        flush=True,
-    )
-
     workdir = Path.cwd()
 
     # Configure logging so errors are visible in spawner.log (stdout/stderr)
@@ -6889,6 +7031,10 @@ if __name__ == "__main__":
                 ),
             ],
         )
+
+    from bernstein.core.observability.log_redact import install_pii_filter
+
+    install_pii_filter()
 
     # Apply deterministic random seed if requested via env var.
     _deterministic_seed_env = os.environ.get("BERNSTEIN_DETERMINISTIC_SEED", "").strip()
@@ -6929,7 +7075,6 @@ if __name__ == "__main__":
             )
         except ReplayRecordingMissingError as exc:
             logger.error("FATAL: %s", exc)
-            print(f"[FATAL] {exc}", file=sys.stderr, flush=True)
             sys.exit(1)
         set_active_store(_det_store)
         logger.info(
@@ -6945,7 +7090,6 @@ if __name__ == "__main__":
         # the real store is set after the orchestrator assigns its run_id below.
         pass  # store will be set after orchestrator is instantiated
 
-    print("[SPAWNER-DEBUG] orchestrator __main__: entering top-level try block", file=sys.stderr, flush=True)
     try:
         # Try to load adapter from seed if available
         adapter_name = args.adapter
@@ -6958,11 +7102,6 @@ if __name__ == "__main__":
         )
         seed: SeedConfig | None = None
         if seed_path.exists():
-            print(
-                f"[SPAWNER-DEBUG] orchestrator __main__: seed file exists at {seed_path}, attempting parse_seed()",
-                file=sys.stderr,
-                flush=True,
-            )
             try:
                 seed = parse_seed(seed_path)
                 # An explicit --adapter / BERNSTEIN_ADAPTER wins over the
@@ -6971,50 +7110,18 @@ if __name__ == "__main__":
                 # (which exports BERNSTEIN_ADAPTER=mock) is silently overridden
                 # by the seed default and spawns real Claude agents.
                 adapter_name = _resolve_spawner_adapter_name(args.adapter, getattr(seed, "cli", None))
-                _seed_role_model_policy = getattr(seed, "role_model_policy", None)
-                if not _seed_role_model_policy:
-                    print(
-                        "[SPAWNER-DEBUG] orchestrator __main__: role_model_policy is None/empty "
-                        f"after seed parse (seed_path={seed_path})",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                else:
-                    print(
-                        "[SPAWNER-DEBUG] orchestrator __main__: parsed role_model_policy="
-                        f"{json.dumps(_seed_role_model_policy, default=str)}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                print(
-                    "[SPAWNER-DEBUG] orchestrator __main__: seed parse SUCCESS - cli="
-                    f"{getattr(seed, 'cli', None)!r}, top-level model="
-                    f"{getattr(seed, 'model', None)!r}",
-                    file=sys.stderr,
-                    flush=True,
-                )
                 logger.info(
-                    "orchestrator __main__: parsed seed from %s (cli=%s, model=%s, role_model_policy=%s)",
-                    seed_path,
+                    "Parsed seed adapter configuration: cli=%s model=%s has_role_model_policy=%s",
                     getattr(seed, "cli", None),
                     getattr(seed, "model", None),
-                    getattr(seed, "role_model_policy", None),
+                    bool(getattr(seed, "role_model_policy", None)),
                 )
+            except SeedError as exc:
+                logger.error("Invalid seed configuration: error_type=%s", type(exc).__name__)
+                _stand_down_watchdog(workdir, "invalid-seed-configuration")
+                sys.exit(1)
             except Exception as exc:
-                print(
-                    f"[SPAWNER-DEBUG] orchestrator __main__: seed parse FAILED for {seed_path}: "
-                    f"{exc!r}\n{traceback.format_exc()}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                logger.warning("Failed to parse seed for adapter config: %s", exc)
-        else:
-            print(
-                f"[SPAWNER-DEBUG] orchestrator __main__: seed file does NOT exist at {seed_path} "
-                "- role_model_policy and model will be unset from seed",
-                file=sys.stderr,
-                flush=True,
-            )
+                logger.warning("Failed to parse seed for adapter config: error_type=%s", type(exc).__name__)
 
         if not adapter_name:
             # Name --cli, not --adapter. --adapter is this module's own argparse
@@ -7033,14 +7140,6 @@ if __name__ == "__main__":
         # so child-task spawns can coerce Claude tier names for non-Claude
         # adapters instead of passing them through literally.
         run_model: str | None = args.model or (getattr(seed, "model", None) if seed else None)
-        print(
-            f"[SPAWNER-DEBUG] orchestrator __main__: resolved run_model={run_model!r} "
-            f"(args.model={args.model!r}, seed.model="
-            f"{getattr(seed, 'model', None) if seed else '<no seed>'!r})",
-            file=sys.stderr,
-            flush=True,
-        )
-
         if adapter_name == "auto":
             # Auto mode: default to Claude Code (primary), others used via routing
             adapter_inst = get_adapter("claude")
@@ -7118,6 +7217,20 @@ if __name__ == "__main__":
             if mcp_config:
                 logger.info("Loaded MCP config with %d server(s)", len(mcp_config.get("mcpServers", {})))
 
+        # Resolve compliance config: env var > run_config > seed config
+        compliance_config = None
+        compliance_preset_env = os.environ.get("BERNSTEIN_COMPLIANCE")
+        if compliance_preset_env:
+            from bernstein.core.compliance import ComplianceConfig, CompliancePreset
+
+            compliance_config = ComplianceConfig.from_preset(CompliancePreset(compliance_preset_env.lower()))
+        elif seed and seed.compliance:
+            compliance_config = seed.compliance
+        else:
+            from bernstein.core.compliance import load_compliance_config
+
+            compliance_config = load_compliance_config(workdir / ".sdd")
+
         # Initialize MCPManager from seed mcp_servers config
         from bernstein.core.mcp_manager import MCPManager, parse_server_configs
 
@@ -7130,11 +7243,13 @@ if __name__ == "__main__":
                 # BERNSTEIN_MCP_SIGNING_MODE env-var still wins inside
                 # MCPManager - see _resolve_signing_mode.
                 signing_mode = getattr(seed, "mcp_signing_mode", "warn")
-                mcp_manager = MCPManager(
+                mcp_manager = _start_mcp_manager(
                     mcp_server_configs,
                     signing_mode=signing_mode,
+                    workdir=workdir,
+                    audit_enabled=os.environ.get("BERNSTEIN_AUDIT") == "1"
+                    or bool(compliance_config and compliance_config.audit_logging),
                 )
-                mcp_manager.start_all()
                 logger.info(
                     "MCPManager started %d server(s) with signing_mode=%s: %s",
                     len(mcp_server_configs),
@@ -7389,17 +7504,6 @@ if __name__ == "__main__":
             ),
         )
 
-        _spawner_role_model_policy = seed.role_model_policy if seed else None
-        _spawner_policy_repr = (
-            json.dumps(_spawner_role_model_policy, default=str) if _spawner_role_model_policy else "<None/empty>"
-        )
-        print(
-            "[SPAWNER-DEBUG] orchestrator __main__: constructing AgentSpawner with "
-            f"role_model_policy={_spawner_policy_repr}, "
-            f"default_model={run_model!r}, adapter={adapter_inst!r}",
-            file=sys.stderr,
-            flush=True,
-        )
         spawner = AgentSpawner(
             adapter=adapter_inst,
             templates_dir=get_templates_dir(workdir) / "roles",
@@ -7468,20 +7572,6 @@ if __name__ == "__main__":
         # Env var override for workflow mode
         workflow_mode = os.environ.get("BERNSTEIN_WORKFLOW", workflow_mode or "") or None
 
-        # Resolve compliance config: env var > run_config > seed config
-        compliance_config = None
-        compliance_preset_env = os.environ.get("BERNSTEIN_COMPLIANCE")
-        if compliance_preset_env:
-            from bernstein.core.compliance import ComplianceConfig, CompliancePreset
-
-            compliance_config = ComplianceConfig.from_preset(CompliancePreset(compliance_preset_env.lower()))
-        elif seed and seed.compliance:
-            compliance_config = seed.compliance
-        else:
-            from bernstein.core.compliance import load_compliance_config
-
-            compliance_config = load_compliance_config(workdir / ".sdd")
-
         # Compliance can force governed workflow mode
         if compliance_config and compliance_config.governed_workflow and not workflow_mode:
             workflow_mode = "governed"
@@ -7519,6 +7609,8 @@ if __name__ == "__main__":
                 # Carried through the env override too: dropping the pins here
                 # would leave a MESH node folding nothing from its peers (#2997).
                 gossip_peer_keys=(cluster_cfg.gossip_peer_keys if cluster_cfg else ()),
+                shards=(cluster_cfg.shards if cluster_cfg else ()),
+                shard_vnodes=(cluster_cfg.shard_vnodes if cluster_cfg else 128),
             )
 
         # Topology branch (#2558): MESH starts a leaderless coordinator instead
@@ -7534,6 +7626,7 @@ if __name__ == "__main__":
 
         config = OrchestratorConfig(
             server_url=server_url,
+            hash_profile=seed.hash_profile if seed else "py-json-v1",
             max_agents=seed.max_agents if seed else 6,
             budget_usd=budget_usd,
             dry_run=dry_run,
@@ -7649,14 +7742,11 @@ if __name__ == "__main__":
                 _teardown_docker_sandbox()
                 if mcp_manager is not None:
                     mcp_manager.stop_all()
-    except Exception:
-        _crash_tb = traceback.format_exc()
-        print(
-            f"[SPAWNER-DEBUG] orchestrator __main__: FATAL uncaught exception:\n{_crash_tb}",
-            file=sys.stderr,
-            flush=True,
-        )
-        logger.exception("Orchestrator crashed")
+    except Exception as exc:
+        from bernstein.core.observability.log_redact import redact_sensitive_text
+
+        _crash_tb = redact_sensitive_text(traceback.format_exc())
+        logger.error("Orchestrator crashed: error_type=%s", type(exc).__name__)
         _failed_orchestrator = locals().get("orchestrator")
         if isinstance(_failed_orchestrator, Orchestrator):
             _failed_orchestrator._closure_outcome = RunClosureOutcome.FAILED
@@ -7669,17 +7759,9 @@ if __name__ == "__main__":
                 _crash_fh.write(f"\n=== spawner crash at {datetime.now(UTC).isoformat()} ===\n")
                 _crash_fh.write(_crash_tb)
                 _crash_fh.write("\n")
-            print(
-                f"[SPAWNER-DEBUG] orchestrator __main__: crash traceback appended to {_crash_log_path}",
-                file=sys.stderr,
-                flush=True,
-            )
-        except Exception as _log_exc:  # pragma: no cover - crash logging must never itself crash the reporting path
-            print(
-                f"[SPAWNER-DEBUG] orchestrator __main__: FAILED to write spawner_crash.log: {_log_exc!r}",
-                file=sys.stderr,
-                flush=True,
-            )
+            logger.error("Crash traceback appended to %s", _crash_log_path)
+        except Exception as log_exc:  # pragma: no cover - best-effort crash reporting
+            logger.error("Could not write spawner_crash.log: error_type=%s", type(log_exc).__name__)
         sys.exit(1)
 # ---------------------------------------------------------------------------
 # Meta-messages for orchestrator nudges (T567)

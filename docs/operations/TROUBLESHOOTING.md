@@ -318,6 +318,14 @@ Claude Code but are never staged or committed. If you still see this on an
 older Bernstein version, manually run `git rm --cached .claude/skills/bernstein-*.md`
 and add the paths to `.git/info/exclude` to unblock merges.
 
+### 9a. A finished task is not merged and the run waits
+
+**Symptom:** The task is `done`, but its work is not merged and no new agents start. The log says `Approval gate: task <id> pending review`.
+
+**Cause:** The task changes a [protected file](security-and-identity.md#protected-files), such as a CI workflow or `.bernstein/rules.yaml`. Such work waits for you in every approval mode.
+
+**Resolution:** Run `bernstein pending` to see the files and the commit. Read the change with `git diff HEAD...<commit>`, then run `bernstein approve <id>` or `bernstein reject <id>`. After an hour without an answer (or `timeout_hours` of an approval workflow) the run goes on without this work.
+
 ---
 
 ## 10. Config File Errors (bernstein.yaml)
@@ -336,6 +344,32 @@ python3 -c "import yaml; yaml.safe_load(open('bernstein.yaml'))"
 - Required top-level fields: `cli`, `roles`. Optional: `budget_usd`, `max_agents`, `model`, `effort`.
 - Boolean values must be `true`/`false` (not `yes`/`no` in strict mode).
 - Refer to `CONFIG.md` for the full schema.
+
+### 10a. `Rules in .bernstein/rules.yaml cannot be enforced as written`
+
+**Symptom:** `bernstein run` exits `3` with this message and starts no agents. If the file breaks while a run is in progress, finished tasks are not merged and the log names `rules.yaml` as the reason.
+
+**Cause:** A mistake in `.bernstein/rules.yaml`: YAML that does not parse, an unknown `type` or `severity`, a missing field, or a regex that does not compile. Such a rule used to be skipped with a warning, or to report a violation without blocking, so the work it should have stopped was merged.
+
+**Resolution:** Correct each line the message lists. The comment at the top of this repository's own [`.bernstein/rules.yaml`](https://github.com/sipyourdrink-ltd/bernstein/blob/main/.bernstein/rules.yaml) lists every field.
+
+### 10b. `git could not produce the diff`
+
+**Symptom:** A `forbidden_pattern` rule is violated with `git could not produce the whole diff`, the janitor rejects a task with `guardrail:readable_diff`, or `bernstein policy check` fails with a message from git.
+
+**Cause:** Git failed, so the check has not seen the change. Examples are a git setting with an invalid value, a file above 1 GB, a repository that git refuses to open, and, for rules and policies, a directory that is no git repository.
+
+**Resolution:** Find the reason, correct it and run the task again.
+
+- Rule: the log has a warning `git diff ... failed in ...`, which ends with git's message.
+- `bernstein policy check`: its output contains git's message.
+- Janitor: the log has a warning `Failed to get git diff`, which names the git command but not the reason. Run that command in the repository to see git's message. If there is no such warning, run `git status` and `git log` there.
+
+### 10c. A rule or guardrail matches in a file the task did not write
+
+**Cause:** Checks read binary files as text, so a pattern can match in one. The janitor also charges a merge commit that names the task with everything it brings in that the run branch did not have, which can include changes of the main line or of other tasks.
+
+**Resolution:** For a binary file, limit the rule with `files` or `exclude`. If the agent merged a main line that was ahead of the run branch, bring the run branch up to date before the next merge. That does not help if several tasks share a branch, or if the work is judged without a merge preview or lands by fast-forward.
 
 ---
 
@@ -372,6 +406,12 @@ grep mcp_servers bernstein.yaml           # project-level overrides
 
 ## 12. Agent Timeout (Watchdog Kill)
 
+**Symptom:** A working `pi` agent is killed for a stale heartbeat while its runner log stays empty before its first artifact (#6943).
+
+**Cause:** Interactive Pi writes its TUI instead of streaming events to the redirected runner log, leaving log-mtime liveness without an activity signal. Even in JSON mode, Pi waits for EOF when stdin is a pipe; inheriting an open pipe can keep the log empty.
+
+**Resolution:** The Pi adapter launches `pi --no-extensions --print --mode json` with stdin connected to the null device, so Pi receives EOF immediately and non-interactive JSON events reach the runner log as the agent works. Update Bernstein if the spawned command lacks these flags or still inherits stdin. This uses the existing log-mtime liveness signal; it does not disable heartbeat escalation or increase its thresholds.
+
 **Symptom:** Agent is killed mid-task. Log shows `"Timeout after Xds: pid=... - sending SIGTERM"`.
 
 **Cause:** The agent exceeded its wall-clock timeout. Default is 1800s (30 min). Scope-based timeouts: small=15min, medium=30min, large=60min. XL roles (architect, security, manager) get 120min. Adaptive timeouts (`core/orchestration/adaptive_timeout.py`) can adjust these based on historical task durations. All timeout constants are in `src/bernstein/core/defaults.py` (`TASK.scope_timeout_s`, `TASK.xl_timeout_s`).
@@ -380,6 +420,7 @@ grep mcp_servers bernstein.yaml           # project-level overrides
 ```bash
 grep -i "timeout" .sdd/runtime/<session>.log
 ```
+Once the agent's worktree has been removed, its log is in `.sdd/runtime/agent_logs/<session>/`.
 
 **Resolution:**
 - Increase `timeout_seconds` per-agent or in the orchestrator config.
@@ -470,6 +511,14 @@ The `bernstein stop` command cleans these up, but hard kills (SIGKILL, power los
 ---
 
 ## 17. JSONL State File Corruption
+
+Older task journals can lack `created_at` even when every row is intact.
+Replay reports `0.0` for an unknown creation time. If a task with that
+marker finishes, its numeric archive duration is also `0.0` and should be
+excluded from elapsed-time calculations. A later valid timestamp can fill
+the gap. Missing fields retain the last known value. An explicit `null`
+clears a nullable timestamp, including completion when a task reopens.
+Keep the original journal. Do not substitute restart time for missing history.
 
 **Symptom:** Task server fails to start with a JSON parse error. A JSONL state file (for example `.sdd/metrics/tasks.jsonl`) contains incomplete lines, or the shared JSON backlog `.sdd/runtime/task-backlog.json` fails to parse.
 
@@ -675,6 +724,42 @@ grep -n "ruff\|uv run" .sdd/runtime/<session>.log   # which command was run
       applies_to: []   # empty = every role
   ```
   The top-level `recommendations:` key is required; a bare list is ignored.
+
+---
+
+## 24. Task Fails with "finished without changing anything"
+
+**Symptom:** A task is retried, and in the end fails, with the reason `Agent
+<session> finished without changing anything: git sees no commits and no edited
+or new files in its worktree`. `bernstein status` shows the reason. See issue
+[#8472](https://github.com/sipyourdrink-ltd/bernstein/issues/8472).
+
+**Cause:** The task has no completion signals, so only its agent said that it
+was done, and git found no change in the agent's worktree. Files that a
+`.gitignore` rule matches do not count: they are never merged back.
+
+An agent with several tasks has one branch, so the work of one task can be
+merged together with another. The retry then has nothing left to change and can
+end as failed. The reason then adds `Merge <commit> of agent <session>, which
+also had task <id>, may already contain this work`. Check that commit before you
+run the task again. The merge is not named after the orchestrator has restarted
+or dropped that agent's session.
+
+A task may end without a change when:
+
+- its role plans or judges: `manager`, `vp`, `visionary`, `analyst`, `reviewer`
+  or `adversary`;
+- its role is `architect`, `qa` or `security`, it names no files, and its type
+  is not `fix`;
+- its type is `research` or `upgrade_proposal`;
+- it has completion signals or delivers an artifact, which are checked instead;
+- it was split into subtasks, or is a chunk of a swarm migration.
+
+**Resolution:**
+- Read `.sdd/runtime/<session>.log`. The agent may have found the work already
+  done, or may have described the change without making it.
+- If the result is something other than a change in the repository, declare it
+  in the plan with `completion_signals` or an [`artifact_spec`](artifacts.md).
 
 ---
 

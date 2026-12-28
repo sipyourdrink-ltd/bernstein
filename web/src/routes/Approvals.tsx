@@ -2,10 +2,11 @@
 // Source of truth: design_handoff_bernstein_phase1/design-source/screens/screen-approvals.jsx
 // + README §6.03 (Approvals specs) and §8 (states contract).
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ShieldCheck, AlertTriangle, Check, X } from 'lucide-react';
-import { apiGet, apiPost } from '@/lib/api';
+import { ShieldCheck, Check, X } from '@/components/icons';
+import { ApiError, apiGet, apiPost } from '@/lib/api';
+import { readOnlyControlProps, useReadOnly } from '@/lib/readOnly';
 import { useEventStream } from '@/lib/sse';
 import { formatDuration } from '@/lib/format';
 import {
@@ -22,8 +23,6 @@ import { cn } from '@/lib/utils';
 // Types
 // ---------------------------------------------------------------------------
 
-type RiskClass = 'low' | 'moderate' | 'elevated' | 'high';
-
 interface ApprovalReason {
   text: string;
   severity?: 'info' | 'warning' | 'danger';
@@ -38,13 +37,14 @@ interface QueuedApproval {
   tool_args: Record<string, unknown>;
   created_at: number;
   ttl_seconds: number;
+  nonce: string;
 }
 
 interface QueuedApprovalsResponse {
   pending: QueuedApproval[];
 }
 
-type Decision = 'allow' | 'reject' | 'always';
+type Decision = 'allow' | 'reject';
 
 // ---------------------------------------------------------------------------
 // Pure helpers - derive design-only fields from generic tool_args.
@@ -58,14 +58,6 @@ function pickString(args: Record<string, unknown>, ...keys: string[]): string {
   return '';
 }
 
-function pickNumber(args: Record<string, unknown>, ...keys: string[]): number | null {
-  for (const k of keys) {
-    const v = args[k];
-    if (typeof v === 'number' && !Number.isNaN(v)) return v;
-  }
-  return null;
-}
-
 function pickStringList(args: Record<string, unknown>, ...keys: string[]): string[] {
   for (const k of keys) {
     const v = args[k];
@@ -75,28 +67,6 @@ function pickStringList(args: Record<string, unknown>, ...keys: string[]): strin
   }
   return [];
 }
-
-function classifyRisk(score: number | null): RiskClass {
-  if (score == null) return 'moderate';
-  if (score >= 0.75) return 'high';
-  if (score >= 0.45) return 'elevated';
-  if (score >= 0.25) return 'moderate';
-  return 'low';
-}
-
-const RISK_PILL_KIND: Record<RiskClass, 'success' | 'warning' | 'danger'> = {
-  low: 'success',
-  moderate: 'warning',
-  elevated: 'warning',
-  high: 'danger',
-};
-
-const RISK_LABEL: Record<RiskClass, string> = {
-  low: 'low',
-  moderate: 'moderate',
-  elevated: 'elevated',
-  high: 'high',
-};
 
 const REASON_DOT_KIND: Record<NonNullable<ApprovalReason['severity']>, 'failed' | 'stalled' | 'idle'> = {
   danger: 'failed',
@@ -116,24 +86,6 @@ function approvalTarget(a: QueuedApproval): string {
     Object.keys(a.tool_args).slice(0, 3).join(' · ') ||
     '-'
   );
-}
-
-/** Derive task id label, e.g. T-0419 from `task_id` or `task`. */
-function approvalTaskId(a: QueuedApproval): string {
-  return pickString(a.tool_args, 'task_id', 'task') || a.session_id.slice(0, 8);
-}
-
-/** Risk score 0..1; defaults to 0.5 if backend hasn't enriched the payload.
- *
- * Backends may emit either a 0..1 float (`risk: 0.74`) or a 0..100 integer
- * (`risk_score: 74`). Anything > 1.5 is assumed to be a percent and divided
- * by 100 before clamping. Negative values clamp to 0.
- */
-function approvalRisk(a: QueuedApproval): number {
-  const r = pickNumber(a.tool_args, 'risk', 'risk_score', 'score');
-  if (r == null) return 0.5;
-  const normalized = r > 1.5 ? r / 100 : r;
-  return Math.max(0, Math.min(1, normalized));
 }
 
 function approvalReasons(a: QueuedApproval): ApprovalReason[] {
@@ -210,14 +162,12 @@ export default function Approvals() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const decisionInFlight = useRef(false);
+  const queueHeading = useRef<HTMLHeadingElement>(null);
+  const queueList = useRef<HTMLUListElement>(null);
+  const decisionFocus = useRef<{ row: HTMLButtonElement; restore: boolean } | null>(null);
   // Re-render once a second so wait timers tick without refetching.
   const [now, setNow] = useState<number>(() => Date.now());
-  // Track approvals optimistically removed by an in-flight mutation so the
-  // queue length, badge, and keyboard navigation stay accurate during the
-  // network round-trip. Cleared on settle (success or rollback on error).
-  const [optimisticallyResolved, setOptimisticallyResolved] = useState<Set<string>>(
-    () => new Set(),
-  );
 
   const queueQ = useQuery<QueuedApprovalsResponse>({
     queryKey: QUEUE_KEY,
@@ -225,14 +175,12 @@ export default function Approvals() {
     refetchInterval: 10_000,
   });
 
-  // Drop optimistically-resolved rows from the displayed list so badges and
-  // keyboard navigation stay in sync with the user's last action. Defensive
-  // against missing/malformed `pending`; backends sometimes wrap the list.
-  const pending: QueuedApproval[] = useMemo(() => {
-    const raw = Array.isArray(queueQ.data?.pending) ? queueQ.data!.pending : [];
-    if (optimisticallyResolved.size === 0) return raw;
-    return raw.filter((a) => !optimisticallyResolved.has(a.id));
-  }, [queueQ.data?.pending, optimisticallyResolved]);
+  const pending = useMemo(
+    () => (Array.isArray(queueQ.data?.pending) ? queueQ.data.pending : []),
+    [queueQ.data?.pending],
+  );
+  const readOnly = useReadOnly();
+  const selected = pending.find((approval) => approval.id === selectedId);
 
   // Auto-select the first row whenever the queue changes and the current
   // selection has fallen out of the list.
@@ -278,107 +226,103 @@ export default function Approvals() {
     [],
   );
 
-  const resolveMutation = useMutation({
-    mutationFn: ({
-      approvalId,
-      decision,
-      reason,
-    }: {
-      approvalId: string;
-      decision: Decision;
-      reason?: string;
-    }) =>
-      apiPost<{ status: string; id: string; decision: string }>(
-        `/approvals/${encodeURIComponent(approvalId)}/resolve`,
-        reason ? { decision, reason } : { decision },
+  const { mutate: resolve, isPending: isResolving } = useMutation({
+    mutationFn: ({ approval, decision }: { approval: QueuedApproval; decision: Decision }) =>
+      apiPost<{ status: 'resolved'; id: string; decision: Decision }>(
+        `/approvals/${encodeURIComponent(approval.id)}/resolve`,
+        { decision, nonce: approval.nonce },
       ),
-    // Optimistically drop the row so the badge count, keyboard navigation, and
-    // selection auto-advance immediately. We track the id locally instead of
-    // mutating the cached query to keep React Query's refetch in charge of the
-    // canonical list - the optimistic id is rolled back on error.
-    onMutate: ({ approvalId }) => {
-      setOptimisticallyResolved((prev) => {
-        const next = new Set(prev);
-        next.add(approvalId);
-        return next;
-      });
-      return { approvalId };
+    onSuccess: ({ id, decision }) => {
+      showToast(`${decision === 'allow' ? 'Approved' : 'Denied'} ${id}`);
+      return queryClient.invalidateQueries({ queryKey: QUEUE_KEY });
     },
-    onSuccess: (_data, vars) => {
-      // Force a refetch so we converge on the server's canonical list and the
-      // optimistic id naturally drops out below.
-      queryClient.invalidateQueries({ queryKey: QUEUE_KEY });
-      queryClient.invalidateQueries({ queryKey: ['approvals'] });
-      const verb =
-        vars.decision === 'allow'
-          ? 'Approved'
-          : vars.decision === 'reject'
-            ? 'Denied'
-            : 'Saved always-rule for';
-      showToast(`${verb} ${vars.approvalId}`);
+    onError: (error: unknown) => {
+      if (error instanceof ApiError && (error.status === 409 || error.status === 410)) {
+        showToast('This approval is no longer current. Review the refreshed queue.', 'error');
+        return queryClient.invalidateQueries({ queryKey: QUEUE_KEY });
+      }
+      showToast(error instanceof Error ? error.message : 'Could not resolve approval', 'error');
     },
-    onError: (err: unknown, vars) => {
-      // Roll the optimistic removal back so the row reappears.
-      setOptimisticallyResolved((prev) => {
-        if (!prev.has(vars.approvalId)) return prev;
-        const next = new Set(prev);
-        next.delete(vars.approvalId);
-        return next;
-      });
-      const msg = err instanceof Error ? err.message : 'Could not resolve approval';
-      showToast(msg, 'error');
-    },
-    onSettled: (_data, _err, vars) => {
-      // Clear the optimistic id once the cache has had a chance to refetch so
-      // we don't accidentally hide a still-pending row if the server kept it.
-      setOptimisticallyResolved((prev) => {
-        if (!prev.has(vars.approvalId)) return prev;
-        const next = new Set(prev);
-        next.delete(vars.approvalId);
-        return next;
-      });
-    },
+    onSettled: () => { decisionInFlight.current = false; },
   });
 
-  const moveSelection = (delta: 1 | -1) => {
-    if (pending.length === 0) return;
-    const idx = pending.findIndex((a) => a.id === selectedId);
-    const next = idx === -1 ? 0 : (idx + delta + pending.length) % pending.length;
-    setSelectedId(pending[next].id);
-  };
-
-  // Keyboard shortcuts: A approve · D deny · ↑/↓ navigate.
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // Don't fight form inputs.
-      const target = e.target as HTMLElement | null;
-      if (target) {
-        const tag = target.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable) {
-          return;
-        }
-      }
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        moveSelection(1);
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        moveSelection(-1);
-      } else if (e.key === 'a' || e.key === 'A') {
-        if (!selectedId || resolveMutation.isPending) return;
-        e.preventDefault();
-        resolveMutation.mutate({ approvalId: selectedId, decision: 'allow' });
-      } else if (e.key === 'd' || e.key === 'D') {
-        if (!selectedId || resolveMutation.isPending) return;
-        e.preventDefault();
-        resolveMutation.mutate({ approvalId: selectedId, decision: 'reject' });
+    const trackFocus = ({ target }: FocusEvent) => {
+      const focus = decisionFocus.current;
+      if (focus?.row.isConnected && target instanceof Node && target !== document.body) {
+        focus.restore = focus.row.contains(target);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, pending, resolveMutation.isPending]);
+    // Clicking non-focusable content can leave focus on the body before refresh.
+    const trackPointer = ({ target }: PointerEvent) => {
+      const focus = decisionFocus.current;
+      if (focus && target instanceof Node && !focus.row.contains(target)) {
+        focus.restore = false;
+      }
+    };
+    const cancelRestoration = () => {
+      const focus = decisionFocus.current;
+      if (focus) focus.restore = false;
+    };
+    document.addEventListener('focusin', trackFocus, true);
+    document.addEventListener('pointerdown', trackPointer, true);
+    window.addEventListener('blur', cancelRestoration);
+    return () => {
+      document.removeEventListener('focusin', trackFocus, true);
+      document.removeEventListener('pointerdown', trackPointer, true);
+      window.removeEventListener('blur', cancelRestoration);
+    };
+  }, []);
+
+  useEffect(() => {
+    const focus = decisionFocus.current;
+    if (!focus) return;
+    if (focus.row.isConnected) {
+      if (!isResolving) decisionFocus.current = null;
+      return;
+    }
+
+    decisionFocus.current = null;
+    if (!focus.restore || !document.hasFocus() || document.activeElement !== document.body) return;
+    const nextRow =
+      queueList.current?.querySelector<HTMLButtonElement>('button[aria-current="true"]') ??
+      queueList.current?.querySelector<HTMLButtonElement>('button[data-approval-id]');
+    (nextRow ?? queueHeading.current)?.focus();
+  }, [isResolving, pending]);
+
+  const submitDecision = useCallback((decision: Decision, row?: HTMLButtonElement) => {
+    if (readOnly || queueQ.isError || isResolving || decisionInFlight.current || !selected?.nonce) {
+      return;
+    }
+    decisionInFlight.current = true;
+    decisionFocus.current = row ? { row, restore: true } : null;
+    resolve({ approval: selected, decision });
+  }, [readOnly, queueQ.isError, isResolving, selected, resolve]);
+
+  function handleQueueKey(event: KeyboardEvent<HTMLUListElement>) {
+    const { target, key } = event;
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (!(target instanceof HTMLButtonElement) || !target.dataset.approvalId) return;
+
+    if (key === 'ArrowDown' || key === 'ArrowUp') {
+      const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[data-approval-id]'));
+      const index = buttons.indexOf(target);
+      if (index < 0) return;
+      const offset = key === 'ArrowDown' ? 1 : -1;
+      const next = buttons[(index + offset + buttons.length) % buttons.length];
+      event.preventDefault();
+      setSelectedId(next.dataset.approvalId ?? null);
+      next.focus();
+      return;
+    }
+
+    // A focused but unselected row must never decide a different request.
+    if (target.dataset.approvalId !== selectedId || event.repeat) return;
+    const shortcut = key.toLowerCase();
+    if (shortcut !== 'a' && shortcut !== 'd') return;
+    event.preventDefault();
+    submitDecision(shortcut === 'a' ? 'allow' : 'reject', target);
+  }
 
   // -------------------------------------------------------------------------
   // Top-level state branches
@@ -386,8 +330,8 @@ export default function Approvals() {
 
   if (queueQ.isLoading) {
     return (
-      <div className="grid h-full grid-cols-1 overflow-hidden md:grid-cols-[440px_1fr]">
-        <div className="flex flex-col border-b border-border bg-secondary p-4 md:border-b-0 md:border-r">
+      <div className="grid h-full grid-cols-1 overflow-hidden lg:grid-cols-[min(440px,42%)_minmax(0,1fr)] max-lg:block max-lg:overflow-auto">
+        <div className="flex flex-col border-b border-border bg-secondary p-4 lg:border-b-0 lg:border-r">
           <SectionLabel className="mb-3">Approvals queue</SectionLabel>
           <LoadingState rows={5} />
         </div>
@@ -419,15 +363,13 @@ export default function Approvals() {
       ? Math.max(...pending.map((a) => waitSeconds(a.created_at, now)))
       : 0;
 
-  const selected = pending.find((a) => a.id === selectedId) ?? null;
-
   return (
-    <div className="grid h-full grid-cols-1 overflow-hidden md:grid-cols-[440px_1fr]">
-      {/* LEFT - queue list. On narrow viewports we stack and cap height so the
-          selected approval still gets screen real estate below. */}
-      <aside className="flex max-h-[40vh] flex-col overflow-hidden border-b border-border bg-secondary md:max-h-none md:border-b-0 md:border-r">
-        <header className="px-[18px] pb-3 pt-[18px]">
-          <h2 className="text-h2 text-foreground">Approvals queue</h2>
+    <div className="grid h-full grid-cols-1 overflow-hidden lg:grid-cols-[min(440px,42%)_minmax(0,1fr)] max-lg:block max-lg:overflow-auto">
+      {/* Only the list is capped on small screens. Keep the decision and full diff
+          together in the main scroll flow, including when the phone is rotated. */}
+      <aside className="flex min-w-0 flex-col overflow-hidden border-b border-border bg-secondary lg:border-b-0 lg:border-r">
+        <header className="px-[18px] pb-3 pt-[18px] max-lg:flex max-lg:flex-wrap max-lg:items-baseline max-lg:justify-between max-lg:gap-x-3 max-lg:px-4 max-lg:py-3">
+          <h2 ref={queueHeading} tabIndex={-1} className="text-h2 text-foreground">Approvals queue</h2>
           <div className="mt-1 text-[12px] text-muted-foreground">
             <span className="font-mono tabular-nums">{pending.length}</span> pending
             {pending.length > 0 && (
@@ -440,7 +382,7 @@ export default function Approvals() {
             )}
           </div>
         </header>
-        <div className="flex-1 overflow-auto">
+        <div className="min-h-0 overflow-auto lg:flex-1 max-lg:max-h-[max(8rem,28dvh)]">
           {pending.length === 0 ? (
             <div className="p-4">
               <EmptyState
@@ -449,12 +391,19 @@ export default function Approvals() {
               />
             </div>
           ) : (
-            <ul role="listbox" aria-label="Pending approvals" className="flex flex-col">
+            <ul
+              ref={queueList}
+              role="list"
+              aria-label="Pending approvals"
+              onKeyDown={handleQueueKey}
+              className="flex flex-col"
+            >
               {pending.map((approval) => (
                 <QueueRow
                   key={approval.id}
                   approval={approval}
                   selected={approval.id === selectedId}
+                  canDecide={!readOnly && !isResolving && Boolean(approval.nonce)}
                   waitS={waitSeconds(approval.created_at, now)}
                   onClick={() => setSelectedId(approval.id)}
                 />
@@ -465,15 +414,19 @@ export default function Approvals() {
       </aside>
 
       {/* RIGHT - selected approval */}
-      <section className="flex flex-col gap-3.5 overflow-auto px-[22px] py-[18px]">
+      <section
+        aria-label="Selected approval"
+        className={cn(
+          'flex min-w-0 flex-col gap-3.5 overflow-auto px-[22px] py-[18px] max-lg:overflow-visible max-lg:p-4',
+          !selected && 'max-lg:hidden',
+        )}
+      >
         {selected ? (
           <SelectedApproval
             approval={selected}
             now={now}
-            pending={resolveMutation.isPending}
-            onDecision={(decision, reason) =>
-              resolveMutation.mutate({ approvalId: selected.id, decision, reason })
-            }
+            pending={isResolving}
+            onDecision={submitDecision}
           />
         ) : (
           <EmptyState
@@ -487,7 +440,7 @@ export default function Approvals() {
       <div
         aria-live={toast?.kind === 'error' ? 'assertive' : 'polite'}
         role={toast?.kind === 'error' ? 'alert' : 'status'}
-        className="pointer-events-none fixed bottom-10 right-6 z-50"
+        className="pointer-events-none fixed bottom-10 right-6 z-50 max-lg:inset-x-4 max-lg:[overflow-wrap:anywhere]"
       >
         {toast && (
           <div
@@ -513,18 +466,14 @@ export default function Approvals() {
 interface QueueRowProps {
   approval: QueuedApproval;
   selected: boolean;
+  canDecide: boolean;
   waitS: number;
   onClick: () => void;
 }
 
-function QueueRow({ approval, selected, waitS, onClick }: QueueRowProps) {
-  const risk = approvalRisk(approval);
-  const rclass = classifyRisk(risk);
+function QueueRow({ approval, selected, canDecide, waitS, onClick }: QueueRowProps) {
   const target = approvalTarget(approval);
-  const taskId = approvalTaskId(approval);
-  // Scroll the keyboard-focused row into view and surface a visible focus ring
-  // so arrow-key navigation is observable. We focus the inner button rather
-  // than the <li> because buttons get the platform-native focus ring.
+  // Keep the selected request visible when the queue changes.
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
     if (!selected) return;
@@ -534,12 +483,13 @@ function QueueRow({ approval, selected, waitS, onClick }: QueueRowProps) {
   }, [selected]);
 
   return (
-    // role="option" must live on the listbox child element itself, not on a
-    // descendant button - otherwise screen readers see an empty listbox.
-    <li role="option" aria-selected={selected}>
+    <li>
       <button
         ref={buttonRef}
         type="button"
+        data-approval-id={approval.id}
+        aria-current={selected ? 'true' : undefined}
+        aria-keyshortcuts={selected && canDecide ? 'ArrowUp ArrowDown A D' : 'ArrowUp ArrowDown'}
         onClick={onClick}
         className={cn(
           'group flex w-full items-start justify-between gap-2.5 border-b border-border-subtle px-4 py-3 text-left transition-colors',
@@ -550,31 +500,23 @@ function QueueRow({ approval, selected, waitS, onClick }: QueueRowProps) {
         )}
       >
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 [overflow-wrap:anywhere]">
             <span className="rounded-sm border border-border-subtle bg-surface-raised px-1.5 py-px font-mono text-[11px] font-medium text-foreground">
               {approval.tool_name}
             </span>
-            <Pill kind="ghost">{approval.agent_role}</Pill>
+            <Pill kind="ghost" className="max-w-full">{approval.agent_role}</Pill>
           </div>
-          <div className="mt-1.5 truncate font-mono text-[11.5px] text-foreground">
+          <div className="mt-1.5 truncate font-mono text-[11.5px] text-foreground max-lg:text-[12px]">
             {target}
           </div>
           <div className="mt-1.5 flex items-center gap-2.5">
-            <span className="font-mono text-[10.5px] text-meta-foreground">
+            <span className="font-mono text-[10.5px] text-meta-foreground [overflow-wrap:anywhere] max-lg:text-[11px]">
               {approval.session_id}
-            </span>
-            <span className="size-[3px] rounded-full bg-meta-foreground" />
-            <span className="font-mono text-[10.5px] text-meta-foreground">
-              {taskId}
             </span>
           </div>
         </div>
         <div className="shrink-0 text-right">
-          <Pill kind={RISK_PILL_KIND[rclass]}>
-            <AlertTriangle className="size-2.5" strokeWidth={1.75} />
-            <span className="tabular-nums">{risk.toFixed(2)}</span>
-          </Pill>
-          <div className="mt-1.5 font-mono text-[10.5px] tabular-nums text-meta-foreground">
+          <div className="mt-1.5 font-mono text-[10.5px] tabular-nums text-meta-foreground max-lg:text-[11px]">
             {formatDuration(waitS, 's')}
           </div>
         </div>
@@ -591,7 +533,7 @@ interface SelectedApprovalProps {
   approval: QueuedApproval;
   now: number;
   pending: boolean;
-  onDecision: (decision: Decision, reason?: string) => void;
+  onDecision: (decision: Decision) => void;
 }
 
 function SelectedApproval({
@@ -600,8 +542,6 @@ function SelectedApproval({
   pending,
   onDecision,
 }: SelectedApprovalProps) {
-  const risk = approvalRisk(approval);
-  const rclass = classifyRisk(risk);
   const reasons = approvalReasons(approval);
   const diffPayload = approvalDiff(approval);
   // Only count +/- from real diff text; JSON-args fallback would otherwise
@@ -609,31 +549,22 @@ function SelectedApproval({
   const { plus, minus } =
     diffPayload.kind === 'diff' ? diffCounts(diffPayload.text) : { plus: 0, minus: 0 };
   const filename = diffFilename(approval);
-  const taskId = approvalTaskId(approval);
   const target = approvalTarget(approval);
-  const sloS = approval.ttl_seconds;
   const waitS = waitSeconds(approval.created_at, now);
 
-  // Destructive policy actions get a confirmation step. We use window.confirm
-  // to avoid pulling in @radix-ui/react-alert-dialog as a new dep.
-  const confirmAndDecide = (
-    decision: Decision,
-    reason: string,
-    confirmMessage: string,
-  ) => {
-    if (typeof window !== 'undefined' && !window.confirm(confirmMessage)) return;
-    onDecision(decision, reason);
-  };
+  const readOnly = useReadOnly();
+  const disabled = pending || !approval.nonce || readOnly;
+  const roProps = readOnlyControlProps(readOnly);
 
   return (
     <>
       {/* Header */}
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex items-start justify-between gap-4 max-xl:flex-col max-xl:gap-1.5 [overflow-wrap:anywhere]">
         <div className="min-w-0">
           <div className="font-mono text-[11px] uppercase tracking-[0.1em] text-meta-foreground">
             APPROVAL · {approval.id}
           </div>
-          <div className="mt-1 flex flex-wrap items-center gap-2.5 text-h2 text-foreground">
+          <div className="mt-1 flex flex-wrap items-center gap-2.5 text-h2 text-foreground max-lg:gap-y-1">
             <span>{approval.tool_name}</span>
             <span className="text-[14px] font-normal text-meta-foreground">
               requested by
@@ -643,38 +574,31 @@ function SelectedApproval({
             </span>
           </div>
           <div className="mt-1.5 font-mono text-[12px] text-muted-foreground">
-            <span className="truncate">{target}</span>
-            {' · task '}
-            <span className="text-foreground">{taskId}</span>
+            {target}
           </div>
         </div>
-        <div className="shrink-0 text-right">
-          <Pill kind={RISK_PILL_KIND[rclass]}>
-            <AlertTriangle className="size-3" strokeWidth={1.75} />
-            risk · <span className="tabular-nums">{risk.toFixed(2)}</span>{' '}
-            {RISK_LABEL[rclass]}
-          </Pill>
-          <div className="mt-1.5 font-mono text-[11px] tabular-nums text-meta-foreground">
-            waiting {formatDuration(waitS, 's')} · SLO {formatDuration(sloS, 's')}
+        <div className="shrink-0 text-right max-xl:text-left">
+          <div className="mt-1.5 font-mono text-[11px] tabular-nums text-meta-foreground max-xl:mt-0">
+            waiting {formatDuration(waitS, 's')} · expires after {formatDuration(approval.ttl_seconds, 's')}
           </div>
         </div>
       </div>
 
       {/* Why? card */}
       <div className="rounded-md border border-border bg-card p-3.5">
-        <div className="mb-2 flex items-center gap-2">
+        <div className="mb-2 flex items-center gap-2 max-lg:flex-wrap">
           <ShieldCheck className="size-3.5 text-foreground" strokeWidth={1.5} />
           <span className="text-body-md text-foreground">Why this needs review</span>
           <span className="flex-1" />
           <span className="font-mono text-[10.5px] text-meta-foreground">
-            {reasons.length} {reasons.length === 1 ? 'reason' : 'reasons'} · 1 mitigation
+            {reasons.length} {reasons.length === 1 ? 'reason' : 'reasons'}
           </span>
         </div>
         <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
           {reasons.map((r, i) => (
             <li
               key={i}
-              className="flex items-start gap-2 text-[12.5px] text-foreground"
+              className="flex items-start gap-2 text-[12.5px] text-foreground [overflow-wrap:anywhere]"
             >
               <span className="pt-1.5">
                 <StatusDot kind={REASON_DOT_KIND[r.severity ?? 'info']} />
@@ -686,9 +610,9 @@ function SelectedApproval({
       </div>
 
       {/* Diff card */}
-      <div className="overflow-hidden rounded-md border border-border bg-card">
+      <div className="shrink-0 overflow-hidden rounded-md border border-border bg-card">
         <div className="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-surface-raised px-3.5 py-2.5">
-          <div className="font-mono text-[11.5px] text-foreground">
+          <div className="font-mono text-[11.5px] text-foreground [overflow-wrap:anywhere]">
             {filename}
             {diffPayload.kind === 'diff' ? (
               <span className="ml-2.5 tabular-nums text-meta-foreground">
@@ -711,7 +635,8 @@ function SelectedApproval({
           </div>
         ) : (
           <pre
-            className="m-0 max-h-[240px] overflow-auto bg-background px-3.5 py-2.5 font-mono text-log text-foreground"
+            tabIndex={0}
+            className="m-0 max-h-[240px] overflow-auto bg-background px-3.5 py-2.5 font-mono text-log text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring max-lg:whitespace-pre-wrap max-lg:[overflow-wrap:anywhere]"
             aria-label={diffPayload.kind === 'diff' ? 'Approval diff' : 'Approval tool args'}
           >
             {diffPayload.text.split('\n').map((line, i) => (
@@ -738,10 +663,12 @@ function SelectedApproval({
 
       {/* Action bar */}
       <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-card p-3">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 max-lg:w-full max-lg:[&>button]:min-h-11 max-lg:[&>button]:flex-1 max-lg:[&>button]:justify-center max-lg:[&>button]:whitespace-nowrap">
           <button
             type="button"
-            disabled={pending}
+            disabled={disabled}
+            aria-disabled={disabled}
+            title={roProps.title}
             onClick={() => onDecision('allow')}
             className={cn(
               'inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-body-md text-primary-foreground transition-colors',
@@ -754,7 +681,9 @@ function SelectedApproval({
           </button>
           <button
             type="button"
-            disabled={pending}
+            disabled={disabled}
+            aria-disabled={disabled}
+            title={roProps.title}
             onClick={() => onDecision('reject')}
             className={cn(
               'inline-flex items-center gap-1.5 rounded-md border border-destructive bg-transparent px-3 py-1.5 text-body-md text-destructive transition-colors',
@@ -766,89 +695,30 @@ function SelectedApproval({
             Deny
           </button>
         </div>
-        <div className="mx-1 h-5 w-px bg-border-subtle" />
-        <div className="flex flex-1 flex-wrap items-center gap-1.5">
-          <GhostAction
-            disabled={pending}
-            onClick={() =>
-              confirmAndDecide(
-                'always',
-                `policy:always_allow:tool:${approval.tool_name}`,
-                `Always allow tool "${approval.tool_name}" without future review?`,
-              )
-            }
-          >
-            Always allow · this tool
-          </GhostAction>
-          <GhostAction
-            disabled={pending}
-            onClick={() =>
-              confirmAndDecide(
-                'always',
-                `policy:always_allow:agent:${approval.agent_role}`,
-                `Always allow agent "${approval.agent_role}" without future review?`,
-              )
-            }
-          >
-            Always allow · this agent
-          </GhostAction>
-          <GhostAction
-            disabled={pending}
-            onClick={() =>
-              confirmAndDecide(
-                // Distinguish always-deny from a one-off Deny so the backend
-                // can persist a deny rule when policy support lands. The
-                // structured `policy:always_deny:*` reason survives even when
-                // the API still treats `decision` as the leading signal.
-                'always',
-                `policy:always_deny:tool:${approval.tool_name}`,
-                `Always deny tool "${approval.tool_name}" for future calls? This is destructive.`,
-              )
-            }
-          >
-            Always deny · this tool
-          </GhostAction>
-        </div>
-        <div className="font-mono text-[10.5px] text-meta-foreground">
-          <kbd className="mr-1 rounded-sm border border-border-subtle px-1.5 py-px">
-            A
-          </kbd>
-          = approve ·{' '}
-          <kbd className="mx-1 rounded-sm border border-border-subtle px-1.5 py-px">
-            D
-          </kbd>
-          = deny
-        </div>
+        {readOnly && (
+          <p role="note" className="text-body text-muted-foreground">
+            Approving and denying are disabled in the read-only demo.
+          </p>
+        )}
+        {!approval.nonce && (
+          <p role="alert" className="text-body text-muted-foreground">
+            This request has no approval nonce. Reload the queue before deciding.
+          </p>
+        )}
+        {!disabled && (
+          <div className="font-mono text-[10.5px] text-meta-foreground">
+            With the selected queue row focused:{' '}
+            <kbd className="mr-1 rounded-sm border border-border-subtle px-1.5 py-px">
+              A
+            </kbd>
+            = approve ·{' '}
+            <kbd className="mx-1 rounded-sm border border-border-subtle px-1.5 py-px">
+              D
+            </kbd>
+            = deny
+          </div>
+        )}
       </div>
     </>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Local primitives
-// ---------------------------------------------------------------------------
-
-function GhostAction({
-  children,
-  onClick,
-  disabled,
-}: {
-  children: React.ReactNode;
-  onClick: () => void;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      disabled={disabled}
-      onClick={onClick}
-      className={cn(
-        'rounded-md border border-transparent bg-transparent px-2.5 py-1 text-[12px] text-muted-foreground transition-colors',
-        'hover:border-border hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background',
-        'disabled:opacity-60',
-      )}
-    >
-      {children}
-    </button>
   );
 }

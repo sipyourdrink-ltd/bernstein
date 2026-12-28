@@ -39,9 +39,22 @@ chain (`adapter.canary_receipt` events) by the nightly entrypoint
 offline rather than living only in a CI log. The chain segment is
 written under the run's `receipts/audit-chain/` directory and uploaded
 with the receipts artifact, so the receipt-to-chain binding survives the
-ephemeral runner: recompute a receipt file's SHA-256 and match it
-against the `receipt_sha256` of the persisted `adapter.canary_receipt`
-entry.
+ephemeral runner. Hash the canonical UTF-8 JSON of the nested `receipt`
+object. Compare the digest with the file's `receipt_sha256` and with
+`details.receipt_sha256` on the persisted `adapter.canary_receipt` entry.
+
+```bash
+python - path/to/receipt.json <<'PYTHON'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+receipt = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["receipt"]
+canonical = json.dumps(receipt, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+print(hashlib.sha256(canonical.encode("utf-8")).hexdigest())
+PYTHON
+```
 
 ## The projection is re-derived, not trusted
 
@@ -74,7 +87,8 @@ has no such limit; it never touches the artifact store.
 ## The proposal carries only what the canary regenerates
 
 The regeneration reaches `main` through a long-lived pull request on
-`bot/adapter-canary-last-green`. That branch is rebuilt each night by
+`bot/adapter-canary-last-green`. Its generated commits use `github-actions[bot]`,
+which the quorum check recognises as a project member. The branch is rebuilt each night by
 `scripts/canary_propose_branch.py` on `origin/main` **as fetched at commit
 time**, not on the workflow checkout.
 
@@ -92,6 +106,9 @@ other than `src/bernstein/adapters/last_green.json` and
 `docs/adapters/conformance-canary.md`. A stray path stops the proposal rather
 than being dropped with a warning - dropping it would let a genuine projection
 bug leave the tree unnoticed, which is the fault this check exists to surface.
+
+Each push also rewrites the pull request body, so its link names the run whose
+receipts attest the rows now on the branch.
 
 ## What `last_green.json` rows must look like
 
@@ -214,15 +231,15 @@ covered under *Chronic-skip handling*.
 | Adapter | Binary | Last-green version | Verified | Receipt |
 |---|---|---|---|---|
 | agy | `agy` | 1.0.0 | 2026-07-11T05:57:23Z (not probed) | `006fb946868d` |
-| aider | `aider` | 0.86.2 | 2026-10-26T10:36:10Z | `e63c9f76a777` |
-| claude | `claude` | 2.1.310 | 2026-10-26T10:36:10Z | `8a5667eb330e` |
-| codex | `codex` | 0.164.0 | 2026-10-26T10:36:10Z | `b4170aee1a9f` |
-| copilot | `copilot` | 1.0.103 | 2026-10-26T10:36:10Z | `47193a6b2bc5` |
-| gemini | `gemini` | 0.65.0 | 2026-10-26T10:36:10Z | `66670a8db6ed` |
-| kimi | `kimi` | 1.51.0 | 2026-10-26T10:36:10Z | `d08e61f4c2cd` |
-| opencode | `opencode` | 1.19.4 | 2026-10-26T10:36:10Z | `32ccb7095705` |
-| pydantic_ai | `clai` | 2.61.0 | 2026-10-26T10:36:10Z | `22b2691ce3b9` |
-| qwen | `qwen` | 0.26.1 | 2026-10-26T10:36:10Z | `e31093ab0dcc` |
+| aider | `aider` | 0.86.2 | 2026-12-19T10:52:29Z | `35a8311033e8` |
+| claude | `claude` | 2.1.328 | 2026-12-19T10:52:29Z | `f5c202bf9b15` |
+| codex | `codex` | 0.171.0 | 2026-12-19T10:52:29Z | `95782775f8be` |
+| copilot | `copilot` | 1.0.129 | 2026-12-19T10:52:29Z | `9e5329aea269` |
+| gemini | `gemini` | 0.70.0 | 2026-12-19T10:52:29Z | `dac615b15c7d` |
+| kimi | `kimi` | 1.51.0 | 2026-12-19T10:52:29Z | `d0bd2a58e467` |
+| opencode | `opencode` | 1.19.6 | 2026-12-19T10:52:29Z | `7f1c9b8b26f8` |
+| pydantic_ai | `clai` | 2.82.0 | 2026-12-19T10:52:29Z | `11941b579b01` |
+| qwen | `qwen` | 0.28.0 | 2026-12-19T10:52:29Z | `18c895d820da` |
 <!-- last-green:end -->
 
 ## Operator knobs

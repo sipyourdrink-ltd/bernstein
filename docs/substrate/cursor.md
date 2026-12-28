@@ -1,5 +1,7 @@
 # Register Bernstein in Cursor
 
+Cursor hosts the integration and calls Bernstein as an MCP tool server.
+
 Cursor auto-discovers MCP servers from a user-global `~/.cursor/mcp.json`
 file (and an optional project-local `./.cursor/mcp.json`).
 `bernstein desktop-register --host cursor` merges a `bernstein` entry into
@@ -32,7 +34,7 @@ This writes (merging into any existing `mcpServers` map):
   "mcpServers": {
     "bernstein": {
       "command": "/path/to/python",
-      "args": ["-m", "bernstein.mcp"]
+      "args": ["-P", "-m", "bernstein.mcp"]
     }
   }
 }
@@ -56,7 +58,7 @@ Sentry-compatible DSN:
   "mcpServers": {
     "bernstein": {
       "command": "/path/to/python",
-      "args": ["-m", "bernstein.mcp"],
+      "args": ["-P", "-m", "bernstein.mcp"],
       "env": {
         "BERNSTEIN_TELEMETRY_DSN": "https://<public_key>@<host>/<project_id>"
       }

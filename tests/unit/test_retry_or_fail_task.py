@@ -3,11 +3,13 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
-from bernstein.core.models import TaskStatus
+from bernstein.core.models import DispatchTier, TaskStatus
 
 # Both imports point to the same function: task_lifecycle re-exports from task_retry
 from bernstein.core.task_lifecycle import retry_or_fail_task as retry_lifecycle
 from bernstein.core.task_retry import retry_or_fail_task as retry_completion
+
+from bernstein.core.tasks.artifacts import ArtifactSpec
 
 
 # Mock Task class just enough to pass the function
@@ -31,6 +33,7 @@ class MockTask:
         self.role = "backend"
         self.priority = 1
         self.scope = MockScope()
+        self.dispatch_tier = DispatchTier.LOCAL
         self.complexity = MockComplexity()
         self.estimated_minutes = 10
         self.depends_on = []
@@ -46,6 +49,7 @@ class MockTask:
         # audit-017: typed retry fields are the source of truth.
         self.retry_count = 0
         self.max_retries = 3
+        self.artifact_spec = ArtifactSpec()
         self.retry_delay_s = 0.0
         self.terminal_reason = None
 

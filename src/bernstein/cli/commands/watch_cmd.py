@@ -199,7 +199,7 @@ def _trigger_rerun(affected: list[dict[str, Any]]) -> None:
         console.print("  [dim]No open tasks to re-run.[/dim]")
         return
 
-    cmd = [sys.executable, "-m", "bernstein", "run", "--auto-approve"]
+    cmd = [sys.executable, "-P", "-m", "bernstein", "run", "--auto-approve"]
     try:
         subprocess.Popen(
             cmd,

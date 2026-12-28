@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -52,7 +53,7 @@ class TestAiderAdapterSpawn:
             )
         cmd = popen.call_args.args[0]
         assert cmd[0] == sys.executable
-        assert cmd[1:3] == ["-m", "bernstein.core.orchestration.worker"]
+        assert cmd[1:4] == ["-P", "-m", "bernstein.core.orchestration.worker"]
         inner = _inner_cmd(cmd)
         assert inner[0] == "aider"
 
@@ -452,3 +453,92 @@ class TestAiderRegistry:
         from bernstein.adapters.registry import get_adapter
 
         assert get_adapter("aider").name() == "Aider"
+
+
+class TestDeclaredFiles:
+    """``owned_files`` reach aider as ``--file``."""
+
+    def _argv(self, workdir: Path, **kwargs: Any) -> list[str]:
+        with patch("bernstein.adapters.aider.subprocess.Popen", return_value=_make_popen_mock(pid=540)) as popen:
+            AiderAdapter().spawn(
+                prompt="hello",
+                workdir=workdir,
+                model_config=ModelConfig(model="gpt-5.4", effort="high"),
+                session_id="aider-files",
+                **kwargs,
+            )
+        return _inner_cmd(popen.call_args.args[0])
+
+    def test_existing_files_are_passed_once_each(self, tmp_path: Path) -> None:
+        (tmp_path / "a.py").write_text("")
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "b.py").write_text("")
+        plain = self._argv(tmp_path)
+        argv = self._argv(tmp_path, owned_files=["a.py", "new/c.py", "src/b.py", "a.py"])
+        assert argv == [*plain, "--file", "a.py", "--file", "src/b.py"]
+        # A missing file is aider's to create, if the model writes it.
+        assert not (tmp_path / "new").exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="creates names and files Windows cannot")
+    def test_everything_else_leaves_the_command_line_unchanged(self, tmp_path: Path) -> None:
+        workdir = tmp_path / "wt"
+        workdir.mkdir()
+        # Every name below that can exist does, so only its own rule rejects it.
+        existing = [
+            "real.py",
+            "sub/real.py",
+            "-a.py",
+            "--model=x",
+            "a*.py",
+            "a?.py",
+            "a[1].py",
+            "a\n.py",
+            "a\u2028.py",
+            "C:a.py",
+            "C:\\repo\\a.py",
+            "\\a.py",
+            "sub\\..\\real.py",
+            ".git/config",
+            ".GIT/config",
+            ".git/linked",
+        ]
+        for name in existing:
+            (workdir / name).parent.mkdir(exist_ok=True)
+            (workdir / name).write_text("")
+        (tmp_path / "outside.py").write_text("")
+        (tmp_path / "linked.py").write_text("")
+        os.link(tmp_path / "linked.py", workdir / "hard.py")
+        os.link(workdir / ".git" / "linked", workdir / "hard_git.py")
+        (workdir / "out.py").symlink_to(tmp_path / "outside.py")
+        (workdir / "out_dir").symlink_to(tmp_path)
+        (workdir / "git_link").symlink_to(workdir / ".git" / "config")
+        (workdir / "dangling.py").symlink_to(workdir / "gone.py")
+        (workdir / "loop").symlink_to(workdir / "loop")
+        (workdir / "through_a_file.py").symlink_to("real.py/../real.py")
+        os.mkfifo(workdir / "pipe")
+        declared = [
+            *existing[2:],
+            "",
+            ".",
+            "sub",
+            "sub/",
+            "real.py/",
+            "real.py/.",
+            "sub/../real.py",
+            "real.py/../real.py",
+            "missing.py",
+            "a\x00.py",
+            str(workdir / "real.py"),
+            "../outside.py",
+            "hard.py",
+            "hard_git.py",
+            "out.py",
+            "out_dir/outside.py",
+            "git_link",
+            "dangling.py",
+            "loop",
+            "through_a_file.py",
+            "pipe",
+            "x" * 5000,
+        ]
+        assert self._argv(workdir, owned_files=declared) == self._argv(workdir)

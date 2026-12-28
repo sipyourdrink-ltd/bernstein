@@ -71,12 +71,20 @@ class RecordEventRequest(BaseModel):
 
 @router.get("/status")
 def graduation_status(request: Request) -> JSONResponse:
-    """Return graduation stage and metrics for all tracked sessions.
+    """Return graduation stage and metrics for tracked sessions in the caller's tenant.
 
     Returns:
         JSON with ``sessions`` list and ``total`` count.
     """
-    records = _store(request).list_all()
+    from bernstein.core.security.tenant_gate import resolve_request_effective_tenant, session_accessible_in_tenant
+
+    app = request.scope.get("app") or getattr(request, "app", None)
+    effective_tenant = resolve_request_effective_tenant(request)
+    records = [
+        r
+        for r in _store(request).list_all()
+        if session_accessible_in_tenant(app, r.session_id, effective_tenant, request=request)
+    ]
     evaluator = GraduationEvaluator()
     return JSONResponse(
         {

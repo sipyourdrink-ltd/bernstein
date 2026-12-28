@@ -113,6 +113,31 @@ def test_explicitly_named_missing_rules_file_is_an_error(tmp_path: Path) -> None
         load_ruleset(repo_root=tmp_path, rules="review/house-rules.md")
 
 
+def test_ruleset_error_renders_the_path_with_forward_slashes(tmp_path: Path) -> None:
+    """The path in the error uses '/' on every host, not the platform separator."""
+    with pytest.raises(ReviewRulesetError) as exc_info:
+        load_ruleset(repo_root=tmp_path, rules="review/house-rules.md")
+
+    message = str(exc_info.value)
+    assert "review/house-rules.md" in message
+    assert "\\" not in message, (
+        "a backslash in the rendered path means as_posix() was dropped; "
+        "Windows users would see review\\house-rules.md in their log"
+    )
+
+
+def test_ruleset_source_renders_the_path_with_forward_slashes(tmp_path: Path) -> None:
+    """The ruleset's recorded source is display text; it uses '/' on every host."""
+    _write(tmp_path, _RULES)
+    ruleset = load_ruleset(repo_root=tmp_path)
+
+    assert "\\" not in ruleset.source
+    assert ruleset.source == Path(ruleset.source).as_posix(), (
+        "source was rendered with the platform separator; Windows CI will "
+        "show a backslash once the message reaches a reader"
+    )
+
+
 def test_guard_rules_are_labelled_as_findings_not_to_raise(tmp_path: Path) -> None:
     _write(tmp_path, _RULES)
     section = load_ruleset(repo_root=tmp_path).to_prompt_section()

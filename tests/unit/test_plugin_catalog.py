@@ -72,8 +72,8 @@ MISSING_DESCRIPTION_MD = textwrap.dedent("""\
 BAD_TOOLS_TYPE_MD = textwrap.dedent("""\
     ---
     name: Bad Tools
-    description: Tools is a string, not a list.
-    tools: pytest
+    description: Tools contains a numeric scalar.
+    tools: 42
     ---
 
     Body.
@@ -109,6 +109,26 @@ class TestParseAgentFile:
         result = parse_agent_file(f)
         assert isinstance(result, CatalogAgent)
         assert result.tools == ["ruff", "mypy", "semgrep"]
+
+    def test_native_claude_tools_string_survives_parsing(self, tmp_path: Path) -> None:
+        f = tmp_path / "code-reader.md"
+        f.write_text(FULL_AGENT_MD.replace("[ruff, mypy, semgrep]", "Read, Grep, Glob"), encoding="utf-8")
+
+        result = parse_agent_file(f)
+
+        assert isinstance(result, CatalogAgent)
+        assert result.tools == ["Read", "Grep", "Glob"]
+
+    def test_native_claude_tool_specifier_preserves_nested_commas(self, tmp_path: Path) -> None:
+        f = tmp_path / "coordinator.md"
+        f.write_text(
+            FULL_AGENT_MD.replace("[ruff, mypy, semgrep]", "Agent(worker, researcher), Read"), encoding="utf-8"
+        )
+
+        result = parse_agent_file(f)
+
+        assert isinstance(result, CatalogAgent)
+        assert result.tools == ["Agent(worker, researcher)", "Read"]
 
     def test_model_frontmatter_survives_parsing(self, tmp_path: Path) -> None:
         f = tmp_path / "security-reviewer.md"

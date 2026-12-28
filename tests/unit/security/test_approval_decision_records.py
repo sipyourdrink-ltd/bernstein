@@ -37,6 +37,7 @@ from bernstein.cli.commands.approve_cmd import approve
 from bernstein.cli.commands.reject_cmd import reject
 from bernstein.core.approval.models import local_shell_principal
 from bernstein.core.orchestration.approval_gate import wait_for_approval
+from bernstein.core.persistence.atomic_write import write_atomic_bytes
 from bernstein.core.routes import approvals as approval_routes
 from bernstein.core.security.approval import ApprovalGate, ApprovalMode
 from bernstein.core.security.approval_decision import build_decision_record, write_decision_record
@@ -420,7 +421,8 @@ class TestReviewGate:
         result = _run_g2(
             tmp_path,
             "T-r-replay",
-            during_wait=lambda _n: slot.write_bytes(first["bytes"]),
+            # Publish a complete old record so the polling gate reaches the nonce check.
+            during_wait=lambda _n: write_atomic_bytes(slot, first["bytes"]),
             previous_nonce=first["nonce"],
         )
         assert result.rejected is True

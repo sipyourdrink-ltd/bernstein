@@ -37,6 +37,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.orchestration.run_session import RunSession, sessions_dir_for
 from bernstein.core.persistence.atomic_write import write_atomic_json
 from bernstein.core.persistence.journal import (
@@ -186,14 +187,16 @@ def _resolve_session_worktree(
 def _git_head_in(path: Path) -> str:
     """Return the HEAD commit SHA visible from ``path`` or empty on failure."""
     try:
+        git_args, git_env = agent_git(["rev-parse", "HEAD"], path)
         result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+            ["git", *git_args],
             cwd=path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
         logger.debug("git rev-parse failed in %s: %s", path, exc)
@@ -207,14 +210,16 @@ def _git_head_in(path: Path) -> str:
 def _git_current_branch(path: Path) -> str:
     """Return the current branch of the worktree at ``path`` (empty on detached HEAD)."""
     try:
+        git_args, git_env = agent_git(["symbolic-ref", "--short", "HEAD"], path)
         result = subprocess.run(
-            ["git", "symbolic-ref", "--short", "HEAD"],
+            ["git", *git_args],
             cwd=path,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **git_env,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
         logger.debug("git symbolic-ref failed in %s: %s", path, exc)
@@ -444,7 +449,10 @@ def fork_session(
     # mid-seed, which is a BaseException rather than an Exception - cannot
     # leave the fork worktree or branch behind.  The cleanup is bounded git
     # plumbing, so a plain handler is enough (no ``asyncio.shield``).
+    from bernstein.core.git.salvage import mark_as_ours
+
     try:
+        mark_as_ours(fork_worktree)
         snapshot_path = _clone_session_snapshot(
             parent_session=parent_session,
             fork_session_id=fork_session_id,

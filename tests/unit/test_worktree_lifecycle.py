@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 from bernstein.core.worktree import WorktreeError, WorktreeManager, WorktreeSetupConfig, setup_worktree_env
+
+from bernstein.core.git.git_basic import TrackedFiles
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -102,6 +104,7 @@ class TestCreate:
                     errors="replace",
                     timeout=30,
                     input=None,
+                    env=ANY,
                 ),
             ]
         )
@@ -167,6 +170,7 @@ class TestCleanup:
                 errors="replace",
                 timeout=30,
                 input=None,
+                env=ANY,
             ),
             call(
                 [
@@ -184,6 +188,7 @@ class TestCleanup:
                 encoding="utf-8",
                 errors="replace",
                 timeout=30,
+                env=ANY,
             ),
             call(
                 ["git", "branch", "-D", "agent/sess1"],
@@ -194,6 +199,7 @@ class TestCleanup:
                 errors="replace",
                 timeout=10,
                 input=None,
+                env=ANY,
             ),
         ]
         mock_run.assert_has_calls(expected_calls)
@@ -270,7 +276,10 @@ class TestListActive:
 class TestRoundTrip:
     def test_create_then_cleanup_then_list_empty(self, mgr: WorktreeManager, repo_root: Path) -> None:
         """Verify create returns a path and cleanup succeeds without error."""
-        with patch("subprocess.run", return_value=_ok()) as mock_run:
+        with (
+            patch("subprocess.run", return_value=_ok()) as mock_run,
+            patch("bernstein.core.git.worktree.tracked_files", return_value=TrackedFiles(repo_root, [])),
+        ):
             path = mgr.create("trip1")
             assert path == repo_root / ".sdd/worktrees/trip1"
             mgr.cleanup("trip1")

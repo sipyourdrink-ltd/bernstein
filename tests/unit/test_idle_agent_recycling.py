@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import time
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import pytest
 from bernstein.core.agent_lifecycle import (
@@ -839,7 +839,10 @@ def test_completion_reap_salvage_carries_the_recorder_and_says_completed(
 
     agent_recycling._reap_completed_agent(orch, session, completion_file)
 
-    salvage.assert_called_once_with(orch._spawner, session, recorder=orch._recorder, reason="completed")
+    salvage.assert_called_once_with(orch._spawner, session, recorder=orch._recorder, reason="completed", report=ANY)
+    report = salvage.call_args.kwargs["report"]
+    assert report.func is agent_recycling._post_progress
+    assert report.args == (orch, session)
     assert not completion_file.exists()
 
 

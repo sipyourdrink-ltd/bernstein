@@ -310,6 +310,7 @@ janitor's retention policy:
 | ---------------------------- | ------: | ------------------------------------------------------------ |
 | `tuning.janitor.run_retention_count` |     20  | `JanitorDefaults` in `core/defaults.py`. Last 20 runs kept; older are pruned. |
 | `tuning.janitor.wal_retention_count` |     50  | `JanitorDefaults` in `core/defaults.py`. Last 50 WAL files per run kept.      |
+| `tuning.janitor.agent_log_retention_count` | 200 | `JanitorDefaults` in `core/defaults.py`. Runner logs of the last 200 agent sessions kept in `.sdd/runtime/agent_logs/`. |
 | (no knob)                     | not scheduled | `compact_lineage_logs` gzips rotated `<run_id>.wal.jsonl.<N>` segments when invoked; the janitor cycle does not call it yet. |
 
 Two operational rules:

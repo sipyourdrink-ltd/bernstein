@@ -5,6 +5,10 @@ time. Declarations live in [`../index.css`](../index.css); Vite fingerprints
 these files into `src/bernstein/gui/static/assets/`, which the wheel already
 ships (`artifacts` in `pyproject.toml`).
 
+The families are the studio design system's UI and code faces
+(`--syd-font-sans`, `--syd-font-mono` in
+[`../styles/syd-tokens.css`](../styles/syd-tokens.css)).
+
 ## Why they are committed
 
 A CSS `@import` of the Google Fonts stylesheet blocks its own stylesheet from
@@ -28,44 +32,48 @@ that is actually in the bundle.
 ## What is here
 
 Both families are **variable** fonts: one file covers every weight the UI asks
-for, so this is four files rather than the eight static instances the old
-`@import` requested (`wght@300;400;500;600;700` + `wght@400;500;600`).
+for, so this is three files rather than eight static instances.
 
-Subsets are `latin` and `latin-ext`. Text outside those ranges — Cyrillic,
-Greek, Vietnamese — falls back to `system-ui` / `ui-monospace`, which is a font
-mismatch in a task title, not a broken page.
+Inter ships the `latin` subset only; text outside it — accented Central
+European letters, Cyrillic, Greek, Vietnamese — falls back to `system-ui`,
+which is a font mismatch in a task title, not a broken page. JetBrains Mono
+ships `latin` and `latin-ext`.
 
 | File | Family | Weights | Subset | Bytes | sha256 |
 |---|---|---|---|---|---|
-| `inter-tight-v9-latin.woff2` | Inter Tight | 300–700 | latin | 44,916 | `83d548cd73ef2e039167db3adb5ea9d7a7870466ffc8a162c9820bc348938aaf` |
-| `inter-tight-v9-latin-ext.woff2` | Inter Tight | 300–700 | latin-ext | 89,820 | `3c299662298bcf2cbf119996f900acce3782695a35e584bc22a566c5d6ea8b48` |
+| `inter-latin-wght-normal.woff2` | Inter | 100–900 | latin | 48,256 | `3100e775e8616cd2611beecfa23a4263d7037586789b43f035236a2e6fbd4c62` |
 | `jetbrains-mono-v24-latin.woff2` | JetBrains Mono | 400–600 | latin | 31,340 | `2c32b9b3ee358c119e210f6f5195f9bd34894d78a785ff2e95d60e718e400af4` |
 | `jetbrains-mono-v24-latin-ext.woff2` | JetBrains Mono | 400–600 | latin-ext | 11,596 | `9c38cb2d0d2d93c1ee6e21fa78db76f13ea7e15e15cc64214c7ca89b6aaa35c4` |
 
-Total 177,672 bytes, served from the same origin as the rest of the bundle.
+Total 91,192 bytes, served from the same origin as the rest of the bundle.
 
 ## Provenance
 
-Captured 2026-08-10 from the Google Fonts CSS API, which is what the removed
-`@import` resolved to. The stylesheet that named these files:
+`inter-latin-wght-normal.woff2` is the Inter variable font (`wght` axis,
+`latin` subset) byte-for-byte as the project website vendors it
+(`sipyourdrink-ltd/bernstein-landing`, `lib/fonts/spines/`), so the dashboard
+and the site render the same face. Its `unicode-range` in `../index.css` is the
+standard `latin` range, identical to the one the JetBrains Mono `latin` face
+uses.
+
+The JetBrains Mono files were captured 2026-08-10 from the Google Fonts CSS API:
 
 ```
-https://fonts.googleapis.com/css2?family=Inter+Tight:wght@300..700&family=JetBrains+Mono:wght@400..600&display=swap
+https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400..600&display=swap
 ```
 
 requested with a Chrome user agent, since the API varies its response by
 client. The `unicode-range` values in `../index.css` are copied verbatim from
-that response, so subsetting behaves exactly as it did before.
+that response.
 
 | File | Upstream |
 |---|---|
-| `inter-tight-v9-latin.woff2` | `https://fonts.gstatic.com/s/intertight/v9/NGSwv5HMAFg6IuGlBNMjxLsH8ahuQ2e8.woff2` |
-| `inter-tight-v9-latin-ext.woff2` | `https://fonts.gstatic.com/s/intertight/v9/NGSwv5HMAFg6IuGlBNMjxLsJ8ahuQ2e8Smg.woff2` |
 | `jetbrains-mono-v24-latin.woff2` | `https://fonts.gstatic.com/s/jetbrainsmono/v24/tDbv2o-flEEny0FZhsfKu5WU4zr3E_BX0PnT8RD8yKwBNntkaToggR7BYRbKPxDcwgknk-4.woff2` |
 | `jetbrains-mono-v24-latin-ext.woff2` | `https://fonts.gstatic.com/s/jetbrainsmono/v24/tDbv2o-flEEny0FZhsfKu5WU4zr3E_BX0PnT8RD8yKwBNntkaToggR7BYRbKPx7cwgknk-6nFg.woff2` |
 
-The `v9` / `v24` in each filename is the upstream font version, so a refresh
-lands as a new filename next to the old one rather than a silent byte swap.
+The `v24` in each JetBrains Mono filename is the upstream font version, so a
+refresh lands as a new filename next to the old one rather than a silent byte
+swap.
 
 ## Licence
 

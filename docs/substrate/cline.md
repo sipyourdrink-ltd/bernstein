@@ -34,7 +34,7 @@ This writes (merging into any existing `mcpServers` map):
   "mcpServers": {
     "bernstein": {
       "command": "/path/to/python",
-      "args": ["-m", "bernstein.mcp"]
+      "args": ["-P", "-m", "bernstein.mcp"]
     }
   }
 }
@@ -58,7 +58,7 @@ Sentry-compatible DSN:
   "mcpServers": {
     "bernstein": {
       "command": "/path/to/python",
-      "args": ["-m", "bernstein.mcp"],
+      "args": ["-P", "-m", "bernstein.mcp"],
       "env": {
         "BERNSTEIN_TELEMETRY_DSN": "https://<public_key>@<host>/<project_id>"
       }
@@ -78,8 +78,11 @@ project. Verify with `bernstein telemetry probe` after reloading VS Code.
 bernstein desktop-register --list
 ```
 
-The `cline` row should show `Registered: yes`. In Cline, the Bernstein
-tools appear in the MCP tool list once VS Code has reloaded.
+The `cline` row should show `Registered: yes`, confirming the saved
+registration.
+
+In Cline, the Bernstein tools appear in the MCP tool list once VS Code has
+reloaded.
 
 For machine-readable output:
 

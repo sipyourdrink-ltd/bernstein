@@ -27,6 +27,7 @@ from pathlib import Path
 
 import click
 
+from bernstein.core.git.agent_worktree import agent_git
 from bernstein.core.integrations.pr_gen import (
     COMMIT_LOG_FORMAT,
     SessionSummary,
@@ -61,8 +62,9 @@ def _run_git(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
         The completed process; callers inspect ``returncode`` and
         ``stdout`` / ``stderr``.
     """
+    git_args, git_env = agent_git(args, cwd)
     return subprocess.run(
-        ["git", *args],
+        ["git", *git_args],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -70,6 +72,7 @@ def _run_git(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
         errors="replace",
         timeout=30,
         check=False,
+        **git_env,
     )
 
 
@@ -146,12 +149,14 @@ def _diff_bytes(cwd: Path, base: str, head: str) -> tuple[bytes, str]:
     Bytes, not text: the diff is hashed, and decoding it would make the hash
     depend on this process's error handling rather than on the diff.
     """
+    git_args, git_env = agent_git(["diff", f"{base}..{head}"], cwd)
     result = subprocess.run(
-        ["git", "diff", f"{base}..{head}"],
+        ["git", *git_args],
         cwd=cwd,
         capture_output=True,
         timeout=60,
         check=False,
+        **git_env,
     )
     error = _git_error(result)
     return (b"" if error else result.stdout), error

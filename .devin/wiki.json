@@ -1,0 +1,271 @@
+{
+  "repo_notes": [
+    {
+      "content": "You are writing Bernstein’s guide for developers, operators and reviewers. Give each page a short answer, one worked example or small diagram, and a check the reader can perform. Define unfamiliar terms on first use. A page is complete when the reader can interpret the result and follow a link to the next task."
+    },
+    {
+      "content": "Use the indexed revision. Cite the implementing file and symbol beside each important claim, adding a focused test or operator guide where available. Follow a registered command, route or entry point to the implementation. If sources disagree, show the discrepancy and mark unresolved behavior. Prefer maintained source over generated mirrors and compiled assets."
+    },
+    {
+      "content": "Distinguish current code, released behavior, optional integrations, experiments and proposals. Check `pyproject.toml`, `CHANGELOG.md` and `docs/reference/KNOWN_LIMITATIONS.md`. A version field or roadmap entry alone cannot establish that a feature shipped. Use only public repository material. Omit marketing claims and undated counts."
+    },
+    {
+      "content": "Use the current `README.md` for runnable starting points. Name the working directory and prerequisites. Tell readers when a command writes files, changes a branch or can spend provider credits. Use placeholders for local values and keep secrets out of examples. Label illustrative output and identify the evidence a reader should inspect."
+    },
+    {
+      "content": "Separate scheduling decisions from model-generated work. State what inputs a replay covers and why a new model call can change the output. For every control or receipt, identify the required configuration, the recorded evidence and what remains unknown. A mapping to a standard is evidence for review, never a certification."
+    }
+  ],
+  "pages": [
+    {
+      "title": "Bernstein overview",
+      "purpose": "Explain what Bernstein coordinates, what the operator controls and what a finished run leaves behind.",
+      "parent": null,
+      "page_notes": [
+        {
+          "content": "Follow one goal to an accepted code change or a checked artifact. Give a short glossary of run, task, attempt, role and receipt. Link each section below to a question a reader can answer there, starting with the local demo. Read `README.md`, `docs/reference/GLOSSARY.md`, `docs/architecture/ARCHITECTURE.md`, `docs/decisions/015-artifact-contract-completion.md`."
+        }
+      ]
+    },
+    {
+      "title": "Start with the local demo",
+      "purpose": "Help a new user install Bernstein and identify a local mock run without a provider account.",
+      "parent": "Bernstein overview",
+      "page_notes": [
+        {
+          "content": "Check the Python and Git prerequisites. Show `uv tool install bernstein` and `bernstein demo`. Explain how to find the printed project path, run ID and completion summary, including what to inspect on failure. Link to “Verify a run receipt” and “First run on a working branch”. Read `README.md`, `pyproject.toml`, `docs/getting-started/install.md`, `src/bernstein/cli/run_confirm.py`, `tests/unit/test_cli_demo.py`."
+        }
+      ]
+    },
+    {
+      "title": "First run on a working branch",
+      "purpose": "Take one small change from an initialized repository to a diff the operator can review.",
+      "parent": "Start with the local demo",
+      "page_notes": [
+        {
+          "content": "Follow the README’s single-worker example with an installed, authenticated agent. Explain what `bernstein init` writes, how `bernstein.yaml` selects the goal, CLI and internal planner, and why to switch branches. Show `bernstein doctor` before `bernstein run --worker backend`. Flag provider costs, possible merges and where to inspect the result. Read `README.md`, `docs/getting-started/first-run.md`, `docs/operations/CONFIG.md`, `src/bernstein/cli/commands/advanced_cmd.py`, `src/bernstein/cli/run_bootstrap.py`, `src/bernstein/core/config/seed_parser.py`."
+        }
+      ]
+    },
+    {
+      "title": "Goals, plans and workflows",
+      "purpose": "Choose between an inline goal, a project seed, a staged plan and a reusable workflow.",
+      "parent": "Start with the local demo",
+      "page_notes": [
+        {
+          "content": "Compare who defines the tasks, what the CLI validates and which settings apply. From the checkout, trace `bernstein workflow run audit-evidence-pack --dry-run`. Explain why the listed assemble-pack node can be excluded by its phase’s role filter. Distinguish the two workflow manifest formats. Read `README.md`, `.bernstein/workflows/audit-evidence-pack.yaml`, `docs/operations/workflow-manifests.md`, `src/bernstein/core/planning/plan_loader.py`, `src/bernstein/cli/commands/workflow_cmd.py`, `src/bernstein/core/workflows/workflow_runner.py`."
+        }
+      ]
+    },
+    {
+      "title": "Roles, prompts and skills",
+      "purpose": "Show where a worker gets its role instructions and how reusable skills are selected.",
+      "parent": "Start with the local demo",
+      "page_notes": [
+        {
+          "content": "Follow one backend role from its template into the rendered prompt. Separate role configuration, project overrides and skills. Explain how a packaged skill’s manifest, installation record and observed usage answer different provenance questions. Read `templates/roles/backend/config.yaml`, `templates/roles/backend/task_prompt.md`, `src/bernstein/templates/renderer.py`, `src/bernstein/core/agents/spawner_core.py`, `src/bernstein/core/skills/loader.py`, `src/bernstein/core/skills/packaging.py`, `docs/operations/skill-provenance.md`."
+        }
+      ]
+    },
+    {
+      "title": "How a run works",
+      "purpose": "Trace one goal across the CLI, server, orchestrator and agent processes.",
+      "parent": "Bernstein overview",
+      "page_notes": [
+        {
+          "content": "Draw one sequence diagram from startup through task submission, selection, execution, verification and final status. Mark process boundaries, where state is written and how planning differs from the scheduling loop. Link each component to its detailed page. Read `src/bernstein/cli/main.py`, `src/bernstein/core/orchestration/bootstrap.py`, `src/bernstein/core/server/server_app.py`, `src/bernstein/core/orchestration/orchestrator.py`, `docs/architecture/WHY_DETERMINISTIC.md`."
+        }
+      ]
+    },
+    {
+      "title": "Task scheduling and state",
+      "purpose": "Explain why a particular task is waiting, eligible, claimed or finished.",
+      "parent": "How a run works",
+      "page_notes": [
+        {
+          "content": "Trace a task with one dependency through a scheduler tick. Identify who owns task state, when work is batched and how a claim becomes an accepted attempt. Include one failed attempt and show when dependent work can proceed. Read `src/bernstein/core/orchestration/tick_pipeline.py`, `src/bernstein/core/tasks/task_store_core.py`, `src/bernstein/core/tasks/task_lifecycle.py`, `tests/unit/test_task_store.py`, `tests/unit/test_task_lifecycle.py`."
+        }
+      ]
+    },
+    {
+      "title": "Agent sessions and workspaces",
+      "purpose": "Explain what an agent receives, where it writes and how its session ends.",
+      "parent": "How a run works",
+      "page_notes": [
+        {
+          "content": "Follow a batch through the spawner, adapter and lifecycle handlers. Compare the usual code worktree, an artifact workspace and a shared checkout. State which additional sandbox backends require explicit configuration and what each boundary covers. Read `src/bernstein/core/agents/spawner_core.py`, `src/bernstein/core/agents/spawner_worktree.py`, `src/bernstein/core/agents/agent_lifecycle.py`, `src/bernstein/core/sandbox/selector.py`, `docs/architecture/sandbox.md`."
+        }
+      ]
+    },
+    {
+      "title": "Model routing and spending limits",
+      "purpose": "Show how provider choice and cost controls affect whether another task can start.",
+      "parent": "How a run works",
+      "page_notes": [
+        {
+          "content": "Trace one role with a fallback chain. Distinguish a registered adapter, an available executable and an admitted route. Compare preflight estimates, missing prices, reported usage and cumulative budget decisions. Show what a correction or restart can change. Read `src/bernstein/adapters/registry.py`, `src/bernstein/core/routing/provider_availability.py`, `src/bernstein/cli/run_preflight.py`, `src/bernstein/core/cost/cost.py`, `docs/operations/provider-availability.md`, `tests/unit/test_cost.py`."
+        }
+      ]
+    },
+    {
+      "title": "Completion checks and merges",
+      "purpose": "Explain which evidence lets Bernstein accept an attempt and merge a change.",
+      "parent": "How a run works",
+      "page_notes": [
+        {
+          "content": "Contrast a code diff with an artifact-only deliverable. Trace the configured checks, janitor verdict, retry decision and possible merge refusal. Name the record to inspect after a failed check. A spawned process or returned session ID alone cannot establish success. Read `src/bernstein/core/quality/janitor.py`, `src/bernstein/core/quality/quality_gates.py`, `src/bernstein/core/tasks/artifact_completion.py`, `src/bernstein/core/agents/spawner_merge.py`, `docs/operations/artifacts.md`, `tests/unit/test_janitor.py`."
+        }
+      ]
+    },
+    {
+      "title": "Policy and evidence",
+      "purpose": "Identify which activity Bernstein governs directly and which activity it only observes.",
+      "parent": "Bernstein overview",
+      "page_notes": [
+        {
+          "content": "Compare a scheduled task with an externally reported event. Follow a policy decision through enforcement and reconciliation, then identify evidence gaps. Explain what a regulatory mapping can support and which conclusions still require independent assessment. Read `docs/decisions/012-govern-versus-observe.md`, `docs/decisions/017-receipt-states-its-gap.md`, `src/bernstein/core/observability/ingest_contract.py`, `src/bernstein/core/govern/reconcile.py`, `docs/compliance/regulator-mapped-packs.md`."
+        }
+      ]
+    },
+    {
+      "title": "Identity, permissions and approvals",
+      "purpose": "Help an operator interpret a refused action or a request for approval.",
+      "parent": "Policy and evidence",
+      "page_notes": [
+        {
+          "content": "Map the actor, scope, decision and resulting record at the relevant boundaries. Distinguish identity checks, role permissions, optional guardrails for sensitive data and human approval. Use the new-claim gate to illustrate why a pause has a specific scope. Read `docs/operations/security-and-identity.md`, `src/bernstein/core/security/rbac.py`, `src/bernstein/core/security/guardrail_pipeline.py`, `src/bernstein/core/approval/gate.py`, `docs/operations/claim-admission.md`."
+        }
+      ]
+    },
+    {
+      "title": "Journal, lineage and replay",
+      "purpose": "Choose the right record to answer what happened, what was produced and what can be reproduced.",
+      "parent": "Policy and evidence",
+      "page_notes": [
+        {
+          "content": "Compare the event journal, lineage spine and opt-in audit chain by producer, coverage and verifier. Explain when a valid lineage record can be empty. Separate journal verification from playback of recorded internal model calls and state the limits for external CLI agents. Read `src/bernstein/core/replay/journal.py`, `src/bernstein/core/lineage/spine.py`, `src/bernstein/core/security/audit.py`, `docs/operations/deterministic-replay.md`, `tests/unit/core/replay/test_journal_identity.py`."
+        }
+      ]
+    },
+    {
+      "title": "Verify a run receipt",
+      "purpose": "Help a reviewer check a portable run receipt offline and interpret the verdict.",
+      "parent": "Policy and evidence",
+      "page_notes": [
+        {
+          "content": "From the repository root, use the README’s recorded fixture and public key to show the offline verification command. Then describe signing a separate local demo run. Distinguish internal integrity, an independently pinned signer and completeness requiring an independent seal. Explain a mismatch and distinguish a run receipt from a worker result bundle. Read `README.md`, `docs/assets/demo-run/run-receipt.json`, `docs/assets/demo-run/run-receipt.pub.pem`, `src/bernstein/cli/commands/verify_cmd.py`, `src/bernstein/core/replay/run_receipt.py`, `tests/unit/test_run_receipt.py`, `docs/reference/receipt.md`."
+        }
+      ]
+    },
+    {
+      "title": "Day-to-day operations",
+      "purpose": "Help an operator tell whether a running task is making progress and where to look next.",
+      "parent": "Bernstein overview",
+      "page_notes": [
+        {
+          "content": "Follow one task from the CLI to `bernstein live` and the web dashboard. Explain how the task API feeds status, logs and events, including possible display lag. Compare local signals with optional metrics, traces and telemetry. Link symptoms to “Troubleshooting and recovery”. Read `docs/reference/cli-reference.md`, `src/bernstein/tui/app.py`, `web/src/App.tsx`, `src/bernstein/core/server/sse_events.py`, `docs/gui/index.md`, `docs/operations/observability-overview.md`."
+        }
+      ]
+    },
+    {
+      "title": "Troubleshooting and recovery",
+      "purpose": "Diagnose a blocked, stalled or interrupted run before deciding whether to resume.",
+      "parent": "Day-to-day operations",
+      "page_notes": [
+        {
+          "content": "Build a short symptom table covering an unavailable agent, a waiting approval, a failed check and an interrupted workflow. Start with read-only observations. Distinguish task checkpoints from workflow checkpoints, including when uncertain prior effects require human review before retry. Read `docs/operations/doctor.md`, `docs/operations/TROUBLESHOOTING.md`, `docs/operations/resume.md`, `docs/operations/workflow-manifests.md`, `src/bernstein/core/persistence/checkpoint.py`, `tests/unit/test_workflow_checkpoints.py`."
+        }
+      ]
+    },
+    {
+      "title": "Deployment and durable state",
+      "purpose": "Choose a local, container or cluster deployment and identify what must survive a restart.",
+      "parent": "Day-to-day operations",
+      "page_notes": [
+        {
+          "content": "Start with one host. Show where workspace state, task history and artifacts live, which storage sinks are optional and what must persist across container replacement. Link to the air-gap and Helm guides for prerequisites and deployment checks. Read `docs/architecture/state-persistence.md`, `src/bernstein/core/storage/registry.py`, `docs/architecture/storage.md`, `docker-compose.yaml`, `docs/installation/air-gap.md`, `docs/operations/HELM_DEPLOYMENT.md`."
+        }
+      ]
+    },
+    {
+      "title": "Remote and volunteer workers",
+      "purpose": "Distinguish detached runs, multi-host execution and opt-in donated compute.",
+      "parent": "Day-to-day operations",
+      "page_notes": [
+        {
+          "content": "Compare who owns execution, how progress is recorded and where to verify the result. Check the detached local backend’s execution limitations against the SSH path. Treat volunteer work separately, including project opt-in, donor limits and result review. Read `docs/operations/run-service.md`, `src/bernstein/core/run_service/supervisor.py`, `docs/operations/cluster-mode.md`, `src/bernstein/core/orchestration/worker.py`, `docs/volunteer/README.md`, `src/bernstein/core/volunteer/runner.py`."
+        }
+      ]
+    },
+    {
+      "title": "APIs and client libraries",
+      "purpose": "Choose a supported way to read task state from another tool.",
+      "parent": "Bernstein overview",
+      "page_notes": [
+        {
+          "content": "Trace a paginated task listing from the HTTP contract to the server. Compare REST with the supported GraphQL subset. Show how the Python and TypeScript clients and VS Code extension connect, noting any differences in exposed operations. Check each client before claiming parity. Read `docs/reference/openapi.json`, `docs/operations/api.md`, `src/bernstein/core/routes/task_crud.py`, `src/bernstein/core/routes/graphql_api.py`, `sdk/python/src/bernstein_sdk/client.py`, `sdk/typescript/src/client.ts`, `packages/vscode/README.md`."
+        }
+      ]
+    },
+    {
+      "title": "MCP and agent protocols",
+      "purpose": "Choose how another agent or tool exchanges requests and results with Bernstein.",
+      "parent": "APIs and client libraries",
+      "page_notes": [
+        {
+          "content": "Explain when Bernstein offers tools through the Model Context Protocol and when it connects to an external tool server. Compare those roles with Agent2Agent messaging. Trace one supported request, including the caller, capability requirements and returned result. Read `docs/mcp/server.md`, `docs/mcp/client.md`, `src/bernstein/mcp/server.py`, `docs/interop/a2a.md`, `docs/operations/a2a-server.md`."
+        }
+      ]
+    },
+    {
+      "title": "Triggers, schedules and notifications",
+      "purpose": "Trace an external event into a task and a result back to an operator.",
+      "parent": "APIs and client libraries",
+      "page_notes": [
+        {
+          "content": "Use a supported webhook as the example. Show how an event is normalized, which rule selects work and which mapping builds the task. Compare scheduled triggers, outgoing notifications and the GitHub App. Identify the setup each path needs. Read `docs/operations/trigger-sources.md`, `src/bernstein/core/trigger_sources/webhook.py`, `src/bernstein/core/trigger_sources/schedule.py`, `docs/operations/notifications.md`, `src/bernstein/core/notifications/registry.py`, `src/bernstein/github_app/app.py`."
+        }
+      ]
+    },
+    {
+      "title": "Adapters and plugins",
+      "purpose": "Decide whether an integration needs an agent adapter or a lifecycle hook.",
+      "parent": "APIs and client libraries",
+      "page_notes": [
+        {
+          "content": "Follow an adapter from its interface to registration, capability declaration, admission and conformance tests. Compare this with a plugin hook and its entry point. Identify the checks that establish compatibility, their limits and a suitable local test. Read `src/bernstein/adapters/base.py`, `src/bernstein/adapters/registry.py`, `src/bernstein/adapters/conformance.py`, `docs/contributing/adapter-contracts.md`, `docs/adapters/security-floor.md`, `src/bernstein/plugins/hookspecs.py`, `docs/integrations/plugin-sdk.md`."
+        }
+      ]
+    },
+    {
+      "title": "Contributing to Bernstein",
+      "purpose": "Take a small change from a local checkout to a reviewable pull request.",
+      "parent": "Bernstein overview",
+      "page_notes": [
+        {
+          "content": "Explain how to set up the development environment, find the owning module and choose a focused test. Show where to check scope, when to discuss a design and which documentation, translations or generated files may need updating. Link to the applicable decision record. Read `CONTRIBUTING.md`, `AGENTS.md`, `docs/sdd/module-map.md`, `docs/decisions/index.md`, `docs/playbooks/readme-l10n.md`, `docs/release-notes/README.md`."
+        }
+      ]
+    },
+    {
+      "title": "Tests, evaluations and benchmarks",
+      "purpose": "Choose the smallest check that answers a development or evaluation question.",
+      "parent": "Contributing to Bernstein",
+      "page_notes": [
+        {
+          "content": "Contrast a focused regression, the isolated test runner, an agent evaluation and a repeated benchmark. Explain fixture isolation, pass criteria and when coverage is measured. Distinguish mock results from provider measurements. Use the reliability example to identify the denominator and attempts per task. Read `docs/contributing/testing.md`, `scripts/run_tests.py`, `tests/AGENTS.md`, `src/bernstein/eval/yaml_runner.py`, `docs/eval/reliability.md`, `src/bernstein/eval/bench/reliability.py`, `README.md`."
+        }
+      ]
+    },
+    {
+      "title": "Review, CI and releases",
+      "purpose": "Explain how reviewed changes reach the main branch and how to confirm a release contains them.",
+      "parent": "Contributing to Bernstein",
+      "page_notes": [
+        {
+          "content": "Link to the review charter for approvals and to project governance for decision authority. Distinguish branch, queue and post-merge checks, including coverage, scheduled analysis and fuzz testing. Trace a release note to packaging and publication. Cite the actual workflows before describing triggers or required jobs. Read `GOVERNANCE.md`, `docs/governance/review-charter.md`, `.github/workflows/ci.yml`, `.github/workflows/codeql.yml`, `.github/workflows/cifuzz-weekly.yml`, `.github/workflows/coverage-ratchet.yml`, `docs/operations/release.md`, `.github/workflows/publish.yml`."
+        }
+      ]
+    }
+  ]
+}

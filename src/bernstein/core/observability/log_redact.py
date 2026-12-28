@@ -1,20 +1,14 @@
 """PII and credential redaction for logging and persisted traces.
 
-Installs a ``logging.Filter`` on the root logger that automatically replaces
-email addresses, phone numbers, SSNs, credit card numbers, and credential
-shapes with
-``[REDACTED]`` before log records are emitted.
+The filter replaces recognised PII and credential shapes in the formatted log
+message. Install it after configuring the handlers that emit those messages.
 
 Usage::
 
     from bernstein.core.observability.log_redact import install_pii_filter
 
-    install_pii_filter()          # attaches to root logger
-    install_pii_filter(logger)    # attaches to a specific logger
-
-The filter mutates ``record.msg`` and ``record.args`` in-place so that
-downstream handlers (file, console, structured JSON) all receive sanitised
-text - no PII is ever written to disk or stdout.
+    install_pii_filter()          # attaches to root logger and its handlers
+    install_pii_filter(logger)    # attaches to a specific logger and its handlers
 """
 
 from __future__ import annotations
@@ -23,7 +17,6 @@ import logging
 import math
 import re
 from collections import Counter
-from typing import Any
 
 from bernstein.core.security.luhn import luhn_check
 
@@ -53,8 +46,43 @@ _PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 _REDACTED = "[REDACTED]"
 
 
-def _redact_card(match: re.Match[str]) -> str:
-    """Redact a card-shaped match only when it actually checksums as a card.
+# Adapted from brand-impersonation-detector, bid/redact.py (Apache-2.0).
+_IBAN_START = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2}[0-9]{2}")
+_IBAN_BODY = re.compile(r"(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?(?![A-Za-z0-9])")
+
+
+def _iban_spans(text: str) -> list[tuple[int, int]]:
+    """Find checksum-valid uppercase IBANs, compact or spaced in groups of four."""
+    hits: dict[int, list[int]] = {}
+    for start in _IBAN_START.finditer(text):
+        body = _IBAN_BODY.match(text, start.end())
+        if body is None:
+            continue
+        end = body.end()
+        # Work back by group, since a trailing uppercase word can look like a group.
+        while end > start.end():
+            compact = text[start.start() : end].replace(" ", "")
+            if len(compact) < 15:
+                break
+            if len(compact) <= 34 and 2 <= int(compact[2:4]) <= 98:
+                digits = "".join(str(int(c, 36)) for c in compact[4:] + compact[:4])
+                if int(digits) % 97 == 1:
+                    hits.setdefault(start.start(), []).append(end)
+            end = text.rfind(" ", start.end(), end)
+
+    spans: list[tuple[int, int]] = []
+    for begin, ends in hits.items():
+        # Two accounts may also checksum across their shared separator. Prefer
+        # separate complete accounts and ignore matches bridging that boundary.
+        if spans and begin < spans[-1][1] and spans[-1][1] + 1 in hits:
+            continue
+        stop = next((end for end in ends if end + 1 in hits), ends[0])
+        spans.append((begin, stop))
+    return spans
+
+
+def _valid_card(match: re.Match[str]) -> bool:
+    """Check whether a card-shaped match actually checksums as a card.
 
     Sixteen consecutive digits on their own are not a card number: trace ids,
     order numbers, and ledger sequences share the shape. Redacting those
@@ -65,11 +93,11 @@ def _redact_card(match: re.Match[str]) -> str:
     sixteen digits, so the shape is already fixed by the time this runs.
     """
     digits = re.sub(r"[\s\-]", "", match.group(0))
-    return _REDACTED if luhn_check(digits) else match.group(0)
+    return luhn_check(digits)
 
 
 # Patterns whose match needs validating before it is treated as PII.
-_PII_VALIDATORS = {"credit_card": _redact_card}
+_PII_VALIDATORS = {"credit_card": _valid_card}
 
 # Credential matches deliberately require either a known prefix/header/block or
 # a sensitive field name.  Entropy alone is not a signal: content hashes,
@@ -97,6 +125,30 @@ _NAMED_VALUE_PATTERN = re.compile(
 # ---------------------------------------------------------------------------
 
 
+def _pii_spans(text: str) -> list[tuple[int, int]]:
+    spans = _iban_spans(text)
+    for label, pattern in _PII_PATTERNS:
+        validator = _PII_VALIDATORS.get(label)
+        for match in pattern.finditer(text):
+            if validator is None or validator(match):
+                spans.append(match.span())
+    return spans
+
+
+def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """Mask the union of original spans so a shorter match cannot split a longer one."""
+    if not spans:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for begin, end in sorted(spans):
+        if begin >= cursor:
+            parts.extend((text[cursor:begin], _REDACTED))
+        cursor = max(cursor, end)
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def redact_pii(text: str) -> str:
     """Replace all PII matches in *text* with ``[REDACTED]``.
 
@@ -106,11 +158,7 @@ def redact_pii(text: str) -> str:
     Returns:
         Sanitised copy with PII spans replaced.
     """
-    result = text
-    for label, pattern in _PII_PATTERNS:
-        validator = _PII_VALIDATORS.get(label)
-        result = pattern.sub(validator, result) if validator else pattern.sub(_REDACTED, result)
-    return result
+    return _mask_spans(text, _pii_spans(text))
 
 
 def _is_sensitive_name(name: str) -> bool:
@@ -129,14 +177,6 @@ def _looks_high_entropy(value: str) -> bool:
     return entropy >= 3.5
 
 
-def _redact_named_value(match: re.Match[str]) -> str:
-    name = match.group("name")
-    value = match.group("value")
-    if not _is_sensitive_name(name) or not _looks_high_entropy(value):
-        return match.group(0)
-    return f"{match.group('prefix')}{_REDACTED}{match.group('suffix')}"
-
-
 def redact_sensitive_text(text: str) -> str:
     """Redact PII and credential-shaped material from arbitrary text.
 
@@ -145,11 +185,14 @@ def redact_sensitive_text(text: str) -> str:
     to an explicitly sensitive name, preventing entropy-only false positives
     on hashes, UUIDs, and ordinary base64 trace data.
     """
-    result = redact_pii(text)
-    result = _PRIVATE_KEY_PATTERN.sub(_REDACTED, result)
-    result = _AUTHORIZATION_PATTERN.sub(rf"\1{_REDACTED}", result)
-    result = _PREFIXED_CREDENTIAL_PATTERN.sub(_REDACTED, result)
-    return _NAMED_VALUE_PATTERN.sub(_redact_named_value, result)
+    spans = _pii_spans(text)
+    spans.extend(match.span() for match in _PRIVATE_KEY_PATTERN.finditer(text))
+    spans.extend((match.end(1), match.end()) for match in _AUTHORIZATION_PATTERN.finditer(text))
+    spans.extend(match.span() for match in _PREFIXED_CREDENTIAL_PATTERN.finditer(text))
+    for match in _NAMED_VALUE_PATTERN.finditer(text):
+        if _is_sensitive_name(match["name"]) and _looks_high_entropy(match["value"]):
+            spans.append(match.span("value"))
+    return _mask_spans(text, spans)
 
 
 def redact_sensitive_bytes(data: bytes) -> bytes:
@@ -158,36 +201,21 @@ def redact_sensitive_bytes(data: bytes) -> bytes:
     return redact_sensitive_text(text).encode("utf-8", errors="surrogateescape")
 
 
-def _redact_arg(value: Any) -> Any:
-    """Redact a single log-record format argument if it's a string."""
-    if isinstance(value, str):
-        return redact_sensitive_text(value)
-    return value
-
-
 # ---------------------------------------------------------------------------
 # Logging filter
 # ---------------------------------------------------------------------------
 
 
 class PiiRedactingFilter(logging.Filter):
-    """``logging.Filter`` that scrubs PII from every log record.
-
-    Handles both eager-formatted messages (``record.msg`` is already a
-    string with no ``record.args``) and lazy ``%-format`` messages where
-    PII may hide inside ``record.args``.
-    """
+    """Redact recognized sensitive values after log message interpolation."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str):
-            record.msg = redact_sensitive_text(record.msg)
-
-        if record.args is not None:
-            if isinstance(record.args, dict):
-                record.args = {k: _redact_arg(v) for k, v in record.args.items()}
-            elif isinstance(record.args, tuple):
-                record.args = tuple(_redact_arg(a) for a in record.args)
-
+        try:
+            message = record.getMessage()
+        except Exception:  # A formatter error would print the unredacted arguments.
+            message = "[invalid log message]"
+        record.msg = redact_sensitive_text(message)
+        record.args = ()
         return True
 
 
@@ -201,10 +229,11 @@ _FILTER_ATTR = "_bernstein_pii_filter"
 def install_pii_filter(
     target: logging.Logger | None = None,
 ) -> PiiRedactingFilter:
-    """Attach a ``PiiRedactingFilter`` to *target* (default: root logger).
+    """Protect *target* and its current handlers (default: root logger).
 
-    Safe to call multiple times - subsequent calls are no-ops that return the
-    existing filter instance.
+    A logger filter sees records emitted by that logger. Handler filters also
+    see records propagated from children. Call after configuring handlers, or
+    call again to protect handlers added since installation.
 
     Args:
         target: Logger to protect. ``None`` means the root logger.
@@ -215,11 +244,12 @@ def install_pii_filter(
     if target is None:
         target = logging.getLogger()
 
-    existing = getattr(target, _FILTER_ATTR, None)
-    if isinstance(existing, PiiRedactingFilter):
-        return existing
-
-    pii_filter = PiiRedactingFilter()
+    pii_filter = getattr(target, _FILTER_ATTR, None)
+    if not isinstance(pii_filter, PiiRedactingFilter):
+        pii_filter = PiiRedactingFilter()
+        setattr(target, _FILTER_ATTR, pii_filter)
     target.addFilter(pii_filter)
-    setattr(target, _FILTER_ATTR, pii_filter)
+    for handler in target.handlers:
+        if not any(isinstance(existing, PiiRedactingFilter) for existing in handler.filters):
+            handler.addFilter(pii_filter)
     return pii_filter

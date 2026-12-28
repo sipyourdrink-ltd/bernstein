@@ -223,6 +223,17 @@ class IngestSpanResult:
 # --------------------------------------------------------------------------- #
 
 
+def _decode_integer(value: Any) -> Any:
+    """Decode decimal wire strings without coercing booleans or truncating floats."""
+    if isinstance(value, str) and value.isascii() and value.removeprefix("-").isdecimal():
+        try:
+            return int(value)
+        except ValueError:
+            # An overlong decimal can exceed Python's integer conversion limit.
+            pass
+    return value
+
+
 def _otlp_attr_value(value: Any) -> Any:
     """Unwrap an OTLP AnyValue dict to its scalar, or pass a plain value through."""
     if isinstance(value, dict):
@@ -236,12 +247,7 @@ def _otlp_attr_value(value: Any) -> Any:
         ):
             if key in value:
                 inner = value[key]
-                if key == "intValue":
-                    try:
-                        return int(inner)
-                    except (TypeError, ValueError):
-                        return inner
-                return inner
+                return _decode_integer(inner) if key == "intValue" else inner
         return value
     return value
 
@@ -389,6 +395,12 @@ class OTLPIngestAdapter:
             return IngestSpanResult(parse_error=f"failed to parse attributes: {exc}")
 
         if _is_genai_span(attrs):
+            for key in ("gen_ai.usage.prompt_tokens", "gen_ai.usage.completion_tokens"):
+                if key in attrs:
+                    count = _decode_integer(attrs[key])
+                    if type(count) is not int or count < 0:
+                        return IngestSpanResult(parse_error=f"{key} must be a non-negative integer")
+                    attrs[key] = count
             return IngestSpanResult(
                 typed=GenAIActivity(
                     trace_id=trace_id,
@@ -398,12 +410,8 @@ class OTLPIngestAdapter:
                     system=str(attrs.get("gen_ai.system", "")),
                     model=str(attrs.get("gen_ai.request.model", "")),
                     operation=str(attrs.get("gen_ai.operation.name", "")),
-                    prompt_tokens=int(attrs["gen_ai.usage.prompt_tokens"])
-                    if "gen_ai.usage.prompt_tokens" in attrs
-                    else None,
-                    completion_tokens=int(attrs["gen_ai.usage.completion_tokens"])
-                    if "gen_ai.usage.completion_tokens" in attrs
-                    else None,
+                    prompt_tokens=attrs.get("gen_ai.usage.prompt_tokens"),
+                    completion_tokens=attrs.get("gen_ai.usage.completion_tokens"),
                     tool_name=str(attrs["gen_ai.tool.name"]) if "gen_ai.tool.name" in attrs else None,
                     tool_call_id=str(attrs["gen_ai.tool.call.id"]) if "gen_ai.tool.call.id" in attrs else None,
                     extra_attributes={k: v for k, v in attrs.items() if k not in _GEN_AI_ATTRS},

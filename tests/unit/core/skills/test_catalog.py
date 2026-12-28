@@ -835,8 +835,10 @@ def test_replay_refuses_when_upstream_sha_drifted(
         auditor=SkillCatalogAuditor(audit_dir=audit_dir),
         plugin_installer=github_fixture_installer,
     )
-    with pytest.raises(SkillCatalogError, match="drifted"):
+    with pytest.raises(SkillCatalogError, match="drifted") as exc_info:
         service_drifted.install("code-review")
+    assert "Contact the catalog publisher" in str(exc_info.value)
+    assert "sync --force" not in str(exc_info.value)
 
 
 def test_auditor_known_good_shas_reflect_chain(

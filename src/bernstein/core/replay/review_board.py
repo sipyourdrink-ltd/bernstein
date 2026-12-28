@@ -207,7 +207,12 @@ def _fold_event(cards: dict[str, dict[str, Any]], run: dict[str, Any], index: in
     elif event == "task_completed":
         if card is None:
             card = cards[task_id] = _new_card(task_id)
-        card["column"] = "needs_review"
+        # The orchestrator journals ``task_merged`` before ``task_completed``
+        # for the same attempt, so completion must not pull a merged card
+        # back into review. A retry goes through ``task_retried`` /
+        # ``task_claimed`` first and so never reaches here as "merged".
+        if card["column"] != "merged":
+            card["column"] = "needs_review"
         cost = row.get("cost_usd")
         if isinstance(cost, (int, float)):
             card["cost_usd"] = float(cost)
@@ -426,12 +431,22 @@ def project_run(sdd_dir: Path, run_id: str) -> BoardProjection | None:
     )
 
 
+#: Prefix of per-task checkpoint journals (see
+#: :func:`bernstein.core.tasks.checkpoint_retry.task_run_id`).
+_TASK_RUN_PREFIX = "task-"
+
+
 def list_board_runs(sdd_dir: Path) -> list[str]:
     """Return run ids under ``sdd_dir`` that have a journal, newest first.
 
     "Newest first" is by run-directory name (descending); run ids embed
     their creation ordering, and name order is a stable property of the
     on-disk layout rather than of mtimes, which rsync/copy can rewrite.
+
+    Orchestrator runs come before per-task checkpoint journals
+    (``task-<id>``). Those hold one task's retry events and project no
+    board cards; since ``t`` sorts after a digit they would otherwise head
+    the list and become the board's default selection.
     """
     runs_root = sdd_dir / "runs"
     if not runs_root.is_dir():
@@ -443,7 +458,9 @@ def list_board_runs(sdd_dir: Path) -> list[str]:
         and (journal := contained_run_journal(runs_root, entry.name)) is not None
         and journal.is_file()
     ]
-    return sorted(run_ids, reverse=True)
+    task_runs = sorted((r for r in run_ids if r.startswith(_TASK_RUN_PREFIX)), reverse=True)
+    board_runs = sorted((r for r in run_ids if not r.startswith(_TASK_RUN_PREFIX)), reverse=True)
+    return board_runs + task_runs
 
 
 # ---------------------------------------------------------------------------

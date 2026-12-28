@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from bernstein.core.quality.gate_env import current_gate_env
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -150,6 +152,7 @@ def _run_single_formatter(
             encoding="utf-8",
             errors="replace",
             timeout=effective_timeout,
+            env=current_gate_env(),
         )
     except FileNotFoundError:
         elapsed = time.monotonic() - start

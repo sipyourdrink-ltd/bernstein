@@ -197,9 +197,15 @@ def _scan() -> dict[str, list[str]]:
     return found
 
 
-def test_no_new_unreachable_functions_in_orchestration() -> None:
+@pytest.fixture(scope="module")
+def orchestration_scan() -> dict[str, list[str]]:
+    """Share one read-only result across the three checks of the same source tree."""
+    return _scan()
+
+
+def test_no_new_unreachable_functions_in_orchestration(orchestration_scan: dict[str, list[str]]) -> None:
     """A half-finished extraction must fail here rather than sit for a release."""
-    found = {f"{module}:{name}" for module, names in _scan().items() for name in names}
+    found = {f"{module}:{name}" for module, names in orchestration_scan.items() for name in names}
     new = sorted(found - KNOWN_UNREACHABLE)
     assert not new, (
         "unreachable function(s) in core/orchestration/ that nothing can call: "
@@ -208,9 +214,9 @@ def test_no_new_unreachable_functions_in_orchestration() -> None:
     )
 
 
-def test_allowlist_has_no_stale_entries() -> None:
+def test_allowlist_has_no_stale_entries(orchestration_scan: dict[str, list[str]]) -> None:
     """The allowlist may only shrink, so a fix is forced to remove its entry."""
-    found = {f"{module}:{name}" for module, names in _scan().items() for name in names}
+    found = {f"{module}:{name}" for module, names in orchestration_scan.items() for name in names}
     stale = sorted(KNOWN_UNREACHABLE - found)
     assert not stale, (
         f"these are no longer unreachable: {stale}. Remove them from KNOWN_UNREACHABLE - "
@@ -218,7 +224,7 @@ def test_allowlist_has_no_stale_entries() -> None:
     )
 
 
-def test_the_deleted_run_loop_stays_deleted() -> None:
+def test_the_deleted_run_loop_stays_deleted(orchestration_scan: dict[str, list[str]]) -> None:
     """The specific regression: orchestrator_run must hold no run loop again."""
-    found = _scan().get("orchestrator_run.py", [])
+    found = orchestration_scan.get("orchestrator_run.py", [])
     assert not found, f"orchestrator_run.py has unreachable functions again: {found}"

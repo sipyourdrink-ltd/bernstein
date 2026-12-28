@@ -23,7 +23,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
@@ -47,6 +47,11 @@ from bernstein.core.security.path_containment import (
     contained_path,
 )
 from bernstein.core.security.sanitize import sanitize_log
+from bernstein.core.security.tenant_gate import (
+    resolve_request_effective_tenant,
+    session_accessible_in_tenant,
+    task_or_session_accessible_in_tenant,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -136,13 +141,25 @@ class ApprovalDecisionRequest(BaseModel):
 # Helpers
 # ---------------------------------------------------------------------------
 
-_PENDING_DIR = Path(".sdd/runtime/pending_approvals")
-_APPROVALS_DIR = Path(".sdd/runtime/approvals")
+_DEFAULT_PENDING_DIR = Path(".sdd/runtime/pending_approvals")
+_DEFAULT_APPROVALS_DIR = Path(".sdd/runtime/approvals")
+_PENDING_DIR = _DEFAULT_PENDING_DIR
+_APPROVALS_DIR = _DEFAULT_APPROVALS_DIR
 
 _TASK_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 #: Error detail returned when a task_id fails validation.
 _INVALID_TASK_ID_MSG = "Invalid task_id format"
+
+
+def _resolve_tenant(request: Request) -> str:
+    """Resolve the authorized effective tenant for *request*."""
+    try:
+        return resolve_request_effective_tenant(request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 def _validate_task_id(task_id: str) -> None:
@@ -151,15 +168,27 @@ def _validate_task_id(task_id: str) -> None:
         raise HTTPException(status_code=400, detail=_INVALID_TASK_ID_MSG)
 
 
-def _pending_dir() -> Path:
-    """Return the pending approvals directory, creating it if needed."""
+def _pending_dir(request: Request | None = None) -> Path:
+    """Return the pending approvals directory, honoring runtime_dir when unpatched."""
+    if _PENDING_DIR != _DEFAULT_PENDING_DIR:
+        return _PENDING_DIR
+    if request is not None:
+        runtime_dir = getattr(request.app.state, "runtime_dir", None)
+        if isinstance(runtime_dir, Path):
+            return runtime_dir / "pending_approvals"
     return _PENDING_DIR
 
 
-def _approvals_dir() -> Path:
+def _approvals_dir(request: Request | None = None) -> Path:
     """Return the approvals (decision) directory, creating it if needed."""
-    _APPROVALS_DIR.mkdir(parents=True, exist_ok=True)
-    return _APPROVALS_DIR
+    if _APPROVALS_DIR != _DEFAULT_APPROVALS_DIR:
+        target = _APPROVALS_DIR
+    elif request is not None and isinstance(getattr(request.app.state, "runtime_dir", None), Path):
+        target = request.app.state.runtime_dir / "approvals"
+    else:
+        target = _APPROVALS_DIR
+    target.mkdir(parents=True, exist_ok=True)
+    return target
 
 
 def _safe_child(base: Path, filename: str) -> Path:
@@ -193,6 +222,29 @@ def _load_pending(filepath: Path) -> PendingApproval | None:
         return None
 
 
+def _read_pending_scope_hints(paths: list[Path]) -> tuple[str | None, str | None]:
+    """Extract optional ``(session_id, tenant_id)`` hints from pending JSON files."""
+    session_id: str | None = None
+    tenant_id: str | None = None
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            raw_obj: object = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw_obj, dict):
+            continue
+        raw = cast("dict[str, object]", raw_obj)
+        raw_sid = raw.get("session_id")
+        if session_id is None and isinstance(raw_sid, str) and raw_sid.strip():
+            session_id = raw_sid.strip()
+        raw_tid = raw.get("tenant_id")
+        if tenant_id is None and isinstance(raw_tid, str) and raw_tid.strip():
+            tenant_id = raw_tid.strip()
+    return session_id, tenant_id
+
+
 def _write_web_decision(
     request: Request,
     task_id: str,
@@ -203,19 +255,31 @@ def _write_web_decision(
 
     Raises:
         HTTPException: ``400`` for an invalid id, ``401`` when no principal
-            can be named, ``404`` when no approval is pending, ``503`` when
-            the decision key cannot be loaded.
+            can be named, ``403`` on a mismatched tenant selector, ``404``
+            when no approval is pending in the caller's tenant scope, ``503``
+            when the decision key cannot be loaded.
     """
     _validate_task_id(task_id)
     if ".." in task_id or "/" in task_id or "\\" in task_id:
         raise HTTPException(status_code=400, detail=_INVALID_TASK_ID_MSG)
+    effective_tenant = _resolve_tenant(request)
     safe_id = Path(task_id).name  # Strip any directory components
-    approvals_dir = _approvals_dir()
-    pending_path = _safe_child(_pending_dir(), f"{safe_id}.json")
+    approvals_dir = _approvals_dir(request)
+    pending_path = _safe_child(_pending_dir(request), f"{safe_id}.json")
     pre_spawn_pending = _safe_child(approvals_dir, f"{safe_id}.pending")
     decision_path = _safe_child(approvals_dir, f"{safe_id}.{outcome}")
 
     if not pending_path.exists() and not pre_spawn_pending.exists():
+        raise HTTPException(status_code=404, detail=f"No pending approval for task {task_id}")
+
+    hint_session, hint_tenant = _read_pending_scope_hints([pending_path, pre_spawn_pending])
+    if not task_or_session_accessible_in_tenant(
+        request.scope.get("app") or getattr(request, "app", None),
+        task_id=safe_id,
+        session_id=hint_session,
+        explicit_tenant_id=hint_tenant,
+        effective_tenant=effective_tenant,
+    ):
         raise HTTPException(status_code=404, detail=f"No pending approval for task {task_id}")
 
     principal = _resolve_approval_principal(request)
@@ -247,40 +311,64 @@ def _write_web_decision(
 
 
 @router.get("")
-def list_approvals() -> ListApprovalsResponse:
-    """List all pending approval requests across task-review and pre-spawn gates."""
+def list_approvals(request: Request) -> ListApprovalsResponse:
+    """List pending approval requests visible in the caller's tenant scope."""
+    effective_tenant = _resolve_tenant(request)
+    app = request.scope.get("app") or getattr(request, "app", None)
     results: list[PendingApproval] = []
 
     # 1. Task-level review pending entries (.sdd/runtime/pending_approvals/*.json)
-    pending_dir = _pending_dir()
+    pending_dir = _pending_dir(request)
     if pending_dir.exists():
         for fpath in sorted(pending_dir.glob("*.json")):
             approval = _load_pending(fpath)
-            if approval is not None:
-                approval.mechanism = "task_review"
-                approval.unblocks = "task completion and merge"
-                approval.resolution_endpoint = f"/approvals/{approval.task_id}/approve"
-                results.append(approval)
+            if approval is None:
+                continue
+            _, explicit_tenant = _read_pending_scope_hints([fpath])
+            if not task_or_session_accessible_in_tenant(
+                app,
+                task_id=approval.task_id,
+                session_id=approval.session_id or None,
+                explicit_tenant_id=explicit_tenant,
+                effective_tenant=effective_tenant,
+            ):
+                continue
+            approval.mechanism = "task_review"
+            approval.unblocks = "task completion and merge"
+            approval.resolution_endpoint = f"/approvals/{approval.task_id}/approve"
+            results.append(approval)
 
     # 2. Pre-spawn gate pending entries (.sdd/runtime/approvals/*.pending)
-    approvals_dir = _approvals_dir()
+    approvals_dir = _approvals_dir(request)
     if approvals_dir.exists():
         for sentinel in sorted(approvals_dir.glob("*.pending")):
             try:
-                data = json.loads(sentinel.read_text(encoding="utf-8"))
+                data_obj: object = json.loads(sentinel.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
                 logger.debug("approval routes: skipping unreadable sentinel %s: %s", sentinel.name, exc)
                 continue
-            if not isinstance(data, dict):
+            if not isinstance(data_obj, dict):
                 continue
+            data = cast("dict[str, object]", data_obj)
             task_id = str(data.get("task_id") or sentinel.stem)
+            session_id = str(data.get("session_id", ""))
+            raw_tenant = data.get("tenant_id")
+            explicit_tenant = str(raw_tenant).strip() if isinstance(raw_tenant, str) and raw_tenant.strip() else None
+            if not task_or_session_accessible_in_tenant(
+                app,
+                task_id=task_id,
+                session_id=session_id or None,
+                explicit_tenant_id=explicit_tenant,
+                effective_tenant=effective_tenant,
+            ):
+                continue
             prompt = str(data.get("prompt", ""))
             timeout_seconds_raw = data.get("timeout_seconds")
             timeout_seconds = int(timeout_seconds_raw) if isinstance(timeout_seconds_raw, (int, float)) else None
             pre_spawn_approval = PendingApproval(
                 task_id=task_id,
                 task_title=prompt or task_id,
-                session_id=str(data.get("session_id", "")),
+                session_id=session_id,
                 diff="",
                 test_summary="",
                 mechanism="pre_spawn",
@@ -406,15 +494,23 @@ def _to_response(approval: QueuedApproval) -> QueuedApprovalResponse:
 
 
 @router.get("/queue")
-def list_queued_approvals(session_id: str | None = None) -> QueuedApprovalsResponse:
-    """List pending tool-call approvals (op-002).
+def list_queued_approvals(request: Request, session_id: str | None = None) -> QueuedApprovalsResponse:
+    """List pending tool-call approvals (op-002) visible in the caller's tenant scope.
 
     Args:
+        request: Active HTTP request carrying the authenticated tenant scope.
         session_id: Optional filter; when given only approvals for that
             session are returned.
     """
+    effective_tenant = _resolve_tenant(request)
+    app = request.scope.get("app") or getattr(request, "app", None)
     queue = get_default_queue()
-    return QueuedApprovalsResponse(pending=[_to_response(a) for a in queue.list_pending(session_id=session_id)])
+    scoped = [
+        _to_response(a)
+        for a in queue.list_pending(session_id=session_id)
+        if session_accessible_in_tenant(app, a.session_id, effective_tenant)
+    ]
+    return QueuedApprovalsResponse(pending=scoped)
 
 
 @router.post(
@@ -432,8 +528,8 @@ def resolve_queued_approval(request: Request, approval_id: str, body: ResolveReq
 
     The request body must echo the ``nonce`` the gate issued when the
     approval was queued. Mismatches return ``409 NONCE_MISMATCH``; a
-    nonce replayed against an already-resolved or evicted approval
-    returns ``410 NONCE_EXPIRED``. The resolution is attributed to the
+    nonce for an expired, already-resolved or evicted approval returns
+    ``410 NONCE_EXPIRED``. The resolution is attributed to the
     principal the request authenticated as. When scoped tokens are
     configured and the request presents none, the call is refused with
     ``401`` rather than recorded against an unnamed caller; when no scoped
@@ -442,6 +538,8 @@ def resolve_queued_approval(request: Request, approval_id: str, body: ResolveReq
     """
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", approval_id):
         raise HTTPException(status_code=400, detail="Invalid approval id format")
+    effective_tenant = _resolve_tenant(request)
+    app = request.scope.get("app") or getattr(request, "app", None)
     principal = _resolve_approval_principal(request)
     queue = get_default_queue()
     approval = queue.get(approval_id)
@@ -450,6 +548,8 @@ def resolve_queued_approval(request: Request, approval_id: str, body: ResolveReq
         # as gone rather than missing so replay attempts are visible.
         if queue.get_resolution(approval_id) is not None:
             raise HTTPException(status_code=410, detail="NONCE_EXPIRED")
+        raise HTTPException(status_code=404, detail=f"No pending approval {approval_id}")
+    if not session_accessible_in_tenant(app, approval.session_id, effective_tenant):
         raise HTTPException(status_code=404, detail=f"No pending approval {approval_id}")
     try:
         decision = ApprovalDecision(body.decision)
@@ -476,7 +576,7 @@ def resolve_queued_approval(request: Request, approval_id: str, body: ResolveReq
 
 
 @router.get("/live-fragment", response_class=HTMLResponse)
-def approvals_live_fragment(session_id: str | None = None) -> HTMLResponse:
+def approvals_live_fragment(request: Request, session_id: str | None = None) -> HTMLResponse:
     """Return an HTML fragment the live-session page embeds.
 
     Each pending approval becomes a row with three buttons that POST the
@@ -484,7 +584,13 @@ def approvals_live_fragment(session_id: str | None = None) -> HTMLResponse:
     intentionally minimal so it can be inlined into the existing live
     dashboard without pulling a new framework.
     """
-    pending = get_default_queue().list_pending(session_id=session_id)
+    effective_tenant = _resolve_tenant(request)
+    app = request.scope.get("app") or getattr(request, "app", None)
+    pending = [
+        a
+        for a in get_default_queue().list_pending(session_id=session_id)
+        if session_accessible_in_tenant(app, a.session_id, effective_tenant)
+    ]
     if not pending:
         return HTMLResponse(
             '<div class="approvals-empty">No pending approvals</div>',

@@ -302,7 +302,7 @@ def _double_fork_daemon(
 
     # Re-exec the CLI in foreground mode to avoid carrying parent
     # state into the long-running process.
-    args = [sys.executable, "-m", "bernstein", "autofix", "start", "--foreground"]
+    args = [sys.executable, "-P", "-m", "bernstein", "autofix", "start", "--foreground"]
     if config_path is not None:
         args.extend(["--config", str(config_path)])
     if repos:
@@ -824,9 +824,7 @@ def ladder_cmd(
     No side effects: no patch is applied, no comment is posted.
     """
     if not dry_run:
-        raise click.ClickException(
-            "ladder MVP only supports --dry-run; rerun with --dry-run to see the rung that would fire."
-        )
+        raise click.ClickException("Use --dry-run to see which escalation rung would run.")
 
     failure = _build_failure_from_payload(
         repo=repo_slug,

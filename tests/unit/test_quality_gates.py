@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from bernstein.core.gate_runner import GatePipelineStep
+from bernstein.core.gate_runner import GatePipelineStep, GateRunner
 from bernstein.core.models import Complexity, Scope, Task
 from bernstein.core.quality_gates import (
     IntentVerdict,
@@ -40,29 +42,10 @@ def _make_task(*, id: str = "T-001", role: str = "backend") -> Task:
 
 
 #: QualityGatesConfig fields that ``_parse_quality_gates`` does not read from a
-#: seed. Each is a gate an operator cannot configure from ``bernstein.yaml``;
-#: the list shrinks as they are wired (#6615 wired the ``dlp_*`` ten).
-_KNOWN_UNWIRED: frozenset[str] = frozenset(
-    {
-        "agent_test_mutation",
-        "agent_test_mutation_threshold",
-        "agent_test_mutation_timeout_s",
-        "dep_audit",
-        "dep_audit_command",
-        "dep_audit_files",
-        "integration_test_gen",
-        "intent_verification",
-        "large_file_check",
-        "large_file_threshold",
-        "migration_reversibility_check",
-        "mutation_command",
-        "mutation_testing",
-        "mutation_threshold",
-        "mutation_timeout_s",
-        "review_rubric",
-        "test_expansion",
-    }
-)
+#: seed. Each is a gate an operator cannot configure from ``bernstein.yaml``.
+#: #6615 wired the ``dlp_*`` ten and then the remaining seventeen, so this is
+#: empty; a new field lands here only until its parser line does.
+_KNOWN_UNWIRED: frozenset[str] = frozenset()
 
 
 class TestRunCommand:
@@ -143,6 +126,8 @@ class TestRunQualityGatesClaudeMdRestore:
         """
         import subprocess
 
+        from bernstein.core.git.worktree_claude_md import write_claude_md
+
         worktree = tmp_path / "worktree"
         worktree.mkdir()
 
@@ -156,9 +141,8 @@ class TestRunQualityGatesClaudeMdRestore:
         _git("git", "add", "CLAUDE.md")
         _git("git", "commit", "-q", "-m", "init")
 
-        # Simulate the session override worktree_claude_md.write_claude_md applies.
-        (worktree / "CLAUDE.md").write_text("# session override\n", encoding="utf-8")
-        _git("git", "update-index", "--skip-worktree", "CLAUDE.md")
+        write_claude_md(worktree, [], session_id="s-1", role="qa", workdir=tmp_path)
+        assert "_CoreRedirectFinder" not in (worktree / "CLAUDE.md").read_text(encoding="utf-8")
 
         config = QualityGatesConfig(enabled=True, pipeline=[])
         task = _make_task()
@@ -581,6 +565,104 @@ class TestSeedQualityGatesParsing:
         assert qg.dlp_ignore_paths == ["vendor/"]
         assert qg.dlp_allowlist_prefixes == ["FAKE"]
 
+    def test_parse_quality_gates_remaining_keys_reach_the_config(self, tmp_path: Path) -> None:
+        """The seventeen fields left after the ``dlp_*`` fix are read from the seed (#6615).
+
+        Every value here differs from the dataclass default, so a key the
+        parser still drops shows up as the default and fails its assert.
+        """
+        from bernstein.core.seed import parse_seed
+
+        seed_file = tmp_path / "bernstein.yaml"
+        lines = [
+            "goal: test",
+            "quality_gates:",
+            "  mutation_testing: true",
+            "  mutation_command: 'mutmut run --paths-to-mutate src'",
+            "  mutation_threshold: 0.8",
+            "  mutation_timeout_s: 42",
+            "  dep_audit: true",
+            "  dep_audit_command: 'pip-audit --strict'",
+            "  dep_audit_files: ['pyproject.toml']",
+            "  migration_reversibility_check: true",
+            "  large_file_check: true",
+            "  large_file_threshold: 7",
+            "  integration_test_gen: true",
+            "  review_rubric: true",
+            "  test_expansion: true",
+            "  agent_test_mutation: true",
+            "  agent_test_mutation_threshold: 0.9",
+            "  agent_test_mutation_timeout_s: 11",
+            "  intent_verification:",
+            "    enabled: true",
+            "    model: 'openai/gpt-4o-mini'",
+            "    provider: 'openai'",
+            "    max_diff_chars: 123",
+            "    max_tokens: 45",
+            "    block_on_no: false",
+            "    block_on_partial: true",
+            "    fork_from_context: 'summary'",
+        ]
+        seed_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        cfg = parse_seed(seed_file)
+        assert cfg.quality_gates is not None
+        qg = cfg.quality_gates
+        assert qg.mutation_testing is True
+        assert qg.mutation_command == "mutmut run --paths-to-mutate src"
+        assert qg.mutation_threshold == 0.8
+        assert qg.mutation_timeout_s == 42
+        assert qg.dep_audit is True
+        assert qg.dep_audit_command == "pip-audit --strict"
+        assert qg.dep_audit_files == ["pyproject.toml"]
+        assert qg.migration_reversibility_check is True
+        assert qg.large_file_check is True
+        assert qg.large_file_threshold == 7
+        assert qg.integration_test_gen is True
+        assert qg.review_rubric is True
+        assert qg.test_expansion is True
+        assert qg.agent_test_mutation is True
+        assert qg.agent_test_mutation_threshold == 0.9
+        assert qg.agent_test_mutation_timeout_s == 11
+        iv = qg.intent_verification
+        assert iv.enabled is True
+        assert iv.model == "openai/gpt-4o-mini"
+        assert iv.provider == "openai"
+        assert iv.max_diff_chars == 123
+        assert iv.max_tokens == 45
+        assert iv.block_on_no is False
+        assert iv.block_on_partial is True
+        assert iv.fork_from_context == "summary"
+
+    @pytest.mark.parametrize("key", ["large_file_threshold", "timeout_s", "mutation_timeout_s"])
+    def test_parse_quality_gates_integer_keys_reject_bools(self, tmp_path: Path, key: str) -> None:
+        """``bool`` subclasses ``int``; a bare ``true`` under an integer key is a typo, not a value."""
+        from bernstein.core.seed import SeedError, parse_seed
+
+        yaml_text = f"""goal: Test
+quality_gates:
+  {key}: true
+"""
+        seed_path = tmp_path / "bernstein.yaml"
+        seed_path.write_text(yaml_text)
+        with pytest.raises(SeedError, match=f"quality_gates.{key} must be an integer"):
+            parse_seed(seed_path)
+
+    def test_parse_quality_gates_intent_verification_rejects_wrong_types(self, tmp_path: Path) -> None:
+        """A mistyped nested key fails loudly, like every other quality_gates key."""
+        from bernstein.core.seed import SeedError, parse_seed
+
+        seed_file = tmp_path / "bernstein.yaml"
+        seed_file.write_text(
+            "goal: test\nquality_gates:\n  intent_verification:\n    enabled: 'yes'\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(SeedError, match="intent_verification.enabled must be a bool"):
+            parse_seed(seed_file)
+
+        seed_file.write_text("goal: test\nquality_gates:\n  intent_verification: true\n", encoding="utf-8")
+        with pytest.raises(SeedError, match="intent_verification must be a mapping"):
+            parse_seed(seed_file)
+
     def test_every_quality_gates_field_is_reachable_from_the_seed_parser(self) -> None:
         """A ``QualityGatesConfig`` field the parser never sets cannot be configured.
 
@@ -711,15 +793,26 @@ class TestParseIntentResponse:
         result = _parse_intent_response(raw, "m")
         assert result.verdict == "no"
 
-    def test_unparseable_defaults_to_yes(self) -> None:
+    def test_unparseable_is_inconclusive(self) -> None:
         result = _parse_intent_response("not json at all", "m")
-        assert result.verdict == "yes"
-        assert "defaulting to yes" in result.reason
+        assert result.verdict == "inconclusive"
+        assert "no verification took place" in result.reason
 
-    def test_unknown_verdict_defaults_to_yes(self) -> None:
+    def test_cut_off_reply_says_so(self) -> None:
+        result = _parse_intent_response('{"verdict": "no", "reason": "The task asked for', "m")
+        assert result.verdict == "inconclusive"
+        assert "cut off" in result.reason
+
+    def test_unknown_verdict_is_inconclusive(self) -> None:
         raw = '{"verdict": "maybe", "reason": "who knows"}'
         result = _parse_intent_response(raw, "m")
-        assert result.verdict == "yes"
+        assert result.verdict == "inconclusive"
+
+    @pytest.mark.parametrize("raw", ["", '[{"verdict": "yes"}]', '"yes"', '{"reason": "no verdict"}'])
+    def test_reply_without_a_verdict_is_inconclusive(self, raw: str) -> None:
+        result = _parse_intent_response(raw, "m")
+        assert result.verdict == "inconclusive"
+        assert result.inconclusive_reason == "evidence-unreadable"
 
 
 # ---------------------------------------------------------------------------
@@ -858,3 +951,110 @@ class TestIntentVerificationConfig:
     def test_default_model_is_cheap(self) -> None:
         cfg = IntentVerificationConfig()
         assert "flash" in cfg.model or "haiku" in cfg.model
+
+
+# ---------------------------------------------------------------------------
+# Intent verification: the check could not be made
+# ---------------------------------------------------------------------------
+
+
+class TestIntentVerificationOutage:
+    """A verifier that did not answer gives ``inconclusive``, never a pass."""
+
+    @staticmethod
+    def _config(*, required: bool = True, **intent: bool) -> QualityGatesConfig:
+        return QualityGatesConfig(
+            enabled=True,
+            lint=False,
+            type_check=False,
+            tests=False,
+            cache_enabled=True,
+            intent_verification=IntentVerificationConfig(enabled=True, **intent),
+            pipeline=[GatePipelineStep(name="intent_verification", required=required, condition="always")],
+        )
+
+    @pytest.mark.parametrize(
+        ("llm", "reason"),
+        [
+            ({"side_effect": RuntimeError("401 rejected key")}, "runner-died-before-output"),
+            ({"side_effect": ValueError("OPENROUTER_API_KEY is not set")}, "runner-died-before-output"),
+            ({"side_effect": TimeoutError()}, "runner-died-before-output"),
+            ({"return_value": "not json"}, "evidence-unreadable"),
+            ({"return_value": '[{"verdict": "yes"}]'}, "evidence-unreadable"),
+            ({"return_value": '{"verdict": "maybe"}'}, "evidence-unreadable"),
+        ],
+        ids=["rejected-key", "missing-key", "timeout", "prose", "list", "unknown-verdict"],
+    )
+    def test_blocks_a_required_gate(self, tmp_path: Path, llm: dict[str, object], reason: str) -> None:
+        with patch("bernstein.core.llm.call_llm", new=AsyncMock(**llm)):
+            result = run_quality_gates(_make_task(), tmp_path, tmp_path, self._config())
+
+        gate = next(r for r in result.gate_results if r.gate == "intent_verification")
+        assert gate.status == "inconclusive"
+        assert not gate.passed
+        assert gate.blocked
+        assert not result.passed
+        report = json.loads((tmp_path / ".sdd" / "runtime" / "gates" / "T-001.json").read_text(encoding="utf-8"))
+        assert [r["reason"] for r in report["results"]] == [reason]
+
+    def test_does_not_block_an_optional_gate(self, tmp_path: Path) -> None:
+        with patch("bernstein.core.llm.call_llm", new=AsyncMock(side_effect=RuntimeError("down"))):
+            result = run_quality_gates(_make_task(), tmp_path, tmp_path, self._config(required=False))
+
+        gate = result.gate_results[0]
+        assert (gate.status, gate.passed, gate.blocked) == ("inconclusive", False, False)
+        assert result.passed
+
+    def test_does_not_block_a_gate_that_blocks_on_no_verdict(self, tmp_path: Path) -> None:
+        with patch("bernstein.core.llm.call_llm", new=AsyncMock(side_effect=RuntimeError("down"))):
+            result = run_quality_gates(_make_task(), tmp_path, tmp_path, self._config(block_on_no=False))
+
+        assert result.gate_results[0].status == "inconclusive"
+        assert result.passed
+
+    def test_next_run_asks_the_verifier_again(self, tmp_path: Path) -> None:
+        """Neither an outage nor a pass recorded for one by an older version is replayed."""
+        (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+        config = self._config()
+        assert config.pipeline is not None
+        step = config.pipeline[0]
+        runner = GateRunner(config, tmp_path)
+        old_payload = {
+            "step": {
+                "name": step.name,
+                "required": step.required,
+                "condition": step.condition,
+                "command_override": step.command_override,
+                "base_ref": runner._base_ref,
+                "timeout_s": config.timeout_s,
+            },
+            "files": [{"path": "a.py", "sha256": hashlib.sha256(b"x = 1\n").hexdigest()}],
+        }
+        old_key = hashlib.sha256(json.dumps(old_payload, sort_keys=True).encode("utf-8")).hexdigest()
+        cache = tmp_path / ".sdd" / "caching" / "gate_cache.json"
+        cache.parent.mkdir(parents=True)
+        cache.write_text(
+            json.dumps(
+                {
+                    old_key: {
+                        "name": step.name,
+                        "status": "pass",
+                        "required": True,
+                        "blocked": False,
+                        "duration_ms": 1,
+                        "details": "Intent verdict: yes - Verifier call failed: down - defaulting to yes",
+                        "metadata": {},
+                        "scope": None,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        async def run() -> list[str]:
+            return [(await runner.run_gate(step, _make_task(), tmp_path, ["a.py"])).status for _ in range(2)]
+
+        replies = AsyncMock(side_effect=[RuntimeError("down"), '{"verdict": "yes", "reason": "ok"}'])
+        with patch("bernstein.core.llm.call_llm", new=replies):
+            assert asyncio.run(run()) == ["inconclusive", "pass"]
+        assert replies.await_count == 2

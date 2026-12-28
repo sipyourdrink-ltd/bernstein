@@ -22,6 +22,7 @@ from bernstein.core.quality.review_pipeline.contour import (
     CheckRun,
     FixOutcome,
     FixRequest,
+    PassReceiptRequest,
     rollup_from_payload,
     run_review_contour,
     wait_for_checks,
@@ -362,3 +363,142 @@ def test_fix_prompt_lists_guard_rules_so_rejected_findings_are_not_refixed() -> 
     )
 
     assert "Never touch the vendored parser." in seen[0]
+
+
+# ---------------------------------------------------------------------------
+# A review that did not happen
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("until_checks_green", [True, False])
+@pytest.mark.parametrize("max_passes", [1, 3])
+def test_outage_stops_without_a_fix_pass(until_checks_green: bool, max_passes: int) -> None:
+    review, calls = _scripted([_verdict("inconclusive")])
+    fixes: list[FixRequest] = []
+    signed: list[str] = []
+
+    def _fix(request: FixRequest) -> FixOutcome:
+        fixes.append(request)
+        return FixOutcome(pushed=True)
+
+    def _emit(request: PassReceiptRequest, /) -> str:
+        signed.append(request.verdict)
+        return "sha256:anchor"
+
+    result = run_review_contour(
+        _PIPELINE,
+        fetch_diff=_diff,
+        read_rollup=lambda: _GREEN,
+        review=review,  # type: ignore[arg-type]
+        fix_runner=_fix,
+        emit_receipt=_emit,
+        max_passes=max_passes,
+        until_checks_green=until_checks_green,
+    )
+
+    assert result.outcome == "needs-operator"
+    assert result.exit_code == 1
+    assert "review did not take place" in result.reason
+    assert "requests changes" not in result.reason
+    assert fixes == []
+    assert len(calls) == 1
+    assert signed == ["inconclusive"]
+    assert result.passes[0].verdict == "inconclusive"
+
+
+def test_outage_with_red_checks_that_do_not_gate_stops_without_a_fix_pass() -> None:
+    review, _ = _scripted([_verdict("inconclusive")])
+    fixes: list[FixRequest] = []
+
+    result = run_review_contour(
+        _PIPELINE,
+        fetch_diff=_diff,
+        read_rollup=lambda: _RED,
+        review=review,  # type: ignore[arg-type]
+        fix_runner=lambda r: fixes.append(r) or FixOutcome(pushed=True),
+        max_passes=3,
+        until_checks_green=False,
+    )
+
+    assert result.outcome == "needs-operator"
+    assert fixes == []
+
+
+def test_outage_with_red_checks_still_gets_a_fix_pass_for_the_checks() -> None:
+    review, _ = _scripted([_verdict("inconclusive"), _verdict("approve")])
+    read_rollup, _ = _scripted([_RED, _GREEN])
+    fixes: list[FixRequest] = []
+
+    result = run_review_contour(
+        _PIPELINE,
+        fetch_diff=_diff,
+        read_rollup=read_rollup,  # type: ignore[arg-type]
+        review=review,  # type: ignore[arg-type]
+        fix_runner=lambda r: fixes.append(r) or FixOutcome(pushed=True),
+        max_passes=3,
+    )
+
+    assert result.outcome == "approved"
+    assert [[c.name for c in r.failing_checks] for r in fixes] == [["ci"]]
+
+
+def test_outage_on_the_last_pass_is_not_reported_as_requested_changes() -> None:
+    review, _ = _scripted([_verdict("inconclusive")])
+
+    result = run_review_contour(
+        _PIPELINE,
+        fetch_diff=_diff,
+        read_rollup=lambda: _RED,
+        review=review,  # type: ignore[arg-type]
+        max_passes=1,
+    )
+
+    assert "review did not take place" in result.reason
+    assert "the checks are red" in result.reason
+    assert "requests changes" not in result.reason
+
+
+def test_outage_is_still_named_when_no_fix_runner_is_configured() -> None:
+    review, _ = _scripted([_verdict("inconclusive")])
+
+    result = run_review_contour(
+        _PIPELINE,
+        fetch_diff=_diff,
+        read_rollup=lambda: _RED,
+        review=review,  # type: ignore[arg-type]
+        max_passes=3,
+    )
+
+    assert "review did not take place" in result.reason
+    assert "no fix runner configured" in result.reason
+
+
+def test_approval_records_the_reviewer_that_did_not_answer() -> None:
+    answered = AgentVerdict(role="lead", model="m1", verdict="approve", feedback="ok")
+    missing = AgentVerdict(
+        role="security",
+        model="m2",
+        verdict="inconclusive",
+        feedback="reviewer call failed: 401",
+        inconclusive_reason="runner-died-before-output",
+    )
+    stage = StageVerdict(
+        stage="s",
+        verdict="approve",
+        approve_count=1,
+        total_count=2,
+        pass_score=0.5,
+        agents=[answered, missing],
+    )
+    verdict = PipelineVerdict(verdict="approve", feedback="f", pass_score=1.0, stages=[stage])
+
+    result = run_review_contour(
+        _PIPELINE,
+        fetch_diff=_diff,
+        read_rollup=lambda: _GREEN,
+        review=lambda _d: verdict,
+        max_passes=3,
+    )
+
+    assert result.outcome == "approved"
+    assert result.passes[0].missing_reviews == ("s/security (m2): runner-died-before-output",)

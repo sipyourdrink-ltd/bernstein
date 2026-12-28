@@ -84,7 +84,9 @@ docker run --rm -i \
     -e "SMOKE_VERSION=${VERSION}" \
     "${IMAGE}" \
     bash -euo pipefail -s <<'INNER'
-dnf -y install rpm-build python3 "dnf-command(builddep)" >/dev/null
+# Abort a stalled mirror connection after 30 seconds at or below 32 KiB/s.
+# DNF 4 and 5 support both options; neither bounds the whole transaction.
+dnf -y --setopt=minrate=32768 --setopt=timeout=30 install rpm-build python3 "dnf-command(builddep)" >/dev/null
 
 # The renderer needs the same Python floor the project targets, but EPEL 9's
 # `python3` is 3.9. In the real chain the SRPM is rendered on the runner and
@@ -92,14 +94,14 @@ dnf -y install rpm-build python3 "dnf-command(builddep)" >/dev/null
 # step keeps this faithful to Copr.
 PY=python3
 if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
-    dnf -y install python3.12 >/dev/null
+    dnf -y --setopt=minrate=32768 --setopt=timeout=30 install python3.12 >/dev/null
     PY=python3.12
 fi
 
 cd /src
 SRPM="$("${PY}" scripts/build_copr_srpm.py --version "${SMOKE_VERSION}" --outdir /out/srpm)"
 echo "rendered ${SRPM} (using ${PY})"
-dnf -y builddep "${SRPM}" >/dev/null
+dnf -y --setopt=minrate=32768 --setopt=timeout=30 builddep "${SRPM}" >/dev/null
 rpmbuild --rebuild \
     --define "_topdir /out/rb" \
     --define "_rpmdir /out/rpms" \
@@ -123,7 +125,7 @@ if ! docker run --name "${CONTAINER}" \
     -v "${WORK}/rpms:/rpms:ro" \
     -e "SMOKE_RPM=${RPM_IN_CONTAINER}" \
     "${IMAGE}" \
-    bash -euo pipefail -c 'dnf -y install "${SMOKE_RPM}"; rpm -q bernstein'; then
+    bash -euo pipefail -c 'dnf -y --setopt=minrate=32768 --setopt=timeout=30 install "${SMOKE_RPM}"; rpm -q bernstein'; then
     echo "::error::[${IMAGE}] the RPM does not install; dnf output above is the evidence"
     exit 1
 fi
@@ -169,12 +171,13 @@ fi
 # correctly built pre-release RPM and block the release. The comparison runs on
 # the packaged interpreter, which carries `packaging` as one of the
 # application's own dependencies, so nothing is needed on the host.
-echo "::group::[${IMAGE}] packaged version equals the claimed version (PEP 440)"
-set +e
-VERIFY_OUT="$(docker run --rm -i --network none \
-    -e "SMOKE_VERSION=${VERSION}" \
-    "${TAG}" \
-    bash -euo pipefail -s <<'VERIFY' 2>&1
+# Keep the heredoc outside $(...). Bash 3.2 on macOS can misread the case
+# pattern's closing parenthesis and expand the container's VENV_BIN on the host.
+verify_packaged_version() {
+    docker run --rm -i --network none \
+        -e "SMOKE_VERSION=${VERSION}" \
+        "${TAG}" \
+        bash -euo pipefail -s <<'VERIFY' 2>&1
 VENV_BIN="$(dirname "$(readlink -f /usr/bin/bernstein)")"
 # Validate what the symlink resolved to before running anything from it. An
 # absent or wrongly pointed /usr/bin/bernstein would otherwise leave a bare
@@ -204,7 +207,11 @@ if Version(got) != Version(want):
 print(got)
 PY
 VERIFY
-)"
+}
+
+echo "::group::[${IMAGE}] packaged version equals the claimed version (PEP 440)"
+set +e
+VERIFY_OUT="$(verify_packaged_version)"
 VERIFY_RC=$?
 set -e
 echo "exit=${VERIFY_RC} packaged=${VERIFY_OUT:-<empty>}"

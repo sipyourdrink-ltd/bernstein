@@ -426,6 +426,10 @@ def verify_bundle_cmd(bundle_path: Path, repo_root: Path, receipt_out: Path | No
     compares exit codes and log digests against what the bundle attests.
     Exits non-zero when the clean room does not reproduce the bundle.
 
+    The patch's code runs on this machine, as your user. The gates get the
+    volunteer sandbox's minimal environment, not yours, but the checkout is
+    not a sandbox: verify only bundles you are prepared to run.
+
     Always builds (but does not sign) a clean-room verification receipt so
     its digest can be printed alongside the report -- the same "the digest
     is the point, not decoration" reasoning ``verify`` already documents.
@@ -612,7 +616,7 @@ def hub_cmd(host: str, port: int, lease_store_path: str | None, allowed_origins:
     "profile_path",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=".bernstein/volunteer_profile.json",
-    help="Path to volunteer profile JSON (default: .bernstein/volunteer_profile.json).",
+    help="Path to the volunteer profile JSON (default: .bernstein/volunteer_profile.json).",
 )
 def autopilot_cmd(profile_path: Path) -> None:
     """Run volunteer tasks automatically using the autopilot loop.
@@ -630,4 +634,4 @@ def autopilot_cmd(profile_path: Path) -> None:
     profile: VolunteerProfile = load_profile(profile_path.read_text())
     click.echo(f"Profile loaded for autopilot loop: {len(profile.allowed_projects)} allowed projects")
     click.echo(f"AutopilotLoop available for TaskSource implementation: {AutopilotLoop.__name__}")
-    raise click.ClickException("Autopilot requires a TaskSource implementation (not yet implemented)")
+    raise click.ClickException("Autopilot requires a TaskSource implementation (not yet implemented).")

@@ -181,7 +181,8 @@ class LettaCodeAdapter(CLIAdapter):
             except PermissionError as exc:
                 raise RuntimeError(f"Permission denied executing letta: {exc}") from exc
 
-        result = SpawnResult(pid=proc.pid, log_path=log_path, proc=proc)
+        # Memory export and metadata can finish independently of the call.
+        result = SpawnResult(pid=proc.pid, log_path=log_path, proc=proc, post_exit_bookkeeping_only=True)
         if timeout_seconds > 0:
             result.timeout_timer = self._start_timeout_watchdog(proc.pid, timeout_seconds, session_id)
 
@@ -253,7 +254,7 @@ class LettaCodeAdapter(CLIAdapter):
             try:
                 digest = export_memory_digest(workdir, agent_id, export_path)
             except Exception as exc:
-                logger.warning(f"Letta memory export failed for agent {agent_id}: {exc}")
+                logger.warning("Letta memory export failed for agent %s: %s", agent_id, exc)
                 spawn_result.finish_reason = MEMORY_EXPORT_FAILURE
             else:
                 export_sha256_path.write_text(digest)
@@ -269,7 +270,7 @@ class LettaCodeAdapter(CLIAdapter):
                 json.dump(meta_data, f, indent=2)
 
         except Exception as e:
-            logger.warning(f"Failed to post-process Letta Code session for {session_id}: {e}")
+            logger.warning("Failed to post-process Letta Code session for %s: %s", session_id, e)
             spawn_result.finish_reason = f"Post-processing failed: {e}"
 
     def name(self) -> str:

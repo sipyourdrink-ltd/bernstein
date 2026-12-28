@@ -65,6 +65,8 @@ from __future__ import annotations
 import base64
 import binascii
 import os
+import stat
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -72,6 +74,7 @@ from cryptography.hazmat.primitives import serialization
 
 from bernstein.core.persistence.lineage_signer import (
     Ed25519FileKeySigner,
+    FileKeyFormat,
     LineageSignerError,
     _load_ed25519_private,
 )
@@ -167,6 +170,50 @@ def public_key_jwk_for(public_key: Ed25519PublicKey, *, kid: str | None = None) 
 # ---------------------------------------------------------------------------
 
 
+def _check_private_key_stat(key_path: Path, info: os.stat_result) -> None:
+    from bernstein.core.security.audit import AuditKeyPermissionError
+
+    if not stat.S_ISREG(info.st_mode):
+        raise AuditKeyPermissionError(f"Signing key {key_path} must be a regular file")
+    if info.st_uid != os.getuid():
+        raise AuditKeyPermissionError(f"Signing key {key_path} must be owned by the current user")
+    file_mode = stat.S_IMODE(info.st_mode)
+    if file_mode & 0o077:
+        raise AuditKeyPermissionError(
+            f"Signing key {key_path} has insecure permissions {file_mode:04o}; required 0600 (owner-only)."
+        )
+
+
+def enforce_private_key_permissions(key_path: Path) -> None:
+    """Require a regular, owner-only file owned by the current POSIX user."""
+    from bernstein.core.security.audit import AuditKeyPermissionError
+
+    if sys.platform == "win32":
+        return
+    try:
+        info = key_path.lstat()
+    except OSError as exc:
+        raise AuditKeyPermissionError(f"Cannot stat signing key {key_path}: {exc}") from exc
+    _check_private_key_stat(key_path, info)
+
+
+def _read_owner_only_private_key(key_path: Path) -> bytes:
+    if sys.platform == "win32":
+        return key_path.read_bytes()
+    _check_private_key_stat(key_path, key_path.lstat())
+    # O_NONBLOCK lets fstat reject a FIFO even if the directory entry
+    # changes between lstat and open.
+    fd = os.open(key_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        _check_private_key_stat(key_path, os.fstat(fd))
+        return handle.read()
+
+
+def private_key_file_has_data(key_path: Path) -> bool:
+    """Check for nonblank key material under the same custody rules as signing."""
+    return bool(_read_owner_only_private_key(key_path).strip())
+
+
 class FileBasedKMSAdapter:
     """KMS adapter that reads an Ed25519 private key from disk.
 
@@ -186,10 +233,27 @@ class FileBasedKMSAdapter:
 
     __slots__ = ("_signer", "key_path", "kid")
 
-    def __init__(self, key_path: Path, *, kid: str | None = None) -> None:
+    def __init__(
+        self,
+        key_path: Path,
+        *,
+        kid: str | None = None,
+        require_owner_only: bool = False,
+        key_format: FileKeyFormat = "auto",
+    ) -> None:
+        """Use auto-detection, or require PEM or exactly 32 raw bytes for a known on-disk format."""
         self.key_path = key_path
         self.kid = kid
-        self._signer = Ed25519FileKeySigner.from_path(key_path)
+        if require_owner_only:
+            try:
+                data = _read_owner_only_private_key(key_path)
+            except FileNotFoundError as exc:
+                raise LineageSignerError(f"signing key not found: {key_path}") from exc
+            except OSError as exc:
+                raise LineageSignerError(f"cannot read signing key {key_path}: {exc}") from exc
+            self._signer = Ed25519FileKeySigner(key_path, _load_ed25519_private(data, key_path, key_format=key_format))
+        else:
+            self._signer = Ed25519FileKeySigner.from_path(key_path, key_format=key_format)
 
     def sign(self, payload: bytes) -> bytes:
         return self._signer.sign(payload)

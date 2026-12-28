@@ -3,13 +3,12 @@
 Long-running workers eventually fill their context window. The **reactive**
 lane only compacts *after* a worker has already crashed on an overflow, so
 a worker always pays one failure before recovery. The **proactive** lane
-compacts the task description - the mutable part of the prompt - when
-context pressure crosses a configured threshold, before any overflow can
-occur.
+proposes a shorter task description when context pressure crosses
+a configured threshold.
 
-Every applied compaction is validated by zero-LLM invariant checks and
-recorded as an HMAC-chained receipt. `bernstein compaction log` is the
-operator surface over those receipts.
+The orchestrator validates each summary and checks the estimated token
+count again after any repair. Use `bernstein compaction log` to inspect
+the receipts actually written to the HMAC audit chain.
 
 Source:
 
@@ -38,21 +37,29 @@ compaction:
 | `max_per_task` | `1` | Maximum proactive compaction attempts per task. |
 
 When a worker's context utilization crosses `threshold`, the task
-description is compacted, validated, receipted, and patched onto the task
-server.
+description is compacted and validated. If the final text reduces the
+estimated token count, the orchestrator sends the proposal and a pressure
+message. Only a PATCH response with the same
+task ID and proposed description qualifies for a compaction receipt.
+The built-in task server currently accepts pressure messages and leaves
+the description unchanged. A timeout leaves the update unconfirmed.
+Both cases count against the attempt limit.
 
 ## Invariants
 
 - **Validators gate the summary.** The compacted summary never reaches the
   worker unless every zero-LLM validator passes - code blocks and error
   text must survive. One fix-only retry is allowed, then the compaction
-  aborts. An aborted proactive compaction changes nothing.
+  aborts. A validation failure prevents the PATCH request.
 - **The reactive lane is the untouched fallback.** The proactive
   meta-message deliberately avoids the marker the reactive lane counts, so
   a proactive compaction never consumes the reactive retry budget.
-- **Every applied compaction is receipted:** a `compaction.receipt` event
-  in the HMAC audit chain, a replay-journal step carrying the pre/post
-  hashes, a zero-cost spend-ledger row, and a metric point.
+- **Recording is best effort.** After confirmation the orchestrator
+  independently attempts to write an audit receipt, a replay-journal step,
+  a zero-cost spend-ledger row and a metric where available. A missing
+  `.sdd/audit` directory or a failed chain write can leave a confirmed
+  reduction without an audit receipt. Use `--verify` to check the chain
+  against journaled compactions.
 
 ## The credential-shaped-content gate
 

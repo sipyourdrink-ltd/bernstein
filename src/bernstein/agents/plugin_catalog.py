@@ -1,8 +1,10 @@
 """Reads agent catalogs laid out as a Claude Code plugin/subagent tree.
 
-Three on-disk shapes feed the same reader:
+The reader supports these layouts:
 
 - Standalone ``.claude/agents/*.md`` files.
+- ``agents/*.md`` at an installed plugin root that carries its own
+  ``.claude-plugin/plugin.json`` manifest.
 - ``plugins/<name>/agents/<agent>.md`` files under each plugin directory.
 - An optional ``.claude-plugin/marketplace.json`` index that, when present
   and valid, scopes plugin discovery to the plugins it lists; absent or
@@ -33,6 +35,7 @@ from bernstein.agents.catalog import CatalogAgent
 logger = logging.getLogger(__name__)
 
 _MARKETPLACE_RELATIVE_PATH = Path(".claude-plugin") / "marketplace.json"
+_PLUGIN_MANIFEST_RELATIVE_PATH = Path(".claude-plugin") / "plugin.json"
 _PLUGINS_DIRNAME = "plugins"
 _PLUGIN_AGENTS_SUBDIR = "agents"
 _STANDALONE_AGENTS_RELATIVE_PATH = Path(".claude") / "agents"
@@ -119,6 +122,31 @@ def _split_frontmatter(text: str) -> tuple[str, str] | None:
     return rest[:end], rest[end + 4 :].lstrip("\n")
 
 
+def _split_tools(value: str) -> list[str] | None:
+    """Split a Claude tools string, preserving specifiers like ``Agent(a, b)``."""
+    if not value.strip():
+        return []
+
+    tools: list[str] = []
+    start = 0
+    depth = 0
+    for index, char in enumerate(value):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif char == "," and depth == 0:
+            tools.append(value[start:index].strip())
+            start = index + 1
+
+    tools.append(value[start:].strip())
+    if depth or not all(tools):
+        return None
+    return tools
+
+
 def parse_agent_file(path: Path) -> CatalogAgent | AgentDefinitionError:
     """Parse one agent-definition Markdown file into a ``CatalogAgent``.
 
@@ -166,10 +194,18 @@ def parse_agent_file(path: Path) -> CatalogAgent | AgentDefinitionError:
         return AgentDefinitionError(path=str(path), reason="'model' must be a string")
 
     raw_tools = fm.get("tools")
+    if isinstance(raw_tools, str):
+        raw_tools = _split_tools(raw_tools)
+        if raw_tools is None:
+            return AgentDefinitionError(path=str(path), reason="'tools' has an empty entry or unmatched parenthesis")
+
     tools: list[str] = []
     if raw_tools is not None:
         if not isinstance(raw_tools, list) or not all(isinstance(t, str) for t in raw_tools):
-            return AgentDefinitionError(path=str(path), reason="'tools' must be a list of strings")
+            return AgentDefinitionError(
+                path=str(path),
+                reason="'tools' must be a comma-separated string or a list of strings",
+            )
         tools = list(raw_tools)
 
     if not body.strip():
@@ -243,12 +279,12 @@ def _collect(md_file: Path, agents: list[CatalogAgent], errors: list[AgentDefini
 
 
 def load_plugin_catalog(root: Path) -> PluginCatalogResult:
-    """Read every agent definition under the plugin/subagent layout at *root*.
+    """Read a single agent definition or the plugin/subagent layout at *root*.
 
     Args:
-        root: Directory that may contain ``.claude/agents/``,
-            ``plugins/*/agents/``, and/or ``.claude-plugin/marketplace.json``.
-            Any subset may be absent; an empty result is not an error.
+        root: Agent definition file or directory that may contain
+            ``.claude/agents/``, ``plugins/*/agents/``, and/or
+            ``.claude-plugin/marketplace.json``.
 
     Returns:
         A :class:`PluginCatalogResult` with every successfully parsed agent
@@ -257,9 +293,17 @@ def load_plugin_catalog(root: Path) -> PluginCatalogResult:
     agents: list[CatalogAgent] = []
     errors: list[AgentDefinitionError] = []
 
+    if root.is_file():
+        _collect(root, agents, errors)
+        return PluginCatalogResult(agents=agents, errors=errors)
+
     standalone_dir = root / _STANDALONE_AGENTS_RELATIVE_PATH
     if standalone_dir.is_dir():
         for md_file in sorted(standalone_dir.glob("*.md")):
+            _collect(md_file, agents, errors)
+
+    if (root / _PLUGIN_MANIFEST_RELATIVE_PATH).is_file():
+        for md_file in sorted((root / _PLUGIN_AGENTS_SUBDIR).glob("*.md")):
             _collect(md_file, agents, errors)
 
     plugins_dir = root / _PLUGINS_DIRNAME

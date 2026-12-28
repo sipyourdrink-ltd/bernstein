@@ -55,6 +55,7 @@ def test_cli_v1_conformance_json_report_is_deterministic(tmp_path: Path) -> None
     pa, pb = json.loads(a.output), json.loads(b.output)
     assert pa["report_hash"] == pb["report_hash"]
     assert pa["accepted"] is True
+    assert pa["profile"] == "bernstein-service-card-v1"
     assert len(pa["checks"]) == 7
 
 

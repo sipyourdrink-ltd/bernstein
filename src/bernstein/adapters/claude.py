@@ -55,12 +55,19 @@ from bernstein.adapters.env_isolation import (
     record_embedded_teams_opt_in,
 )
 from bernstein.core.defaults import COST
+from bernstein.core.git.own_files import write_own_file
 from bernstein.core.models import ApiTier, ApiTierInfo, ModelConfig, ProviderType, RateLimit
 from bernstein.core.platform_compat import (
     kill_process_group_graceful,
     process_alive,
     process_group_popen_kwargs,
     reap_process_group,
+)
+from bernstein.core.security.permission_rules import (
+    blocking_rule_ids,
+    encode_rules,
+    operator_root_for,
+    require_permission_rules,
 )
 
 if TYPE_CHECKING:
@@ -277,6 +284,7 @@ class ClaudeCodeAdapter(CLIAdapter):
     # ``_infer_adapter_name_for_provider`` (via the registry's
     # provider-alias table). Unchanged from the old substring branch.
     provides = ("claude", "anthropic")
+    enforces_permission_rules = True
     model_vendor = "anthropic"
 
     external_endpoints = (("api.anthropic.com", 443),)
@@ -525,18 +533,14 @@ class ClaudeCodeAdapter(CLIAdapter):
         cmd.extend(["--json-schema", _RESULT_SCHEMA])
 
         if mcp_config:
-            # `--strict-mcp-config` beside it, always: "only use MCP servers from
-            # --mcp-config, ignoring all other MCP configurations". Without it Claude
-            # Code merges its OWN discovered servers on top of this payload -- ones
-            # registered with `claude mcp add` at user or local scope, a repo's
-            # `.mcp.json`, plugin-provided servers and account connectors -- so a
-            # spawned agent started servers bernstein never chose (#5965).
-            #
-            # This payload is still whatever the caller built, which includes
-            # `~/.claude/mcp.json`: bernstein's own loader reads that file (the claude
-            # CLI does not), so its servers still reach the agent, as do the task's
-            # `mcp_servers` and the bernstein bridge.
-            cmd.extend(["--mcp-config", json.dumps(mcp_config), "--strict-mcp-config"])
+            # Keep the caller's payload, including servers loaded from
+            # `~/.claude/mcp.json`, task `mcp_servers`, and the Bernstein bridge.
+            cmd.extend(["--mcp-config", json.dumps(mcp_config)])
+
+        # Without this flag Claude Code merges its own discovered servers
+        # (user/local registrations, repo `.mcp.json`, plugins, and connectors)
+        # into the worker configuration (#5965).
+        cmd.append("--strict-mcp-config")
 
         if system_addendum:
             cmd.extend(["--append-system-prompt", system_addendum])
@@ -735,7 +739,7 @@ class ClaudeCodeAdapter(CLIAdapter):
 
             try:
                 wrapper_proc = subprocess.Popen(
-                    [sys.executable, "-c", wrapper],
+                    [sys.executable, "-P", "-c", wrapper],
                     stdin=claude_proc.stdout,
                     stdout=log_file,
                     stderr=stderr_file,
@@ -770,6 +774,8 @@ class ClaudeCodeAdapter(CLIAdapter):
         workdir: Path,
         session_id: str,
         server_url: str | None = None,
+        *,
+        rules_on_command_line: bool = False,
     ) -> None:
         """Write Claude Code hooks config to ``.claude/settings.local.json``.
 
@@ -778,8 +784,8 @@ class ClaudeCodeAdapter(CLIAdapter):
         so the orchestrator gets real-time visibility into agent activity.
 
         Each hook request is signed with HMAC-SHA256 over the raw body, using
-        the shared secret in ``BERNSTEIN_HOOK_SECRET`` (or
-        ``BERNSTEIN_AUTH_TOKEN``).  The server rejects unsigned requests.
+        the secret ``build_filtered_env()`` puts in ``BERNSTEIN_HOOK_SECRET``.
+        The server rejects unsigned requests.
 
         If the settings file already exists, the hooks key is merged in
         (preserving any other settings the user may have configured).
@@ -805,12 +811,14 @@ class ClaudeCodeAdapter(CLIAdapter):
         hook_url = f"{server_url}/hooks/{session_id}"
         # Sign the body with HMAC-SHA256 before posting.  ``openssl`` is in the
         # base image on every supported OS; we read the secret from the env
-        # var the adapter also exports when spawning the agent.
+        # var the adapter also exports when spawning the agent.  OpenSSL prints
+        # "SHA2-256(stdin)= <hex>" and the LibreSSL that ships with macOS prints
+        # only the hex, so the signature is the last field, not the second.
         curl_cmd = (
             "sh -c '"
-            'SECRET="${BERNSTEIN_HOOK_SECRET:-$BERNSTEIN_AUTH_TOKEN}"; '
+            'SECRET="$BERNSTEIN_HOOK_SECRET"; '
             "BODY=$(cat); "
-            'SIG=$(printf "%s" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | awk "{print \\$2}"); '
+            'SIG=$(printf "%s" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" -hex | awk "{print \\$NF}"); '
             'curl -sS -X POST -H "Content-Type: application/json" '
             f'-H "X-Bernstein-Hook-Signature-256: sha256=$SIG" -d "$BODY" {hook_url}'
             "'"
@@ -835,8 +843,12 @@ class ClaudeCodeAdapter(CLIAdapter):
         if gate_policy_path.is_file():
             from bernstein.adapters.hook_gate_render import render_gate_hooks
 
-            gate_hooks = render_gate_hooks("claude", session_id=session_id)
+            gate_hooks = render_gate_hooks("claude", session_id=session_id, workdir=workdir)
             if gate_hooks:
+                # With permission rules the PreToolUse gate travels on the
+                # command line and covers the path policy too.
+                if rules_on_command_line:
+                    gate_hooks.pop("PreToolUse", None)
                 for event_name, entries in gate_hooks.items():
                     hooks_config.setdefault(event_name, []).extend(entries)
 
@@ -865,7 +877,7 @@ class ClaudeCodeAdapter(CLIAdapter):
             existing["env"] = env_block
 
         try:
-            settings_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+            write_own_file(workdir, settings_path, json.dumps(existing, indent=2) + "\n")
         except OSError:
             _logger.debug("Failed to write hooks config to %s", settings_path)
 
@@ -885,6 +897,13 @@ class ClaudeCodeAdapter(CLIAdapter):
         explicit_max_turns: int | None = None,
     ) -> SpawnResult:
         self.enforce_network_policy()
+        # Read before anything is launched: a rule that cannot be applied
+        # refuses the spawn.
+        if self._permission_rules is None:
+            operator_root = operator_root_for(workdir)
+            rules = require_permission_rules(operator_root)
+        else:
+            rules, operator_root = self._permission_rules
         # Issue #1797: encode any attached images into the prompt body
         # as base64 with the correct MIME type so the upstream model API
         # sees them. The Claude Code CLI does not accept attachments
@@ -899,7 +918,7 @@ class ClaudeCodeAdapter(CLIAdapter):
 
         # Inject Claude Code hooks for real-time tool-use and lifecycle monitoring.
         # Must happen before process launch so the agent picks up the config.
-        self._inject_hooks_config(workdir, session_id)
+        self._inject_hooks_config(workdir, session_id, rules_on_command_line=bool(blocking_rule_ids(rules)))
 
         # Inject Bernstein MCP bridge so agents can report progress, check
         # sibling status, and read the bulletin board.  Uses the bernstein.mcp
@@ -907,7 +926,7 @@ class ClaudeCodeAdapter(CLIAdapter):
         # bernstein.mcp.server has no __main__ guard on its own - see #4313.
         bridge_server: dict[str, Any] = {
             "command": sys.executable,
-            "args": ["-m", "bernstein.mcp"],
+            "args": ["-P", "-m", "bernstein.mcp"],
         }
         effective_mcp: dict[str, Any] = {}
         if mcp_config:
@@ -947,6 +966,21 @@ class ClaudeCodeAdapter(CLIAdapter):
             budget_multiplier=budget_multiplier,
             explicit_max_turns=explicit_max_turns,
         )
+        if blocking_rule_ids(rules):
+            from bernstein.adapters.hook_gate_render import render_rules_settings, rules_hook_timeout
+
+            cmd.extend(
+                [
+                    "--settings",
+                    render_rules_settings(
+                        session_id=session_id,
+                        rules_token=encode_rules(rules),
+                        worktree=str(workdir.resolve()),
+                        operator_root=str(operator_root.resolve()),
+                        timeout_seconds=rules_hook_timeout(),
+                    ),
+                ]
+            )
 
         # Wrap with bernstein-worker for process visibility
         pid_dir = workdir / ".sdd" / "runtime" / "pids"

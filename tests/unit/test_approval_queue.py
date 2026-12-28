@@ -317,26 +317,39 @@ def test_always_allow_promotion_is_recorded_as_its_own_event(tmp_path: Path) -> 
     assert promo_event.details["promoted_via"] == "tui"
 
 
-def test_chain_write_failure_does_not_leave_queue_inconsistent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("decision", ApprovalDecision)
+def test_chain_write_failure_preserves_pending_approval_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: ApprovalDecision
+) -> None:
     from bernstein.core.security.audit import AuditLog
 
     sdd = tmp_path / ".sdd"
     queue = ApprovalQueue(base_dir=sdd / "runtime" / "approvals")
     approval = _push(queue, tool="shell", session="S-3")
+    pending = queue.base_dir / f"{approval.id}.json"
+    original = pending.read_bytes()
+    resolved = queue.base_dir / f"{approval.id}.resolved.json"
 
     def _failing_log(*args: object, **kwargs: object) -> dict[str, object]:
         raise OSError("Simulated disk error while writing audit chain")
 
-    monkeypatch.setattr(AuditLog, "log", _failing_log)
+    with monkeypatch.context() as patch:
+        patch.setattr(AuditLog, "log", _failing_log)
+        with pytest.raises(OSError, match="Simulated disk error"):
+            queue.resolve(approval.id, decision, nonce=approval.nonce, source="cli", principal=_PRINCIPAL)
 
-    # Resolution must not raise even if audit chain write fails
-    resolution = queue.resolve(
-        approval.id, ApprovalDecision.REJECT, reason="denied", source="cli", principal=_PRINCIPAL
-    )
-    assert resolution.decision is ApprovalDecision.REJECT
+    assert pending.read_bytes() == original
+    assert not resolved.exists()
+    reopened = ApprovalQueue(base_dir=queue.base_dir)
+    for reader in (queue, reopened):
+        assert reader.get_resolution(approval.id) is None
+        assert reader.get(approval.id) == approval
+        assert reader.list_pending() == [approval]
 
-    # Queue in-memory state and disk state must be fully consistent
-    assert queue.get_resolution(approval.id) is not None
-    assert queue.get(approval.id) is None
-    assert not (sdd / "runtime" / "approvals" / f"{approval.id}.json").exists()
-    assert (sdd / "runtime" / "approvals" / f"{approval.id}.resolved.json").exists()
+    result = reopened.resolve(approval.id, decision, nonce=approval.nonce, source="cli", principal=_PRINCIPAL)
+    assert result.decision is decision
+    assert reopened.resolve(approval.id, ApprovalDecision.REJECT, principal=_PRINCIPAL) == result
+    assert not pending.exists()
+    assert resolved.is_file()
+    assert ApprovalQueue(base_dir=queue.base_dir).get_resolution(approval.id) == result
+    assert len(AuditLog(queue.audit_dir).query(event_type="human_approval_decision")) == 1

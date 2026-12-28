@@ -109,6 +109,7 @@ class TestMergeWithConflictDetection:
             GitResult(0, "", ""),  # merge --no-commit --no-ff
             GitResult(0, "", ""),  # _check_python_syntax: diff --cached --name-only
             GitResult(0, "src/foo.py\n", ""),  # _verify_merge_staging_is_safe: staged files
+            GitResult(0, "src/foo.py\0", ""),  # _unapproved_protected_paths: staged files
             GitResult(0, "", ""),  # commit -m <msg>
             GitResult(0, "1 file changed\n", ""),  # diff HEAD~1 --stat
             GitResult(0, "abc1234\n", ""),  # rev-parse HEAD (issue #5271)
@@ -125,14 +126,15 @@ class TestMergeWithConflictDetection:
             GitResult(0, "", ""),  # merge --no-commit --no-ff
             GitResult(0, "", ""),  # _check_python_syntax
             GitResult(0, "src/foo.py\n", ""),  # _verify_merge_staging_is_safe
+            GitResult(0, "src/foo.py\0", ""),  # _unapproved_protected_paths
             GitResult(0, "", ""),  # commit
             GitResult(0, "", ""),  # diff --stat
             GitResult(0, "", ""),  # rev-parse HEAD (issue #5271)
         ]
         merge_with_conflict_detection(REPO, "feature/x", message="Custom merge msg")
         # Verify the commit used the custom message. Sequence: merge (0),
-        # syntax-check (1), safety-guard (2), commit (3).
-        commit_call = mock.call_args_list[3]
+        # syntax-check (1), safety-guard (2), protected files (3), commit (4).
+        commit_call = mock.call_args_list[4]
         assert "Custom merge msg" in commit_call[0][0]
 
     @patch("bernstein.core.git.git_pr.run_git")
@@ -168,6 +170,7 @@ class TestMergeWithConflictDetection:
             GitResult(0, "", ""),  # merge --no-commit --no-ff
             GitResult(0, "", ""),  # _check_python_syntax
             GitResult(0, "", ""),  # _verify_merge_staging_is_safe: nothing staged -> safe
+            GitResult(0, "", ""),  # _unapproved_protected_paths: nothing staged
             GitResult(1, "", "nothing to commit"),  # commit fails
             GitResult(0, "", ""),  # merge --abort (fallback)
         ]
@@ -289,6 +292,7 @@ class TestSpawnerConflictResolution:
             tmp_path,
             "agent/backend-abc12345",
             message="Merge agent/backend-abc12345",
+            approved_commit="",
         )
         assert result.success
 

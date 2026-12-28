@@ -31,7 +31,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import cast
 
-from bernstein.core.defaults import ABSTRACT_DIFF_ENABLED, ABSTRACT_DIFF_MAX_FILES
+from bernstein.core.defaults import ABSTRACT_DIFF_ENABLED, ABSTRACT_DIFF_MAX_FILES, REVIEWER_MODEL_GEMINI
 from bernstein.core.llm import call_llm
 from bernstein.core.quality.cross_model_verifier import (
     _MAX_TOKENS,
@@ -289,8 +289,8 @@ def _extract_post_functions(post_image: str) -> tuple[str, ...]:
 
 def _disallow_opus(model: str) -> str:
     if _OPUS_MARKER in model.lower():
-        logger.info("abstract_diff: opus tier disallowed (%s) - falling back to gemini-flash", model)
-        return "google/gemini-flash-1.5"
+        logger.info("abstract_diff: opus tier disallowed (%s) - falling back to %s", model, REVIEWER_MODEL_GEMINI)
+        return REVIEWER_MODEL_GEMINI
     return model
 
 

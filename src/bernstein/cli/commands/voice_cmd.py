@@ -169,7 +169,7 @@ def _base_command() -> str:
     Returns:
         The ``bernstein`` entry-point invocation string.
     """
-    return f"{sys.executable} -m bernstein"
+    return f"{sys.executable} -P -m bernstein"
 
 
 def parse_utterance(text: str, aliases: dict[str, str]) -> str | None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import zipfile
 from contextlib import suppress
 from pathlib import Path, PureWindowsPath
@@ -154,6 +155,46 @@ def test_create_archive_produces_valid_zip(tmp_path: Path) -> None:
     assert zipfile.is_zipfile(out)
     assert manifest.file_count > 0
     assert manifest.total_size_bytes > 0
+
+
+def test_manifest_matches_log_bytes_appended_as_export_starts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _populate_sdd(tmp_path)
+    output = tmp_path / "archive.zip"
+    log_path = tmp_path / ".sdd" / "runtime" / "orchestrator.log"
+    entering_zip = zipfile.ZipFile.__enter__
+
+    def append_before_export(archive: zipfile.ZipFile) -> zipfile.ZipFile:
+        with log_path.open("ab") as log:
+            log.write(b"last event\n")
+        return entering_zip(archive)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(zipfile.ZipFile, "__enter__", append_before_export)
+        manifest = create_archive(tmp_path, output, sections=["logs"])
+
+    assert verify_archive(output).ok
+    with zipfile.ZipFile(output) as archive:
+        stored = archive.read(".sdd/runtime/orchestrator.log")
+    assert stored == b"log\nlast event\n"
+    assert manifest.total_size_bytes == len(stored)
+
+
+def test_failed_export_preserves_previous_archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _populate_sdd(tmp_path)
+    output = tmp_path / "archive.zip"
+    create_archive(tmp_path, output)
+    original_archive = output.read_bytes()
+    original_paths = set(tmp_path.iterdir())
+
+    def fail_manifest_write(*_args: object, **_kwargs: object) -> None:
+        raise OSError("injected archive write failure")
+
+    monkeypatch.setattr(zipfile.ZipFile, "writestr", fail_manifest_write)
+    with pytest.raises(OSError, match="injected archive write failure"):
+        create_archive(tmp_path, output)
+
+    assert output.read_bytes() == original_archive
+    assert set(tmp_path.iterdir()) == original_paths
 
 
 def test_create_archive_includes_manifest_json(tmp_path: Path) -> None:
@@ -693,3 +734,16 @@ def test_the_anchor_read_is_a_single_authenticated_scan(tmp_path: Path) -> None:
     result = verify_archive(archive, audit_log=log)
 
     assert result.attestation == "anchored"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions")
+def test_archive_replacement_keeps_private_permissions(tmp_path: Path) -> None:
+    _populate_sdd(tmp_path)
+    output = tmp_path / "run.zip"
+    output.touch(mode=0o600)
+    previous = os.umask(0o022)
+    try:
+        create_archive(tmp_path, output)
+    finally:
+        os.umask(previous)
+    assert output.stat().st_mode & 0o777 == 0o600

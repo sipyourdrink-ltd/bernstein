@@ -19,6 +19,9 @@ from bernstein.core.server_launch import (
     ensure_sdd,
 )
 
+from bernstein.core.server.orphan_watchdog import ENV_FLAG
+from bernstein.core.server.server_supervisor import _launch_server, _SupervisorState
+
 
 def test_ensure_sdd_creates_workspace_and_session_gitignore(tmp_path: Path) -> None:
     """ensure_sdd creates the standard workspace structure and ensures session.json is ignored."""
@@ -113,3 +116,22 @@ def test_start_server_refuses_multi_worker_env(tmp_path: Path, monkeypatch: pyte
     # Popen must not have been invoked - we bailed out before spawning.
     mock_popen.assert_not_called()
     assert "workers=3" in str(exc.value)
+
+
+@pytest.mark.parametrize("supervised", [True, False])
+@pytest.mark.parametrize("cluster,ambient", [(False, False), (True, False), (False, True)])
+def test_start_server_opts_into_orphan_watchdog_unless_cluster(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, supervised: bool, cluster: bool, ambient: bool
+) -> None:
+    """Cluster servers must stay up even if they inherit a local launcher's flag."""
+    (tmp_path / ".sdd" / "runtime").mkdir(parents=True)
+    monkeypatch.setenv("BERNSTEIN_CLUSTER_ENABLED", "yes" if ambient else "0")
+    monkeypatch.setenv(ENV_FLAG, "1" if cluster or ambient else "0")
+    with patch("subprocess.Popen") as mock_popen:
+        mock_popen.return_value.pid = 4242
+        if supervised:
+            _launch_server(_SupervisorState(tmp_path, 8052, "127.0.0.1", cluster, None, False))
+        else:
+            _start_server(tmp_path, 8052, cluster_enabled=cluster)
+    env = mock_popen.call_args.kwargs["env"]
+    assert env.get(ENV_FLAG) == (None if cluster or ambient else "1")

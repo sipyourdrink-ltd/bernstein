@@ -11,11 +11,19 @@ bernstein gate verify <run_id> --inputs inputs.json [--workdir DIR]
 
 ## Why
 
+<div class="bn-illustrated" markdown>
+
 A gate decision historically left no attestable record of what the checker
 or panel actually saw. `bernstein gate verify` recomputes the inputs hash
 from the claimed inputs and confirms the recorded panel saw exactly those
 inputs, then confirms the record is still anchored in a spine that itself
 verifies.
+
+<figure class="syd-illustration syd-illustration--callout" markdown>
+  ![One gardener paints a check mark over a cross while another holds the original results.](../assets/illustrations/gardeners.svg){ width="1448" height="1086" loading=lazy decoding=async }
+</figure>
+
+</div>
 
 ## What a record binds
 
@@ -61,7 +69,11 @@ persisted records and the presented inputs alone:
    over the record's canonical bytes.
 
 Exit codes: `0` verified, `1` no record for the run (or bad `--inputs`),
-`2` mismatch (a tampered claim, record, or spine).
+`2` mismatch (a tampered claim, record, or spine). Verification results go
+to stdout on success. Missing records, unreadable or malformed input, and
+mismatch diagnostics go to stderr.
+Command-line usage errors, including a file argument that does not exist,
+also exit with status `2` and print a diagnostic to stderr.
 
 ## Cost attribution
 

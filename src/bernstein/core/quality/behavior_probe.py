@@ -38,12 +38,13 @@ import hashlib
 import itertools
 import json
 import logging
-import os
 import re
 import shlex
 import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
+
+from bernstein.core.quality.gate_env import current_gate_env
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -661,7 +662,7 @@ class _Job:
 
 def _child_environment() -> dict[str, str]:
     """Return the environment a probe subprocess runs with."""
-    environment = dict(os.environ)
+    environment = current_gate_env()
     # Probing must not leave ``__pycache__`` directories in the worktree the
     # gate is judging - a new untracked file would show up as worker output.
     environment["PYTHONDONTWRITEBYTECODE"] = "1"

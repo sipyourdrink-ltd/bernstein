@@ -7,18 +7,17 @@ wires the existing :class:`~bernstein.core.tokens.compaction_pipeline.
 CompactionPipeline` into the per-tick token-pressure signal instead: when
 a worker's context utilization crosses the configured threshold (default
 80 percent of the window), the task description - the mutable part of the
-prompt - is compacted, mechanically validated, receipted, and patched
-onto the task server before any overflow can occur.
+prompt - is compacted, mechanically validated and sent to the task
+server. Only acknowledged token reductions qualify for a receipt.
 
 Invariants:
 
 * The summary never reaches the worker unless every zero-LLM validator
-  passes (one fix-only retry allowed, then abort). An aborted proactive
-  compaction changes nothing; the reactive path remains the untouched
-  fallback.
-* Every applied compaction is receipted: ``compaction.receipt`` in the
-  HMAC audit chain, a replay-journal step carrying the pre/post hashes,
-  a zero-cost spend-ledger row, and a compaction metric point.
+  passes (one fix-only retry allowed, then abort). A server can accept
+  a pressure nudge without changing the description.
+* Only token reductions in the final validated text reach PATCH.
+* The chain, journal, ledger and metric writes are independent and
+  best effort. A confirmed update can have no audit receipt.
 * The proactive meta-message deliberately avoids the exact marker the
   reactive lane counts (``CONTEXT COMPACTION``); a proactive compaction
   must not consume the reactive retry budget.
@@ -147,12 +146,8 @@ def resolve_compaction_settings(source: Any) -> CompactionSettings:
 
 
 def build_proactive_meta(*, utilization_fraction: float) -> str:
-    """Return the meta-message injected after a proactive compaction."""
-    return (
-        f"{PROACTIVE_META_MARKER} the task description was compacted proactively at "
-        f"{utilization_fraction:.0%} context-window pressure. Focus on the task goal - "
-        f"do NOT try to reconstruct the removed context."
-    )
+    """Report observed pressure even if the server ignores the proposed description."""
+    return f"{PROACTIVE_META_MARKER} context-window usage reached {utilization_fraction:.0%}. Focus on the task goal."
 
 
 # ---------------------------------------------------------------------------
@@ -192,12 +187,17 @@ def _patch_task(
     """PATCH the compacted description onto the task server."""
     server_url = orch._config.server_url
     try:
-        orch._client.patch(
+        response = orch._client.patch(
             f"{server_url}/tasks/{task_id}",
             json={"description": description, "meta_messages": meta_messages},
-        ).raise_for_status()
+        )
+        response.raise_for_status()
+        stored = response.json()
     except Exception as exc:
         logger.warning("Proactive compaction: task patch failed for %s: %s", sanitize_log(task_id), exc)
+        return False
+    if not isinstance(stored, dict) or stored.get("id") != task_id or stored.get("description") != description:
+        logger.warning("Task server did not confirm the compacted description for %s", sanitize_log(task_id))
         return False
     return True
 
@@ -212,11 +212,10 @@ def maybe_compact_proactively(
 
     The full lane: threshold and budget guards, pipeline run (with the
     sensitive gate resolved against the run's audit chain), zero-LLM
-    validation with one fix-only retry, receipt anchoring (chain +
-    journal + ledger + metrics), and the task-server patch. Called once
-    per orchestrator tick from the token monitor; every failure path
-    returns ``False`` and leaves the worker's task untouched so the
-    reactive overflow path stays an unchanged fallback.
+    validation with one fix-only retry, the task-server patch and
+    best-effort recording (chain, journal, ledger and metrics). Called once
+    per orchestrator tick from the token monitor. A failed acknowledgement
+    leaves the attempt counted and the reactive overflow path available.
 
     Args:
         orch: Orchestrator instance (duck-typed; see the token monitor).
@@ -224,7 +223,7 @@ def maybe_compact_proactively(
         utilization_fraction: Context-window utilization in [0, 1].
 
     Returns:
-        True when a validated compaction was applied and receipted.
+        True when the server confirmed a validated reduction in estimated tokens.
     """
     settings = resolve_compaction_settings(getattr(orch._config, "compaction", None))
     if not settings.proactive or utilization_fraction < settings.threshold:
@@ -303,6 +302,17 @@ def maybe_compact_proactively(
 
     compacted_text = outcome.text
     tokens_after = max(1, len(compacted_text) // 4)
+    # The fix pass can restore the entire original, invalidating the
+    # pipeline's earlier savings estimate.
+    if tokens_after >= tokens_before:
+        logger.info("Validated summary saved no tokens for task %s", sanitize_log(task_id))
+        return False
+
+    raw_meta = task.get("meta_messages") or []
+    meta_messages = [str(m) for m in raw_meta]
+    meta_messages.append(build_proactive_meta(utilization_fraction=utilization_fraction))
+    if not _patch_task(orch, task_id, description=compacted_text, meta_messages=meta_messages):
+        return False
 
     receipt = build_receipt(
         task_id=task_id,
@@ -336,16 +346,10 @@ def maybe_compact_proactively(
     except Exception as exc:  # pragma: no cover - metrics are best-effort
         logger.debug("Proactive compaction metric write failed for %s: %s", sanitize_log(task_id), exc)
 
-    raw_meta = task.get("meta_messages") or []
-    meta_messages = [str(m) for m in raw_meta]
-    meta_messages.append(build_proactive_meta(utilization_fraction=utilization_fraction))
-    if not _patch_task(orch, task_id, description=compacted_text, meta_messages=meta_messages):
-        return False
-
     # "token" here counts LLM context tokens, not credentials.
     # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
     logger.info(
-        "Proactively compacted task %s at %.0f%% pressure: %d -> %d tokens (correlation=%s, receipt chained)",
+        "Proactively compacted task %s at %.0f%% pressure: %d -> %d estimated tokens (correlation=%s)",
         sanitize_log(task_id),
         utilization_fraction * 100.0,
         tokens_before,

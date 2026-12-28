@@ -12,6 +12,7 @@ import yaml
 from bernstein.core.models import CompletionSignal, Complexity, Scope, Task, TaskStatus, TaskType
 from bernstein.core.planning.signal_contract import parse_completion_signal
 from bernstein.core.tasks.artifacts import ArtifactKind, ArtifactSpec, ArtifactSpecError, parse_artifact_spec
+from bernstein.core.tasks.models import DispatchTier
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -236,7 +237,7 @@ def _parse_string_list_field(raw: object, field_name: str, context: str) -> list
     return parsed
 
 
-def load_plan(path: Path) -> tuple[PlanConfig, list[Task]]:
+def load_plan(path: Path, *, source: str | None = None) -> tuple[PlanConfig, list[Task]]:
     """Load a YAML plan file and return plan-level config plus a list of Task objects.
 
     The plan format uses ``stages`` and ``steps``. Stages run sequentially by
@@ -248,6 +249,7 @@ def load_plan(path: Path) -> tuple[PlanConfig, list[Task]]:
 
     Args:
         path: Path to the YAML plan file.
+        source: Optional text already read from this file.
 
     Returns:
         Tuple of (PlanConfig, list[Task]).  ``depends_on`` on each task contains
@@ -260,11 +262,13 @@ def load_plan(path: Path) -> tuple[PlanConfig, list[Task]]:
             fields, or a step's enum-typed field (``scope``, ``complexity``)
             carries a value outside the enum.
     """
-    if not path.exists():
-        raise PlanLoadError(f"Plan file not found: {path}")
+    if source is None:
+        if not path.exists():
+            raise PlanLoadError(f"Plan file not found: {path}")
+        source = path.read_text()
 
     try:
-        data = yaml.safe_load(path.read_text())
+        data = yaml.safe_load(source)
     except yaml.YAMLError as exc:
         raise PlanLoadError(f"Failed to parse YAML plan: {exc}") from exc
 
@@ -474,6 +478,9 @@ def _parse_step(
         owned_files=owned_files,
         completion_signals=signals,
         artifact_spec=artifact_spec,
+        dispatch_tier=_parse_enum_field(
+            DispatchTier, step.get("dispatch_tier", DispatchTier.LOCAL.value), "dispatch_tier", stage_name, step_index
+        ),
         model=str(model_raw) if model_raw else None,
         effort=str(effort_raw) if effort_raw else None,
         cli=str(cli_raw) if cli_raw else None,

@@ -28,7 +28,7 @@ import {
   Flag,
   ShieldAlert,
   Target,
-} from 'lucide-react';
+} from '@/components/icons';
 
 import {
   getMission,
@@ -56,13 +56,13 @@ const PHASE_PILL: Record<string, PillKind> = {
 function phaseIcon(state: string) {
   switch (state) {
     case 'passed':
-      return <CheckCircle2 className="h-4 w-4 text-[var(--success,#16a34a)]" aria-hidden />;
+      return <CheckCircle2 className="h-4 w-4 text-success" aria-hidden />;
     case 'active':
       return <Target className="h-4 w-4 text-primary" aria-hidden />;
     case 'halted':
       return <Flag className="h-4 w-4 text-destructive" aria-hidden />;
     case 'unverified':
-      return <ShieldAlert className="h-4 w-4 text-[var(--warning,#d97706)]" aria-hidden />;
+      return <ShieldAlert className="h-4 w-4 text-warning" aria-hidden />;
     default:
       return <CircleDashed className="h-4 w-4 text-muted-foreground" aria-hidden />;
   }
@@ -103,7 +103,7 @@ function PhaseLane({
         <span className="mt-1 w-px flex-1 bg-border-subtle" aria-hidden />
       </div>
 
-      <div className="mb-4 flex-1 rounded-md border border-border-subtle bg-surface-raised/40 p-3">
+      <div className="mb-4 min-w-0 flex-1 rounded-md border border-border-subtle bg-surface-raised/40 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <span className="font-mono text-[11px] text-meta-foreground">#{index + 1}</span>
@@ -125,7 +125,7 @@ function PhaseLane({
             <div
               className={cn(
                 'h-full rounded-full',
-                pct >= 100 ? 'bg-destructive' : pct >= 80 ? 'bg-[var(--warning,#d97706)]' : 'bg-primary',
+                pct >= 100 ? 'bg-destructive' : pct >= 80 ? 'bg-warning' : 'bg-primary',
               )}
               style={{ width: `${phase.budget_usd ? pct : 0}%` }}
             />
@@ -190,7 +190,7 @@ function UnverifiedBanner({ projection }: { projection: MissionProjection }) {
 
 // ── Mission detail (timeline) ────────────────────────────────────────────────
 
-function MissionDetail({ missionId }: { missionId: string }) {
+function MissionDetail({ missionId, onGone }: { missionId: string; onGone: () => void }) {
   const q = useQuery({
     queryKey: ['missions', 'projection', missionId],
     queryFn: () => getMission(missionId),
@@ -204,6 +204,8 @@ function MissionDetail({ missionId }: { missionId: string }) {
         title="Could not project mission"
         message={(q.error as Error).message}
         retry={() => void q.refetch()}
+        error={q.error}
+        onBack={onGone}
       />
     );
   }
@@ -213,11 +215,11 @@ function MissionDetail({ missionId }: { missionId: string }) {
   const unverified = !projection.ledger_verified || !projection.evidence_verified || status.overall === 'unverified';
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 [overflow-wrap:anywhere]">
       {unverified && <UnverifiedBanner projection={projection} />}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-h3 text-foreground">{status.mission_id}</h2>
           <Pill kind={unverified ? 'warning' : status.overall === 'complete' ? 'success' : 'accent'} strong>
             {status.overall}
@@ -227,7 +229,7 @@ function MissionDetail({ missionId }: { missionId: string }) {
           {unverified ? (
             <AlertTriangle className="h-3.5 w-3.5 text-destructive" aria-hidden />
           ) : (
-            <CheckCircle2 className="h-3.5 w-3.5 text-[var(--success,#16a34a)]" aria-hidden />
+            <CheckCircle2 className="h-3.5 w-3.5 text-success" aria-hidden />
           )}
           <span>{projection.entry_count} ledger entries</span>
         </div>
@@ -267,7 +269,8 @@ export default function Missions() {
 
   const missions = useMemo(() => listQ.data ?? [], [listQ.data]);
   const [selected, setSelected] = useState<string | null>(null);
-  const active = selected ?? missions[0] ?? null;
+  // A selection that vanished (demo board reset) falls back to the first mission.
+  const active = selected && missions.includes(selected) ? selected : (missions[0] ?? null);
 
   return (
     <div className="p-4 md:p-6">
@@ -290,7 +293,7 @@ export default function Missions() {
           description="Define a multi-day mission with `bernstein mission define <spec.json>`. Its timeline appears here once the ledger has a mission.defined transition."
         />
       ) : (
-        <div className="grid gap-6 lg:grid-cols-[240px_1fr]">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[240px_minmax(0,1fr)]">
           {/* Mission list */}
           <nav aria-label="Missions" className="space-y-1">
             {missions.map((id) => (
@@ -298,8 +301,9 @@ export default function Missions() {
                 key={id}
                 type="button"
                 onClick={() => setSelected(id)}
+                aria-pressed={id === active}
                 className={cn(
-                  'flex w-full items-center gap-2 rounded-md border px-3 py-2 text-left text-body-md transition-colors',
+                  'flex w-full max-md:min-h-11 items-center gap-2 rounded-md border px-3 py-2 text-left text-body-md transition-colors',
                   id === active
                     ? 'border-primary bg-primary/10 text-foreground'
                     : 'border-border-subtle bg-card text-muted-foreground hover:bg-secondary',
@@ -312,7 +316,7 @@ export default function Missions() {
           </nav>
 
           {/* Timeline */}
-          <section>{active && <MissionDetail missionId={active} />}</section>
+          <section>{active && <MissionDetail missionId={active} onGone={() => { setSelected(null); void listQ.refetch(); }} />}</section>
         </div>
       )}
     </div>

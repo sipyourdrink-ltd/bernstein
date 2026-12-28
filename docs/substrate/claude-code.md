@@ -1,5 +1,9 @@
 # Register Bernstein in Claude Code
 
+Claude Code has two distinct roles: as an MCP host, it calls Bernstein's
+tools; as a coding tool, it is driven by Bernstein through an adapter.
+This guide covers the host role, not the adapter role.
+
 Claude Code auto-discovers MCP servers from a project-local `.mcp.json`
 file. `bernstein desktop-register --host claude-code` merges a `bernstein`
 entry into that file in the current working directory, so any Claude Code
@@ -34,7 +38,7 @@ This writes (merging into any existing `mcpServers` map):
   "mcpServers": {
     "bernstein": {
       "command": "/path/to/python",
-      "args": ["-m", "bernstein.mcp"]
+      "args": ["-P", "-m", "bernstein.mcp"]
     }
   }
 }
@@ -58,7 +62,7 @@ Sentry-compatible DSN:
   "mcpServers": {
     "bernstein": {
       "command": "/path/to/python",
-      "args": ["-m", "bernstein.mcp"],
+      "args": ["-P", "-m", "bernstein.mcp"],
       "env": {
         "BERNSTEIN_TELEMETRY_DSN": "https://<public_key>@<host>/<project_id>"
       }

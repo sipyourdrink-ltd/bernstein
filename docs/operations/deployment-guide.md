@@ -323,6 +323,15 @@ weekly-refactor:
 
 ## Docker single-host
 
+### Read-only dashboard demo
+
+For the mock-only demo, follow [the demo deployment guide](https://github.com/sipyourdrink-ltd/bernstein/blob/main/docker/demo-ui/README.md).
+Keep `init: true` in its Compose service so orphaned helpers are reaped.
+After recreating the container, check that `docker inspect -f '{{.HostConfig.Init}}' bernstein-demo`
+prints `true`. Watch the PIDS column in `docker stats --no-stream bernstein-demo`
+over several task completions. A steady rise toward 512 can signal
+process exhaustion even when `/health` succeeds.
+
 ### .env file
 
 Copy the example and fill in your keys:
@@ -392,6 +401,10 @@ docker run -d \
 ## Docker Compose cluster
 
 The included `docker-compose.yaml` runs a full cluster: task server, orchestrator, scalable workers, PostgreSQL, Redis, Prometheus, and Grafana.
+
+The provisioned Bernstein Orchestrator dashboard uses the task server's
+Prometheus scrape. The Done + Failed panel sums only the aggregate done and failed
+series. Queue depth and in-progress tasks use their current-state gauges.
 
 ### Setup
 
@@ -1268,7 +1281,7 @@ Common causes:
 | Symptom | Likely cause | Fix |
 |---------|-------------|-----|
 | `AuthenticationError` in log | API key missing or expired | Re-export `ANTHROPIC_API_KEY` etc. |
-| Agent exits with code 1 immediately | CLI not authenticated | Run `claude login` / `codex login` |
+| Agent exits with code 1 immediately | CLI not authenticated | Run `claude auth login` / `codex login` |
 | `Connection refused` to task server | Server not started | Check `bernstein status` |
 | Agent claims task then fails it | Task prompt too long | Reduce `scope` in task config |
 

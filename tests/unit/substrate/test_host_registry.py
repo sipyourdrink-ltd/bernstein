@@ -53,7 +53,7 @@ def test_get_host_unknown_raises_with_valid_list() -> None:
 def test_bernstein_server_entry_shape() -> None:
     """The server entry launches the bundled MCP module."""
     entry = bernstein_server_entry()
-    assert entry["args"] == ["-m", "bernstein.mcp"]
+    assert entry["args"] == ["-P", "-m", "bernstein.mcp"]
     assert isinstance(entry["command"], str)
 
 
@@ -267,3 +267,44 @@ def test_is_stale_false_when_absent_or_current(tmp_path) -> None:
     assert is_stale(host, path=cfg) is False  # file does not exist
     register_host(host, path=cfg)
     assert is_stale(host, path=cfg) is False  # entry matches canonical
+
+
+def test_register_upgrades_an_entry_without_safe_path_once(tmp_path) -> None:
+    cfg = tmp_path / "config.json"
+    old = {"command": "/old/python", "args": ["-m", "bernstein.mcp"]}
+    cfg.write_text(json.dumps({"mcpServers": {SERVER_ID: old}}))
+    host = get_host("claude-desktop")
+
+    first = register_host(host, path=cfg)
+    second = register_host(host, path=cfg)
+
+    assert first.action == "updated"
+    assert second.action == "already_registered"
+    assert json.loads(cfg.read_text())["mcpServers"][SERVER_ID]["args"] == ["-P", "-m", "bernstein.mcp"]
+
+
+def test_register_keeps_what_the_operator_added_to_the_entry(tmp_path) -> None:
+    cfg = tmp_path / "config.json"
+    old = {"command": "/old/python", "args": ["-m", "bernstein.mcp"], "env": {"EXAMPLE_SETTING": "kept"}}
+    cfg.write_text(json.dumps({"mcpServers": {SERVER_ID: old}}))
+    host = get_host("claude-desktop")
+
+    register_host(host, path=cfg)
+
+    written = json.loads(cfg.read_text())["mcpServers"][SERVER_ID]
+    assert written == {**bernstein_server_entry(), "env": {"EXAMPLE_SETTING": "kept"}}
+    assert is_stale(host, path=cfg) is False
+    assert register_host(host, path=cfg).action == "already_registered"
+
+
+def test_register_replaces_a_url_entry_instead_of_mixing_the_two(tmp_path) -> None:
+    cfg = tmp_path / "config.json"
+    old = {"type": "http", "url": "http://127.0.0.1:8053/mcp", "headers": {}, "env": {"EXAMPLE_SETTING": "kept"}}
+    cfg.write_text(json.dumps({"mcpServers": {SERVER_ID: old}}))
+    host = get_host("claude-desktop")
+
+    result = register_host(host, path=cfg)
+
+    written = json.loads(cfg.read_text())["mcpServers"][SERVER_ID]
+    assert written == {**bernstein_server_entry(), "env": {"EXAMPLE_SETTING": "kept"}}
+    assert result.backup_path is not None

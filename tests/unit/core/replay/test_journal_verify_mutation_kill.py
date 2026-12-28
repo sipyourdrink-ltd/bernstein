@@ -300,6 +300,7 @@ class TestChainConsistencyDiscrimination:
 
         assert not result.chain_consistent
         assert result.head == first_hash, "head must be the last verified hash"
+        assert result.count == 3, "count includes all parsed rows, even after the first divergence"
         assert result.divergent_index == 1
 
 

@@ -652,6 +652,20 @@ class PolicyHookRegistry:
         self._hooks.append(hook)
         logger.info("Registered external policy hook: %s", hook.name)
 
+    def with_audit_chain(self, audit_chain: AuditChainStore) -> PolicyHookRegistry:
+        """Copy registrations and settings, recording into the supplied chain.
+
+        The registration list is copied; hook instances retain their configured
+        policies. The caller's registry and its audit destination are unchanged.
+        """
+        registry = PolicyHookRegistry(
+            default_verdict=self._default_verdict,
+            fail_open=self._fail_open,
+            audit_chain=audit_chain,
+        )
+        registry._hooks = self.hooks
+        return registry
+
     def evaluate(self, request: HookRequest) -> list[HookResponse]:
         """Evaluate a request against all registered hooks.
 
@@ -675,9 +689,13 @@ class PolicyHookRegistry:
         Raises:
             AuthZenError: If the request cannot be expressed in the AuthZEN shape.
         """
-        request = HookRequest.from_authzen(request.to_authzen())
+        authzen_request = request.to_authzen()
+        request = HookRequest.from_authzen(authzen_request)
         responses: list[HookResponse] = []
-        digest = _request_digest(request) if self._audit_chain is not None else ""
+        request_digest = authzen_request_digest = ""
+        if self._audit_chain is not None:
+            request_digest = _request_digest(request)
+            authzen_request_digest = authzen_request.digest()
         for hook in self._hooks:
             try:
                 response = hook.evaluate(request)
@@ -694,10 +712,12 @@ class PolicyHookRegistry:
                     error=str(exc),
                 )
             responses.append(response)
-            self._record(request, response, digest)
+            self._record(request, response, request_digest, authzen_request_digest)
         return responses
 
-    def _record(self, request: HookRequest, response: HookResponse, digest: str) -> None:
+    def _record(
+        self, request: HookRequest, response: HookResponse, request_digest: str, authzen_request_digest: str
+    ) -> None:
         """Append one decision record for *response*, if a chain is configured.
 
         The engine's own verdict is written down, never the registry's resolution
@@ -721,7 +741,8 @@ class PolicyHookRegistry:
             agent_id=request.agent_id,
             role=request.role,
             scope=request.scope,
-            request_digest=digest,
+            request_digest=request_digest,
+            authzen_request_digest=authzen_request_digest,
             policy_digest=response.policy_digest,
             error_digest=_sha256_hex(response.error.encode("utf-8")) if response.error else "",
             latency_ms=response.latency_ms,
@@ -729,6 +750,10 @@ class PolicyHookRegistry:
 
     def first_decisive(self, request: HookRequest) -> HookResponse:
         """Evaluate hooks and return the first decisive response.
+
+        Retained as a public compatibility helper. Spawn admission instead consumes
+        every response from :meth:`evaluate`: a later denial, unavailable engine or
+        obligation must not be hidden by an earlier allow.
 
         An UNAVAILABLE engine is decisive and denies, unless ``fail_open`` is set, in
         which case it is treated as having no opinion and evaluation continues. Either

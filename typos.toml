@@ -158,5 +158,11 @@ extend-exclude = [
     "tests/conformance/auditor/fixture/**",
 ]
 
+# Misspelt names that the seed-file warning is tested against and documented
+# with. Scoped to these two files; the words stay errors everywhere else.
+[type.seed_names]
+extend-glob = ["test_seed_name_suggestions.py", "warn-misspelt-seed-names.md"]
+extend-words = { bakcend = "bakcend", bakcends = "bakcends", clude = "clude", finace = "finace" }
+
 [type.md]
 extend-words = { PN = "PN" }  # "PNGs" in markdown docs

@@ -4,14 +4,40 @@
   "description": "Poll a verifiable handle for a run started with bernstein_run. Accepts either identifier that call returned: the task_id or the run_id. Reads the local run journal and audit evidence without changing them. Host effects: reads files.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["run_id"],
+  "required": [
+    "run_id"
+  ],
   "properties": {
     "run_id": {
       "type": "string",
       "minLength": 1,
       "maxLength": 256,
+      "pattern": "^[A-Za-z0-9_.:-]+$",
+      "not": {
+        "anyOf": [
+          {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          {
+            "pattern": "[\\x00-\\x1f]"
+          }
+        ]
+      },
+      "if": {
+        "pattern": "^admin-"
+      },
+      "then": {
+        "pattern": "^admin-[a-f0-9]{32}$"
+      },
       "description": "The run to project. Either the task_id or the run_id returned by bernstein_run. Resolved journal run id first, then the task id slugified into a journal run id, so both forms reach one journal."
     },
-    "workdir": {"type": "string", "minLength": 1, "maxLength": 4096}
+    "workdir": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    }
   }
 }

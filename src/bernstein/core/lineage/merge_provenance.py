@@ -27,6 +27,8 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from bernstein.core.git.agent_worktree import agent_git
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -103,12 +105,14 @@ def _git_bytes(args: list[str], cwd: Path, *, timeout: int = 30) -> bytes:
     the text it is used for and wrong here: content is hashed, so a
     replacement character would change the hash of any non-UTF-8 blob.
     """
+    git_args, git_env = agent_git(args, cwd)
     result = subprocess.run(
-        ["git", *args],
+        ["git", *git_args],
         cwd=cwd,
         capture_output=True,
         timeout=timeout,
         check=False,
+        **git_env,
     )
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip()

@@ -159,6 +159,9 @@ def resume_worktree_snapshot(
         repo_root,
         os.environ.copy(),
     )
+    from bernstein.core.git.salvage import mark_as_ours
+
+    mark_as_ours(dest_path)
 
 
 def _run(args: list[str], cwd: Path, env: dict[str, str]) -> str:

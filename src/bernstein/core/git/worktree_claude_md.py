@@ -14,9 +14,15 @@ shared repository's CLAUDE.md.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
+import re
 import subprocess
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
+
+from bernstein.core.git.agent_worktree import agent_git
+from bernstein.core.git.git_basic import run_git_z
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -26,6 +32,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _GIT_COMMAND_TIMEOUT_S = 10
+
+# Last line of every file ``generate_claude_md`` makes: the hash of all text above it.
+_SEAL_RE = re.compile(rb"^<!-- bernstein:generated sha256=([0-9a-f]{64}) -->$", re.MULTILINE)
+
+ClaudeMdOrigin = Literal["generated", "edited", "unsealed", "foreign"]
+
+# Hygiene runs every few ticks; one warning per file is enough.
+_reported: set[Path] = set()
 
 
 def generate_claude_md(
@@ -139,7 +153,7 @@ def generate_claude_md(
     if extra_instructions:
         sections.extend(("## Additional instructions", extra_instructions, ""))
 
-    return "\n".join(sections)
+    return _seal("\n".join(sections))
 
 
 def write_claude_md(
@@ -153,6 +167,10 @@ def write_claude_md(
     extra_instructions: str = "",
 ) -> Path:
     """Write a task-specific CLAUDE.md to the worktree root.
+
+    An agent can also run in the project's own checkout. When the file there
+    holds something that is not committed, it stays as it is, and the agent
+    goes without its own version: the prompt carries the tasks as well.
 
     Args:
         worktree_path: Root of the agent's git worktree.
@@ -176,6 +194,13 @@ def write_claude_md(
     )
 
     claude_md_path = worktree_path / "CLAUDE.md"
+    if _holds_the_only_copy(claude_md_path, workdir):
+        logger.warning(
+            "Not writing the agent's CLAUDE.md for %s: %s has changes that are not committed",
+            session_id,
+            claude_md_path,
+        )
+        return claude_md_path
     try:
         # A repo may track CLAUDE.md as a symlink to its real instruction file
         # (``CLAUDE.md -> AGENTS.md``). Writing through the link would truncate
@@ -185,7 +210,8 @@ def write_claude_md(
         # tracked symlink comes back through ``restore_claude_md``'s checkout.
         if claude_md_path.is_symlink():
             claude_md_path.unlink()
-        claude_md_path.write_text(content, encoding="utf-8")
+        # As bytes: the hash covers the line endings too.
+        claude_md_path.write_bytes(content.encode())
         logger.info("Wrote task-specific CLAUDE.md to %s (%d bytes)", claude_md_path, len(content))
     except OSError as exc:
         logger.warning("Failed to write CLAUDE.md to %s: %s", claude_md_path, exc)
@@ -199,6 +225,97 @@ def write_claude_md(
     _mark_claude_md_skip_worktree(worktree_path)
 
     return claude_md_path
+
+
+def _holds_the_only_copy(path: Path, workdir: Path) -> bool:
+    """Tell whether the ``CLAUDE.md`` at *path* may hold something that is neither committed nor ours.
+
+    The file is compared with the commit itself, because ``git status`` does not
+    show a change to a file with the skip-worktree or assume-unchanged bit.
+    """
+    if not os.path.lexists(path) or claude_md_origin(path) == "generated":
+        return False
+    checkout = path.parent
+    try:
+        original = workdir / path.name
+        # ``worktree_setup.copy_files`` can have put a copy of the project's own file here.
+        if (
+            path.is_file()
+            and original.is_file()
+            and not path.samefile(original)
+            and path.read_bytes() == original.read_bytes()
+        ):
+            return False
+        committed, _ = run_git_z(["ls-tree", "-z", "HEAD", "--", path.name], checkout, timeout=_GIT_COMMAND_TIMEOUT_S)
+        if not committed:
+            return True
+        mode, _, blob = committed[0].split("\t", 1)[0].split()
+        if path.is_symlink() != (mode == "120000"):
+            return True
+        if path.is_symlink():
+            # Git stores where the link leads. ``hash-object`` would follow it.
+            command, content = ["git", "hash-object", "--stdin"], os.fsencode(os.readlink(path))
+        else:
+            command, content = ["git", "hash-object", "--stdin", f"--path={path.name}"], path.read_bytes()
+        result = subprocess.run(
+            command, cwd=checkout, input=content, capture_output=True, timeout=_GIT_COMMAND_TIMEOUT_S, check=True
+        )
+        if not path.is_symlink():
+            # A clean filter can turn somebody's own text into the committed one, and no checkout brings it back.
+            restored = subprocess.run(
+                ["git", "cat-file", "--filters", f"--path={path.name}", blob],
+                cwd=checkout,
+                capture_output=True,
+                timeout=_GIT_COMMAND_TIMEOUT_S,
+                check=True,
+            ).stdout
+            if restored.replace(b"\r\n", b"\n") != content.replace(b"\r\n", b"\n"):
+                return True
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        logger.debug("Cannot compare %s with the committed version: %s", path, exc)
+        return True
+    return result.stdout.decode().strip() != blob
+
+
+def _seal(content: str) -> str:
+    """Append the hash that later shows whether anyone changed the file."""
+    body = content if content.endswith("\n") else content + "\n"
+    return f"{body}<!-- bernstein:generated sha256={hashlib.sha256(body.encode()).hexdigest()} -->\n"
+
+
+def claude_md_origin(path: Path) -> ClaudeMdOrigin:
+    """Tell who wrote the ``CLAUDE.md`` at *path*.
+
+    Returns:
+        ``generated``: exactly what :func:`write_claude_md` wrote.
+        ``edited``: written by it and changed afterwards.
+        ``unsealed``: carries our header but no hash, so a change would not
+        show. Versions before the hash wrote such files.
+        ``foreign``: anything else, a link or an unreadable file included.
+    """
+    try:
+        # We always write a plain file, so anything else is somebody's own. Reading a pipe would block.
+        raw = path.read_bytes() if path.is_file() and not path.is_symlink() else b""
+    except OSError as exc:
+        logger.debug("Cannot read %s: %s", path, exc)
+        return "foreign"
+    # The hash line may have been edited as well, line ending included.
+    # The instructions may quote an earlier sealed file, so ours is the last one.
+    seals = list(_SEAL_RE.finditer(raw))
+    if seals:
+        seal = seals[-1]
+        body = raw[: seal.start()]
+        intact = raw[seal.end() :] == b"\n" and hashlib.sha256(body).hexdigest().encode() == seal.group(1)
+        return "generated" if intact else "edited"
+    if b"<!-- bernstein:generated sha256=" in raw:
+        return "edited"
+    header = raw[:300].decode("utf-8", "replace")
+    if (
+        header.startswith("# Bernstein Agent:")
+        or "This file was auto-generated by Bernstein for this agent session." in header
+    ):
+        return "unsealed"
+    return "foreign"
 
 
 def _mark_claude_md_skip_worktree(worktree_path: Path) -> None:
@@ -238,40 +355,88 @@ def _mark_claude_md_skip_worktree(worktree_path: Path) -> None:
         logger.debug("Failed to mark CLAUDE.md skip-worktree in %s: %s", worktree_path, exc)
 
 
+def _matches_head(worktree_path: Path) -> bool | None:
+    """Tell whether the index holds the committed CLAUDE.md, and only that; None when none is committed."""
+    head, stderr = run_git_z(
+        ["ls-tree", "-z", "HEAD", "--", "CLAUDE.md"], worktree_path, timeout=_GIT_COMMAND_TIMEOUT_S
+    )
+    if head is None:
+        raise OSError(f"git could not read HEAD: {stderr}")
+    staged, stderr = run_git_z(
+        ["ls-files", "--stage", "-z", "--", "CLAUDE.md"], worktree_path, timeout=_GIT_COMMAND_TIMEOUT_S
+    )
+    if staged is None:
+        raise OSError(f"git could not read the index: {stderr}")
+    if not head:
+        return None
+    # "<mode> blob <id>\t<name>" and "<mode> <id> <stage>\t<name>"
+    committed = [(entry.split()[0], entry.split()[2], "0") for entry in head]
+    return [tuple(entry.split()[:3]) for entry in staged] == committed
+
+
+def _report_kept(path: Path, reason: str) -> None:
+    if path not in _reported:
+        _reported.add(path)
+        logger.warning("Keeping the CLAUDE.md that an agent run left at %s: %s", path, reason)
+
+
 def restore_claude_md(worktree_path: Path) -> bool:
-    """Clear the skip-worktree bit on CLAUDE.md and restore it from HEAD.
+    """Put the committed CLAUDE.md back in place of the one that Bernstein wrote.
+
+    That happens only when the hash in the file shows that nobody changed it
+    and the index holds the committed version. In every other case the file, its
+    index entry and the bits on it stay as they are. A file that carries our
+    header is reported once.
 
     Args:
         worktree_path: Root of the agent worktree or repository.
 
     Returns:
-        True if the restore succeeded, False otherwise.
+        True if the committed version was put back, False otherwise.
     """
-    try:
-        subprocess.run(
-            ["git", "update-index", "--no-skip-worktree", "CLAUDE.md"],
-            cwd=worktree_path,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=_GIT_COMMAND_TIMEOUT_S,
-            check=False,
-        )
-        res = subprocess.run(
-            ["git", "checkout", "HEAD", "--", "CLAUDE.md"],
-            cwd=worktree_path,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=_GIT_COMMAND_TIMEOUT_S,
-            check=False,
-        )
-        return res.returncode == 0
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
-        logger.debug("Failed to restore CLAUDE.md in %s: %s", worktree_path, exc)
+    path = worktree_path / "CLAUDE.md"
+    origin = claude_md_origin(path)
+    if origin == "foreign":
         return False
+    try:
+        matches = _matches_head(worktree_path)
+        if matches is None:
+            return False
+        if not matches:
+            _report_kept(path, "another version is staged. Once you commit or unstage that, the file can be replaced.")
+            return False
+        if origin != "generated":
+            _report_kept(
+                path,
+                "it was edited since, or an older version wrote it and nothing shows whether it was. Save your lines "
+                "elsewhere, then run: git update-index --no-skip-worktree CLAUDE.md && git checkout -- CLAUDE.md",
+            )
+            return False
+        # One call clears one bit only, so each needs its own. The checkout reads the index, so it cannot
+        # discard a version that was staged in the meantime.
+        for command in (
+            ["update-index", "--no-skip-worktree", "CLAUDE.md"],
+            ["update-index", "--no-assume-unchanged", "CLAUDE.md"],
+            ["checkout", "--", "CLAUDE.md"],
+        ):
+            git_args, git_env = agent_git(command, worktree_path)
+            result = subprocess.run(
+                ["git", *git_args],
+                cwd=worktree_path,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_GIT_COMMAND_TIMEOUT_S,
+                check=False,
+                **git_env,
+            )
+            if result.returncode != 0:
+                raise OSError(result.stderr.strip())
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("Could not restore %s: %s", path, exc)
+        return False
+    return True
 
 
 def _get_role_rules(role: str) -> list[str]:

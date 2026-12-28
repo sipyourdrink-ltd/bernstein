@@ -150,6 +150,7 @@ def test_unresolvable_configured_cli_refuses_by_name(tmp_path: Path) -> None:
     with pytest.raises(AdapterNotConfiguredError) as excinfo:
         _resolve(spawner, {"cli": "ollama-cloud", "model": "deepseek-r1:1.5b"})
     assert "ollama-cloud" in str(excinfo.value)
+    assert "Did you mean 'ollama'? Available adapters: " in str(excinfo.value)
     assert excinfo.value.provider == "ollama-cloud"
 
 
@@ -213,6 +214,22 @@ def test_auto_cli_is_not_an_adapter_selection(tmp_path: Path) -> None:
     spawner = _make_spawner(tmp_path)
     _config, provider_name, _source = _resolve(spawner, {"cli": "auto"})
     assert provider_name is None
+
+
+@pytest.mark.parametrize("policy", [{}, {"provider": "google"}, {"cli": "ollama"}])
+def test_task_auto_inherits_the_same_provider_as_an_omitted_cli(tmp_path: Path, policy: dict[str, str]) -> None:
+    spawner = _make_spawner(tmp_path)
+    assert _resolve(spawner, policy, task_cli="auto") == _resolve(spawner, policy)
+
+
+@pytest.mark.parametrize(("task_cli", "expected"), [(None, None), ("auto", None), ("codex", "codex")])
+def test_seed_mirrored_auto_is_not_a_provider_override(
+    tmp_path: Path, task_cli: str | None, expected: str | None
+) -> None:
+    spawner = _make_spawner(tmp_path)
+    mirrored = {"cli": "auto", "provider": "auto"}
+    _config, provider_name, _source = _resolve(spawner, mirrored, task_cli=task_cli)
+    assert provider_name == expected
 
 
 def test_model_only_inference_still_works_without_a_provider() -> None:

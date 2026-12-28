@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 
 from bernstein.core.persistence.disk_retention import (
+    prune_old_agent_logs,
     prune_old_runs,
     prune_old_wal_files,
     run_retention,
@@ -178,6 +179,21 @@ def test_run_retention_sweeps_both_trees(tmp_path: Path) -> None:
     assert result.wal_deleted == []
     assert result.errors == []
     assert (sdd / "runs" / "run-24").is_dir()
+
+
+def test_prune_old_agent_logs_keeps_newest_n(tmp_path: Path) -> None:
+    """Every finished session leaves its log behind, so old ones have to go."""
+    sdd = tmp_path / ".sdd"
+    logs = sdd / "runtime" / "agent_logs"
+    for i in range(5):
+        _touch(logs / f"backend-{i}", 1_700_000_000.0 + i)
+
+    result = run_retention(sdd, agent_log_retention_count=2)
+
+    assert result.agent_logs_scanned == 5
+    assert sorted(result.agent_logs_deleted) == ["backend-0", "backend-1", "backend-2"]
+    assert sorted(p.name for p in logs.iterdir()) == ["backend-3", "backend-4"]
+    assert prune_old_agent_logs(sdd) == (2, [], [])
 
 
 def test_run_retention_missing_sdd_is_noop(tmp_path: Path) -> None:

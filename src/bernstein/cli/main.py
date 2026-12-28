@@ -1,4 +1,4 @@
-"""CLI entry point for Bernstein -- the open-source governance layer for AI agents.
+"""CLI entry point for Bernstein -- an open-source governance layer for AI agents.
 
 This module defines the top-level click group and registers all
 subcommand modules from:
@@ -412,19 +412,23 @@ def print_rich_help() -> None:
     from rich.panel import Panel
     from rich.table import Table
 
+    from bernstein.adapters.registry import selectable_adapter_names
+
     c = console
     c.print()
     c.print(
         Panel(
-            "[bold]bernstein[/bold]  the open-source governance layer for AI agents.\n"
+            "[bold]bernstein[/bold]  an open-source governance layer for AI agents.\n"
             "  No model in the coordination loop, so a plan replays to the same task graph.\n"
-            "  40+ adapters, per-task git worktrees, opt-in HMAC-SHA256 audit chain (RFC 2104).",
+            f"  {len(selectable_adapter_names())} selectable adapter names, per-task git worktrees, "
+            "opt-in HMAC-SHA256 audit chain (RFC 2104).",
             border_style="blue",
             padding=(0, 2),
             expand=False,
         )
     )
     c.print("\n  [bold cyan]quick start[/bold cyan]")
+    c.print("  [dim]$[/dim] bernstein demo                               [dim]# zero-key demo + receipt[/dim]")
     c.print('  [dim]$[/dim] bernstein -g [green]"Add JWT auth with tests"[/green]     [dim]# inline goal[/dim]')
     c.print("  [dim]$[/dim] bernstein                                    [dim]# from bernstein.yaml[/dim]")
     c.print("  [dim]$[/dim] bernstein run plan.yaml                      [dim]# execute a plan file[/dim]")
@@ -451,6 +455,7 @@ def print_rich_help() -> None:
             "monitor",
             [
                 ("live", "interactive TUI dashboard (2 columns + activity panel)"),
+                ("gui serve", "standalone web dashboard (bernstein run also serves /ui/)"),
                 ("status", "task summary and agent health"),
                 ("ps", "running agent processes"),
                 ("cost", "spend breakdown by model and task"),
@@ -461,6 +466,8 @@ def print_rich_help() -> None:
             "diagnostics",
             [
                 ("doctor", "pre-flight: adapters, API keys, ports"),
+                ("verify run [dim]ID[/dim]", "sign a portable offline run receipt"),
+                ("verify receipt [dim]PATH[/dim]", "verify a run receipt offline (--public-key PEM)"),
                 ("recap", "post-run: tasks, pass/fail, cost"),
                 ("retro", "detailed retrospective report"),
                 ("plan", "show task backlog"),
@@ -692,7 +699,7 @@ def _validate_evolve_mode(evolve: bool, budget: float, max_cycles: int, yes: boo
     is_flag=False,
     flag_value=".sdd/logs/activity.log",
     default=None,
-    help="Write activity to log file. Default: .sdd/logs/activity.log",
+    help="Write activity to a log file. Default: .sdd/logs/activity.log.",
 )
 @click.option(
     "--sandbox",
@@ -767,7 +774,7 @@ def cli(
     refine_spec: str | None,
     unsafe_allow_unicode_tags: bool,
 ) -> None:
-    """The open-source governance layer for AI agents.
+    """An open-source governance layer for AI agents.
 
     Parallel runs in per-task git worktrees, byte-identical run receipts, signed
     lineage that checks offline from the artefacts. Replaying the HMAC audit
@@ -810,10 +817,13 @@ def cli(
 
     import concurrent.futures
 
+    from bernstein.cli.run_preflight import validate_seed_or_exit
     from bernstein.cli.splash_screen import splash
+    from bernstein.core.config.seed import resolve_launch_seed
 
-    seed_path = find_seed_file()
     workdir = Path.cwd()
+    seed_path = resolve_launch_seed(workdir)
+    validate_seed_or_exit(str(seed_path) if seed_path else None)
     port = 8052
 
     # Start background work, then show splash concurrently.
@@ -846,12 +856,6 @@ def cli(
     executor.shutdown(wait=False)
 
     if dry_run:
-        # Validate the seed with the same rules the real run uses before
-        # rendering the preview, so --dry-run cannot report success on a
-        # seed the run would reject (issue #2785).
-        from bernstein.cli.run_preflight import validate_seed_or_exit
-
-        validate_seed_or_exit(str(seed_path) if seed_path else None)
         print_dry_run_table(workdir)
         return
 
@@ -869,7 +873,7 @@ def cli(
         goal=goal,
         seed_file=str(seed_path) if seed_path else None,
         port=port,
-        cells=1,
+        cells=None,
         remote=False,
         cli=cli_override,
         model=model_override,
@@ -915,6 +919,8 @@ def cli(
         # Bot-added: drift autofix (regen_contract_drift.py)
         refresh_cache=False,
         force_fresh=force_fresh,
+        # Bot-added: drift autofix (regen_contract_drift.py)
+        open_ui=False,
     )
 
 

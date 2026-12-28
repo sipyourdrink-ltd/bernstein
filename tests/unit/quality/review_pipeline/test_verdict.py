@@ -144,3 +144,68 @@ class TestPipelineAggregation:
         sv2 = aggregate_stage(stage, [_v("r", "request_changes")], pipeline_off)
         pv2 = aggregate_pipeline(pipeline_off, [sv2])
         assert should_block_merge(pv2) is False
+
+
+_REJECT = "request_changes"
+_DOWN = "inconclusive"
+
+
+class TestMissingReviews:
+    """A reviewer that did not answer stays in the total and is not an approval."""
+
+    @pytest.mark.parametrize(
+        ("strategy", "votes", "expected"),
+        [
+            ("any", ["approve", _DOWN], "approve"),
+            ("any", [_REJECT, _DOWN], _DOWN),
+            ("any", [_REJECT, _REJECT], _REJECT),
+            ("all", ["approve", _DOWN], _DOWN),
+            ("all", ["approve", _REJECT, _DOWN], _REJECT),
+            ("majority", ["approve", "approve", "approve", "approve", _DOWN], "approve"),
+            ("majority", ["approve", "approve", _DOWN, _DOWN, _REJECT], _DOWN),
+            ("majority", ["approve", _REJECT, _REJECT, _DOWN], _REJECT),
+            ("weighted", ["approve", _DOWN], "approve"),
+            ("weighted", ["approve", _DOWN, _DOWN], _DOWN),
+            ("weighted", ["approve", _REJECT, _REJECT, _REJECT, _DOWN], _REJECT),
+        ],
+    )
+    def test_stage(self, strategy: str, votes: list[str], expected: str) -> None:
+        stage = _stage(strategy)
+        sv = aggregate_stage(stage, [_v(f"r{i}", vote) for i, vote in enumerate(votes)], _pipeline(stage))
+        assert sv.verdict == expected
+        assert sv.total_count == len(votes)
+        assert sv.approve_count == votes.count("approve")
+
+    @pytest.mark.parametrize("strategy", ["any", "all", "majority", "weighted"])
+    def test_nobody_answered_never_approves_even_at_threshold_zero(self, strategy: str) -> None:
+        stage = _stage(strategy, threshold=0.0)
+        pipeline = _pipeline(stage, threshold=0.0)
+        sv = aggregate_stage(stage, [_v("a", _DOWN), _v("b", _DOWN)], pipeline)
+        assert sv.verdict == _DOWN
+        assert aggregate_pipeline(pipeline, [sv]).verdict == _DOWN
+
+    def test_pipeline_is_inconclusive_when_the_missing_stage_decides(self) -> None:
+        s1 = StageSpec(name="s1", agents=[AgentSpec(role="r")])
+        s2 = StageSpec(name="s2", agents=[AgentSpec(role="r")])
+        pipeline = ReviewPipeline(stages=[s1, s2], pass_threshold=1.0)
+        ok = aggregate_stage(s1, [_v("r", "approve")], pipeline)
+        down = aggregate_stage(s2, [_v("r", _DOWN)], pipeline)
+        assert aggregate_pipeline(pipeline, [ok, down]).verdict == _DOWN
+
+        rejected = aggregate_stage(s1, [_v("r", _REJECT)], pipeline)
+        assert aggregate_pipeline(pipeline, [rejected, down]).verdict == _REJECT
+
+    def test_unanimous_stage_without_a_review_is_still_a_hard_gate(self) -> None:
+        s1 = StageSpec(name="s1", agents=[AgentSpec(role="r")])
+        gate = StageSpec(name="gate", agents=[AgentSpec(role="r")], aggregator=AggregatorConfig(strategy="all"))
+        pipeline = ReviewPipeline(stages=[s1, gate], pass_threshold=0.5)
+        ok = aggregate_stage(s1, [_v("r", "approve")], pipeline)
+        down = aggregate_stage(gate, [_v("r", _DOWN)], pipeline)
+        assert aggregate_pipeline(pipeline, [ok, down]).verdict == _DOWN
+
+    def test_missing_review_is_not_listed_as_an_issue(self) -> None:
+        stage = _stage("any")
+        pipeline = _pipeline(stage)
+        pv = aggregate_pipeline(pipeline, [aggregate_stage(stage, [_v("a", _DOWN)], pipeline)])
+        assert pv.issues == []
+        assert [m.split(" ")[0] for m in pv.missing_reviews] == ["t/a"]

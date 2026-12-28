@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import logging
 
-from bernstein.core.log_redact import (
+import pytest
+
+from bernstein.core.observability.log_redact import (
     PiiRedactingFilter,
     install_pii_filter,
     redact_pii,
@@ -84,6 +86,51 @@ class TestRedactCreditCard:
 
     def test_sequential_digits_are_not_treated_as_a_card(self) -> None:
         assert redact_pii("order 1234567890123456") == "order 1234567890123456"
+
+
+class TestRedactIBAN:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            # Synthetic ZZ values exercise checksums, not national account formats.
+            ("ZZ56A0B1C2D3E4F5G6H7A0", "[REDACTED]"),
+            ("ZZ56 A0B1 C2D3 E4F5 G6H7 A0 NEXT", "[REDACTED] NEXT"),
+            ("(ZZ56A0B1C2D3E4F5G6H7A0).", "([REDACTED])."),
+            ("ZZ00A0B1C2D3E4F5G6H7A0 ZZ56A0B1C2D3E4F5G6H7A0", "ZZ00A0B1C2D3E4F5G6H7A0 [REDACTED]"),
+            ("ZZ47 A0B1 C2D3 E4F5 ZZ97 A0B1 C2D3 E4F", "[REDACTED] [REDACTED]"),
+            ("ZZ47 A0B1 C2D3 E4F5 ZZ62 A0B1 C2D3 E4F5 G", "[REDACTED] [REDACTED]"),
+            ("ZZ60 CRVL UXFX KK37 A52E ZZ68 O8CC URMN LNCW G0EZ WZYM B", "[REDACTED] [REDACTED]"),
+            ("test+ZZ56A0B1C2D3E4F5G6H7A0@example.test", "[REDACTED]"),
+            ("ZZ16 ABCD WXYZ 4111 1111 1111 1111", "[REDACTED]"),
+            # The phone rule also matches the final three groups. Mask the union.
+            ("ZZ49 8601 1117 947 2024 ref", "[REDACTED] ref"),
+        ],
+    )
+    def test_checksum_boundaries_and_overlaps(self, value: str, expected: str) -> None:
+        assert redact_pii(value) == expected
+        assert redact_sensitive_text(value) == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "ZZ57A0B1C2D3E4F5G6H7A0",
+            "AZZ56A0B1C2D3E4F5G6H7A0",
+            "ZZ56A0B1C2D3E4F5G6H7A0X",
+            "ZZ82A0B1C2D3E4",
+            "ZZ13A0B1C2D3E4F5G6H7A0B1C2D3E4F5G6H",
+        ],
+    )
+    def test_invalid_or_embedded_value_survives(self, value: str) -> None:
+        assert redact_pii(value) == value
+
+    def test_credentials_containing_an_iban(self) -> None:
+        iban = "ZZ56A0B1C2D3E4F5G6H7A0"
+        credential = f"sk-1234_{iban}_more"
+        assert redact_pii(credential) == "sk-1234_[REDACTED]_more"
+        assert redact_sensitive_text(credential) == "[REDACTED]"
+        value = f"prefix_{iban}_suffix"
+        assert redact_sensitive_text(f"Authorization: Bearer {value}") == "Authorization: Bearer [REDACTED]"
+        assert redact_sensitive_text(f'api_token="{value}"') == 'api_token="[REDACTED]"'
 
 
 class TestRedactMultiple:
@@ -168,7 +215,7 @@ class TestFilterMsg:
         assert "alice@example.com" not in rec.msg
         assert "[REDACTED]" in rec.msg
 
-    def test_non_string_msg_ignored(self) -> None:
+    def test_non_string_msg_formatted(self) -> None:
         f = PiiRedactingFilter()
         rec = logging.LogRecord(
             name="test",
@@ -180,7 +227,7 @@ class TestFilterMsg:
             exc_info=None,
         )
         assert f.filter(rec) is True
-        assert rec.msg == 42  # type: ignore[comparison-overlap]
+        assert rec.getMessage() == "42"
 
 
 class TestFilterArgs:
@@ -196,9 +243,7 @@ class TestFilterArgs:
             exc_info=None,
         )
         f.filter(rec)
-        assert isinstance(rec.args, tuple)
-        assert "alice@example.com" not in rec.args[0]
-        assert rec.args[1] == 8052  # int untouched
+        assert rec.getMessage() == "Login from [REDACTED] on port 8052"
 
     def test_redacts_dict_args(self) -> None:
         f = PiiRedactingFilter()
@@ -213,8 +258,7 @@ class TestFilterArgs:
         )
         rec.args = {"email": "bob@acme.com"}
         f.filter(rec)
-        assert isinstance(rec.args, dict)
-        assert "bob@acme.com" not in rec.args["email"]
+        assert rec.getMessage() == "Login from [REDACTED]"
 
     def test_none_args_ok(self) -> None:
         f = PiiRedactingFilter()
@@ -236,22 +280,17 @@ class TestFilterArgs:
 
 
 class TestInstall:
-    def test_installs_on_root(self) -> None:
+    def test_installs_on_root(self, monkeypatch: pytest.MonkeyPatch) -> None:
         root = logging.getLogger()
-        # Remove any existing filter from prior test runs
-        for f in root.filters.copy():
-            if isinstance(f, PiiRedactingFilter):
-                root.removeFilter(f)
-        if hasattr(root, "_bernstein_pii_filter"):
+        with monkeypatch.context() as isolated:
+            isolated.setattr(root, "filters", [])
+            isolated.setattr(root, "handlers", [])
+            isolated.delattr(root, "_bernstein_pii_filter", raising=False)
+            filt = install_pii_filter()
+            assert isinstance(filt, PiiRedactingFilter)
+            assert filt in root.filters
+            root.removeFilter(filt)
             delattr(root, "_bernstein_pii_filter")
-
-        filt = install_pii_filter()
-        assert isinstance(filt, PiiRedactingFilter)
-        assert filt in root.filters
-
-        # Cleanup
-        root.removeFilter(filt)
-        delattr(root, "_bernstein_pii_filter")
 
     def test_idempotent(self) -> None:
         test_logger = logging.getLogger("test.idempotent")
@@ -301,7 +340,8 @@ class TestEndToEnd:
 
         handler.emit = capture_emit  # type: ignore[assignment]
 
-        test_logger.info("User %s has SSN %s", "alice@corp.com", "123-45-6789")
+        child = logging.getLogger("test.e2e.child")
+        child.info("User %s has SSN %s", "alice@corp.com", "123-45-6789")
 
         assert len(records) == 1
         assert "alice@corp.com" not in records[0]

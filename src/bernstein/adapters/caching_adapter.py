@@ -7,7 +7,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
-from bernstein.adapters.base import DEFAULT_TIMEOUT_SECONDS, CLIAdapter, SpawnResult
+from bernstein.adapters.base import DEFAULT_TIMEOUT_SECONDS, CLIAdapter, SpawnResult, accepts_keyword
 from bernstein.core.prompt_caching import (
     CacheBreakCorrelator,
     CacheBreakEvent,
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from bernstein.adapters.plugin_sdk import AdapterPluginInfo
     from bernstein.core.config.platform_compat import ProcessReapReceipt
     from bernstein.core.models import ModelConfig
+    from bernstein.core.security.permission_rules import PermissionRule
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,20 @@ logger = logging.getLogger(__name__)
 # Cross-agent systemic detection requires a single shared buffer so that
 # breaks from different agents are correlated against each other.
 _CORRELATOR: CacheBreakCorrelator = CacheBreakCorrelator()
+
+
+# These model-call members already exist on CLIAdapter, so __getattr__ cannot
+# delegate them. In particular, the inherited invoke is a spawn-only stub.
+_MODEL_CALL_ATTRIBUTES = frozenset(
+    {
+        "invoke",
+        "model_version",
+        "model_version_for",
+        "parameter_schema",
+        "parameter_schema_version",
+        "validate_parameters",
+    }
+)
 
 
 class CachingAdapter(CLIAdapter):
@@ -62,6 +77,34 @@ class CachingAdapter(CLIAdapter):
         self._cache_break_path = workdir / ".sdd" / "metrics" / "cache_breaks.jsonl"
         self._response_cache = ResponseCacheManager(workdir, ttl_seconds=float(ttl_seconds))
         self._correlator = correlator if correlator is not None else _CORRELATOR
+
+    @property
+    def __wrapped__(self) -> CLIAdapter:
+        """Expose the adapter whose registered model operation this wrapper carries."""
+        return self._inner
+
+    def __getattribute__(self, name: str) -> Any:
+        # Relay the live declaration as well as the executing methods. A class
+        # variable such as parameter_schema may be replaced after construction.
+        if name in _MODEL_CALL_ATTRIBUTES:
+            inner = object.__getattribute__(self, "_inner")
+            return getattr(inner, name)
+        return super().__getattribute__(name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _MODEL_CALL_ATTRIBUTES and "_inner" in self.__dict__:
+            setattr(self._inner, name, value)
+        else:
+            super().__setattr__(name, value)
+
+    @property
+    def enforces_permission_rules(self) -> bool:  # pyright: ignore[reportIncompatibleVariableOverride]
+        """Whether the wrapped adapter applies ``permission_rules:``."""
+        return self._inner.enforces_permission_rules
+
+    def set_permission_rules(self, rules: list[PermissionRule], operator_root: Path) -> None:
+        """Hand the rules to the adapter that does the spawning."""
+        self._inner.set_permission_rules(rules, operator_root)
 
     def _record_cache_break(self, event: CacheBreakEvent) -> None:
         """Append a cache break event to the JSONL file and correlate across agents.
@@ -112,7 +155,9 @@ class CachingAdapter(CLIAdapter):
         multimodal_context: Any | None = None,
         task_id: str = "",
         task_title: str = "",
+        task_titles: list[str] | None = None,
         explicit_max_turns: int | None = None,
+        owned_files: list[str] | None = None,
     ) -> SpawnResult:
         """Spawn agent with caching: process prompt, check response cache, then delegate.
 
@@ -170,7 +215,13 @@ class CachingAdapter(CLIAdapter):
             title=prompt[:100].strip(),
             description=prompt,
         )
-        cached_entry, similarity = self._response_cache.lookup_entry(key)
+        # The key does not cover declared files, so a call that hands some to
+        # the inner adapter is never answered from the cache. It is not looked
+        # up either: a lookup that finds an entry counts as a saved call.
+        declares_files = bool(owned_files) and accepts_keyword(
+            inspect.signature(self._inner.spawn).parameters, "owned_files"
+        )
+        cached_entry, similarity = (None, 0.0) if declares_files else self._response_cache.lookup_entry(key)
 
         if multimodal_context is None and cached_entry and cached_entry.verified:
             logger.info(
@@ -206,6 +257,8 @@ class CachingAdapter(CLIAdapter):
             _identity_kwargs["task_id"] = task_id
         if task_title and "task_title" in _inner_params:
             _identity_kwargs["task_title"] = task_title
+        if task_titles and "task_titles" in _inner_params:
+            _identity_kwargs["task_titles"] = task_titles
         if explicit_max_turns is not None:
             if "explicit_max_turns" in _inner_params:
                 _identity_kwargs["explicit_max_turns"] = explicit_max_turns
@@ -219,6 +272,8 @@ class CachingAdapter(CLIAdapter):
                     self._inner.name(),
                     explicit_max_turns,
                 )
+        if declares_files:
+            _identity_kwargs["owned_files"] = owned_files
         return self._inner.spawn(
             prompt=prompt,
             workdir=workdir,
@@ -247,6 +302,10 @@ class CachingAdapter(CLIAdapter):
         vendor declaration and journal no ``model_provider``.
         """
         return getattr(self._inner, "model_vendor", "") or ""
+
+    @model_vendor.setter
+    def model_vendor(self, vendor: str) -> None:
+        self._inner.model_vendor = vendor
 
     def plugin_info(self) -> AdapterPluginInfo:
         """Delegate plugin metadata to the wrapped adapter.

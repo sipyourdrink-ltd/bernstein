@@ -1,24 +1,27 @@
 """Unit tests for the PWA helper module (#1218).
 
-Covers manifest generation, service worker source invariants, icon PNG
-encoding, auth token + diceware passphrase issuance, and the QR
+Covers manifest generation, service worker source invariants, the
+vendored app icons, auth token + diceware passphrase issuance, and the QR
 onboarding URL composer.
 """
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
 import zlib
+from pathlib import Path
 
 import pytest
 
-from bernstein.gui import pwa
+from bernstein.gui import STATIC_DIR, pwa
 from bernstein.gui.pwa import (
     APP_NAME,
     AUTH_TOKEN_BYTES,
     DICEWARE_WORDS,
+    ICON_FILES,
     OFFLINE_HTML,
     PASSPHRASE_WORDS,
     SCOPE,
@@ -53,20 +56,22 @@ def test_manifest_start_url_matches_scope_root() -> None:
     assert str(m["start_url"]).startswith(str(m["scope"]))
 
 
-def test_manifest_two_icons_192_and_512() -> None:
+def test_manifest_icons_cover_launcher_and_splash_sizes() -> None:
     icons = build_manifest()["icons"]
     sizes = sorted(icon["sizes"] for icon in icons)
-    assert sizes == ["192x192", "512x512"]
+    assert sizes == ["180x180", "512x512", "any"]
 
 
-def test_manifest_icons_use_png_media_type() -> None:
+def test_manifest_raster_icons_are_png_and_vector_icon_is_svg() -> None:
     for icon in build_manifest()["icons"]:
-        assert icon["type"] == "image/png"
+        expected = "image/svg+xml" if icon["sizes"] == "any" else "image/png"
+        assert icon["type"] == expected
 
 
-def test_manifest_icon_purpose_includes_maskable() -> None:
+def test_manifest_raster_icon_purpose_includes_maskable() -> None:
     for icon in build_manifest()["icons"]:
-        assert "maskable" in icon["purpose"]
+        if icon["type"] == "image/png":
+            assert "maskable" in icon["purpose"]
 
 
 def test_manifest_default_app_name_matches_constant() -> None:
@@ -157,11 +162,53 @@ def test_offline_html_is_self_contained() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Icon PNG generator
+# App icons
 # ---------------------------------------------------------------------------
 
-
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+
+def _design_lock() -> dict[str, dict[str, str]]:
+    return json.loads((_REPO_ROOT / "design.lock.json").read_text(encoding="utf-8"))["files"]
+
+
+@pytest.mark.parametrize("name", sorted(ICON_FILES))
+def test_icon_files_are_vendored_from_the_design_lock(name: str) -> None:
+    """Every served icon is a locked design artefact, shipped byte-identical."""
+    source = _REPO_ROOT / "web" / "public" / name
+    locked = _design_lock()[f"web/public/{name}"]
+    assert locked["upstream"] == f"v1/banners/bernstein/{name}"
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == locked["sha256"]
+    assert (STATIC_DIR / name).read_bytes() == source.read_bytes(), "rebuild: cd web && npm run build"
+
+
+@pytest.mark.parametrize(
+    ("name", "size"),
+    [("favicon-16.png", 16), ("favicon-32.png", 32), ("favicon-180.png", 180), ("favicon-512.png", 512)],
+)
+def test_png_icons_have_their_stated_size(name: str, size: int) -> None:
+    blob = (STATIC_DIR / name).read_bytes()
+    assert blob.startswith(_PNG_SIG)
+    # IHDR width/height sit at byte offsets 16..24 (8 sig + 4 length + 4 type).
+    assert (int.from_bytes(blob[16:20], "big"), int.from_bytes(blob[20:24], "big")) == (size, size)
+
+
+def test_manifest_icons_are_all_served_files() -> None:
+    for icon in build_manifest()["icons"]:
+        name = icon["src"].removeprefix("/ui/")
+        assert name in ICON_FILES, icon["src"]
+        assert icon["type"] == ICON_FILES[name]
+
+
+def test_service_worker_precaches_the_manifest_icons() -> None:
+    for icon in build_manifest()["icons"]:
+        assert f"'{icon['src']}'" in SERVICE_WORKER_JS, icon["src"]
+
+
+# ---------------------------------------------------------------------------
+# Legacy PNG renderer
+# ---------------------------------------------------------------------------
 
 
 def test_icon_192_starts_with_png_signature() -> None:
@@ -233,6 +280,18 @@ def test_icon_decodes_via_pillow_when_available() -> None:
     PIL = pytest.importorskip("PIL.Image")
     img = PIL.open(io.BytesIO(render_icon_png(48)))
     assert img.size == (48, 48)
+
+
+def test_icon_custom_palette_at_nonstandard_size() -> None:
+    bg, fg = (1, 2, 3), (230, 240, 250)
+    blob = render_icon_png(37, bg=bg, fg=fg)
+    assert blob[16:24] == (37).to_bytes(4, "big") * 2
+    idx = blob.index(b"IDAT")
+    length = int.from_bytes(blob[idx - 4 : idx], "big")
+    raw = zlib.decompress(blob[idx + 4 : idx + 4 + length])
+    stride = 1 + 37 * 3
+    pixels = {raw[i : i + 3] for row in range(37) for i in range(row * stride + 1, (row + 1) * stride, 3)}
+    assert pixels == {bytes(bg), bytes(fg)}
 
 
 # ---------------------------------------------------------------------------
@@ -374,6 +433,7 @@ def test_module_re_exports_public_surface() -> None:
     assert hasattr(pwa, "build_manifest")
     assert hasattr(pwa, "SERVICE_WORKER_JS")
     assert hasattr(pwa, "OFFLINE_HTML")
+    assert hasattr(pwa, "ICON_FILES")
     assert hasattr(pwa, "render_icon_png")
     assert hasattr(pwa, "new_auth_token")
     assert hasattr(pwa, "new_passphrase")

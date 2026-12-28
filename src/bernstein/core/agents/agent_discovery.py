@@ -318,7 +318,8 @@ def _detect_gemini() -> tuple[AgentCapabilities | None, list[str]]:
 
     if binary and not logged_in:
         warnings.append(
-            "gemini found but not logged in - set GOOGLE_API_KEY, GEMINI_API_KEY, or run: gcloud auth login"
+            "gemini found but not logged in - set GEMINI_API_KEY or GOOGLE_API_KEY, "
+            "run 'gemini' to sign in, or run: gcloud auth application-default login"
         )
 
     return AgentCapabilities(
@@ -341,6 +342,8 @@ def _detect_gemini() -> tuple[AgentCapabilities | None, list[str]]:
 
 def _detect_claude() -> tuple[AgentCapabilities | None, list[str]]:
     """Detect Claude Code CLI."""
+    from bernstein.core.preflight import _claude_has_oauth_session
+
     warnings: list[str] = []
     binary = shutil.which("claude")
     if binary is None:
@@ -355,20 +358,12 @@ def _detect_claude() -> tuple[AgentCapabilities | None, list[str]]:
     if os.environ.get("ANTHROPIC_API_KEY"):
         logged_in = True
         login_method = _LOGIN_API_KEY
-    else:
-        # Check for OAuth session - claude --version succeeding is a good proxy
-        oauth_probe = _run_probe(["claude", "--version"])
-        if oauth_probe is not None and oauth_probe.returncode == 0:
-            # Claude Code binary exists and is functional; OAuth may be active
-            # but we can't fully confirm without an actual API call.
-            # Check for OAuth credential files.
-            claude_dir = Path.home() / ".claude"
-            if claude_dir.exists():
-                logged_in = True
-                login_method = "OAuth"
+    elif _claude_has_oauth_session():
+        logged_in = True
+        login_method = "OAuth"
 
-    if binary and not logged_in:
-        warnings.append("claude found but not authenticated - set ANTHROPIC_API_KEY or run: claude login")
+    if not logged_in:
+        warnings.append("claude found but not authenticated - set ANTHROPIC_API_KEY or run: claude auth login")
 
     return AgentCapabilities(
         name="claude",

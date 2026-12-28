@@ -29,7 +29,9 @@ from tests.unit.tenant_scope.conftest import (
     TENANT_A,
     TENANT_B,
     WRITE_CREDENTIALS,
+    Credential,
     Fixture,
+    _agent_credential,
     _credential,
     _tenant_task_ids,
 )
@@ -503,6 +505,16 @@ async def test_self_create_subtask_refuses_a_parent_outside_the_callers_scope(
     )
 
 
+def _own_tenant_credential(fx: Fixture, name: str) -> Credential:
+    """The named credential, with the agent scoped to one tenant.
+
+    ``agent_task_scoped`` spans two tenants, so claims by it are refused.
+    """
+    if name == "agent_task_scoped":
+        return _agent_credential(fx.app, "agent-clean-a", TENANT_A, [fx.task_a_id])
+    return _credential(fx, name)
+
+
 def _seed_governance_readback(
     fx: Fixture, task_id: str, owner: str | None = "synthetic-policy-owner"
 ) -> dict[str, Any]:
@@ -549,10 +561,13 @@ async def test_governance_readback_claim_survives_store_replay(
     expected = _seed_governance_readback(fx, task_id, owner=None)
     store = fx.app.state.store
     before_version = store.get_task(task_id).version
-    expected["claimed_by_session"] = "synthetic-new-claim-owner"
+    credential = _own_tenant_credential(fx, credential_name)
+    # An agent may only claim for its own session.
+    is_agent = credential_name == "agent_task_scoped"
+    expected["claimed_by_session"] = credential.name if is_agent else "synthetic-new-claim-owner"
     response = await client.post(
         f"{prefix}/tasks/{task_id}/claim",
-        headers=_credential(fx, credential_name).headers,
+        headers=credential.headers,
         params={"claimed_by_session": expected["claimed_by_session"]},
     )
     assert response.status_code == 200
@@ -579,7 +594,7 @@ async def test_governance_readback_claim_survives_store_replay(
     domain_readback = {field: restored_record[field] for field in expected_readback}
     fx.app.state.store = rebuilt
     try:
-        response = await client.get(f"{prefix}/tasks/{task_id}", headers=_credential(fx, credential_name).headers)
+        response = await client.get(f"{prefix}/tasks/{task_id}", headers=credential.headers)
         assert response.status_code == 200
         http_readback = {field: response.json()[field] for field in expected_readback}
         assert jsonl_path.read_bytes() == journal
@@ -645,10 +660,13 @@ async def test_governance_readback_role_denial_has_no_claim_side_effect(
         store.get_task(fx.task_a_id).role = "security"
     before = json.loads(json.dumps(store.get_task(fx.task_a_id).to_dict()))
     before_journal = jsonl_path.read_bytes()
+    credential = _own_tenant_credential(fx, credential_name)
+    # Name the agent's own session, so that the role gate is what refuses it.
+    owner = "forbidden-owner" if credential_name == "sso_viewer" else credential.name
     response = await client.post(
         f"{prefix}/tasks/{fx.task_a_id}/claim",
-        headers=_credential(fx, credential_name).headers,
-        params={"claimed_by_session": "forbidden-owner"},
+        headers=credential.headers,
+        params={"claimed_by_session": owner},
     )
     assert response.status_code == 403
     assert "synthetic-private-policy" not in response.text

@@ -97,6 +97,12 @@ does not parse), `2` verification failed (hash mismatch or bad signature —
 the artifact was edited after the credential was issued, or the credential
 was forged).
 
+## Packing a window of credentials
+
+Run `bernstein credential emit` without `--json` to save the signed sidecar next to each artifact you intend to include. `bernstein compliance pack article-50 --since YYYY-MM-DD --until YYYY-MM-DD --org NAME --output PATH` collects those existing files and reports the recorded versions that lack a verifiable sidecar. The window comes from the artifact writes in each run's spine. Keep a matching snapshot of the artifact and sidecar if you need to export an earlier version after a later publication.
+
+The operator signs the inventory separately from the install identity that signed each credential. See [Article 50 content-credential evidence pack](compliance.md#article-50-content-credential-evidence-pack) for key selection, gap semantics and offline verification.
+
 ## Guarantees
 
 - **Determinism.** `project_manifest` is a pure function of its inputs — it

@@ -125,6 +125,11 @@ When the active provider raises rate-limit, timeout, or API error,
 returns the first viable agent that still meets the task's capability floor.
 A 5-minute sticky window prevents ping-pong while the primary is throttled.
 
+When the throttle expires, the next scheduler tick clears the provider's
+`RATE_LIMITED` status even if a cascade already observed the expiry. Other
+health checks still apply, so an unhealthy provider stays out of normal
+tier selection.
+
 See `architecture/model-routing.md` for full mechanism detail.
 
 ## Validation

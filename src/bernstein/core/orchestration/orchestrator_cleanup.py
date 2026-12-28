@@ -103,6 +103,17 @@ def drain_before_cleanup(orch: Any, timeout_s: float | None = None) -> None:
 
         time.sleep(1.0)
 
+    # A done task that waited for its agent's other tasks gets no later tick.
+    held = getattr(orch, "_held_done_tasks", None)
+    if held:
+        try:
+            done_tasks = fetch_all_tasks(orch._client, orch._config.server_url).get("done", [])
+            process_completed_tasks(
+                orch, [t for t in done_tasks if t.id in held], TickResult(), wait_for_siblings=False
+            )
+        except Exception:
+            logger.warning("Could not process held tasks %s before cleanup", sorted(held), exc_info=True)
+
     try:
         orch._executor.shutdown(wait=True, cancel_futures=True)
     except TypeError:

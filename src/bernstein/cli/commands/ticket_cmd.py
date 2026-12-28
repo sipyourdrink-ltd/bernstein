@@ -195,7 +195,7 @@ def _do_import(
         console.print(f"[green]Imported[/green] [bold]{task_id}[/bold] from [cyan]{ticket.source}[/cyan] ({ticket.id})")
 
     if run:
-        rc = subprocess.call([sys.executable, "-m", "bernstein", "run", "--task", task_id])
+        rc = subprocess.call([sys.executable, "-P", "-m", "bernstein", "run", "--task", task_id])
         if rc != 0:
             raise SystemExit(rc)
 

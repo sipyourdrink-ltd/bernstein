@@ -30,6 +30,7 @@
 // is already closed as of this list's writing, so ``resolved: true`` on
 // it is this property demonstrated with real data, not a hypothetical.
 
+import { ReceiptVerification } from '@/components/governance/ReceiptVerification';
 import { Pill, SectionLabel } from '@/lib/states';
 import fixture from './governance-coverage.fixture.json';
 import notCoveredFixture from './governance-not-covered.json';
@@ -239,7 +240,7 @@ export function GovernancePanel({
 }) {
   const measuredCount = coverage.metrics.filter(isMeasured).length;
   return (
-    <div className="space-y-6 p-6">
+    <div className="space-y-6 p-4 md:p-6">
       <header className="space-y-2">
         <SectionLabel
           trailing={
@@ -255,7 +256,7 @@ export function GovernancePanel({
           populations. A metric with no evidence behind it is shown as not measured
           rather than as zero.
         </p>
-        <p className="font-mono text-log text-meta-foreground">
+        <p className="font-mono text-log text-meta-foreground [overflow-wrap:anywhere]">
           {`run ${coverage.run_id} · captured ${coverage.captured_at}`}
         </p>
         {coverage.source_note ? (
@@ -275,5 +276,12 @@ export function GovernancePanel({
 }
 
 export default function Governance() {
-  return <GovernancePanel coverage={coverageFixture} />;
+  return (
+    <>
+      <div className="px-4 pt-4 md:px-6 md:pt-6">
+        <ReceiptVerification />
+      </div>
+      <GovernancePanel coverage={coverageFixture} />
+    </>
+  );
 }

@@ -346,6 +346,8 @@ class TestDependencyFiltering:
             dispatched.extend(newly)
             # The agent finishes: its task becomes a satisfied dependency,
             # which is what releases the next task on the former cycle.
+            for session_id in result.spawned:
+                (orch._spawner.get_worktree_path(session_id) / f"{session_id}.txt").write_text("work\n")
             for task_id in newly:
                 by_id[task_id]["status"] = "done"
 
