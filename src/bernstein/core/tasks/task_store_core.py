@@ -999,7 +999,20 @@ class TaskStore:
                         task.metadata = metadata
                     task.tenant_id = normalize_tenant_id(str(record.get("tenant_id", task.tenant_id) or task.tenant_id))
                     task.approval_required = record.get("approval_required", task.approval_required)
-                    task.sensitivity = record.get("sensitivity", task.sensitivity)
+                    if "sensitivity" in record:
+                        sensitivity = record["sensitivity"]
+                        if sensitivity in ("public", "internal", "confidential"):
+                            task.sensitivity = sensitivity
+                        else:
+                            # The store writes this field back on every record, so an
+                            # invalid value would outlive later restarts.
+                            logger.warning(
+                                "Ignoring invalid sensitivity for task %s at %s:%d; "
+                                "keeping the last valid classification",
+                                task_id,
+                                self._jsonl_path,
+                                line_num,
+                            )
                     self._index_add(task)
                 else:
                     # First-seen record is a task creation. Fail closed on a

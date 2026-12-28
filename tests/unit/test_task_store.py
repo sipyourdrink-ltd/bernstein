@@ -492,6 +492,34 @@ def test_governance_journal_malformed_approval_spec_keeps_valid_policy(
     assert "invalid approval_spec" in caplog.text
 
 
+@pytest.mark.parametrize("invalid", ["bogus", None, [], 0])
+def test_replay_keeps_sensitivity_when_a_later_record_is_invalid(
+    tmp_path: Path, invalid: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "tasks.jsonl"
+    record = {"id": "t1", "title": "T", "description": "D", "role": "backend", "sensitivity": "confidential"}
+    later = {"id": "t1", "status": "open", "sensitivity": invalid}
+    path.write_text(json.dumps(record) + "\n" + json.dumps(later) + "\n")
+    store = TaskStore(path)
+    with caplog.at_level("WARNING"):
+        store.replay_jsonl()
+    restored = store.get_task("t1")
+    assert restored is not None
+    assert restored.sensitivity == "confidential"
+    assert "invalid sensitivity for task t1" in caplog.text
+
+
+def test_replay_applies_a_later_valid_sensitivity(tmp_path: Path) -> None:
+    path = tmp_path / "tasks.jsonl"
+    record = {"id": "t1", "title": "T", "description": "D", "role": "backend", "sensitivity": "confidential"}
+    path.write_text(json.dumps(record) + "\n" + json.dumps({"id": "t1", "sensitivity": "public"}) + "\n")
+    store = TaskStore(path)
+    store.replay_jsonl()
+    restored = store.get_task("t1")
+    assert restored is not None
+    assert restored.sensitivity == "public"
+
+
 @pytest.mark.anyio
 async def test_claim_by_id_rejects_stale_expected_version(tmp_path: Path) -> None:
     """claim_by_id enforces optimistic locking on task version."""
