@@ -36,6 +36,7 @@ OFF_REPO_SAFE = ("http://", "https://", "#", "mailto:")
 MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 #: Raw-content prefix an absolute image URL has to carry to render off-repo.
 RAW_ASSET_PREFIX = "https://raw.githubusercontent.com/sipyourdrink-ltd/bernstein/main/"
+DEEPWIKI_BADGE = "https://deepwiki.com/badge.svg"
 #: Hosts the front page is allowed to load an image from. Everything here is a
 #: status badge whose URL cannot be checked offline; the point of the list is
 #: that the set of third parties the front page depends on is a decision, not
@@ -201,7 +202,7 @@ def test_every_readme_image_resolves_to_an_asset_this_repo_actually_ships() -> N
                 broken.append(src)
         elif src.startswith(("http://", "https://")):
             host = urlsplit(src).hostname or ""
-            if host not in ALLOWED_IMAGE_HOSTS:
+            if host not in ALLOWED_IMAGE_HOSTS and src != DEEPWIKI_BADGE:
                 foreign.append(src)
         else:
             # Resolves against pypi.org/project/bernstein/ when PyPI renders
@@ -216,6 +217,16 @@ def test_every_readme_image_resolves_to_an_asset_this_repo_actually_ships() -> N
         "depend on; add the host to ALLOWED_IMAGE_HOSTS if that dependency is "
         f"intended: {sorted(set(foreign))}"
     )
+
+
+def test_deepwiki_badge_links_to_the_repository_wiki() -> None:
+    """Keep the refresh badge and a usable text link if the image proxy fails."""
+    wiki = "https://deepwiki.com/sipyourdrink-ltd/bernstein"
+    badge = f"[![Ask DeepWiki]({DEEPWIKI_BADGE})]({wiki})"
+    for path in (README, *(REPO_ROOT / "docs/i18n").glob("README.*.md")):
+        text = path.read_text(encoding="utf-8")
+        assert text.count(badge) == 1, path
+        assert f"[deepwiki]({wiki})" in text, path
 
 
 def test_the_image_scan_sees_every_html_attribute_form() -> None:
