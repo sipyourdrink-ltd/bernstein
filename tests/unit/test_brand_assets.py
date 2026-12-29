@@ -141,7 +141,8 @@ def test_readme_header_starts_with_the_banner() -> None:
         # The DeepWiki badge uses HTML to size the PNG at 20px. Count only the
         # banner and reject any other inline images, including a second badge.
         badge = '<img src="https://devin.ai/assets/askdeepwiki.png" alt="Ask DeepWiki" height="20"/>'
-        assert header.replace(badge, "", 1).count("<img ") == 1, readme.name
+        images = re.findall(r"<img\b", header.replace(badge, "", 1), flags=re.IGNORECASE)
+        assert len(images) == 1, readme.name
         first_image = re.search(r'<img\b[^>]*\bsrc="([^"]+)"', picture[1])
         assert first_image and first_image[1].endswith("docs/assets/readme-banner-light.webp"), readme.name
         dark_image = re.search(r'<source media="\(prefers-color-scheme: dark\)" srcset="([^"]+)"', picture[1])
