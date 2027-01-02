@@ -344,9 +344,10 @@ class TestHTTPRouting:
         assert status == 401
 
     @pytest.mark.anyio
-    async def test_get_returns_501(self, transport: StreamableHTTPTransport) -> None:
-        status, _, _ = await transport.handle_request("GET", "/mcp", {}, b"")
-        assert status == 501
+    async def test_get_returns_405(self, transport: StreamableHTTPTransport) -> None:
+        status, headers, _ = await transport.handle_request("GET", "/mcp", {}, b"")
+        assert status == 405
+        assert headers["allow"] == "POST"
 
     @pytest.mark.anyio
     async def test_legacy_delete_is_a_shim_noop(self, transport: StreamableHTTPTransport) -> None:
@@ -395,11 +396,11 @@ class TestJSONRPCDispatch:
         assert data["error"]["code"] == -32601
 
     @pytest.mark.anyio
-    async def test_notification_returns_204(self, transport: StreamableHTTPTransport) -> None:
+    async def test_notification_returns_202(self, transport: StreamableHTTPTransport) -> None:
         status, _, _body = await transport.handle_request(
             "POST", "/mcp", {}, _jsonrpc_notification("notifications/initialized")
         )
-        assert status == 204
+        assert status == 202
 
     @pytest.mark.anyio
     async def test_batch_request_is_rejected(self, transport: StreamableHTTPTransport) -> None:

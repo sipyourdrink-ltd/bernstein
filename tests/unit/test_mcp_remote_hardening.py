@@ -19,6 +19,7 @@ as a one-release opt-out, since they refuse requests that succeed today.
 from __future__ import annotations
 
 import json
+from typing import Literal
 
 import pytest
 
@@ -93,7 +94,7 @@ async def test_origin_check_has_a_one_release_opt_out(_clean_env: None, monkeypa
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("version", ["1999-01-01", "2026-07-28"])
+@pytest.mark.parametrize("version", ["1999-01-01", "2099-01-01"])
 async def test_unsupported_protocol_version_returns_400(transport: StreamableHTTPTransport, version: str) -> None:
     status, _, body = await transport.handle_request("POST", "/mcp", {"mcp-protocol-version": version}, _req("ping"))
     assert status == 400
@@ -170,13 +171,16 @@ async def test_initialize_falls_back_on_an_unknown_requested_version(
     assert result["capabilityCard"]["specRevision"] == "2025-03-26"
 
 
-async def test_http_protocol_admission_preserves_the_four_implemented_revisions() -> None:
+async def test_http_protocol_admission_covers_both_implemented_eras() -> None:
     from bernstein.mcp.remote_transport import _supported_protocol_versions
 
-    assert _supported_protocol_versions() == ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+    assert _supported_protocol_versions() == ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28")
 
 
-async def test_native_sdk_auto_http_client_negotiates_legacy_and_lists_all_surfaces(_clean_env: None) -> None:
+@pytest.mark.parametrize(("mode", "version"), [("auto", "2026-07-28"), ("legacy", "2025-11-25")])
+async def test_native_sdk_http_client_negotiates_and_lists_all_surfaces(
+    _clean_env: None, mode: Literal["auto", "legacy"], version: str
+) -> None:
     import httpx2
     from mcp import Client
     from mcp.client.streamable_http import streamable_http_client
@@ -194,21 +198,23 @@ async def test_native_sdk_auto_http_client_negotiates_legacy_and_lists_all_surfa
         transport=httpx2.ASGITransport(app=app), event_hooks={"request": [record_request]}, timeout=5
     ) as http:
         wire = streamable_http_client("http://testserver/mcp", http_client=http, terminate_on_close=False)
-        async with Client(wire, read_timeout_seconds=5) as client:
-            assert client.protocol_version == "2025-11-25"
+        async with Client(wire, mode=mode, read_timeout_seconds=5) as client:
+            assert client.protocol_version == version
             assert "bernstein_run" in {tool.name for tool in (await client.list_tools()).tools}
             assert (await client.list_prompts()).prompts
             await client.list_resources()
             await client.list_resource_templates()
-    assert requests[0] == ("server/discover", "2026-07-28")
-    assert any(method == "initialize" for method, _ in requests)
+    if mode == "legacy":
+        assert requests[:2] == [("initialize", None), ("notifications/initialized", version)]
+    else:
+        assert requests[0] == ("server/discover", version)
+        assert not any(method == "initialize" for method, _ in requests)
 
 
-async def test_native_sdk_pinned_modern_http_client_receives_protocol_rejection(_clean_env: None) -> None:
+async def test_native_sdk_pinned_modern_http_client_receives_modern_results(_clean_env: None) -> None:
     import httpx2
     from mcp import Client
     from mcp.client.streamable_http import streamable_http_client
-    from mcp.shared.exceptions import MCPError
 
     from bernstein.mcp.remote_transport import create_asgi_app
 
@@ -225,10 +231,13 @@ async def test_native_sdk_pinned_modern_http_client_receives_protocol_rejection(
     ) as http:
         wire = streamable_http_client("http://testserver/mcp", http_client=http, terminate_on_close=False)
         async with Client(wire, mode="2026-07-28", read_timeout_seconds=5) as client:
-            with pytest.raises(MCPError):
-                await client.list_tools()
-    assert responses[-1][0] == 400
-    assert "Unsupported MCP-Protocol-Version" in responses[-1][1]["error"]
+            assert "bernstein_run" in {tool.name for tool in (await client.list_tools()).tools}
+    assert responses[-1][0] == 200
+    result = responses[-1][1]["result"]
+    assert result["resultType"] == "complete"
+    assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "bernstein"
+    assert result["ttlMs"] >= 0
+    assert result["cacheScope"] == "private"
 
 
 # ---------------------------------------------------------------------------

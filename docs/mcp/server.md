@@ -555,7 +555,24 @@ See the [cost-meter envelope](#per-call-cost-meter-envelope).
 On stdio or SSE, a host can poll `bernstein_run_status` without negotiating
 native tasks. The separate streamable HTTP transport
 (`bernstein.mcp.remote_transport`) supports handshake-era protocol revisions
-and defaults an absent `MCP-Protocol-Version` header to `2025-03-26`.
+and the current `2026-07-28` per-request protocol on the same endpoint.
+Modern requests use `server/discover`, include the protocol version and client
+capabilities in `params._meta`, and mirror the protocol version, method and
+named tool/prompt/resource in `MCP-Protocol-Version`, `Mcp-Method` and
+`Mcp-Name`. The Python SDK validates that envelope and emits `resultType`,
+server identity metadata and cache hints. Proxies must forward those headers;
+the HTTP app permits them in browser preflight responses.
+
+Handshake clients keep their existing response shapes. A legacy request with
+no version header defaults to `2025-03-26`; a modern envelope missing its
+matching HTTP headers is rejected. Accepted notifications return HTTP 202,
+and standalone GET streams return HTTP 405 with `Allow: POST`.
+An unsupported modern version receives the structured `-32022` error with
+the requested and supported versions so a client can retry. Catalogs return
+one complete page and reject unissued pagination cursors with `-32602`.
+The same bearer/origin checks, tool approval rules, cost meter and journal/audit
+anchoring apply to both protocol eras. No protocol session is allocated.
+
 It advertises plain tools and returns the created task in the
 `bernstein_run` tool response. To follow an individual task on that
 transport, use its `id` with the task server's `GET /tasks/{task_id}`.

@@ -130,7 +130,7 @@ async def test_tools_call_cancelled_returns_partial(
     await asyncio.wait_for(started.wait(), timeout=2.0)
     cancel_body = _notification("notifications/cancelled", {"requestId": 42})
     status, _, _ = await transport.handle_request("POST", "/mcp", {}, cancel_body)
-    assert status == 204  # notification -> no body
+    assert status == 202  # accepted notification -> no body
 
     status, _, resp_body = await asyncio.wait_for(call_fut, timeout=2.0)
     assert status == 200
