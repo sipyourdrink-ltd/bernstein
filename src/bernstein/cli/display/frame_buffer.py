@@ -134,6 +134,14 @@ class FrameBuffer:
 
             changed = True
 
+            # Only printable ASCII has one terminal column per character.
+            # Clear before repainting so text that reaches the right margin stays intact.
+            if not (old_line.isascii() and old_line.isprintable() and new_line.isascii() and new_line.isprintable()):
+                buf.write(f"\033[{row_idx + 1};1H")
+                buf.write(self._CLEAR_EOL)
+                buf.write(new_line)
+                continue
+
             # Find the first cell that differs
             min_len = min(len(new_line), len(old_line))
             first_change = 0
