@@ -394,7 +394,10 @@ class TestSpawnCommand:
         assert manifest["base_url"] == "http://localhost:8000/v1"
         assert manifest["api_key_env"] == "OPENROUTER_API_KEY"
 
-    def test_manifest_max_tokens_falls_back_to_model_config(self, tmp_path: Path) -> None:
+    def test_manifest_does_not_use_routing_budget_as_output_cap(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level("INFO", logger="bernstein.adapters.openai_agents")
         adapter = OpenAIAgentsAdapter()
         proc_mock = _make_popen_mock(pid=1017)
         with patch(
@@ -411,8 +414,10 @@ class TestSpawnCommand:
         manifest = json.loads(
             (tmp_path / ".sdd" / "runtime" / "oai-s6b.manifest.json").read_text(),
         )
-        # No mcp_config max_tokens -> model_config value is the fallback.
-        assert manifest["max_tokens"] == 4096
+        # An output cap must come from the role/mode or per-spawn settings,
+        # not the routing budget, even if that budget has a non-default value.
+        assert "max_tokens" not in manifest
+        assert "max_tokens=provider-default" in caplog.text
 
     def test_manifest_omits_absent_sampling_fields(self, tmp_path: Path) -> None:
         adapter = OpenAIAgentsAdapter()
@@ -1199,9 +1204,9 @@ class TestRunnerHelpers:
         kwargs = _build_model_settings_kwargs(manifest)
         assert kwargs["temperature"] == pytest.approx(0.2)
         assert kwargs["top_p"] == pytest.approx(0.9)
-        # top_k travels via extra_args - the OpenAI API has no first-class
+        # top_k travels via extra_body - the OpenAI API has no first-class
         # top_k field but OpenAI-compatible endpoints accept it.
-        assert kwargs["extra_args"] == {"top_k": 40}
+        assert kwargs["extra_body"] == {"top_k": 40}
 
     @pytest.mark.parametrize("model", ["gpt-5-mini", "gpt-5-mini-2025-08-07"])
     def test_gpt5_mini_responses_omits_unsupported_sampling(self, model: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1652,7 +1657,7 @@ class TestRunnerRun:
         fake_sdk.ModelSettings.assert_called_once_with(
             temperature=0.3,
             top_p=0.8,
-            extra_args={"top_k": 20},
+            extra_body={"top_k": 20},
         )
         assert fake_agent_cls.call_args.kwargs["model_settings"] is settings_sentinel
 
