@@ -256,7 +256,7 @@ Confirm the active version with `bernstein --version`.
 
 The demo has everything this recipe needs. For a separate exercise, see the
 [Yople catalog ZIP](https://github.com/sipyourdrink-ltd/yople/releases/tag/v1.7.0)
-or the [Roplu CLI wheel and offline kit](https://github.com/sipyourdrink-ltd/roplu/releases/tag/v0.2.0).
+or the [Roplu CLI wheel and offline kit](https://github.com/sipyourdrink-ltd/roplu/releases/tag/v0.4.0).
 
 Summary and exit contract:
 
