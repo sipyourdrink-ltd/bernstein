@@ -194,6 +194,22 @@ are all excluded from `payload_hash`; of these, only `ts` and `elapsed_s` are
 fully unauthenticated - `index`, `prev_hash`, and `payload_hash` are still
 authenticated because they are inputs to `event_hash`.
 
+### When the journal cannot be written
+
+If writing an event fails, the run starts no new agent and accepts no merge.
+Running agents may finish; their work stays in its worktree and is merged once
+the journal can be written again. The first event written after that is a
+`journal_gap` row with the number of events lost. If writing never recovers, a
+`journal.gap` marker next to the journal says so, and the run is not sealed.
+
+A journal with a gap keeps an intact chain, but its coverage is `partial`:
+`bernstein replay <run_id> --verify` reports it as incomplete and exits
+non-zero.
+
+To let work go on although events are being lost, create
+`.sdd/runtime/allow_journal_gaps`. It takes effect on the next tick, and the
+gap is still recorded.
+
 The journal **head hash identifies the surviving journal state**. Because the
 timing envelope is excluded, two byte-identical executions chain to the
 **same** head even though their timestamps differ, so a recording and a

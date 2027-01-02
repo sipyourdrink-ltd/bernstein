@@ -2743,7 +2743,12 @@ def _replay_verify_journal(*, run_id: str, sdd_dir: str, as_json: bool) -> None:
     verification closed even when the chain itself is intact
     (issue #2507).
     """
-    from bernstein.core.replay.journal import JournalIdentityStatus, JournalSeal, verify_journal
+    from bernstein.core.replay.journal import (
+        JournalCoverageStatus,
+        JournalIdentityStatus,
+        JournalSeal,
+        verify_journal,
+    )
 
     runs_dir = Path(sdd_dir) / "runs"
     run_id, journal_path = _resolve_run_journal(run_id, runs_dir, as_json=as_json)
@@ -2765,6 +2770,9 @@ def _replay_verify_journal(*, run_id: str, sdd_dir: str, as_json: bool) -> None:
 
     result = verify_journal(journal_path, seal=seal)
     if result.chain_consistent and not result.discarded_line_indices:
+        if result.coverage is not JournalCoverageStatus.COMPLETE:
+            _print_lost_events(run_id=run_id, result=result, as_json=as_json)
+            return
         _fail_on_flagged_provider_mutations(run_id=run_id, journal_path=journal_path, as_json=as_json)
         if result.identity is JournalIdentityStatus.MISMATCHED:
             _print_identity_mismatch(run_id=run_id, result=result, as_json=as_json)
@@ -2835,6 +2843,25 @@ def _fail_on_flagged_provider_mutations(*, run_id: str, journal_path: Path, as_j
         )
         for err in state.errors:
             console.print(f"[dim]{err}[/dim]")
+    raise SystemExit(1)
+
+
+def _print_lost_events(*, run_id: str, result: Any, as_json: bool) -> None:
+    """Report a journal that lost events to failed writes and exit non-zero (#8476)."""
+    if as_json:
+        payload = {
+            "run_id": run_id,
+            "chain_consistent": True,
+            "coverage": result.coverage.value,
+            "identity": result.identity.value,
+            "count": result.count,
+            "errors": result.errors,
+        }
+        console.print_json(json.dumps(payload))
+    else:
+        console.print(f"[red]INCOMPLETE[/red] journal for [bold]{run_id}[/bold] ({result.count} steps)")
+        for err in result.errors:
+            console.print(f"  - {err}")
     raise SystemExit(1)
 
 
