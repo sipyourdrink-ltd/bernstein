@@ -195,6 +195,34 @@ class TestTaskDiff:
         data = resp.json()
         assert data["task_id"] == task_id
 
+    @pytest.mark.anyio()
+    @pytest.mark.parametrize("text", ["abc", "שלום", "Привет", "日本語", "🔴🟢"])
+    async def test_diff_byte_cap_preserves_utf8_prefix(
+        self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch, text: str
+    ) -> None:
+        """Every byte boundary retains only complete characters from the actual diff."""
+        created = await client.post(
+            "/tasks", json={"title": "Unicode diff", "description": "Synthetic diff", "role": "backend"}
+        )
+        task_id = created.json()["id"]
+        header = "diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n@@ -0,0 +1 @@\n+"
+        raw = header + text + "\n"
+        monkeypatch.setattr(task_detail, "_resolve_base_ref", lambda _: "main")
+        monkeypatch.setattr(task_detail, "_resolve_branch_for_task", lambda *_: None)
+        monkeypatch.setattr(task_detail, "_run_git", lambda *_args, **_kwargs: (0, raw, ""))
+
+        for budget in range(len(header.encode("utf-8")), len(raw.encode("utf-8")) + 2):
+            monkeypatch.setattr(task_detail, "_DIFF_MAX_BYTES", budget)
+            response = await client.get(f"/api/v1/dashboard/tasks/{task_id}/diff")
+            assert response.status_code == 200
+            data = response.json()
+            retained = data["unified"]
+            assert raw.startswith(retained), (budget, retained)
+            assert len(retained.encode("utf-8")) <= budget
+            assert data["truncated"] is (len(raw.encode("utf-8")) > budget)
+            if not data["truncated"]:
+                assert retained == raw
+
 
 class TestDiffParser:
     """Exercise the unified-diff parser directly."""
