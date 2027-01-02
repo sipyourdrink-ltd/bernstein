@@ -603,9 +603,22 @@ does not drive yet (#6264).
 
 ---
 
-### rovo (Atlassian Rovo Dev)
+### rovo (Atlassian Rovo CLI)
 
-**Install:** `acli rovodev auth login` (Atlassian CLI).
+**Install:**
+```bash
+bash <(curl -fsSL https://teamwork-graph.atlassian.com/cli/rovo-install)
+```
+
+On Windows, run `irm https://acli.atlassian.com/plugins/rovodev/install.ps1 | iex`
+in PowerShell. Both commands come from Atlassian's
+[Rovo CLI announcement](https://community.atlassian.com/forums/discussion/3315222/introducing-rovo-cli-beta).
+Sign in once with `rovo login` before the first run: Rovo CLI does not reuse a
+Rovo Dev CLI sign-in.
+
+**Command:** `rovo run --yolo <prompt>`. When `rovo` is not on `PATH` but `acli`
+is, the adapter runs Rovo Dev CLI instead, as `acli rovodev run --yolo <prompt>`.
+Rovo Dev CLI reaches end of life in early 2027.
 
 **Env vars:** `ATLASSIAN_API_TOKEN`, `ACLI_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`.
 
