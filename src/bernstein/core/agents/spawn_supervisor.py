@@ -59,9 +59,11 @@ absent) instead of collapsing both into a silent zero.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -222,6 +224,24 @@ def _default_publisher(event: str, payload: dict[str, Any]) -> None:
     standalone use.
     """
     logger.warning("lifecycle event %s: %s", event, payload)
+
+
+def _safe_session_filename_fragment(session_id: str) -> str:
+    """Return an NTFS-safe filename fragment for ``session_id``.
+
+    Session ids can carry characters the filesystem rejects: a colon is
+    legal on POSIX and rejected by NTFS (``WinError 87`` on ``os.replace``),
+    and ``<>:"\\|?*`` are invalid there too. Replace anything outside
+    ``[A-Za-z0-9._-]`` with ``_`` for readability, and append 8 hex chars
+    of sha256 over the *original* id so two distinct ids that sanitise to
+    the same form (``a:b`` vs ``a_b``) still produce distinct filenames.
+
+    The JSON record's ``session_id`` field is untouched; only the on-disk
+    path is affected. Callers reading the store see the original id.
+    """
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", session_id).strip("_") or "_"
+    digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:8]
+    return f"{safe}-{digest}"
 
 
 class SpawnSupervisor:
@@ -650,7 +670,7 @@ class SpawnSupervisor:
         try:
             failures_dir.mkdir(parents=True, exist_ok=True)
             ts = time.strftime("%Y%m%dT%H%M%S")
-            path = failures_dir / f"spawn-exhausted-{ts}-{session_id}.json"
+            path = failures_dir / f"spawn-exhausted-{ts}-{_safe_session_filename_fragment(session_id)}.json"
             record = {
                 "kind": "respawn_exhausted",
                 "session_id": session_id,

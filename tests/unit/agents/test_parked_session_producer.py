@@ -265,3 +265,27 @@ def test_a_cleared_park_is_not_resurrected_by_its_failure_record(tmp_path: Path)
     result = load_parked_sessions(tmp_path)
     assert result.available
     assert result.session_ids == frozenset()
+
+
+def test_spawn_failure_record_filename_is_ntfs_safe(tmp_path: Path) -> None:
+    """The filename written to disk must be valid on every filesystem.
+
+    Session ids like ``batch:T-pruned`` carry a colon — legal on POSIX,
+    rejected by NTFS (``WinError 87`` on ``os.replace``). ``_write_failure_record``
+    sanitises the filename; the JSON record's ``session_id`` field stays
+    verbatim, which is what the existing round-trip test at line 237 already
+    pins (it now passes on Windows too).
+    """
+    sup = SpawnSupervisor(workdir=tmp_path)
+    budget = _budget(max_respawns=1)
+    assert sup.record_spawn_failure("batch:T-pruned", RuntimeError("boom"), budget=budget) is True
+    assert sup.record_spawn_failure("batch:T-pruned", RuntimeError("boom")) is False
+
+    failures_dir = tmp_path / ".sdd" / "runtime" / "failures"
+    names = [p.name for p in failures_dir.iterdir() if p.is_file()]
+    assert names, "no failure record was written"
+
+    forbidden = set('<>:"\\|?*')
+    for name in names:
+        bad = forbidden & set(name)
+        assert not bad, f"{name!r} contains NTFS-forbidden chars {bad}"
