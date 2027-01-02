@@ -8,8 +8,7 @@ nothing noticed when only two of them moved.
 Where the sites legitimately differ, the difference is named here rather than
 unified:
 
-* ``log_redact`` sees only 16-digit runs (its regex fixes the length), so it
-  needs no bound of its own.
+* ``log_redact`` checks 13 to 19 digits in named card fields and 16 in free text.
 * ``pii_output_gate`` bounds ``13 <= n <= 19``.
 * ``dlp_scanner_v2`` bounds ``n >= 13`` with **no upper bound**.
 
@@ -68,12 +67,12 @@ def test_pii_output_gate_agrees_on_13_to_19_digit_vectors(digits: str, expected:
 
 
 @pytest.mark.parametrize(("digits", "expected"), LUHN_VECTORS)
-def test_log_redact_agrees_on_16_digit_vectors(digits: str, expected: bool) -> None:
-    """``log_redact`` only ever sees 16-digit runs, so only those apply."""
-    if len(digits) != 16:
-        pytest.skip("log_redact's regex matches 16-digit runs only")
-    redacted = redact_pii(f"card={digits}")
-    assert (digits not in redacted) is expected
+def test_log_redact_agrees_on_named_card_fields(digits: str, expected: bool) -> None:
+    value = "[REDACTED]" if expected else digits
+    assert redact_pii(f"card={digits}") == f"card={value}"
+    # A matching checksum alone must not expand the free-text policy.
+    free_text = value if len(digits) == 16 else digits
+    assert redact_pii(f"trace={digits}") == f"trace={free_text}"
 
 
 # ---------------------------------------------------------------------------

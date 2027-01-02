@@ -123,6 +123,19 @@ def test_put_redacts_before_content_addressing_and_verification(tmp_path: Path) 
     assert store.verify("trace-secret") is True
 
 
+def test_card_redaction_preserves_the_same_digits_in_a_trace_id(tmp_path: Path) -> None:
+    store = ContentAddressedTraceStore(tmp_path, prefer_zstd=False)
+    trace_id = "378282246310005"
+    data = {"trace_id": trace_id, "card_number": trace_id}
+    entry = store.put(json.dumps(data).encode())
+    expected = json.dumps({"trace_id": trace_id, "card_number": "[REDACTED]"}).encode()
+
+    assert store.get(trace_id) == expected
+    assert entry.sha256 == hashlib.sha256(expected).hexdigest()
+    assert entry.byte_size == len(expected)
+    assert store.verify(trace_id) is True
+
+
 def test_blob_uses_content_addressed_layout(tmp_path: Path) -> None:
     store = ContentAddressedTraceStore(tmp_path, prefer_zstd=False)
     raw = _agent_trace_json()

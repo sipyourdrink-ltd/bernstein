@@ -37,7 +37,18 @@ install_pii_filter(logging.getLogger("my_module"))
 | `email` | standard `local@domain.tld` addresses |
 | `phone` | US-style phone numbers, with or without a leading country code |
 | `ssn` | `###-##-####` |
-| `credit_card` | 16 digits, optionally grouped in 4s with spaces or dashes |
+| `credit_card` | 16 digits in free text or 13 to 19 digits in named card fields, subject to a Luhn checksum |
+
+The filter recognizes card fields such as `card=`, `"card_number":` and
+`creditCardNumber:`. The field name can include `credit` or `debit` before
+`card` and `number` after it. Matching ignores case and accepts a space,
+underscore or dash between words. Digits in the value can use single spaces
+or dashes, including groups of unequal length. Only the value is masked.
+Free text keeps the existing four groups of four digits with optional
+spaces or dashes. A checksum cannot establish that a card exists.
+
+The content-addressed trace store applies the same filter before calculating
+the digest of a new trace. Previously stored traces stay unchanged.
 
 Log redaction also checks 15 to 34 uppercase ASCII letters and digits in
 IBAN format, either compact or spaced in groups of four. The checksum helps
