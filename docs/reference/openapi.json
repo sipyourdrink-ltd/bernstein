@@ -6248,7 +6248,7 @@
     "/.well-known/acp.json": {
       "get": {
         "summary": "Acp Discovery",
-        "description": "ACP discovery document - editors poll this to find ACP-compatible agents.",
+        "description": "Discovery document for Bernstein's legacy ACP REST v0 clients.",
         "operationId": "acp_discovery__well_known_acp_json_get",
         "responses": {
           "200": {
@@ -6333,7 +6333,7 @@
     "/acp/v0/runs": {
       "post": {
         "summary": "Create Acp Run",
-        "description": "Create an ACP run - creates a Bernstein task and links it.\n\nEditors call this when the user submits a goal via the ACP sidebar.",
+        "description": "Create a legacy REST v0 run backed by a Bernstein task.",
         "operationId": "create_acp_run_acp_v0_runs_post",
         "requestBody": {
           "content": {
@@ -15825,7 +15825,7 @@
     "/api/v1/.well-known/acp.json": {
       "get": {
         "summary": "Acp Discovery",
-        "description": "ACP discovery document - editors poll this to find ACP-compatible agents.",
+        "description": "Discovery document for Bernstein's legacy ACP REST v0 clients.",
         "operationId": "acp_discovery_api_v1__well_known_acp_json_get",
         "responses": {
           "200": {
@@ -15910,7 +15910,7 @@
     "/api/v1/acp/v0/runs": {
       "post": {
         "summary": "Create Acp Run",
-        "description": "Create an ACP run - creates a Bernstein task and links it.\n\nEditors call this when the user submits a goal via the ACP sidebar.",
+        "description": "Create a legacy REST v0 run backed by a Bernstein task.",
         "operationId": "create_acp_run_api_v1_acp_v0_runs_post",
         "requestBody": {
           "content": {

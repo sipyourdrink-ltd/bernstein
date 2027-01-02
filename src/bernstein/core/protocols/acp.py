@@ -1,8 +1,9 @@
-"""ACP (Agent Communication Protocol) bridge for Bernstein.
+"""Legacy ACP REST v0 compatibility bridge for Bernstein.
 
-Implements the BeeAI Agent Communication Protocol so Bernstein is
-auto-discoverable in editors that support ACP (JetBrains Air, Zed,
-Neovim, Emacs) without requiring custom plugins.
+This historical Bernstein run format is retained for existing callers.
+It is separate from the native Agent Client Protocol v1 JSON-RPC bridge in
+``core.protocols.acp`` and does not provide editor protocol discovery.
+New agent-to-agent integrations should use the A2A endpoint.
 
 Protocol endpoints exposed:
   GET  /.well-known/acp.json          - discovery document

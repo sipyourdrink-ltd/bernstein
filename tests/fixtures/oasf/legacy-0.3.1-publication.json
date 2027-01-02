@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "surface": "agntcy-ads",
+  "endpoint": "https://node.example/a2a",
+  "oasf_schema_version": "0.3.1",
+  "descriptor": {
+    "oasf_schema_version": "0.3.1",
+    "descriptor_kind": "capability",
+    "name": "bernstein",
+    "description": "Legacy publication compatibility fixture.",
+    "authors": [
+      "bernstein"
+    ],
+    "locators": [
+      {
+        "type": "a2a-endpoint",
+        "url": "https://node.example/a2a"
+      }
+    ],
+    "skills": [
+      {
+        "id": "tool/task_orchestration",
+        "name": "task_orchestration"
+      },
+      {
+        "id": "tool/code_review",
+        "name": "code_review"
+      }
+    ],
+    "extensions": [
+      {
+        "name": "bernstein.policy",
+        "version": "1",
+        "data": {
+          "cost_cap_usd": 2.5,
+          "redaction_tier": "strict",
+          "sandbox_profile": "microvm"
+        }
+      }
+    ],
+    "capability_card": {
+      "fingerprint": "ed25519/sha256:168b0b2fcb4bf97249990d6a6332bf84b92b15cedc6759a478347634982459cc",
+      "content_hash": "sha256/163a3471b0ade803d7bd250b3d7bb95e59a69fd7c6ad6e8b9c998a776e52dc45",
+      "kid": "a2a-bernstein"
+    }
+  },
+  "provenance": {
+    "trust_root": "ed25519-fallback",
+    "descriptor_digest": "sha256:167853d00dde1d98f090c65932861003bee9b32b81fc7e18a015dc0efb0f8213",
+    "provenance_jws": "eyJhbGciOiJFZERTQSIsImtpZCI6ImFkcy1wcm92L3NoYTI1NjowMjlkNjBmMWZjNzI1NDYxN2YzOGM2NzhiN2NiMDQ5OTgzNjI4NDk2ZWQ0NTk4ODU3ZTQyNWY1ZTc0ZGJlMTRhIiwidHlwIjoiYWdudGN5LWFkcy1wcm92ZW5hbmNlK2p3cyJ9..z2haTU7JOkXdyvWHZ5wZaMG0KGEseFx7c9lkto83TAZkzSVj9hXt-OodjQ09ReZy8-c5mq5SHnucr7dG1NnAAA",
+    "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEALLkENUg9DDbkoXGeaARc+oRHq1FmVtdcBCI4uibzm9E=\n-----END PUBLIC KEY-----\n",
+    "kid": "ads-prov/sha256:029d60f1fc7254617f38c678b7cb049983628496ed4598857e425f5e74dbe14a"
+  },
+  "capabilityCard": {
+    "card": {
+      "schema_version": "1",
+      "issuer": "bernstein",
+      "name": "bernstein",
+      "description": "Legacy publication compatibility fixture.",
+      "advertised_tools": [
+        "task_orchestration",
+        "code_review"
+      ],
+      "policies": {
+        "cost_cap_usd": 2.5,
+        "redaction_tier": "strict",
+        "sandbox_profile": "microvm"
+      },
+      "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAV4OpeVV60ou1lftqwJSeyCHX6vvTOk2IHobIo83JjjI=\n-----END PUBLIC KEY-----\n",
+      "kid": "a2a-bernstein",
+      "created_at": 1.0,
+      "expires_at": 0.0
+    },
+    "signature": "eyJhbGciOiJFZERTQSIsImtpZCI6ImEyYS1iZXJuc3RlaW4iLCJ0eXAiOiJhMmEtY2FwYWJpbGl0eStqd3MifQ..mE5phxGBCf8mGoMk51qnqQ0NvnSK9Kz8gb1a_PO-MqVprBAZKRk4bmPC5HppTuvR2QB0Ld_pv5HS2w4hcONKCA",
+    "alg": "EdDSA"
+  }
+}

@@ -173,7 +173,7 @@ Three surfaces are supported; pass `--surface` (repeatable) to select:
 | --- | --- | --- |
 | `a2a-card` | The signed capability card (JWS per RFC 7515 over RFC 8785 bytes). | The card's own Ed25519 key. |
 | `mcp-registry` | A `server.json` carrying the `ed25519/<fp>` publisher block the MCP verifier already parses. | The card's own Ed25519 key. |
-| `agntcy-ads` | An OASF capability descriptor with Sigstore provenance. | A distinct provenance key (Sigstore, or a local Ed25519 fallback). |
+| `agntcy-ads` | A local signed wrapper containing an OASF 1.2.0 record in `descriptor`. | The CLI uses a separate Ed25519 provenance key. |
 
 The default publish emits `a2a-card` and `mcp-registry`. The AGNTCY ADS surface
 is opt-in — it signs its OASF descriptor with a provenance key distinct from the
@@ -183,18 +183,37 @@ card key — so request it explicitly:
 bernstein a2a publish --endpoint https://node.example/a2a --surface agntcy-ads
 ```
 
-The OASF descriptor is a deterministic projection of the signed card, pinned to
-a stated OASF schema version: `advertised_tools` map onto OASF skills and the
-card's policy block (cost cap, redaction tier, sandbox profile) maps onto a
-`bernstein.policy` extension. The record carries a Sigstore provenance
-attestation over the descriptor; when the `sigstore` package or network is
-unavailable it falls back to a local Ed25519 signature, recorded as the
-provenance `trust_root`. `verify_publication_record()` verifies an ADS record
-offline — it rebuilds the descriptor from the embedded card, rejects any byte
-that does not match the deterministic projection, and checks the provenance
-signature — so a tampered descriptor is rejected without contacting the node.
-The provenance key is minted once and reused (persisted beside the card), so
-republishing an unchanged node rewrites byte-identical descriptor bytes.
+This command writes local files; it does not register the node with an AGNTCY
+directory. Extract `descriptor` from `agntcy-ads.json` when a directory expects
+an OASF record. The surrounding Bernstein wrapper carries its signed capability
+card and provenance; it is not itself an OASF record.
+
+The descriptor uses the [OASF 1.2.0 record schema](https://schema.oasf.outshift.com/schema/1.2.0/objects/record),
+including `schema_version`, a digest-based record `version`, the card's
+RFC 3339 creation time, and URL locators. Pass an absolute URL with a host to
+`--endpoint`. The exporter rejects invalid ports, whitespace in the URL and
+creation times the platform cannot represent in UTC. The tools
+`task_orchestration`, `agent_spawning`, and `code_review` map to taxonomy entries.
+Other tool names remain in the string-valued `bernstein.advertised_tools`
+annotation, alongside policy and card-identity annotations. A card with no known
+mapping is refused instead of emitting an invalid empty skill list. No arbitrary
+tool names or unregistered extensions are presented as OASF taxonomy entries.
+Signed names over 2,000 characters or descriptions over 10,000 characters exceed
+the schema's limits and are refused; they are never silently truncated.
+The Bernstein capability card is a different document from a standard A2A
+AgentCard, so this projection does not claim an `integration/a2a` module artifact.
+
+For CLI exports, `verify_publication_record()` rebuilds the projection and
+checks the card and descriptor signatures offline. The Python builder can
+instead carry a caller-supplied Sigstore bundle. In that case, the offline
+verifier checks the card signature, the projection, the wrapper's descriptor
+digest and the presence of a bundle object. Verify the bundle itself, including
+its subject digest and signer identity, before relying on Sigstore provenance.
+
+Saved historical `0.3.1` private
+projections still verify, but new publications always emit the current record
+shape. The official schema and a saved legacy publication are pinned in offline
+tests. Republishing the same card and endpoint produces identical bytes.
 
 Cards expire after 24 hours. `publish` re-issues an expired card from its own
 claims (issuer, tools, policies) on the key persisted beside the card, so both

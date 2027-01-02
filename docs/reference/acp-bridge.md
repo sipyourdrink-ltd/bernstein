@@ -19,6 +19,9 @@ HTTP.
 > `src/bernstein/core/routes/acp.py` (`GET /.well-known/acp.json`,
 > `/acp/v0/agents`, `/acp/v0/runs`) belong to the legacy REST v0 surface and
 > are separate from the ACP v1 JSON-RPC bridge documented on this page.
+> They retain Bernstein's historical run format and are not a standard IDE
+> discovery endpoint. BeeAI's Agent Communication Protocol has joined A2A;
+> new agent-to-agent integrations should use [A2A](../operations/a2a-server.md).
 
 ## Transports
 
@@ -26,6 +29,11 @@ HTTP.
 | --------- | ----------- | ------- |
 | stdio (line-delimited JSON-RPC 2.0) | IDE embedding, embedded runner (default) | `bernstein acp serve --stdio` |
 | HTTP / SSE (loopback only) | local debugging, CI, or behind a tunnel wrapper | `bernstein acp serve --http :8062` |
+
+ACP v1 is the current stable wire protocol; v2 remains a preview. The
+[standard transport](https://agentclientprotocol.com/protocol/v1/transports)
+is stdio. Bernstein's loopback HTTP/SSE mode is a custom transport with the
+limits below, not a claim to implement the proposed standard remote transport.
 
 Stdio is the canonical IDE transport: the editor spawns
 `bernstein acp serve --stdio` as a subprocess and exchanges line-delimited
