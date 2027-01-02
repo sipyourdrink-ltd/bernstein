@@ -48,6 +48,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+NOTIFICATION_TIMEOUT_SECONDS = 10.0
+
 # ---------------------------------------------------------------------------
 # Event name constants
 # ---------------------------------------------------------------------------
@@ -378,13 +380,22 @@ class NotificationManager:
 
         msg.attach(MIMEText(body, "plain"))
 
-        with smtplib.SMTP(self._smtp_config.host, self._smtp_config.port) as server:
-            with suppress(smtplib.SMTPNotSupportedError):
-                server.starttls()
-            if self._smtp_config.username and self._smtp_config.password:
-                server.login(self._smtp_config.username, self._smtp_config.password)
-            server.send_message(msg)
-            logger.info("Email notification sent: event=%s", payload.event)
+        try:
+            with smtplib.SMTP(
+                self._smtp_config.host,
+                self._smtp_config.port,
+                timeout=NOTIFICATION_TIMEOUT_SECONDS,
+            ) as server:
+                with suppress(smtplib.SMTPNotSupportedError):
+                    server.starttls()
+                if self._smtp_config.username and self._smtp_config.password:
+                    server.login(self._smtp_config.username, self._smtp_config.password)
+                server.send_message(msg)
+                logger.info("Email notification sent: event=%s", payload.event)
+        except smtplib.SMTPServerDisconnected as exc:
+            if isinstance(exc.__context__, TimeoutError) or isinstance(exc.__cause__, TimeoutError):
+                raise TimeoutError(str(exc)) from exc
+            raise
 
     def _send_pagerduty(self, target: NotificationTarget, payload: NotificationPayload) -> None:
         if not target.routing_key:
@@ -435,6 +446,19 @@ class NotificationManager:
                 _dispatch[target.type](target, payload)
             else:
                 self._send_webhook(target, payload)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            destination = (
+                f"{self._smtp_config.host}:{self._smtp_config.port}"
+                if target.type == "email" and self._smtp_config
+                else target.url
+            )
+            logger.warning(
+                "Notification timed out and was skipped: type=%s event=%s target=%s timeout=%ss",
+                target.type,
+                payload.event,
+                destination,
+                NOTIFICATION_TIMEOUT_SECONDS,
+            )
         except Exception:
             logger.exception(
                 "Notification failed (swallowed): type=%s event=%s url=%s",
@@ -462,6 +486,7 @@ class NotificationManager:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                timeout=NOTIFICATION_TIMEOUT_SECONDS,
             )
             logger.info("Desktop notification sent via terminal-notifier: event=%s", payload.event)
             return
@@ -477,5 +502,6 @@ class NotificationManager:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=NOTIFICATION_TIMEOUT_SECONDS,
         )
         logger.info("Desktop notification sent via notify-send: event=%s", payload.event)

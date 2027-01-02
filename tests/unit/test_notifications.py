@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+import socket
+import subprocess
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 from bernstein.core.models import SmtpConfig
@@ -40,7 +45,7 @@ def test_email_notification_sent() -> None:
 
         manager.notify("task.completed", payload)
 
-    mock_smtp.assert_called_with("smtp.example.com", 587)
+    mock_smtp.assert_called_with("smtp.example.com", 587, timeout=10.0)
     mock_server.starttls.assert_called_once()
     mock_server.login.assert_called_with("user", "pass")
     mock_server.send_message.assert_called_once()
@@ -77,6 +82,7 @@ def test_desktop_notification_uses_terminal_notifier_on_macos() -> None:
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=10.0,
     )
 
 
@@ -99,6 +105,7 @@ def test_desktop_notification_uses_notify_send_on_linux() -> None:
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=10.0,
     )
 
 
@@ -203,3 +210,80 @@ def test_pagerduty_notification_skipped_without_routing_key() -> None:
         manager.notify("incident.critical", payload)
 
     mock_post.assert_not_called()
+
+
+def test_email_notification_times_out_on_silent_smtp_server(monkeypatch, caplog) -> None:
+    """A silent SMTP socket must time out promptly and name the skipped target."""
+    from bernstein.core.communication import notifications as notif_mod
+
+    monkeypatch.setattr(notif_mod, "NOTIFICATION_TIMEOUT_SECONDS", 0.2)
+    stop_event = threading.Event()
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_sock.bind(("127.0.0.1", 0))
+    port = server_sock.getsockname()[1]
+    server_sock.listen(1)
+    server_sock.settimeout(0.5)
+
+    def _accept_and_stay_silent() -> None:
+        conn = None
+        try:
+            conn, _ = server_sock.accept()
+            stop_event.wait(timeout=5.0)
+        except TimeoutError:
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
+            server_sock.close()
+
+    thread = threading.Thread(target=_accept_and_stay_silent, daemon=True)
+    thread.start()
+    try:
+        smtp_cfg = SmtpConfig(
+            host="127.0.0.1",
+            port=port,
+            username="",
+            password="",
+            from_address="noreply@example.com",
+            to_addresses=["ops@example.com"],
+        )
+        target = NotificationTarget(type="email", url="", events=["run.completed"])
+        manager = NotificationManager(targets=[target], smtp_config=smtp_cfg)
+        payload = NotificationPayload(event="run.completed", title="Done", body="Finished")
+
+        start = time.monotonic()
+        with caplog.at_level(logging.WARNING, logger="bernstein.core.communication.notifications"):
+            manager.notify("run.completed", payload)
+        elapsed = time.monotonic() - start
+    finally:
+        stop_event.set()
+        thread.join(timeout=2.0)
+
+    assert elapsed < 3.0
+    assert "timed out" in caplog.text.lower()
+    assert f"127.0.0.1:{port}" in caplog.text
+    assert "email" in caplog.text
+
+
+def test_desktop_notification_passes_timeout_and_logs_skip(monkeypatch, caplog) -> None:
+    """Desktop notification subprocess calls enforce a timeout and log skipped targets."""
+    from bernstein.core.communication import notifications as notif_mod
+
+    monkeypatch.setattr(notif_mod, "NOTIFICATION_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(notif_mod, "which", lambda _name: "/usr/bin/notify-send")
+    target = NotificationTarget(type="desktop", url="desktop://local", events=["run.completed"])
+    manager = NotificationManager(targets=[target])
+    payload = NotificationPayload(event="run.completed", title="Done", body="Finished")
+
+    with (
+        patch(
+            "bernstein.core.communication.notifications.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["notify-send"], timeout=0.2),
+        ) as mock_run,
+        caplog.at_level(logging.WARNING, logger="bernstein.core.communication.notifications"),
+    ):
+        manager.notify("run.completed", payload)
+
+    assert mock_run.call_args.kwargs["timeout"] == 0.2
+    assert "timed out" in caplog.text.lower()
+    assert "desktop" in caplog.text
