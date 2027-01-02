@@ -52,11 +52,13 @@ class TaskMetrics(MetricRecord):
     files_modified: int = 0
     lines_added: int = 0
     lines_deleted: int = 0
+    attempt_id: str | None = None  # Agent session that ran this attempt
 
     def to_dict(self) -> dict[str, Any]:
         base = super().to_dict()
         base.update(
             {
+                "attempt_id": self.attempt_id,
                 "model": self.model,
                 "provider": self.provider,
                 "duration_seconds": self.duration_seconds,

@@ -437,6 +437,7 @@ class EvolutionCoordinator:
         provider: str | None = None,
         tokens_prompt: int = 0,
         tokens_completion: int = 0,
+        attempt_id: str | None = None,
     ) -> None:
         """Record metrics for a completed task.
 
@@ -455,6 +456,8 @@ class EvolutionCoordinator:
             provider: Provider used, if known.
             tokens_prompt: Prompt tokens consumed, if known.
             tokens_completion: Completion tokens consumed, if known.
+            attempt_id: Agent session that ran this attempt, if known. Cost
+                reports use it to count each attempt exactly once.
         """
         metrics = TaskMetrics(
             timestamp=time.time(),
@@ -467,6 +470,7 @@ class EvolutionCoordinator:
             janitor_passed=janitor_passed,
             tokens_prompt=tokens_prompt,
             tokens_completion=tokens_completion,
+            attempt_id=attempt_id,
         )
         self.collector.record_task_metrics(metrics)
 
