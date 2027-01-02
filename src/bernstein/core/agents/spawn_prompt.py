@@ -1843,7 +1843,7 @@ def render_spawn_prompt(
     lines: list[str] = [
         f"## Session: {session_id}",
         f"Agent type: {agent_type}",
-        f"Workdir: {workdir}",
+        f"Workdir: {workdir.as_posix()}",
         "",
         "## Task",
         f"ID: {getattr(task, 'id', '')}",

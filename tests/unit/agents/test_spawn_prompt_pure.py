@@ -13,6 +13,7 @@ here mocks the unit under test.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -335,7 +336,7 @@ def test_git_safety_protocol_constant_forbids_no_verify() -> None:
 
 def test_expand_shell_commands_substitutes_stdout() -> None:
     """A successful command marker is replaced by its stripped stdout."""
-    assert expand_shell_commands("value=!`echo hello`") == "value=hello"
+    assert expand_shell_commands(f'value=!`"{sys.executable}" -c "print(\'hello\')"`') == "value=hello"
 
 
 def test_expand_shell_commands_no_markers_passthrough() -> None:
@@ -345,13 +346,16 @@ def test_expand_shell_commands_no_markers_passthrough() -> None:
 
 def test_expand_shell_commands_failed_command_comment() -> None:
     """A non-zero exit code is replaced by a failure comment, not stdout."""
-    out = expand_shell_commands("x=!`false`")
-    assert "shell command failed: false" in out
+    out = expand_shell_commands(f'x=!`"{sys.executable}" -c "import sys; sys.exit(1)"`')
+    assert "shell command failed:" in out
 
 
 def test_expand_shell_commands_timeout_comment() -> None:
     """A command exceeding the timeout yields a timeout comment."""
-    out = expand_shell_commands("x=!`sleep 5`", timeout=1)
+    out = expand_shell_commands(
+        f'x=!`"{sys.executable}" -c "import time; time.sleep(5)"`',
+        timeout=1,
+    )
     assert "shell command timed out" in out
 
 
@@ -373,7 +377,10 @@ def test_expand_shell_commands_empty_backticks_not_matched() -> None:
 def test_expand_shell_commands_runs_in_workdir(tmp_path: Path) -> None:
     """The cwd argument controls where the command executes."""
     (tmp_path / "marker.txt").write_text("present", encoding="utf-8")
-    out = expand_shell_commands("files=!`ls`", workdir=tmp_path)
+    out = expand_shell_commands(
+        f'files=!`"{sys.executable}" -c "import os; print(sorted(os.listdir(\'.\')))"`',
+        workdir=tmp_path,
+    )
     assert "marker.txt" in out
 
 
@@ -571,3 +578,24 @@ def test_render_spawn_prompt_includes_session_and_git_safety() -> None:
     assert "## Session: SESS" in out
     assert "## Git safety protocol" in out
     assert "Workdir: /repo" in out
+
+
+def test_render_spawn_prompt_workdir_line_matches_path_as_posix(tmp_path: Path) -> None:
+    """The Workdir line carries ``Path.as_posix()``, so no backslash on any host.
+
+    On Linux this is a no-op (tmp_path is already POSIX). On Windows, if
+    ``as_posix()`` is dropped, ``str(tmp_path)`` leaks ``\\`` into the Workdir
+    line an agent reads and this fails before CI does.
+    """
+
+    class _T:
+        id = "T-6"
+        role = "qa"
+        title = "t"
+        description = "d"
+
+    out = render_spawn_prompt("SESS", _T(), tmp_path)
+    workdir_lines = [line for line in out.splitlines() if line.startswith("Workdir:")]
+    assert workdir_lines == [f"Workdir: {tmp_path.as_posix()}"], (
+        f"Workdir line leaked host separators: {workdir_lines!r}"
+    )
