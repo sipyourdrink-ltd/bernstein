@@ -11,7 +11,7 @@ figure.syd-illustration {
 .syd-illustration--section { --syd-plate-limit: 28rem; }
 .syd-illustration--callout { --syd-plate-limit: 18rem; }
 figure.syd-illustration :where(p, picture) { display: block; margin: 0; }
-figure.syd-illustration:not([data-syd-framed]) img {
+figure.syd-illustration img {
   display: block;
   inline-size: 100%;
   max-inline-size: 100%;
@@ -32,7 +32,7 @@ figure.syd-illustration figcaption {
   border-radius: .25rem;
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme]):not(:has([data-md-color-scheme])) figure.syd-illustration:not([data-syd-framed]) img {
+  :root:not([data-theme="light"]):not([data-md-color-scheme]):not(:has([data-md-color-scheme])) figure.syd-illustration:not([data-syd-framed]) img {
     box-sizing: border-box;
     padding: 3%;
     background-color: var(--syd-illustration-paper, #e9e4d9);

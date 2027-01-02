@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "sipyourdrink-ltd/design",
-  "ref": "2ada0501d64d89862822fe046404fade586e1503",
+  "ref": "69bdaa4dbe09858979e8c0940f6d58ed65f64a68",
   "hygienePaths": [
     "design.lock.json",
     "docs/stylesheets/illustrations.css",
@@ -15,7 +15,7 @@
   "files": {
     "docs/stylesheets/illustrations.css": {
       "upstream": "v1/targets/css/illustrations.css",
-      "sha256": "0289654a9cbd2eb9ec86c7b3a3fb82805554433ff71acb075c2ea610a4845d26"
+      "sha256": "675baa29c0464abcffe66257ad2e6214da8356d008ed6880a15bb1aa0b2f70e6"
     },
     "tools/sync_design.py": {
       "upstream": "scripts/sync_design.py",
@@ -55,7 +55,7 @@
     },
     "web/src/styles/syd-tokens.css": {
       "upstream": "v1/tokens/syd-tokens.css",
-      "sha256": "f4ea1567e5baa5a0e14f8114d18de16bbb07ec040ee0f39d14e77abbd6f96c1a"
+      "sha256": "dc1319558af9a1ac12c548e32dfb15d03fcdf25c9df4798c38ef2286917daf0d"
     }
   }
 }
