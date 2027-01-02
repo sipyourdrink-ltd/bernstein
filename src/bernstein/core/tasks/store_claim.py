@@ -20,6 +20,7 @@ def task_claim_entry(task: Task) -> BacklogEntry:
         status=task.status.value,
         claimer=task.claimed_by_session,
         capabilities=list(task.requires),
+        tags=list(task.tags),
         depends_on=list(task.depends_on),
         attempts=task.retry_count,
         metadata={
