@@ -15,7 +15,7 @@ import pytest
 
 from bernstein.core.server.server_models import TaskCreate
 from bernstein.core.tasks.claim import ClaimFilter
-from bernstein.core.tasks.store_claim import claim_store_entry
+from bernstein.core.tasks.store_claim import claim_store_entry, task_claim_entry
 from bernstein.core.tasks.task_store_core import TaskStore
 
 pytestmark = pytest.mark.asyncio
@@ -308,3 +308,37 @@ async def test_capability_filter_matches_task_requires(tmp_path: Path) -> None:
     assert granted is not None
     assert granted.id == task.id
     assert granted.capabilities == ["python"]
+
+
+async def test_tag_filter_matches_task_tags(tmp_path: Path) -> None:
+    """A TaskStore claim must see the task's tags, or ``admits`` cannot refuse it."""
+    store = TaskStore(tmp_path / "tasks.jsonl")
+    task = await store.create(TaskCreate(title="Tagged", description="Needs a gpu pool", role="docs"))
+    stored = store.get_task(task.id)
+    assert stored is not None
+    stored.tags = ["gpu"]
+
+    projected = task_claim_entry(stored)
+    assert projected.tags == ["gpu"]
+    assert projected.to_dict()["tags"] == ["gpu"]
+
+    refused = await claim_store_entry(
+        store,
+        "default",
+        ClaimFilter(admits=lambda tags: "cpu" in tags),
+        "worker-1",
+    )
+    assert refused is None
+    remaining = store.get_task(task.id)
+    assert remaining is not None
+    assert remaining.status.value == "open"
+
+    granted = await claim_store_entry(
+        store,
+        "default",
+        ClaimFilter(admits=lambda tags: "gpu" in tags),
+        "worker-2",
+    )
+    assert granted is not None
+    assert granted.id == task.id
+    assert granted.tags == ["gpu"]

@@ -10,8 +10,11 @@ claim primitive.
 The projection carries the row's declared capabilities: `Task.requires` is
 projected into `BacklogEntry.capabilities`, so a `ClaimFilter(capability=...)`
 evaluates the task's declared capabilities rather than an empty list. The same
-projection feeds the signed receipt's hash-bound `backlogSnapshot`, so an
-offline verifier reprojects the capabilities the claim was granted against.
+projection copies `Task.tags` into `BacklogEntry.tags`, so a `ClaimFilter` with
+an `admits` predicate evaluates the task's declared tags rather than an empty
+list. The same projection feeds the signed receipt's hash-bound
+`backlogSnapshot`, so an offline verifier reprojects the capabilities and tags
+the claim was granted against.
 
 The receipt route chooses one source, hashes its post-claim snapshot, and signs
 the existing claim receipt. TaskStore snapshots are tenant- and task-scoped;
