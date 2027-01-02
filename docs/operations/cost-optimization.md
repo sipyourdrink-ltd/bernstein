@@ -118,6 +118,12 @@ Before dispatch, `estimate_spawn_cost` prices predicted input and output
 counts without a cache breakdown. An unmatched model contributes zero
 dollars to that estimate. Its usage can still count against the live cap.
 
+When Bernstein recovers a missing model label from a CLI session log,
+a model with zero usage cannot override a model that contributed tokens.
+If several models contribute to a provider breakdown or a sum of
+assistant messages, Bernstein keeps the token totals and leaves the
+label unset. An existing model on the task stays in place.
+
 A sidecar supplies total input and output counts. The tracker can also
 accept separate cache counts when the caller excludes them from ordinary
 input. It uses the input rate for a missing or null cache rate and honors

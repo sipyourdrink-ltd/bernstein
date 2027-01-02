@@ -117,14 +117,19 @@ def _records_from_text(text: str) -> list[dict[str, Any]]:
     return records
 
 
-def _models_tokens(models: dict[str, Any]) -> tuple[int, int, str]:
-    """Sum ``tokens`` across a ``models`` map; return (in, out, first model)."""
+def _usage_model(contributors: set[str], fallback: str) -> str:
+    """A session header cannot assign a mixed total to one model."""
+    if len(contributors) > 1:
+        return ""
+    return next(iter(contributors), "") or fallback
+
+
+def _models_tokens(models: dict[str, Any]) -> tuple[int, int, set[str]]:
+    """Sum token counts and collect the names of models that contributed."""
     tokens_in = 0
     tokens_out = 0
-    model = ""
+    contributors: set[str] = set()
     for name, entry in models.items():
-        if not model and name:
-            model = name
         entry_dict = _as_dict(entry)
         if entry_dict is not None:
             tokens = _as_dict(entry_dict.get("tokens"))
@@ -132,7 +137,9 @@ def _models_tokens(models: dict[str, Any]) -> tuple[int, int, str]:
                 call_in, call_out = _extract_in_out(tokens)
                 tokens_in += call_in
                 tokens_out += call_out
-    return tokens_in, tokens_out, model
+                if call_in or call_out:
+                    contributors.add(name)
+    return tokens_in, tokens_out, contributors
 
 
 def _record_model(rec: dict[str, Any]) -> str:
@@ -260,9 +267,9 @@ def parse_stream_json_usage(text: str) -> tuple[int, int, str]:
                 continue
             models = _as_dict(container.get("models"))
             if models:
-                tokens_in, tokens_out, model = _models_tokens(models)
+                tokens_in, tokens_out, contributors = _models_tokens(models)
                 if tokens_in > 0 or tokens_out > 0:
-                    return tokens_in, tokens_out, model or fallback_model
+                    return tokens_in, tokens_out, _usage_model(contributors, fallback_model)
 
     # 2. Terminal result usage (cumulative for the session).
     for rec in records:
@@ -295,7 +302,7 @@ def parse_stream_json_usage(text: str) -> tuple[int, int, str]:
     # 4. Sum per-call assistant usage.
     total_in = 0
     total_out = 0
-    model = ""
+    assistant_models: set[str] = set()
     for rec in records:
         if rec.get("type") != "assistant":
             continue
@@ -305,10 +312,10 @@ def parse_stream_json_usage(text: str) -> tuple[int, int, str]:
         call_in, call_out = _extract_in_out(usage)
         total_in += call_in
         total_out += call_out
-        if not model:
-            model = _record_model(rec)
+        if call_in or call_out:
+            assistant_models.add(_record_model(rec))
     if total_in > 0 or total_out > 0:
-        return total_in, total_out, model or fallback_model
+        return total_in, total_out, _usage_model(assistant_models, fallback_model)
 
     return 0, 0, fallback_model
 
