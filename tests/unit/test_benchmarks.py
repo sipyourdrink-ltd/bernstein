@@ -86,17 +86,64 @@ def test_bench_task_create(benchmark: Any, store: TaskStore) -> None:
     benchmark(_create)
 
 
-def test_bench_task_claim_next(benchmark: Any, store: TaskStore) -> None:
-    """Benchmark: claiming the next task for a role."""
+#: More claims than the 50 tasks the benchmark used to seed once, so a run past them would show.
+_CLAIM_ROUNDS = 60
 
-    # Pre-populate with 50 tasks
-    for i in range(50):
-        _run(store.create(_FakeCreateRequest(title=f"pre-{i}", role="backend")))
+
+def _claim_pair(store: TaskStore, *, claims_per_setup: int = 1) -> tuple[Any, Any]:
+    """Return the untimed task setup and timed claim.
+
+    The benchmark used to seed 50 tasks once and reuse one destructive callback for warmup,
+    calibration and measurement, so every call past the 50th measured an empty lookup (#7873).
+    """
+    claimed: list[Task] = []
+    seeded = 0
+
+    def _setup() -> tuple[tuple[()], dict[str, Any]]:
+        nonlocal seeded
+        while seeded - len(claimed) < claims_per_setup:
+            _run(store.create(_FakeCreateRequest(title=f"claim-{uuid.uuid4().hex[:6]}", role="backend")))
+            seeded += 1
+        return (), {}
 
     def _claim() -> None:
-        _run(store.claim_next("backend"))
+        task = _run(store.claim_next("backend"))
+        assert task is not None, "a measured claim found no claimable task"
+        claimed.append(task)
 
-    benchmark(_claim)
+    _claim.claimed = claimed  # type: ignore[attr-defined]
+    return _setup, _claim
+
+
+def test_bench_task_claim_next(benchmark: Any, store: TaskStore, pytestconfig: pytest.Config) -> None:
+    """Benchmark: claiming the next task for a role. Every measured call claims a task."""
+    profile_loops = (
+        pytestconfig.getoption("--benchmark-cprofile-loops") if pytestconfig.getoption("--benchmark-cprofile") else 1
+    )
+    # The profiler calls setup once for the whole batch.
+    setup, claim = _claim_pair(store, claims_per_setup=profile_loops or 1)
+    benchmark.pedantic(claim, setup=setup, rounds=_CLAIM_ROUNDS, iterations=1, warmup_rounds=0)
+    assert claim.claimed, "the benchmark measured no claim"
+
+
+def test_claim_pair_claims_a_task_on_every_call_past_fifty(store: TaskStore) -> None:
+    """The same setup and claim, run more than 50 times without the benchmark, never come back empty."""
+    setup, claim = _claim_pair(store)
+    for _ in range(_CLAIM_ROUNDS):
+        setup()
+        claim()
+    assert len(claim.claimed) == _CLAIM_ROUNDS
+    assert len({task.id for task in claim.claimed}) == _CLAIM_ROUNDS
+
+
+def test_claim_pair_seeds_the_whole_profile_batch(store: TaskStore) -> None:
+    setup, claim = _claim_pair(store, claims_per_setup=2)
+
+    setup()
+    claim()
+    claim()
+
+    assert len({task.id for task in claim.claimed}) == 2
 
 
 def test_bench_lifecycle_transition(benchmark: Any) -> None:
