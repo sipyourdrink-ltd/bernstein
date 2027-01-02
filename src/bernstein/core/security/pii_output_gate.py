@@ -25,11 +25,25 @@ from __future__ import annotations
 
 import logging
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 from fnmatch import fnmatch
+from typing import TYPE_CHECKING
 
 from bernstein.core.diff_paths import classify_diff_lines
+from bernstein.core.security.credential_patterns import (
+    ANTHROPIC_KEY,
+    OPENAI_PROJECT_KEY,
+    PEM_HEADER,
+    PROVIDER_KEYS,
+    key_end,
+    key_matches,
+    private_keys,
+)
 from bernstein.core.security.luhn import luhn_check
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +91,8 @@ BLOCKING_PII_RULES: frozenset[str] = frozenset({"ssn", "credit_card_number"})
 # Each rule: (label, compiled_pattern, severity, description)
 # Patterns are designed for low false-positive rates on code diffs.
 
+_PRIVATE_KEY_RULE = ("private_key", re.compile(PEM_HEADER), "high", "Private key (PEM format)")
+
 _SECRET_RULES: list[tuple[str, re.Pattern[str], str, str]] = [
     # --- Cloud provider keys ---
     (
@@ -98,6 +114,8 @@ _SECRET_RULES: list[tuple[str, re.Pattern[str], str, str]] = [
         "GCP service account JSON key",
     ),
     # --- Platform tokens ---
+    ("anthropic_key", ANTHROPIC_KEY, "high", "Anthropic API key"),
+    ("openai_project_key", OPENAI_PROJECT_KEY, "high", "OpenAI project API key"),
     (
         "github_token",
         re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_\w{36,255}\b"),
@@ -117,12 +135,7 @@ _SECRET_RULES: list[tuple[str, re.Pattern[str], str, str]] = [
         "Stripe API key",
     ),
     # --- Generic secrets ---
-    (
-        "private_key",
-        re.compile(r"-----BEGIN\s+(?:RSA\s+|EC\s+|DSA\s+|OPENSSH\s+)?PRIVATE\s+KEY-----"),
-        "high",
-        "Private key (PEM format)",
-    ),
+    _PRIVATE_KEY_RULE,
     (
         "generic_api_key",
         re.compile(r"""(?i)(?:api_?key|api_secret|(?:access|auth|secret)_token)\s*[=:]\s*["']([\w\-/.+=]{16,})["']"""),
@@ -217,11 +230,9 @@ _ALLOWLIST_PATTERNS: list[re.Pattern[str]] = [
     # a whole marker here, not a prefix inside a host or database token.
     # Fixture values such as ``"your_api_key_here"`` instead use the whole-value
     # prefix pattern below, including with operator-configured prefixes.
-    # ``xxxx`` is a masking run and stays loose.
     re.compile(
         r"(?i)(?<![\w\-])(?:placeholder|changeme)(?![\w\-]|\.[\w\-])"
         r"|(?<![\w\-.])your[-_]?api[-_]?key(?![\w\-]|\.[\w\-])"
-        r"|xxxx"
     ),
     # Anchored at both ends like the example domains, so ``localhost-proxy``,
     # ``app_localhost``, ``localhost.prod.internal``, ``10.0.0.0`` (which
@@ -231,6 +242,10 @@ _ALLOWLIST_PATTERNS: list[re.Pattern[str]] = [
     # sitting between ``password`` and some later test-looking value.
     re.compile(r"(?i)password\s*=\s*['\"](?:test|password|changeme|secret|admin)['\"]"),
 ]
+#: ``xxxx`` is a masking run and stays loose. A real Anthropic or OpenAI key can have
+#: four by chance and is long, so only a long run marks one as a placeholder.
+_MASKING_RUN = re.compile(r"(?i)xxxx")
+_MASKED_KEY = re.compile(r"(?i)x{20}")
 _DEFAULT_ALLOWLIST_PREFIXES: tuple[str, ...] = ("FAKE", "TEST", "EXAMPLE", "DUMMY", "PLACEHOLDER", "LOCALHOST")
 
 
@@ -286,7 +301,7 @@ def _looks_like_credit_card(match_text: str) -> bool:
     return luhn_check(digits)
 
 
-def _benign_mask(line: str, allowlist_prefixes: list[str] | None) -> bytearray:
+def _benign_mask(line: str, allowlist_prefixes: list[str] | None, *, masking: bool = True) -> bytearray:
     """Return a per-character mask of *line*: ``1`` where the allowlist marks a benign value.
 
     A match is suppressed only when it overlaps a marked character -- when the
@@ -302,6 +317,8 @@ def _benign_mask(line: str, allowlist_prefixes: list[str] | None) -> bytearray:
     mask = bytearray(len(line))
     matches = [match for pattern in _ALLOWLIST_PATTERNS for match in pattern.finditer(line)]
     matches.extend(_allowlist_prefix_pattern(allowlist_prefixes).finditer(line))
+    if masking:
+        matches.extend(_MASKING_RUN.finditer(line))
     for match in matches:
         start, end = match.span()
         mask[start:end] = b"\x01" * (end - start)
@@ -333,14 +350,42 @@ def _passes_rule_filters(
     return True
 
 
-def _build_redacted_excerpt(line: str, m: re.Match[str]) -> str:
-    """Build a redacted excerpt around a regex match - never stores raw secrets."""
-    start = max(0, m.start() - 10)
-    end = min(len(line), m.end() + 10)
-    raw_excerpt = line[start:end]
-    rel_start = m.start() - start
-    rel_end = m.end() - start
-    redacted = raw_excerpt[:rel_start] + "***" + raw_excerpt[rel_end:]
+def _is_benign(m: re.Match[str], benign: bytearray, benign_key: bytearray) -> bool:
+    """Return True if the allowlist exempts a match. *benign_key* is the mask without masking runs."""
+    if m.re in PROVIDER_KEYS:
+        start, end = m.start(), key_end(m)  # what stands behind a key does not make it a placeholder
+        return _MASKED_KEY.search(m.string, start, end) is not None or _overlaps((start, end), benign_key)
+    return _overlaps(m.span(), benign)
+
+
+def _private_key_mask(text: str) -> bytearray:
+    """Return a mask with ``1`` for every character of *text* that belongs to a PEM private key."""
+    mask = bytearray(len(text))
+    done = 0
+    # Blocks can stand in one another. When each is written whole, that takes quadratic time.
+    for start, end in sorted(span for key in private_keys(text) for span in key.spans):
+        start = max(start, done)
+        if end > start:
+            mask[start:end] = b"\x01" * (end - start)
+            done = end
+    return mask
+
+
+def _hide_matches(line: str, matches: Iterable[re.Match[str]], private: bytearray) -> str:
+    """Return *line* with NUL for every character of a match or that the mask *private* marks."""
+    chars = ["\0" if marked else char for char, marked in zip(line, private, strict=True)]
+    for m in matches:
+        chars[m.start() : m.end()] = "\0" * (m.end() - m.start())
+    return "".join(chars)
+
+
+def _build_redacted_excerpt(hidden: str, m: re.Match[str]) -> str:
+    """Build a redacted excerpt around a regex match - never stores raw secrets.
+
+    *hidden* is the line after :func:`_hide_matches`: the text next to one
+    secret can be part of another.
+    """
+    redacted = re.sub("\0+", "***", hidden[max(0, m.start() - 10) : m.end() + 10])
     if len(redacted) > 60:
         redacted = redacted[:57] + "..."
     return redacted
@@ -349,13 +394,13 @@ def _build_redacted_excerpt(line: str, m: re.Match[str]) -> str:
 def _scan_line(
     line: str,
     line_num: int,
-    seen_matches: set[tuple[str, int, int, int]],
+    private: bytearray,
     allowlist_prefixes: list[str] | None,
     findings: list[SecretFinding],
 ) -> None:
     """Scan a single line against all secret rules, appending any findings.
 
-    Deduplication keys on ``(rule, line_num, match_start, match_end)`` so that
+    Deduplication keys on ``(rule, match_start, match_end)`` so that
     multiple distinct secrets of the same rule (e.g. two different AWS keys) are
     each reported, while exact duplicates (same rule hitting the same span -
     possible if scans ever overlap) are not counted twice. This prevents the
@@ -363,28 +408,63 @@ def _scan_line(
     second/third secret of the same type.
 
     A match whose span overlaps a benign value (see :func:`_benign_mask`) is
-    skipped; every other match on the line is still reported.
+    skipped; every other match on the line is still reported. So is a provider key
+    that starts inside such a match.
+
+    *private* marks the parts of PEM private keys on the line, which no excerpt shows.
     """
+    matches = [
+        (rule_label, m, severity, description)
+        for rule_label, pattern, severity, description in _SECRET_RULES
+        for m in (key_matches(line, (pattern,)) if pattern in PROVIDER_KEYS else pattern.finditer(line))
+        if _passes_rule_filters(rule_label, m)
+    ]
+    if not matches:
+        return
     benign = _benign_mask(line, allowlist_prefixes)
-    for rule_label, pattern, severity, description in _SECRET_RULES:
-        for m in pattern.finditer(line):
-            if _overlaps(m.span(), benign) or not _passes_rule_filters(rule_label, m):
-                continue
-            match_key = (rule_label, line_num, m.start(), m.end())
-            if match_key in seen_matches:
-                continue
-            redacted = _build_redacted_excerpt(line, m)
-            findings.append(
-                SecretFinding(
-                    rule=rule_label,
-                    severity=severity,
-                    line_number=line_num,
-                    redacted_match=redacted,
-                    description=description,
-                    block_merge=severity == "high" or rule_label in BLOCKING_PII_RULES,
-                )
+    benign_key = _benign_mask(line, allowlist_prefixes, masking=False)
+    hits = [hit for hit in matches if not _is_benign(hit[1], benign, benign_key)]
+    if not hits:
+        return
+    # An exempt match is hidden too: what it takes for a placeholder can be part of a key.
+    hidden = _hide_matches(line, (m for _, m, _, _ in matches), private)
+    seen_matches: set[tuple[str, int, int]] = set()
+    for rule_label, m, severity, description in hits:
+        match_key = (rule_label, m.start(), m.end())
+        if match_key in seen_matches:
+            continue
+        findings.append(
+            SecretFinding(
+                rule=rule_label,
+                severity=severity,
+                line_number=line_num,
+                redacted_match=_build_redacted_excerpt(hidden, m),
+                description=description,
+                block_merge=severity == "high" or rule_label in BLOCKING_PII_RULES,
             )
-            seen_matches.add(match_key)
+        )
+        seen_matches.add(match_key)
+
+
+def _scan_lines(numbered: list[tuple[int, str]], allowlist_prefixes: list[str] | None) -> list[SecretFinding]:
+    """Scan lines, each with its number and its end, and return the findings in the order of the lines."""
+    findings: list[SecretFinding] = []
+    text = "".join(ended for _, ended in numbered)
+    private = _private_key_mask(text)
+    starts: list[int] = []
+    start = 0
+    for line_num, ended in numbered:
+        line = ended.splitlines()[0]
+        _scan_line(line, line_num, private[start : start + len(line)], allowlist_prefixes, findings)
+        starts.append(start)
+        start += len(ended)
+    # The header of a private key can have a line end in place of a space.
+    rule_label, pattern, severity, description = _PRIVATE_KEY_RULE
+    for m in pattern.finditer(text):
+        if len(m[0].splitlines()) > 1:
+            line_num = numbered[bisect_right(starts, m.start()) - 1][0]
+            findings.append(SecretFinding(rule_label, severity, line_num, "***", description, block_merge=True))
+    return sorted(findings, key=lambda finding: finding.line_number)
 
 
 def scan_text(
@@ -408,13 +488,8 @@ def scan_text(
     if _matches_ignore_path(path, ignore_paths):
         return []
 
-    findings: list[SecretFinding] = []
-    seen_matches: set[tuple[str, int, int, int]] = set()
-
-    for line_num, line in enumerate(text.splitlines(), start=1):
-        _scan_line(line, line_num, seen_matches, allowlist_prefixes, findings)
-
-    return findings
+    numbered = list(enumerate(text.splitlines(keepends=True), start=1))
+    return _scan_lines(numbered, allowlist_prefixes)
 
 
 def scan_diff(
@@ -434,18 +509,15 @@ def scan_diff(
     Returns:
         List of SecretFinding objects found in added lines.
     """
-    findings: list[SecretFinding] = []
-    seen_matches: set[tuple[str, int, int, int]] = set()
-
-    for diff_line_num, (kind, raw_line) in enumerate(classify_diff_lines(diff_text), 1):
-        # Only scan added lines (skip diff headers, context, removals)
-        if kind != "added":
-            continue
-
-        line = raw_line[1:]  # strip the leading "+"
-        _scan_line(line, diff_line_num, seen_matches, allowlist_prefixes, findings)
-
-    return findings
+    # Only scan added lines (skip diff headers, context, removals), without the leading "+".
+    # Only a line feed ends a line of a diff: the text of one can have other line ends in it.
+    added = [
+        (diff_line_num, part)
+        for diff_line_num, (kind, raw_line) in enumerate(classify_diff_lines(diff_text), start=1)
+        if kind == "added"
+        for part in f"{raw_line[1:]}\n".splitlines(keepends=True)
+    ]
+    return _scan_lines(added, allowlist_prefixes)
 
 
 def format_findings(findings: list[SecretFinding]) -> str:

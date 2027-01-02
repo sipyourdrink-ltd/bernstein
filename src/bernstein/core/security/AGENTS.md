@@ -18,7 +18,7 @@ The HMAC-chained audit log, Ed25519 install identity, and approval / policy enfo
 | `role_adapter_policy.py` | `enforce_for_workdir` reloads the workspace policy at each check. That policy and any active in-process policy must each allow the adapter for the role |
 | `auth_rate_limiter.py` | Per-client request and auth-attempt limits keyed by the real TCP peer; exhausted windows and failed credentials start a bounded exponential lockout (#6874) |
 | `external_policy_hook.py` | `PolicyHookRegistry` for OPA/Cedar/custom hooks; a registry passed to `AgentSpawner` gates each resolved dispatch and fails closed: anything but an explicit ALLOW stops the action, and a refusal never selects another executor (`../agents/spawner_core.py`, #6956) |
-| `dlp_scanner.py` | `DLPScanner` behind the `dlp_scan` gate: secrets and regulated data in changed files, with value-scoped allowlisting |
+| `dlp_scanner.py`, `credential_patterns.py` | `DLPScanner` behind the `dlp_scan` gate: secrets and regulated data in changed files, with value-scoped allowlisting. Provider-key and PEM private-key patterns shared by the janitor check, the merge gate, the hook redactor and the compaction gate |
 
 ## Invariants
 

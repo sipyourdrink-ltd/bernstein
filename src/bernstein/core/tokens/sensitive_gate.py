@@ -20,7 +20,8 @@ Design rules
   (``.env``, ``id_rsa``, ``*.pem``, ``.ssh/`` ...) signal that credential
   *file contents* may surround the token in ways the gate cannot
   delimit, so any such hit refuses the compaction outright. An
-  unterminated PEM header likewise refuses.
+  unterminated PEM header with a label likewise refuses, one without a
+  label only when the start of a key follows.
 * **Hash only, never content.** Findings carry the SHA-256 of the span;
   the span text itself is never stored on a finding or an audit event.
 
@@ -49,11 +50,19 @@ import hashlib
 import logging
 import math
 import re
+from bisect import bisect_right
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from bernstein.core.security.credential_patterns import (
+    ANTHROPIC_KEY,
+    OPENAI_PROJECT_KEY,
+    key_end,
+    key_matches,
+    private_keys,
+)
 from bernstein.core.security.sanitize import sanitize_log
 
 if TYPE_CHECKING:
@@ -87,6 +96,12 @@ _SENSITIVE_NAME_KEYWORDS: tuple[str, ...] = (
 # Rule table
 # ---------------------------------------------------------------------------
 
+_PEM_RULE_ID = "content.pem-private-key"
+#: The rules that report the keys of the shared patterns.
+_KEY_RULE_IDS = {ANTHROPIC_KEY: "content.anthropic-key", OPENAI_PROJECT_KEY: "content.openai-project-key"}
+#: How many blocks of private keys in a row that overlap each other have a finding each. Each
+#: hash reads the whole block, so the last one of a longer row goes to the end of the row.
+_MOST_OVERLAPS = 16
 _PEM_HEADER = r"-----BEGIN [A-Z][A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
 _PEM_FOOTER = r"-----END [A-Z][A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
 
@@ -105,7 +120,7 @@ class _Rule:
 #: Content rules with safely delimitable spans -> redact on hit.
 _CONTENT_RULES: tuple[_Rule, ...] = (
     _Rule(
-        rule_id="content.pem-private-key",
+        rule_id=_PEM_RULE_ID,
         pattern=re.compile(_PEM_HEADER + r".*?" + _PEM_FOOTER, re.DOTALL),
         delimitable=True,
     ),
@@ -226,6 +241,11 @@ class GateFinding:
         start: Span start offset in the scanned text.
         end: Span end offset in the scanned text.
         delimitable: Whether the span can be safely replaced in place.
+        key_rule: Identifier of the shared key rule for this very span, also when
+            another rule reports it. Empty when the span is no such key.
+        rest: How many characters at the end of the span can be other text than the
+            key. They are hidden with it, but an allowlist entry for the key does
+            not let another secret there pass.
     """
 
     rule_id: str
@@ -233,6 +253,8 @@ class GateFinding:
     start: int
     end: int
     delimitable: bool
+    key_rule: str = ""
+    rest: int = 0
 
 
 @dataclass(frozen=True)
@@ -271,7 +293,8 @@ def shannon_entropy(value: str) -> float:
 
 
 def _span_hash(text: str, start: int, end: int) -> str:
-    return hashlib.sha256(text[start:end].encode("utf-8")).hexdigest()
+    # An emoji cut in half leaves a lone surrogate, which strict UTF-8 does not encode.
+    return hashlib.sha256(text[start:end].encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _normalize_name(name: str) -> str:
@@ -296,6 +319,37 @@ def _extra_rules(config: GateConfig) -> tuple[_Rule, ...]:
     return tuple(rules)
 
 
+def _outermost(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return those of the *spans* that lie within no other one, sorted."""
+    kept: list[tuple[int, int]] = []
+    for start, end in sorted(spans, key=lambda span: (span[0], -span[1])):
+        if not kept or end > kept[-1][1]:
+            kept.append((start, end))
+    return kept
+
+
+def _joined(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return the *spans* of ``_outermost``, with the rest of a long row that overlaps as one."""
+    kept: list[tuple[int, int]] = []
+    row = 0
+    for start, end in spans:
+        row = row + 1 if kept and start < kept[-1][1] else 1
+        if row > _MOST_OVERLAPS:
+            kept[-1] = (kept[-1][0], end)
+        else:
+            kept.append((start, end))
+    return kept
+
+
+def _end_around(spans: list[tuple[int, int]], pos: int) -> int:
+    """Return the furthest end of those of the *spans* that start at *pos* or above, or -1.
+
+    The *spans* are those of ``_outermost``, so that of the last such one is the furthest.
+    """
+    index = bisect_right(spans, pos, key=lambda span: span[0]) - 1
+    return spans[index][1] if index >= 0 else -1
+
+
 def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
     """Run every rule over *text* and return all hits (may overlap)."""
     findings: list[GateFinding] = []
@@ -313,14 +367,65 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
                     delimitable=rule.delimitable,
                 )
             )
-            if rule.rule_id == "content.pem-private-key":
+            if rule.rule_id == _PEM_RULE_ID:
                 complete_pem_spans.append((start, end))
 
-    # PEM headers not inside a complete block are unterminated -> refuse.
-    for match in _PEM_UNTERMINATED_RULE.pattern.finditer(text):
-        start, end = match.span()
-        inside_complete = any(s <= start and end <= e for s, e in complete_pem_spans)
-        if not inside_complete:
+    headers = {match.span() for match in _PEM_UNTERMINATED_RULE.pattern.finditer(text)}
+    cut: set[tuple[int, int]] = set()  # the headers of keys without a footer of their own
+    alone: set[tuple[int, int]] = set()  # those with a label and neither a footer nor a key below them
+    labels: dict[int, str] = {}  # by the place of the header
+    own: set[int] = set()  # where the headers are that have a key below them
+    below: dict[int, int] = {}  # the place of the first key below each header, by that of the header
+    # The rules above cover a header with a label up to the next footer, which can be
+    # that of another key. A header without a label, or with other white space than one
+    # space, counts only when a key follows it: text often just names the first, and
+    # without a footer it refuses the input.
+    for key in private_keys(text):
+        below[key.header[0]] = key.first_below
+        labels[key.header[0]] = key.label
+        if key.found:
+            own.add(key.header[0])
+        if key.whole:
+            complete_pem_spans.append(key.spans[0])
+        elif key.found:
+            (headers if key.closed else cut).add(key.header)
+        elif not key.closed and key.header in headers:
+            alone.add(key.header)
+    # A message in a key can name its footer, and then the rule above ends there. One hit
+    # is reported for the whole key, so that an allowlist entry for it lets the key pass.
+    # Where a block has a key of its own, a key that starts below another header in it has
+    # a hit of its own, which that entry does not let pass. It goes to the end of the
+    # block: a log line or a message can cut the key short of its last lines, or stand
+    # above its first one. A header that text only names has no key below it.
+    outer = _outermost(complete_pem_spans)
+    keyed = [span for span in outer if span[0] in own]
+    blocks = _joined(outer)
+    first = {start for start, _ in blocks}
+    ends = {start: _end_around(keyed, start) for start in below if start not in first}
+    nested = {(start, end) for start, end in ends.items() if below[start] < end}
+    kept = {*blocks, *nested}
+    findings = [hit for hit in findings if hit.rule_id != _PEM_RULE_ID or (hit.start, hit.end) in kept]
+    shared = [(_PEM_RULE_ID, *span) for span in sorted(kept)]
+
+    # PEM headers not inside a complete block are unterminated -> refuse. So is one with
+    # a cut-off key inside the block of another key: lines of it can stand below that block.
+    # A log can have lost what tells that they are a key, so a header without a footer and
+    # with another label than the block is no name of it in a message, but refuses as well.
+    same = {
+        label: _outermost([span for span in complete_pem_spans if labels.get(span[0]) == label])
+        for label in {labels[start] for start, _ in alone}
+    }
+    # A label of more than one word, such as that of a PGP key, is not one of
+    # ``private_keys``. Without a footer of its own such a header refuses in any block.
+    closing = {match[0]: match.start() for match in re.finditer(_PEM_FOOTER, text)}
+    cut |= {
+        (start, end)
+        for start, end in headers
+        if start not in below and closing.get(text[start:end].replace("BEGIN", "END", 1), -1) < start
+    }
+    for start, end in sorted(headers | cut):
+        around = same[labels[start]] if (start, end) in alone else outer
+        if (start, end) in cut or end > _end_around(around, start):
             findings.append(
                 GateFinding(
                     rule_id=_PEM_UNTERMINATED_RULE.rule_id,
@@ -353,25 +458,44 @@ def _collect_raw_findings(text: str, config: GateConfig) -> list[GateFinding]:
             )
         )
 
-    return findings
+    # The patterns shared with the other checks come last. What another rule finds on
+    # the same span stays with that rule, so that an allowlist entry for it still counts.
+    rests: dict[tuple[int, int], int] = {}
+    for match in key_matches(text):
+        shared.append((_KEY_RULE_IDS[match.re], *match.span()))
+        rests[match.span()] = match.end() - key_end(match)
+    taken = {(finding.start, finding.end) for finding in findings if finding.delimitable}
+    reach = 0  # where the private keys end that are redacted, or that all pass
+    for rule_id, start, end in shared:
+        # A key inside such a one goes with it. To hash each of many takes quadratic time.
+        if (start, end) in taken or ((start, end) in nested and end <= reach):
+            continue
+        hit = GateFinding(rule_id, _span_hash(text, start, end), start, end, delimitable=True)
+        if rule_id == _PEM_RULE_ID and (rule_id in config.allow or not _is_suppressed(hit, config.allow)):
+            reach = max(reach, end)
+        findings.append(replace(hit, rest=rests.get((start, end), 0)))
+    kinds = {(start, end): rule_id for rule_id, start, end in shared}
+    # The older rule for Anthropic keys has no end, so its span can reach over a key of the
+    # other kind that follows directly. It still stands for the one kind only.
+    own_kind = {rule_id: rule_id for rule_id in _KEY_RULE_IDS.values()}
+    return [replace(hit, key_rule=kinds.get((hit.start, hit.end), own_kind.get(hit.rule_id, ""))) for hit in findings]
 
 
 def _dedupe_overlaps(findings: list[GateFinding]) -> list[GateFinding]:
-    """Resolve overlapping spans deterministically.
+    """Drop the delimitable hits that lie within another one.
 
-    Sort by (start, longest-first, rule id) and greedily keep spans that
-    do not overlap an already-accepted span. Non-delimitable hits are
-    always kept: they force refusal regardless of span geometry.
+    Hits that overlap only in part both stay, so that everything removed belongs
+    to a hit that is recorded. Non-delimitable hits are always kept: they force
+    refusal regardless of span geometry.
     """
-    ordered = sorted(findings, key=lambda f: (f.start, -(f.end - f.start), f.rule_id))
     accepted: list[GateFinding] = []
-    for finding in ordered:
-        if not finding.delimitable:
-            accepted.append(finding)
-            continue
-        overlaps = any(f.delimitable and finding.start < f.end and f.start < finding.end for f in accepted)
-        if not overlaps:
-            accepted.append(finding)
+    reach = 0
+    for finding in sorted(findings, key=lambda f: (f.start, -(f.end - f.start), f.rule_id)):
+        if finding.delimitable:
+            if finding.start < reach and finding.end <= reach:
+                continue
+            reach = finding.end
+        accepted.append(finding)
     return sorted(accepted, key=lambda f: (f.start, f.rule_id))
 
 
@@ -381,13 +505,53 @@ def _is_suppressed(finding: GateFinding, allow: tuple[str, ...]) -> bool:
     return finding.rule_id in allow or specific in allow
 
 
+def _one_per_span(findings: list[GateFinding]) -> list[GateFinding]:
+    """Keep one of the delimitable hits that several rules have on the same span.
+
+    It is one secret, so the allowlist entry of the rule that reports it decides.
+    """
+    kept: dict[tuple[int, int, str], GateFinding] = {}
+    for finding in sorted(findings, key=lambda f: f.rule_id):
+        kept.setdefault((finding.start, finding.end, "" if finding.delimitable else finding.rule_id), finding)
+    return list(kept.values())
+
+
 def _redact(text: str, findings: list[GateFinding]) -> str:
-    """Replace each finding span with its typed placeholder, right to left."""
-    result = text
-    for finding in sorted(findings, key=lambda f: f.start, reverse=True):
-        placeholder = f"[REDACTED:{finding.rule_id}:{finding.span_hash[:8]}]"
-        result = result[: finding.start] + placeholder + result[finding.end :]
-    return result
+    """Replace each finding span with its typed placeholder.
+
+    *findings* are sorted by their start. Two that overlap leave two placeholders.
+    """
+    parts: list[str] = []
+    pos = 0
+    for finding in findings:
+        parts += [text[pos : finding.start], f"[REDACTED:{finding.rule_id}:{finding.span_hash[:8]}]"]
+        pos = finding.end
+    return "".join(parts) + text[pos:]
+
+
+def _reach(allowed: list[GateFinding]) -> dict[str, list[tuple[int, int]]]:
+    """Return the outermost spans of the *allowed* hits that let what lies within them pass, by kind of key.
+
+    A private key covers nothing: a log can have put another secret between its lines.
+    """
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for hit in allowed:
+        if hit.delimitable and hit.key_rule != _PEM_RULE_ID:
+            spans.setdefault(hit.key_rule, []).append((hit.start, hit.end - hit.rest))
+    return {kind: _outermost(found) for kind, found in spans.items()}
+
+
+def _covered(finding: GateFinding, reach: dict[str, list[tuple[int, int]]]) -> bool:
+    """Return whether *finding* lies within an allowed hit, which then lets it pass too.
+
+    *reach* is that of ``_reach``. The hit of one kind of provider key does not cover a key
+    of the other kind. Which kind it is does not depend on the rule that reports it.
+    """
+    return finding.delimitable and any(
+        finding.end <= _end_around(spans, finding.start)
+        for kind, spans in reach.items()
+        if not kind or finding.key_rule in ("", kind)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -412,16 +576,13 @@ def scan_for_sensitive_content(text: str, *, config: GateConfig | None = None) -
     if not config.enabled or not text:
         return GateDecision(action="allow", text=text)
 
-    raw = _collect_raw_findings(text, config)
-    deduped = _dedupe_overlaps(raw)
-
-    active: list[GateFinding] = []
-    suppressed: list[GateFinding] = []
-    for finding in deduped:
-        if _is_suppressed(finding, config.allow):
-            suppressed.append(finding)
-        else:
-            active.append(finding)
+    hits: list[GateFinding] = []
+    allowed: list[GateFinding] = []
+    for finding in _one_per_span(_collect_raw_findings(text, config)):
+        (allowed if _is_suppressed(finding, config.allow) else hits).append(finding)
+    reach = _reach(allowed)
+    active = _dedupe_overlaps([hit for hit in hits if not _covered(hit, reach)])
+    suppressed = _dedupe_overlaps(allowed)
 
     if not active:
         return GateDecision(action="allow", text=text, suppressed=tuple(suppressed))

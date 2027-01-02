@@ -50,6 +50,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from bernstein.core.security.credential_patterns import key_matches, private_keys, replaced
 from bernstein.core.security.pii_output_gate import scan_text
 from bernstein.core.tasks.dead_letter_queue import DeadLetterQueue, DLQEntry
 
@@ -729,16 +730,43 @@ def _redact(text: str) -> str | None:
     ``/home/<user>/``, ``/root/<user>/``, ``C:\\Users\\<user>\\``) are
     scrubbed unconditionally: they leak the username into committed public
     YAML and never trip the secret scanner on their own.
+
+    Private keys go first, from the text as it came: a message in a key can name
+    its footer, where the pattern below would end. One without its own footer drops
+    the case, because lines of it can be left that nothing tells from other text.
     """
-    text = _scrub_path_prefix(text)
+    keys = [key for key in private_keys(text) if key.found]
+    if not all(key.whole for key in keys):
+        return None
+    removed = bool(keys)
+    text = _scrub_path_prefix(replaced(text, [key.spans[0] for key in keys], "***"))
     findings = scan_text(text)
     redacted = text
-    if findings:
-        for match in _SECRET_REDACTION_RES:
-            redacted = match.sub("***", redacted)
-        if scan_text(redacted):
+    # With a key taken out, the scanner can report nothing while the patterns still apply.
+    if findings or keys:
+        for pattern in _SECRET_REDACTION_RES:
+            redacted = pattern.sub("***", redacted)
+        # Digits in a key can look like an SSN. With only those masked, the scanner would
+        # no longer see the rest of the key. A key in a longer secret is masked with it.
+        spans = [match.span() for match in key_matches(text)]
+        if spans:
+            hidden = text  # with a NUL for each masked character, so that places stay the same
+            for pattern in _SECRET_REDACTION_RES:
+                hidden = pattern.sub(lambda match: "\0" * len(match[0]), hidden)
+            if any(0 < hidden.count("\0", start, end) < end - start for start, end in spans):
+                return None
+        # Masked on their own only: with a part of a longer secret masked, the
+        # scanner would no longer see the rest of it.
+        if {finding.rule for finding in scan_text(redacted)} <= {"anthropic_key", "openai_project_key"}:
+            redacted = replaced(redacted, [match.span() for match in key_matches(redacted)], "***")
+        # A header that is left may have had the footer of a key that is out now. The
+        # scanner does not know every label.
+        if scan_text(redacted) or (removed and _PEM_HEADER_LEFT_RE.search(redacted)):
             return None
     return redacted
+
+
+_PEM_HEADER_LEFT_RE: re.Pattern[str] = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
 # Filesystem path prefixes that embed an OS username. Scrubbed to
