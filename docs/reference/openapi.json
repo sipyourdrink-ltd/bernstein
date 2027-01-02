@@ -24128,6 +24128,23 @@
               }
             ],
             "title": "Artifact Spec"
+          },
+          "approval_spec": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approval Spec"
+          },
+          "sensitivity": {
+            "type": "string",
+            "title": "Sensitivity",
+            "default": "internal"
           }
         },
         "type": "object",
@@ -24638,6 +24655,23 @@
               }
             ],
             "title": "Artifact Spec"
+          },
+          "approval_spec": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approval Spec"
+          },
+          "sensitivity": {
+            "type": "string",
+            "title": "Sensitivity",
+            "default": "internal"
           },
           "parent_wait_status": {
             "anyOf": [
