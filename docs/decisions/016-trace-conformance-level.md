@@ -33,13 +33,12 @@ install can support.
 2. **We claim Level 0 only.** A software-only install exports a TRACE 0.2
    record that passes Level 0. Level 1 requires properties of the deployment
    - a hardware TEE and a verifier-supplied nonce - that a software-only
-   install does not have. The exported record carries an all-zero
-   `runtime.measurement`, which is not a hardware measurement and is not
-   claimed to be anything else. The specification (see
-   [TRACE trust levels](https://trace.agentrust-io.com/docs/trust-levels/))
-   reserves that value for a producer with no commitment to offer at all and
-   describes a software-only record as carrying a software commitment that a
-   verifier can recompute. Carrying such a commitment is not implemented.
+   install does not have. New records bind the exporting installation's
+   reported build identifier and the policy hash in `runtime.measurement`.
+   The [producer profile](../observability/trace-export.md#software-measurement)
+   defines the bytes and the limits of that check. The Level 0 checks also
+   accept the historical all-zero value. Passing them does not establish
+   that a record carries a recomputable software commitment.
 
 ## Rejected alternative: claim the highest level the format allows
 

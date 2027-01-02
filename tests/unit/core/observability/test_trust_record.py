@@ -480,17 +480,46 @@ class TestDataClassClaim:
 
 
 # ---------------------------------------------------------------------------
-# runtime: all-zero measurement, closed object
+# runtime: software measurement, closed object
 # ---------------------------------------------------------------------------
 
 
 class TestRuntimeClaim:
-    def test_runtime_is_software_only_with_all_zero_measurement(self, tmp_path: Path) -> None:
-        emitter = _emitter_with_known_key()
+    @pytest.mark.parametrize("installed", ["sha256:" + "ab" * 32, "sha256:" + "0" * 64])
+    def test_measurement_binds_the_recorded_build_and_policy(self, tmp_path: Path, installed: str) -> None:
+        emitter = _emitter_with_known_key(installed_digest=installed)
         journal = _create_journal(tmp_path, [{"type": "run_completed", "ts": 1.0}])
         parsed = json.loads(emitter.emit_trust_record(journal, "run-1", "exec-1"))
 
-        assert parsed["runtime"] == {"platform": "software-only", "measurement": f"sha256:{'0' * 64}"}
+        bundle = "sha256:" + hashlib.sha256(b'{"rules":["deny-network"],"version":1}').hexdigest()
+        expected = "sha256:" + hashlib.sha256(f"{installed}\n{bundle}".encode()).hexdigest()
+        assert parsed["build_provenance"]["digest"] == installed
+        assert parsed["policy"]["bundle_hash"] == bundle
+        assert parsed["runtime"] == {"platform": "software-only", "measurement": expected}
+        assert parsed["appraisal"]["status"] == "none"
+        assert parsed["tool_transcript"]["call_count"] == 0
+
+    def test_policy_change_and_member_order_change_the_measurement(self, tmp_path: Path) -> None:
+        emitter = _emitter_with_known_key()
+        members = [
+            emitter.emit_trust_record(
+                _create_journal(tmp_path / rule, [{"gate_config": {"rules": [rule]}, "ts": 1.0}]), "run-1", rule
+            )
+            for rule in ("alpha", "beta")
+        ]
+        first, second = map(json.loads, members)
+        assert first["tool_transcript"] == second["tool_transcript"]
+        assert first["runtime"]["measurement"] != second["runtime"]["measurement"]
+
+        aggregate = json.loads(emitter.emit_aggregate_trust_record("run-1", members))
+        reverse = json.loads(emitter.emit_aggregate_trust_record("run-1", members[::-1]))
+        assert aggregate["runtime"]["measurement"] != reverse["runtime"]["measurement"]
+        hashes = [first["policy"]["bundle_hash"], second["policy"]["bundle_hash"]]
+        bundle = "sha256:" + hashlib.sha256(json.dumps(hashes, separators=(",", ":")).encode()).hexdigest()
+        assert aggregate["policy"]["bundle_hash"] == bundle
+        build = aggregate["build_provenance"]["digest"]
+        expected = "sha256:" + hashlib.sha256(f"{build}\n{bundle}".encode()).hexdigest()
+        assert aggregate["runtime"]["measurement"] == expected
 
     def test_runtime_is_a_closed_two_member_object(self, tmp_path: Path) -> None:
         emitter = _emitter_with_known_key()
@@ -1103,6 +1132,14 @@ class TestAggregateTrustRecord:
         emitter = _emitter_with_known_key()
         with pytest.raises(ValueError, match="not valid JSON"):
             emitter.emit_aggregate_trust_record("run-1", ["not json"])
+
+    @pytest.mark.parametrize("policy", [None, {}, {"bundle_hash": None}, {"bundle_hash": "unknown"}])
+    def test_refuses_to_measure_an_aggregate_without_member_policy(self, tmp_path: Path, policy: object) -> None:
+        emitter = _emitter_with_known_key()
+        parent, child = self._emit_parent_and_child(tmp_path, emitter)
+        incomplete = dict(json.loads(child), policy=policy)
+        with pytest.raises(ValueError, match=r"policy\.bundle_hash"):
+            emitter.emit_aggregate_trust_record("run-1", [parent, json.dumps(incomplete)])
 
     def test_subject_is_run_scoped_not_execution_scoped(self, tmp_path: Path) -> None:
         emitter = _emitter_with_known_key()

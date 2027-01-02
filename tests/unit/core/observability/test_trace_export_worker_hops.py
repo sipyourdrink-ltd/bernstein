@@ -170,6 +170,20 @@ class TestWorkerHops:
             assert ref["digest"] == expected
             assert ref["id"] == member["subject"]
 
+    def test_measurement_is_independent_of_tool_coverage(self, tmp_path: Path) -> None:
+        result = _emitter().emit_hop_records(_two_worker_journal(tmp_path), "run-1")
+        first, second = (json.loads(hop.record) for hop in result.records)
+        aggregate = json.loads(result.aggregate)
+        assert first["tool_transcript"]["call_count"] == 1
+        assert "tool_transcript" not in second
+        assert "tool_transcript" not in aggregate
+        assert first["runtime"] == second["runtime"]
+        for record in (first, second, aggregate):
+            build = record["build_provenance"]["digest"]
+            bundle = record["policy"]["bundle_hash"]
+            expected = "sha256:" + hashlib.sha256(f"{build}\n{bundle}".encode()).hexdigest()
+            assert record["runtime"] == {"platform": "software-only", "measurement": expected}
+
     def test_every_emitted_record_verifies_at_level_0(self, tmp_path: Path) -> None:
         if shutil.which("uv") is None:
             pytest.skip("uv is not on PATH; agentrust-trace-tests cannot be resolved")
@@ -185,9 +199,10 @@ class TestWorkerHops:
         journal_path = _two_worker_journal(tmp_path)
         emitter = _emitter()
         result = emitter.emit_hop_records(journal_path, "run-1")
-        for hop in result.records:
-            record_file = tmp_path / f"{hop.exec_id}.json"
-            record_file.write_text(hop.record, encoding="utf-8")
+        records = [(hop.exec_id, hop.record) for hop in result.records]
+        for name, payload in [*records, ("aggregate", result.aggregate)]:
+            record_file = tmp_path / f"{name}.json"
+            record_file.write_text(payload, encoding="utf-8")
             run = subprocess.run(
                 [
                     "uv",
@@ -208,7 +223,7 @@ class TestWorkerHops:
                 text=True,
                 timeout=120,
             )
-            assert "Result: PASS" in run.stdout, run.stdout + run.stderr
+            assert run.returncode == 0 and "Result: PASS" in run.stdout, run.stdout + run.stderr
 
     def test_legacy_journal_without_agent_spawned_exports_exactly_as_before(self, tmp_path: Path) -> None:
         journal = _journal(tmp_path, "legacy-run")
