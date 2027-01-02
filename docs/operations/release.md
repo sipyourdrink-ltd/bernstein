@@ -183,12 +183,13 @@ un-rotated stops the next PR rather than the next release.
 
 Write `docs/release-notes/v<version>.md` before running the bump script.
 Bernstein first fetches the installed version's release notes or uses the
-explicit URL when one is supplied. If the default fetch fails for a prerelease,
-Bernstein first tries the exact local filename, then checks filenames with a
-PEP 440-equivalent version in alphabetical order. If it finds no readable
-match, it tries the latest numeric stable page, then `CHANGELOG.md`,
-`docs/CHANGELOG.md`, and `README.md` in that order. Stable installations and
-calls with an explicit URL start their local fallback at the latest stable
+explicit URL when one is supplied. If the default fetch fails, stable and
+prerelease installations first try the exact local filename, then filenames
+with a PEP 440-equivalent version in alphabetical order. Preparing a newer
+release page therefore does not replace an installed version's readable notes.
+If no readable match exists, Bernstein tries the latest numeric stable page,
+then `CHANGELOG.md`, `docs/CHANGELOG.md`, and `README.md` in that order.
+Calls with an explicit URL start their local fallback at the latest stable
 page. `tests/unit/test_release_notes.py` checks that the local checkout serves
 the page for its package version.
 
