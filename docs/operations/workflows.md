@@ -176,6 +176,10 @@ current working directory. A caller that configures
 - `command_loops.json` - tracks command-loop initialization for the manifest. The runner marks it active before any workflow effect can start.
 - `run_complete.json` - sentinel written when the run finishes
 
+The runner writes each node checkpoint as that node finishes. A kill while a
+sibling in the same layer is still running therefore keeps the record of every
+node that already completed, and the resume does not repeat their side effects.
+
 If node checkpoints survive but `spec_snapshot.json` is missing, restore the
 original snapshot before resuming. You can also review the retained results and
 start a new run with a new run ID.

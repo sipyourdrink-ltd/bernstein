@@ -953,12 +953,10 @@ class WorkflowRunner:
             if not ready_nodes:
                 continue
 
-            layer_results = self._execute_layer(ready_nodes, goal=goal, run_id=run_id)
+            layer_results = self._execute_layer(ready_nodes, goal=goal, run_id=run_id, spec_digest=recorded_digest)
             for node_exec in layer_results:
                 results[node_exec.node_id] = node_exec
                 execution.nodes.append(node_exec)
-                # Persist terminal node state after each node completes.
-                record_node_state(self._workdir, run_id, node_exec, recorded_digest)
                 if node_exec.status == NodeStatus.FAILED:
                     aborted = True
                 if node_exec.cleanup_confirmed is False:
@@ -1105,12 +1103,10 @@ class WorkflowRunner:
             if not ready_nodes:
                 continue
 
-            layer_results = self._execute_layer(ready_nodes, goal=goal, run_id=rid)
+            layer_results = self._execute_layer(ready_nodes, goal=goal, run_id=rid, spec_digest=spec_digest_result)
             for node_exec in layer_results:
                 results[node_exec.node_id] = node_exec
                 execution.nodes.append(node_exec)
-                # Persist terminal node state after each node completes.
-                record_node_state(self._workdir, rid, node_exec, spec_digest_result)
                 if node_exec.status == NodeStatus.FAILED:
                     aborted = True
                 if node_exec.cleanup_confirmed is False:
@@ -1563,20 +1559,30 @@ class WorkflowRunner:
         *,
         goal: str,
         run_id: str,
+        spec_digest: str,
     ) -> list[NodeExecution]:
         """Run a layer of ready nodes in parallel and collect their results.
+
+        Each node's checkpoint is written as that node finishes, not when the
+        layer joins.  A kill while a sibling is still running therefore keeps
+        the record of every node that already completed, so a resume does not
+        repeat their side effects.
 
         Args:
             nodes: Nodes whose dependencies are already satisfied.
             goal: Goal text passed through to agent prompts.
             run_id: Run identifier propagated into audit events.
+            spec_digest: Digest recorded in each node checkpoint and
+                re-validated on resume.
 
         Returns:
             One :class:`NodeExecution` per input node.
         """
         cancel_event = threading.Event()
         if len(nodes) == 1:
-            return [self._execute_node(nodes[0], goal=goal, run_id=run_id, cancel_event=cancel_event)]
+            only = self._execute_node(nodes[0], goal=goal, run_id=run_id, cancel_event=cancel_event)
+            record_node_state(self._workdir, run_id, only, spec_digest)
+            return [only]
 
         cap = self._max_parallel if self._max_parallel is not None else max(1, min(len(nodes), 8))
         results: list[NodeExecution] = []
@@ -1593,7 +1599,9 @@ class WorkflowRunner:
             }
             try:
                 for future in as_completed(futures):
-                    results.append(future.result())
+                    completed = future.result()
+                    record_node_state(self._workdir, run_id, completed, spec_digest)
+                    results.append(completed)
             except BaseException:
                 cancel_event.set()
                 for pending in futures:
