@@ -29,3 +29,21 @@ A Draft's neutral result does not establish readiness or authorize queue
 arming. Current-base policy, standing objections, the 72-hour governance
 window and the normal merge queue still apply. The maintainer's own-change
 charter exception and ordinary quorum thresholds are unchanged.
+
+## When GitHub does not answer
+
+A call that fails with a server error, loses its connection or hangs is made
+again up to four times, after 5, 15, 30 and 60 seconds. No retry starts later
+than 160 seconds into the run, so retries alone cannot use up the job's five
+minutes. A 4xx answer is final and is not asked for again. Each failed call
+leaves a line in the job log with the error `gh` reported.
+
+If the pull request, its files, its reviews or its commits still cannot be
+read, the check fails without a verdict table. The same happens if the last
+attempt at any call hangs. Such a failure says nothing about the reviews. Once
+GitHub answers again, re-run the check, or put the pull request back in the
+merge queue if it was removed.
+
+If only a comparison of two revisions or the list of force pushes still ends in
+an error, there is a verdict. It treats the net diff as changed, as section 3
+of the charter says.
