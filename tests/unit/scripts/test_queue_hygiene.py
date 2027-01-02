@@ -201,6 +201,28 @@ def test_needs_review_removed_once_no_longer_eligible(qh: ModuleType) -> None:
     assert any(i.startswith("remove:needs-committer-review") for i in pr.intents)
 
 
+@pytest.mark.parametrize(
+    ("checks", "labelled"),
+    [
+        pytest.param({"CI gate": "pass", "bundle": "pass", "quorum": "fail"}, True, id="awaiting-review"),
+        pytest.param({"CI gate": "pass", "quorum": "pass"}, True, id="quorum-met"),
+        pytest.param({"CI gate": "fail", "quorum": "fail"}, False, id="ci-failed"),
+        pytest.param({"CI gate": "pass", "bundle": "fail", "quorum": "fail"}, False, id="other-check-failed"),
+        pytest.param({"CI gate": "pending", "quorum": "fail"}, False, id="ci-pending"),
+        pytest.param({"bundle": "pass", "quorum": "fail"}, False, id="ci-gate-not-reported"),
+        pytest.param({}, False, id="nothing-reported"),
+    ],
+)
+def test_needs_review_does_not_wait_for_quorum(
+    qh: ModuleType, monkeypatch: pytest.MonkeyPatch, checks: dict[str, str], labelled: bool
+) -> None:
+    reported = [{"name": name, "bucket": bucket} for name, bucket in checks.items()]
+    monkeypatch.setattr(qh, "gh_json", lambda *args: reported)
+    pr = _pr(qh, 1, checks_pass=qh.required_checks_pass("owner/repo", 1))
+    qh.rule_needs_committer_review([pr])
+    assert ("add:needs-committer-review" in pr.intents) is labelled
+
+
 # --- changes-requested timeout ---------------------------------------------
 
 

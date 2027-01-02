@@ -14,11 +14,11 @@ Five rules, each independent of the others:
     The earliest PR against a given issue is never the one labelled.
 
 ``needs-committer-review``
-    Set when a pull request is not a draft, every check in its status
-    rollup succeeded (or was neutral/skipped — nothing pending or failed),
-    GitHub has confirmed it is mergeable (an unresolved ``UNKNOWN`` status is
-    treated as not ready, not as vacuously clear), and nobody has requested
-    changes. Removed the moment any of that stops being true.
+    Set when a pull request is not a draft, ``CI gate`` and every other
+    required check except ``quorum`` passed (``quorum`` stays red until the
+    reviews the label asks for are in), GitHub has confirmed it is mergeable
+    (an unresolved ``UNKNOWN`` status is treated as not ready, not as
+    vacuously clear), and nobody has requested changes. Removed the moment any of that stops being true.
 
 ``approval-shape``
     The charter (section 3) says an approval on a non-trivial change means
@@ -70,6 +70,8 @@ EXEMPT_LABELS = {"pinned", "do-not-close", "work-in-progress"}
 OVER_WIP_LABEL = "over-wip"
 DUPLICATE_LABEL = "duplicate"
 NEEDS_REVIEW_LABEL = "needs-committer-review"
+CI_GATE_CHECK = "CI gate"
+QUORUM_CHECK = "quorum"
 
 # approval-shape: below this many changed lines an approval may reasonably
 # carry no line comment (a one-line fix, a version bump).
@@ -136,8 +138,13 @@ def parse_pr(raw: dict[str, Any]) -> PullRequest:
 
 
 def required_checks_pass(repo: str, pr_number: int) -> bool:
-    """True only when every REQUIRED check (not every job - this repo runs
-    27+ jobs and only two are required contexts) has reported and passed.
+    """True when ``CI gate`` has reported and every REQUIRED check other than
+    ``quorum`` passed (required contexts only, not every job this repo runs).
+
+    ``quorum`` is the review requirement itself, so waiting for it would keep
+    the label off every pull request that still needs a review. ``CI gate``
+    has to be present by name because it reports only after the jobs it
+    depends on, and until then a faster required check can be alone in the list.
 
     Deliberately per-PR rather than pulling statusCheckRollup in the bulk
     `gh pr list` call: with ~90 open PRs and this many workflow jobs, the
@@ -156,11 +163,11 @@ def required_checks_pass(repo: str, pr_number: int) -> bool:
         "--json",
         "bucket,name",
     )
-    if not checks:
-        # Nothing required has reported yet - not the same as "nothing
-        # required exists". Treat as not ready rather than vacuously ready.
+    ci_checks = [c for c in checks if c.get("name") != QUORUM_CHECK]
+    if not any(c.get("name") == CI_GATE_CHECK for c in ci_checks):
+        # CI has not reported yet. Treat as not ready rather than vacuously ready.
         return False
-    return all(c.get("bucket") == "pass" for c in checks)
+    return all(c.get("bucket") == "pass" for c in ci_checks)
 
 
 def fetch_open_prs(repo: str) -> list[PullRequest]:
