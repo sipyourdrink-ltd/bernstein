@@ -190,7 +190,8 @@ def _default_models() -> dict[str, ModelPrice]:
 #: Shipped default price table, sourced from the existing leaf pricing table so
 #: the scheduler prices identically to the ledger. Hash-pinned via
 #: :meth:`PriceTable.content_hash`.
-DEFAULT_PRICE_TABLE = PriceTable(models=_default_models(), as_of=DEFAULT_PRICE_TABLE_AS_OF, revision=1)
+# Adding one model changes the table revision. The other rates retain their original as-of date.
+DEFAULT_PRICE_TABLE = PriceTable(models=_default_models(), as_of=DEFAULT_PRICE_TABLE_AS_OF, revision=2)
 
 
 def load_price_table(
