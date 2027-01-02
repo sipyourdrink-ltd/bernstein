@@ -82,11 +82,18 @@ verifier recomputes the digest from the ledger to prove the posted message match
 the chain-attested receipt. An edited or truncated message is detected as a
 mismatch; a tampered receipt fails chain verification at its exact position.
 
-Delivery is idempotent on the digest receipt id (a pure function of
-`mission_id`, `fire_time`, and `digest_hash`): a restart between fire computation
-and chat delivery does not double-post. Delivery travels only over the common
-chat bridge `send_message` path, so it works uniformly across the Slack, Discord,
-and Telegram drivers.
+The receipt id depends on `mission_id`, `fire_time`, and `digest_hash`. Senders
+sharing the same local `.sdd` directory lock that receipt before checking the
+delivery ledger, recording the audit receipt and posting through the Slack,
+Discord or Telegram bridge. A concurrent sender waits up to 60 seconds for
+the lock. If the first send completed and recorded delivery, the second skips
+both the audit write and the post. Different receipts can proceed in parallel.
+
+The lock is released on error or cancellation. The audit receipt is written
+before the send, so it alone cannot confirm delivery. A failed send can be retried.
+If the chat service accepted the message but the process stopped before the
+delivery ledger was updated, check the thread for the receipt id before
+retrying. The bridge cannot rule out a duplicate in that case.
 
 ### CLI
 

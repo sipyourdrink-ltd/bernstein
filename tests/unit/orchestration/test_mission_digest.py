@@ -19,6 +19,7 @@ projection. Each test maps to an acceptance criterion from the issue:
 from __future__ import annotations
 
 import asyncio
+import multiprocessing
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -37,7 +38,9 @@ from bernstein.core.orchestration.mission_digest import (
     verify_message_matches,
 )
 from bernstein.core.orchestration.mission_digest_delivery import (
+    DeliveryOutcome,
     DigestDeliveryLedger,
+    DigestFireResult,
     deliver_digest,
     run_digest_fire,
 )
@@ -374,6 +377,116 @@ def test_run_digest_fire_is_idempotent_and_records_one_receipt(tmp_path: Path) -
     assert receipts[0].details["fire_graph_hash"] == first.fire_graph_hash
     ok, errors = chain.verify()
     assert ok, errors
+
+
+async def _fire_for_test(root: Path, bridge: BridgeProtocol) -> DigestFireResult:
+    return await run_digest_fire(
+        sdd_dir=root / ".sdd",
+        workdir=root,
+        mission_id="m-1",
+        fire_time=_FIRE,
+        chain=AuditChainStore(root / "audit"),
+        bridge=bridge,
+        thread_id="chan",
+    )
+
+
+@pytest.mark.asyncio
+async def test_overlapping_fires_post_and_record_one_receipt(tmp_path: Path) -> None:
+    class YieldingBridge(_SpyBridge):
+        async def send_message(self, thread_id: str, text: str) -> str:
+            await asyncio.sleep(0)
+            return await super().send_message(thread_id, text)
+
+    _build_full_mission(tmp_path / ".sdd", tmp_path)
+    bridge = YieldingBridge()
+    results = await asyncio.gather(_fire_for_test(tmp_path, bridge), _fire_for_test(tmp_path, bridge))
+    assert len(bridge.sent) == 1
+    assert sorted(r.outcome.posted for r in results) == [False, True]
+    assert all(r.recorded_receipt == r.outcome.posted for r in results)
+    chain = AuditChainStore(tmp_path / "audit")
+    assert len(chain.query(event_type=EVENT_MISSION_DIGEST_RECEIPT)) == 1
+    ok, errors = chain.verify()
+    assert ok, errors
+
+
+def _hold_digest_send(root: Path, ready: Any, finish: Any) -> None:
+    """Hold the first process inside the chat bridge until the second fire starts."""
+
+    class PausedBridge(_SpyBridge):
+        async def send_message(self, thread_id: str, text: str) -> str:
+            ready.set()
+            assert finish.wait(timeout=15)
+            return await super().send_message(thread_id, text)
+
+    assert asyncio.run(_fire_for_test(root, PausedBridge())).outcome.posted
+
+
+@pytest.mark.asyncio
+async def test_other_process_waits_for_delivery_before_recording(tmp_path: Path) -> None:
+    _build_full_mission(tmp_path / ".sdd", tmp_path)
+    ctx = multiprocessing.get_context("spawn")
+    ready, finish = ctx.Event(), ctx.Event()
+    first = ctx.Process(target=_hold_digest_send, args=(tmp_path, ready, finish))
+    first.start()
+    try:
+        assert await asyncio.to_thread(ready.wait, 20)
+        bridge = _SpyBridge()
+        second = asyncio.create_task(_fire_for_test(tmp_path, bridge))
+        await asyncio.sleep(0)
+        finish.set()
+        result = await asyncio.wait_for(second, timeout=10)
+        assert result.outcome.reason == "already_delivered"
+        assert not result.recorded_receipt
+        assert not bridge.sent
+    finally:
+        finish.set()
+        first.join(timeout=5)
+        if first.is_alive():
+            first.terminate()
+            first.join(timeout=5)
+    assert first.exitcode == 0
+    chain = AuditChainStore(tmp_path / "audit")
+    assert len(chain.query(event_type=EVENT_MISSION_DIGEST_RECEIPT)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_interrupted_delivery_releases_only_its_receipt(tmp_path: Path, cancel: bool) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class InterruptedBridge(_SpyBridge):
+        async def send_message(self, thread_id: str, text: str) -> str:
+            started.set()
+            await release.wait()
+            raise OSError("failed before posting")
+
+    sdd_dir = tmp_path / ".sdd"
+    _build_full_mission(sdd_dir, tmp_path)
+    projection = project_mission_from_ledger(sdd_dir=sdd_dir, workdir=tmp_path, mission_id="m-1")
+
+    async def send(bridge: BridgeProtocol, fire: int) -> DeliveryOutcome:
+        return await deliver_digest(
+            bridge=bridge,
+            thread_id="chan",
+            digest=build_mission_digest(projection, fire_time=fire),
+            ledger=DigestDeliveryLedger(sdd_dir, "m-1"),
+        )
+
+    async with asyncio.timeout(5):
+        pending = asyncio.create_task(send(InterruptedBridge(), _FIRE))
+        await started.wait()
+        bridge = _SpyBridge()
+        assert (await send(bridge, _FIRE + 1)).posted
+        if cancel:
+            pending.cancel()
+        else:
+            release.set()
+        with pytest.raises(asyncio.CancelledError if cancel else OSError):
+            await pending
+        assert (await send(bridge, _FIRE)).posted
+        assert len(bridge.sent) == 2
 
 
 def test_missed_fire_recomputes_to_identical_digest(tmp_path: Path) -> None:
