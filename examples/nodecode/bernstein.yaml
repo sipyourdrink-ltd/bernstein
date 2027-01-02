@@ -1,0 +1,28 @@
+# Optional Nodecode Cyber v1 endpoint through the existing openai_agents adapter.
+# Install bernstein[openai] and supply NODECODE_API_KEY on the host.
+# Add NODECODE_API_KEY to BERNSTEIN_ALLOWED_API_KEY_ENVS on the host.
+# Before validating or dispatching this config, certify the exact URL/model for backend:
+#   bernstein endpoints certify --base-url https://api.nodecode.ai/v1 \
+#     --model nodecode-cyber-v1 --engine nodecode \
+#     --api-key-env NODECODE_API_KEY --role backend
+# See docs/operations/nodecode.md for qualification and offline verification.
+
+goal: "Fix the failing tests in the sample package."
+cli: auto
+internal_llm_provider: none
+
+local_endpoints:
+  nodecode:
+    base_url: https://api.nodecode.ai/v1
+    model: nodecode-cyber-v1
+    api_key_env: NODECODE_API_KEY
+    engine: nodecode
+    timeout: 120
+
+role_model_policy:
+  backend:
+    cli: openai_agents
+    endpoint: nodecode
+
+# No provider_availability chain is configured: the openai_agents adapter is
+# selected by role_model_policy, avoiding the default binary availability probe.
